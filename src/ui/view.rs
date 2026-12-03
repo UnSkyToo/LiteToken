@@ -1169,6 +1169,7 @@ impl<'a> Scene<'a> {
         let t = self.theme;
         let x = rect.x + 16;
         let w = rect.w - 32;
+        let footer_y = rect.y + rect.h - 40;
         self.panel(rect);
         self.canvas.left(
             Box2::new(x, rect.y + 15, 85, 30),
@@ -1178,7 +1179,7 @@ impl<'a> Scene<'a> {
             t.text,
         );
         self.segment(
-            Box2::new(x + w - 113, rect.y + 16, 113, 31),
+            Box2::new(x + w - 104, rect.y + 15, 104, 28),
             &[
                 (
                     "模型",
@@ -1192,46 +1193,43 @@ impl<'a> Scene<'a> {
                 ),
             ],
         );
-        let items = main.displayed_report().map(|report| match main.rank {
-            Rank::Models => &report.models,
-            Rank::Sources => &report.sources,
-        });
+        let report = main.displayed_report();
+        let items = main.ranking_rows();
         let top = if main.rank == Rank::Models {
             self.canvas.left(
-                Box2::new(x + 4, rect.y + 48, w - 8, 22),
+                Box2::new(x + 4, rect.y + 45, w - 8, 19),
                 "模型单价 · USD / 百万 Token",
                 11,
                 false,
                 t.muted,
             );
-            rect.y + 72
+            rect.y + 66
         } else {
             rect.y + 59
         };
-        let Some(items) = items.filter(|list| !list.is_empty()) else {
+        let list_bottom = rect.y + rect.h - 12;
+        if items.is_empty() {
             self.empty(
-                Box2::new(x, top, w, rect.h - 75),
-                main.surface.pending && items.is_none(),
+                Box2::new(x, top, w, (list_bottom - top).max(0)),
+                main.surface.pending && report.is_none(),
                 "暂无排行数据",
                 t.muted,
             );
             return;
-        };
-        const PAGE_SIZE: usize = 4;
-        let pages = items.len().div_ceil(PAGE_SIZE);
-        let page = main.rank_page.min(pages - 1);
-        let footer = if pages > 1 { 33 } else { 0 };
-        let row_h = (rect.y + rect.h - 6 - top - footer) / PAGE_SIZE as i32;
+        }
+        let row_h = 43;
+        let (page, pages, page_size) = main.ranking_page(
+            ((footer_y - 6 - top) / row_h).max(1) as usize,
+            ((list_bottom - top) / row_h).max(1) as usize,
+        );
         let peak = items
             .iter()
             .filter_map(|row| row.totals.total)
             .max()
             .unwrap_or(0);
-        let rows = &items[page * PAGE_SIZE..];
-        let review_luna = main
-            .displayed_report()
-            .is_some_and(|report| report.fees.review_luna);
-        for (idx, row) in rows.iter().take(PAGE_SIZE).enumerate() {
+        let rows = &items[page * page_size..];
+        let review_luna = report.is_some_and(|report| report.fees.review_luna);
+        for (idx, row) in rows.iter().take(page_size).enumerate() {
             self.rank_row(
                 Box2::new(x, top + idx as i32 * row_h, w, row_h),
                 row,
@@ -1241,9 +1239,10 @@ impl<'a> Scene<'a> {
             );
         }
         if pages > 1 {
-            let y = rect.y + rect.h - 33;
-            self.canvas.left(
-                Box2::new(x + 4, y, w - 70, 24),
+            self.canvas.fill(Box2::new(x, footer_y - 6, w, 1), t.line);
+            let y = footer_y + 2;
+            self.canvas.right(
+                Box2::new(x, y, w - 69, 24),
                 &format!("{} / {} 页", page + 1, pages),
                 12,
                 false,
@@ -1275,7 +1274,7 @@ impl<'a> Scene<'a> {
         let (label, action) = match rank {
             Rank::Models => (
                 model_name(&row.name),
-                Some(Action::Model(Some(row.name.clone()))),
+                Some(Action::ToggleRankModel(row.name.clone())),
             ),
             Rank::Sources => (
                 app_label(&row.name),

@@ -6,6 +6,7 @@ export { FeeGapRow, FeeView } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 
 export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, day: int }
+export struct RankingCapacity { with-pager: int, without-pager: int }
 export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, day: int }
 export struct RankingRow { title: string, note: string, usage: string, cost: string, ratio: float, index: int }
 export struct OverviewData {
@@ -82,6 +83,10 @@ export component Overview inherits Window {
     property <string> hover-detail;
     property <bool> about-open: false;
     property <bool> fees-open: false;
+    out property <RankingCapacity> rank-capacity: {
+        with-pager: floor((ranking.pager-top - 6px - ranking.rows-top) / ranking.rows-step),
+        without-pager: floor((ranking.height - 12px - ranking.rows-top) / ranking.rows-step),
+    };
     callback settings();
     callback sync-now();
     callback select-range(int);
@@ -97,8 +102,15 @@ export component Overview inherits Window {
     callback select-ranking(bool);
     callback select-rank-row(int);
     callback page-step(int);
+    callback rank-capacity-changed();
     callback set-codex-review-luna(bool);
-    changed data => { root.hover-detail = ""; }
+    changed data => {
+        root.hover-detail = "";
+        // ComboBox also writes its current-index when its options or selection change.
+        source-filter.current-index = root.data.source-index;
+        model-filter.current-index = root.data.model-index;
+    }
+    changed rank-capacity => { root.rank-capacity-changed(); }
 
     toolbar := Rectangle {
         x: 0px;
@@ -158,16 +170,16 @@ export component Overview inherits Window {
                             chosen => { root.custom-range(); }
                         }
                     }
-                    ComboBox {
+                    source-filter := ComboBox {
                         width: root.narrow ? 104px : 120px;
                         model: root.data.sources;
-                        current-index: root.data.source-index;
+                        accessible-label: "工具筛选";
                         selected(_) => { root.select-source(self.current-index); }
                     }
-                    ComboBox {
+                    model-filter := ComboBox {
                         width: root.narrow ? 142px : 196px;
                         model: root.data.models;
-                        current-index: root.data.model-index;
+                        accessible-label: "模型筛选";
                         selected(_) => { root.select-model(self.current-index); }
                     }
                 }
@@ -414,53 +426,65 @@ export component Overview inherits Window {
                     y: root.narrow ? graph.height + 1px : 0px;
                     width: root.narrow ? parent.width : min(372px, max(280px, parent.width * 0.32));
                     height: root.narrow ? 316px : graph.height;
+                    property <length> rows-top: 61px;
+                    property <length> rows-step: 46px;
+                    property <length> pager-top: self.height - 42px;
+                    property <bool> has-pages: root.data.page != "";
                     Label { x: 16px; y: 10px; height: 30px; text: "用量排行"; font-size: 16px; font-weight: 600; }
                     SegmentGroup {
-                        x: parent.width - self.width - 13px;
+                        x: parent.width - self.width - 14px;
                         y: 10px;
                         width: 104px;
                         height: 30px;
                         Choice { text: "模型"; selected: root.data.by-model; chosen => { root.select-ranking(true); } }
                         Choice { text: "工具"; selected: !root.data.by-model; chosen => { root.select-ranking(false); } }
                     }
-                    Label { x: 16px; y: 46px; height: 22px; font-size: 12px; text: root.data.by-model ? "单价 · USD / 百万 Token" : "按 Token 用量排序"; color: Appearance.muted; }
-                    if root.data.ranks.length == 0 : Label { y: 88px; height: 182px; horizontal-alignment: center; text: "这个范围内暂无排行"; color: Appearance.muted; }
-                    for row[index] in root.data.ranks : Rectangle {
+                    Label { x: 16px; y: 39px; height: 20px; font-size: 12px; text: root.data.by-model ? "单价 · USD / 百万 Token" : "按 Token 用量排序"; color: Appearance.muted; }
+                    Rectangle {
                         x: 14px;
-                        y: 71px + index * 51px;
+                        y: ranking.rows-top;
                         width: parent.width - 28px;
-                        height: 49px;
-                        border-radius: 6px;
-                        background: entry.has-hover ? Appearance.soft : transparent;
-                        Label { x: 4px; y: 0px; width: parent.width - 101px; height: 22px; text: row.title; font-size: 13px; font-weight: 600; }
-                        Label { x: parent.width - 94px; y: 0px; width: 90px; height: 22px; text: row.cost; font-size: 13px; horizontal-alignment: right; }
-                        Label { x: 4px; y: 22px; width: parent.width - 101px; height: 18px; text: row.note; font-size: 11px; color: Appearance.muted; }
-                        Label { x: parent.width - 94px; y: 22px; width: 90px; height: 18px; text: row.usage; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
-                        Rectangle {
-                            x: 4px;
-                            y: 43px;
-                            width: parent.width - 8px;
-                            height: 3px;
-                            border-radius: 1.5px;
-                            background: Appearance.grid;
+                        height: max(0px, (ranking.has-pages ? ranking.pager-top - 6px : ranking.height - 12px) - self.y);
+                        clip: true;
+                        if root.data.ranks.length == 0 : Label { horizontal-alignment: center; text: "这个范围内暂无排行"; color: Appearance.muted; }
+                        for row[index] in root.data.ranks : Rectangle {
+                            x: 0px;
+                            y: index * ranking.rows-step;
+                            width: parent.width;
+                            height: ranking.rows-step - 1px;
+                            border-radius: 6px;
+                            background: entry.has-hover ? Appearance.soft : transparent;
+                            Label { x: 4px; y: 0px; width: parent.width - 101px; height: 20px; text: row.title; font-size: 13px; font-weight: 600; }
+                            Label { x: parent.width - 94px; y: 0px; width: 90px; height: 20px; text: row.cost; font-size: 13px; horizontal-alignment: right; }
+                            Label { x: 4px; y: 20px; width: parent.width - 101px; height: 17px; text: row.note; font-size: 11px; color: Appearance.muted; }
+                            Label { x: parent.width - 94px; y: 20px; width: 90px; height: 17px; text: row.usage; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
                             Rectangle {
-                                x: 0px;
-                                width: parent.width * row.ratio;
-                                height: parent.height;
+                                x: 4px;
+                                y: 39px;
+                                width: parent.width - 8px;
+                                height: 3px;
                                 border-radius: 1.5px;
-                                background: Appearance.bar;
-                                animate width { duration: 150ms; enabled: Appearance.motion-enabled; }
+                                background: Appearance.grid;
+                                Rectangle {
+                                    x: 0px;
+                                    width: parent.width * row.ratio;
+                                    height: parent.height;
+                                    border-radius: 1.5px;
+                                    background: Appearance.bar;
+                                    animate width { duration: 150ms; enabled: Appearance.motion-enabled; }
+                                }
                             }
+                            entry := TouchArea { mouse-cursor: pointer; clicked => { root.select-rank-row(row.index); } }
                         }
-                        entry := TouchArea { mouse-cursor: pointer; clicked => { root.select-rank-row(row.index); } }
                     }
-                    if root.data.page != "" : HorizontalLayout {
+                    if ranking.has-pages : Rectangle { x: 16px; y: ranking.pager-top - 6px; width: parent.width - 32px; height: 1px; background: Appearance.border; }
+                    if ranking.has-pages : HorizontalLayout {
                         x: 14px;
-                        y: 77px + root.data.ranks.length * 51px;
+                        y: ranking.pager-top;
                         width: parent.width - 28px;
-                        height: 28px;
+                        height: 30px;
                         spacing: 5px;
-                        Label { text: root.data.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
+                        Label { text: root.data.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; horizontal-alignment: right; }
                         Button { text: "‹"; enabled: root.data.can-back; width: 30px; clicked => { root.page-step(-1); } }
                         Button { text: "›"; enabled: root.data.can-forward; width: 30px; clicked => { root.page-step(1); } }
                     }

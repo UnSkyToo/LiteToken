@@ -8,7 +8,7 @@ use slint::winit_030::winit::{
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
-use crate::domain::{Breakdown, app_label};
+use crate::domain::app_label;
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::draw::scale;
@@ -23,8 +23,6 @@ use super::{
 };
 
 slint::include_modules!();
-
-const ROWS_PER_PAGE: usize = 4;
 
 pub(super) struct Dashboard {
     window: Overview,
@@ -133,9 +131,9 @@ fn hook_controls(window: &Overview) {
     });
     window.on_select_rank_row(|index| {
         let action = with_ui(|ui| {
-            let row = ranking_rows(&ui.main).get(index as usize)?;
+            let row = ui.main.ranking_rows().get(index as usize)?;
             Some(match ui.main.rank {
-                Rank::Models => Action::Model(Some(row.name.clone())),
+                Rank::Models => Action::ToggleRankModel(row.name.clone()),
                 Rank::Sources => Action::Source(Some(row.name.clone())),
             })
         })
@@ -144,10 +142,26 @@ fn hook_controls(window: &Overview) {
             dispatch(action);
         }
     });
-    window.on_page_step(|delta| {
-        if let Some(page) = with_ui(|ui| ui.main.rank_page.saturating_add_signed(delta as isize)) {
+    let pager = window.as_weak();
+    window.on_page_step(move |delta| {
+        let Some(window) = pager.upgrade() else {
+            return;
+        };
+        let capacity = window.get_rank_capacity();
+        if let Some(page) = with_ui(|ui| {
+            let (page, pages, _) = ranking_page(&ui.main, &capacity);
+            page.saturating_add_signed(delta as isize)
+                .min(pages.saturating_sub(1))
+        }) {
             dispatch(Action::RankPage(page));
         }
+    });
+    window.on_rank_capacity_changed(|| {
+        let _ = slint::invoke_from_event_loop(|| {
+            if let Some(hwnd) = with_ui(|ui| ui.main.surface.hwnd) {
+                super::invalidate(hwnd);
+            }
+        });
     });
     window.on_set_codex_review_luna(|enabled| {
         with_ui(|ui| ui.backend.set_codex_review_luna(enabled));
@@ -170,7 +184,8 @@ pub(super) fn show() -> bool {
     let Ok(window) = Overview::new() else {
         return false;
     };
-    let Some((data, sources, models)) = with_ui(|ui| snapshot(ui)) else {
+    let Some((data, sources, models)) = with_ui(|ui| snapshot(ui, window.get_rank_capacity()))
+    else {
         return false;
     };
     hook_controls(&window);
@@ -271,10 +286,11 @@ pub(super) fn is_window(hwnd: HWND) -> bool {
 
 pub(super) fn refresh(hwnd: HWND) -> bool {
     let Some((window, state, report_changed)) = with_ui(|ui| {
-        if ui.main.surface.hwnd != hwnd || ui.dashboard.is_none() {
+        if ui.main.surface.hwnd != hwnd {
             return None;
         }
-        let (state, sources, models) = snapshot(ui);
+        let capacity = ui.dashboard.as_ref()?.window.get_rank_capacity();
+        let (state, sources, models) = snapshot(ui, capacity);
         let query = ui.main.report.as_ref().map(|report| &report.query);
         let dashboard = ui.dashboard.as_mut()?;
         dashboard.sources = sources;
@@ -333,7 +349,10 @@ fn filter_keys(names: &[String], selected: Option<&str>) -> (Vec<Option<String>>
     (keys, index.unwrap_or(0) as i32)
 }
 
-fn snapshot(ui: &Ui) -> (OverviewData, Vec<Option<String>>, Vec<Option<String>>) {
+fn snapshot(
+    ui: &Ui,
+    rank_capacity: RankingCapacity,
+) -> (OverviewData, Vec<Option<String>>, Vec<Option<String>>) {
     let main = &ui.main;
     let report = main.displayed_report();
     let (sources, source_index) = filter_keys(
@@ -448,7 +467,7 @@ fn snapshot(ui: &Ui) -> (OverviewData, Vec<Option<String>>, Vec<Option<String>>)
     } else {
         fill_plot(&mut state, main);
     }
-    fill_ranking(&mut state, main);
+    fill_ranking(&mut state, main, rank_capacity);
     state.fees = fee_view(ui);
     (state, sources, models)
 }
@@ -728,18 +747,16 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
     state.days = list(cells);
 }
 
-fn ranking_rows(main: &Main) -> &[Breakdown] {
-    main.displayed_report()
-        .map_or(&[], |report| match main.rank {
-            Rank::Models => &report.models,
-            Rank::Sources => &report.sources,
-        })
+fn ranking_page(main: &Main, capacity: &RankingCapacity) -> (usize, usize, usize) {
+    main.ranking_page(
+        capacity.with_pager.max(1) as usize,
+        capacity.without_pager.max(1) as usize,
+    )
 }
 
-fn fill_ranking(state: &mut OverviewData, main: &Main) {
-    let rows = ranking_rows(main);
-    let pages = rows.len().div_ceil(ROWS_PER_PAGE);
-    let page = main.rank_page.min(pages.saturating_sub(1));
+fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity) {
+    let rows = main.ranking_rows();
+    let (page, pages, page_size) = ranking_page(main, &capacity);
     let review_luna = main
         .displayed_report()
         .is_some_and(|report| report.fees.review_luna);
@@ -757,8 +774,8 @@ fn fill_ranking(state: &mut OverviewData, main: &Main) {
     state.ranks = list(
         rows.iter()
             .enumerate()
-            .skip(page * ROWS_PER_PAGE)
-            .take(ROWS_PER_PAGE)
+            .skip(page * page_size)
+            .take(page_size)
             .map(|(index, row)| {
                 let title = if main.rank == Rank::Models {
                     model_name(&row.name)

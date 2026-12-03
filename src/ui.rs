@@ -29,7 +29,7 @@ use windows_sys::Win32::{
 };
 
 use crate::app::{Backend, Update};
-use crate::domain::{GroupBy, Query, Report, Source, app_label};
+use crate::domain::{Breakdown, GroupBy, Query, Report, Source, app_label};
 
 use draw::{Box2, Canvas, Theme, scale, unscale, wide};
 use icon::{AppIcons, WindowIcons};
@@ -106,6 +106,7 @@ enum Action {
     ModelMenu,
     Source(Option<String>),
     Model(Option<String>),
+    ToggleRankModel(String),
     Group(GroupBy),
     Chart(Chart),
     Metric(Metric),
@@ -226,6 +227,30 @@ impl Main {
 
     fn displayed_report(&self) -> Option<&Report> {
         self.report.as_ref().map(|shown| shown.data.as_ref())
+    }
+
+    fn ranking_rows(&self) -> &[Breakdown] {
+        self.displayed_report()
+            .map_or(&[], |report| match self.rank {
+                Rank::Models => &report.models,
+                Rank::Sources => &report.sources,
+            })
+    }
+
+    fn ranking_page(&self, with_pager: usize, without_pager: usize) -> (usize, usize, usize) {
+        let rows = self.ranking_rows().len();
+        let page_size = if rows <= without_pager {
+            without_pager
+        } else {
+            with_pager
+        }
+        .max(1);
+        let pages = rows.div_ceil(page_size);
+        (
+            self.rank_page.min(pages.saturating_sub(1)),
+            pages,
+            page_size,
+        )
     }
 
     fn displayed_dates(&self) -> DateBounds {
@@ -1829,6 +1854,13 @@ fn handle_action(hwnd: HWND, kind: Kind, action: Action) {
         Action::Model(model) => {
             with_ui(|ui| ui.main.model = model);
             request(kind, true);
+        }
+        Action::ToggleRankModel(model) => {
+            if let Some(next_model) =
+                with_ui(|ui| (ui.main.model.as_ref() != Some(&model)).then_some(model))
+            {
+                handle_action(hwnd, kind, Action::Model(next_model));
+            }
         }
         Action::Group(group) => {
             with_ui(|ui| ui.main.group = group);
