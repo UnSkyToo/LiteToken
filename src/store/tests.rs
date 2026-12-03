@@ -298,9 +298,11 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
             .timestamp()
     };
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("已保存的历史.sqlite3");
+    let path = directory.path().join("已保存的 历史.sqlite3");
+    assert!(ReportReader::open(&path).is_err());
+    assert!(!path.exists());
     let mut store = Store::open(&path).unwrap();
-    assert!(!store.has_saved_history);
+    assert!(!history::has_saved_history(&store.connection).unwrap());
     store
         .apply_batch(
             "local",
@@ -328,7 +330,7 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     for (day, app, model, tokens, records, amount, preferred) in [
         (first, "codex", "history-only", 100, 3, "10000", false),
         (second, "codex", "overlap", 200, 4, "20000", true),
-        (second, "opencode", "imported", 300, 5, "30000", false),
+        (second, "openclaw", "imported", 300, 5, "30000", false),
     ] {
         store
             .connection
@@ -351,43 +353,55 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
-    let report = store.report(&Query::default()).unwrap();
+    let reader = ReportReader::open(&path).unwrap();
+    assert!(reader.connection.is_readonly("main").unwrap());
+    let all = Query::default();
+    let report = reader.report(&all, false).unwrap();
     assert_eq!(report.totals.total, Some(660));
     assert_eq!(report.totals.historical_records, 12);
     assert_eq!(report.totals.estimated_usd, Some(60_000));
-    assert!(report.source_names.contains(&"opencode".into()));
+    assert!(report.source_names.contains(&"openclaw".into()));
 
-    store
-        .apply_batch(
-            "archive",
-            &Cursor::default(),
-            &[event(
-                Source::Codex,
-                "d",
-                at(first),
-                Some("late-discovery"),
-                40,
-            )],
-        )
+    let batch = store.begin_batch().unwrap();
+    batch
+        .write(&[event(
+            Source::Codex,
+            "d",
+            at(first),
+            Some("late-discovery"),
+            40,
+        )])
         .unwrap();
+    assert_eq!(reader.report(&all, false).unwrap(), report);
+
+    let snapshot = reader.connection.unchecked_transaction().unwrap();
+    // Begin reading the saved history before the writer commits the overlapping event.
+    assert_eq!(history::saved_history(&snapshot, &all).unwrap().len(), 3);
+    batch.commit("archive", &Cursor::default()).unwrap();
+    assert_eq!(read_report(&snapshot, &all, &Local, false).unwrap(), report);
+    snapshot.commit().unwrap();
+
     let filter = |model: &str| Query {
         source: Some("codex".into()),
         model: Some(model.into()),
         ..Query::default()
     };
+    let filtered = reader.report(&filter("history-only"), false).unwrap();
+    assert_eq!(filtered.totals.records, 0);
     assert_eq!(
-        store
-            .report(&filter("history-only"))
-            .unwrap()
-            .totals
-            .records,
-        0
+        filtered.model_names,
+        ["history-only", "late-discovery", "local-only", "overlap"]
     );
-    let report = store.report(&Query::default()).unwrap();
+    assert_eq!(filtered.source_names, report.source_names);
+    let report = reader.report(&all, false).unwrap();
     assert_eq!(report.totals.total, Some(600));
     assert_eq!(report.totals.historical_records, 9);
     assert_eq!(
-        store.report(&filter("local-only")).unwrap().totals.records,
+        reader
+            .report(&filter("local-only"), false)
+            .unwrap()
+            .totals
+            .records,
         0
     );
     for table in ["usage_events", "imported_daily_usage"] {
@@ -416,6 +430,13 @@ fn unknown_counts_and_models_remain_queryable_with_observed_zeroes() {
     ];
     store
         .apply_batch("file", &Cursor::default(), &events)
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE usage_events SET model = '' WHERE event_key = 'a'",
+            [],
+        )
         .unwrap();
 
     let query = Query {
@@ -586,12 +607,18 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
         kimi,
     ];
 
-    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("usage.sqlite3");
+    let mut store = Store::open(&path).unwrap();
     store
         .apply_batch("fee-fixture", &Cursor::default(), &entries)
         .unwrap();
+    let reader = ReportReader::open(&path).unwrap();
+    let report = |query: &Query, enabled| {
+        report_in_timezone(&reader.connection, query, &Utc, enabled).unwrap()
+    };
     let all = Query::default();
-    let original = store.report_in_timezone(&all, &Utc).unwrap();
+    let original = report(&all, false);
     assert_eq!(original.totals.priced_records, 4);
     assert_eq!(original.fees.review_usd, Some(0));
     assert_eq!(original.fees.review_priced_records, 2);
@@ -600,8 +627,7 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     assert_eq!(original.fees.gaps[0].reasons.count(), 1);
     assert_eq!(original.fees.review_dates, Some((first, next)));
 
-    let store = store.with_codex_review_luna(true);
-    let updated = store.report_in_timezone(&all, &Utc).unwrap();
+    let updated = report(&all, true);
     assert_eq!(updated.totals.records, 5);
     assert_eq!(updated.totals.priced_records, 4);
     assert_eq!(updated.fees.review_priced_records, 2);
@@ -625,29 +651,21 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     );
     assert_eq!(original.totals.total, updated.totals.total);
 
-    let filtered = store
-        .report_in_timezone(
-            &Query {
-                start: Some(first),
-                end: Some(first),
-                source: Some(Source::Codex.id().into()),
-                ..all.clone()
-            },
-            &Utc,
-        )
-        .unwrap();
+    let filtered = report(
+        &Query {
+            start: Some(first),
+            end: Some(first),
+            source: Some(Source::Codex.id().into()),
+            ..all.clone()
+        },
+        true,
+    );
     assert_eq!(filtered.totals.records, 2);
     assert!(filtered.fees.gaps.is_empty());
     assert_eq!(filtered.fees.review_priced_records, 1);
     assert_eq!(filtered.fees.review_usd, Some(200_000_000_000));
     assert_eq!(filtered.fees.recorded_usd, Some(2 * UNITS_PER_USD));
-    assert_eq!(
-        store
-            .with_codex_review_luna(false)
-            .report_in_timezone(&all, &Utc)
-            .unwrap(),
-        original
-    );
+    assert_eq!(report(&all, false), original);
 }
 
 #[test]
@@ -736,6 +754,20 @@ fn local_midnight_monday_and_month_boundaries_share_the_same_daily_totals() {
     let daily = store.report_in_timezone(&query, &timezone).unwrap();
     assert_eq!(daily.daily, daily.series);
     assert_eq!(values(&daily.series), [(monday, Some(8))]);
+
+    query.end = None;
+    let since_monday = store.report_in_timezone(&query, &timezone).unwrap();
+    assert_eq!(
+        values(&since_monday.series),
+        [(monday, Some(8)), (tuesday, Some(7))]
+    );
+    query.start = None;
+    query.end = Some(monday);
+    let through_monday = store.report_in_timezone(&query, &timezone).unwrap();
+    assert_eq!(
+        values(&through_monday.series),
+        [(sunday, Some(2)), (monday, Some(8))]
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@ mod ui;
 
 #[cfg(windows)]
 fn main() {
-    if let Err(error) = app::Backend::open().and_then(ui::run) {
+    if let Err(error) = ui::run() {
         use std::ptr::null_mut;
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 

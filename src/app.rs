@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,17 +14,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::collect::{self, SourceStats, SyncStats};
 use crate::domain::{Query, Report, ReviewExemption, Source, SourcePaths};
-use crate::store::Store;
+use crate::store::{ReportReader, Store};
+
+#[cfg(test)]
+mod tests;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
+const DATABASE_NAME: &str = "usage.sqlite3";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Backend {
     requests: Sender<Request>,
+    reports: Arc<Mutex<VecDeque<ReportRequest>>>,
+    report_ready: SyncSender<()>,
     updates: Receiver<Update>,
     preferences: Arc<Mutex<Preferences>>,
     wake: Arc<Mutex<Option<Wake>>>,
     sync_pending: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReportTarget {
+    Main,
+    Quick,
 }
 
 pub enum Update {
@@ -45,10 +58,15 @@ pub enum Update {
 }
 
 enum Request {
-    Report(u64, Query),
     Sync(bool),
     SourcePaths(SourcePaths),
     CodexReviewPricing(bool),
+}
+
+struct ReportRequest {
+    target: ReportTarget,
+    id: u64,
+    query: Query,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -62,11 +80,17 @@ struct Preferences {
     review_exemption: Option<ReviewExemption>,
 }
 
-struct Worker {
-    directory: PathBuf,
-    preferences: Arc<Mutex<Preferences>>,
+#[derive(Clone)]
+struct UpdateSender {
     updates: Sender<Update>,
     wake: Arc<Mutex<Option<Wake>>>,
+}
+
+struct SyncWorker {
+    directory: PathBuf,
+    preferences: Arc<Mutex<Preferences>>,
+    store: Option<Store>,
+    updates: UpdateSender,
     sync_pending: Arc<AtomicBool>,
     last_sync: Option<Instant>,
 }
@@ -78,37 +102,71 @@ impl Backend {
             .map(PathBuf::from)
             .ok_or_else(|| "无法定位 Windows 本地应用数据目录。".to_owned())?
             .join("LiteToken");
+        Self::open_in(directory)
+    }
+
+    fn open_in(directory: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
         let (preferences, config_error) = load_preferences(&directory);
         let (request_tx, request_rx) = mpsc::channel();
+        let (report_ready, report_wakeups) = mpsc::sync_channel(1);
+        let (initialized_tx, initialized_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let preferences = Arc::new(Mutex::new(preferences));
         let wake = Arc::new(Mutex::new(None));
         let sync_pending = Arc::new(AtomicBool::new(false));
-        let mut worker = Worker {
-            directory,
-            preferences: Arc::clone(&preferences),
+        let reports = Arc::new(Mutex::new(VecDeque::new()));
+        let updates = UpdateSender {
             updates: update_tx,
             wake: Arc::clone(&wake),
+        };
+
+        let database = directory.join(DATABASE_NAME);
+        let pending_reports = Arc::clone(&reports);
+        let report_preferences = Arc::clone(&preferences);
+        let report_updates = updates.clone();
+        thread::Builder::new()
+            .name("litetoken-report".into())
+            .spawn(move || {
+                // Wait for database creation and migrations, then read independently of sync.
+                if initialized_rx.recv().is_ok() {
+                    run_reports(
+                        &database,
+                        &pending_reports,
+                        report_wakeups,
+                        &report_preferences,
+                        &report_updates,
+                    );
+                }
+            })
+            .map_err(|_| "无法启动 LiteToken 报表线程。".to_owned())?;
+
+        let mut worker = SyncWorker {
+            directory,
+            preferences: Arc::clone(&preferences),
+            updates,
             sync_pending: Arc::clone(&sync_pending),
             last_sync: None,
+            store: None,
         };
         thread::Builder::new()
-            .name("litetoken-worker".into())
+            .name("litetoken-sync".into())
             .spawn(move || {
                 if config_error {
-                    worker.publish(Update::Error(
+                    worker.updates.publish(Update::Error(
                         "配置读取失败，可在设置中重新保存日志路径。".into(),
                     ));
                 } else {
                     let status = worker.preferences.lock().unwrap().status.clone();
                     if let Some(status) = status {
-                        worker.publish(Update::Sync {
+                        worker.updates.publish(Update::Sync {
                             status,
                             busy: false,
                         });
                     }
                 }
+                worker.open_store();
+                let _ = initialized_tx.send(());
                 while let Ok(request) = request_rx.recv() {
                     worker.handle(request);
                 }
@@ -116,6 +174,8 @@ impl Backend {
             .map_err(|_| "无法启动 LiteToken 后台线程。".to_owned())?;
         Ok(Self {
             requests: request_tx,
+            reports,
+            report_ready,
             updates: update_rx,
             preferences,
             wake,
@@ -145,8 +205,21 @@ impl Backend {
         wake();
     }
 
-    pub fn request_report(&self, request_id: u64, query: Query) {
-        let _ = self.requests.send(Request::Report(request_id, query));
+    pub fn request_report(&self, target: ReportTarget, request_id: u64, query: Query) {
+        let request = ReportRequest {
+            target,
+            id: request_id,
+            query,
+        };
+        let mut pending = self.reports.lock().unwrap();
+        if let Some(previous) = pending.iter_mut().find(|pending| pending.target == target) {
+            *previous = request;
+        } else {
+            pending.push_back(request);
+        }
+        drop(pending);
+        // A queued wakeup is enough, even when both surfaces have pending reports.
+        let _ = self.report_ready.try_send(());
     }
 
     pub fn sync(&self, force: bool) {
@@ -163,7 +236,7 @@ impl Backend {
     }
 }
 
-impl Worker {
+impl UpdateSender {
     fn publish(&self, update: Update) {
         if self.updates.send(update).is_ok() {
             let wake = self.wake.lock().unwrap().clone();
@@ -172,26 +245,51 @@ impl Worker {
             }
         }
     }
+}
 
+fn run_reports(
+    database: &Path,
+    reports: &Mutex<VecDeque<ReportRequest>>,
+    wakeups: Receiver<()>,
+    preferences: &Mutex<Preferences>,
+    updates: &UpdateSender,
+) {
+    let mut reader = None;
+    loop {
+        let next = reports.lock().unwrap().pop_front();
+        let Some(ReportRequest { id, query, .. }) = next else {
+            if wakeups.recv().is_err() {
+                return;
+            }
+            continue;
+        };
+        let review_luna = preferences.lock().unwrap().codex_review_luna;
+        if reader.is_none() {
+            reader = ReportReader::open(database).ok();
+        }
+        match reader
+            .as_ref()
+            .and_then(|reader| reader.report(&query, review_luna).ok())
+        {
+            Some(report) => updates.publish(Update::Report {
+                request_id: id,
+                query,
+                report: Box::new(report),
+            }),
+            None => {
+                reader = None;
+                updates.publish(Update::ReportError {
+                    request_id: id,
+                    message: "无法读取本地用量数据库。".into(),
+                });
+            }
+        }
+    }
+}
+
+impl SyncWorker {
     fn handle(&mut self, request: Request) {
         match request {
-            Request::Report(request_id, query) => {
-                let review_luna = self.preferences.lock().unwrap().codex_review_luna;
-                match self
-                    .store()
-                    .and_then(|store| store.with_codex_review_luna(review_luna).report(&query))
-                {
-                    Ok(report) => self.publish(Update::Report {
-                        request_id,
-                        query,
-                        report: Box::new(report),
-                    }),
-                    Err(_) => self.publish(Update::ReportError {
-                        request_id,
-                        message: "无法读取本地用量数据库。".into(),
-                    }),
-                }
-            }
             Request::Sync(force) => {
                 self.sync(force);
                 self.sync_pending.store(false, Ordering::Release);
@@ -206,7 +304,8 @@ impl Worker {
                     antigravity: paths.antigravity.trim().to_owned(),
                 };
                 if save_preferences(&self.directory, &preferences).is_err() {
-                    self.publish(Update::Error("无法保存日志路径。".into()));
+                    self.updates
+                        .publish(Update::Error("无法保存日志路径。".into()));
                     return;
                 }
                 *self.preferences.lock().unwrap() = preferences;
@@ -216,17 +315,20 @@ impl Worker {
                 let mut preferences = self.preferences.lock().unwrap().clone();
                 preferences.codex_review_luna = enabled;
                 if save_preferences(&self.directory, &preferences).is_err() {
-                    self.publish(Update::Error("无法保存自动审查估算选项。".into()));
+                    self.updates
+                        .publish(Update::Error("无法保存自动审查估算选项。".into()));
                     return;
                 }
                 *self.preferences.lock().unwrap() = preferences;
-                self.publish(Update::CodexReviewPricingChanged);
+                self.updates.publish(Update::CodexReviewPricingChanged);
             }
         }
     }
 
-    fn store(&self) -> rusqlite::Result<Store> {
-        Store::open(&self.directory.join("usage.sqlite3"))
+    fn open_store(&mut self) {
+        if self.store.is_none() {
+            self.store = Store::open(&self.directory.join(DATABASE_NAME)).ok();
+        }
     }
 
     fn sync(&mut self, force: bool) {
@@ -237,14 +339,15 @@ impl Worker {
         {
             return;
         }
-        self.publish(Update::Sync {
+        self.updates.publish(Update::Sync {
             status: "正在查找本地会话日志…".into(),
             busy: true,
         });
         let paths = self.preferences.lock().unwrap().paths.clone();
-        let result = self.store().and_then(|mut store| {
-            collect::synchronize(&mut store, &paths, |source, stats| {
-                self.publish(Update::Sync {
+        self.open_store();
+        let result = self.store.as_mut().and_then(|store| {
+            collect::synchronize(store, &paths, |source, stats| {
+                self.updates.publish(Update::Sync {
                     status: format!(
                         "正在同步 {} · {} 个文件 · {} 条更新",
                         source.label(),
@@ -254,24 +357,28 @@ impl Worker {
                     busy: true,
                 });
             })
+            .ok()
         });
         self.last_sync = Some(Instant::now());
         match result {
-            Ok(stats) => {
+            Some(stats) => {
                 let status = sync_status(&stats);
                 let mut preferences = self.preferences.lock().unwrap().clone();
                 preferences.status = Some(status.clone());
                 let _ = save_preferences(&self.directory, &preferences);
                 *self.preferences.lock().unwrap() = preferences;
-                self.publish(Update::Sync {
+                self.updates.publish(Update::Sync {
                     status,
                     busy: false,
                 });
             }
-            Err(_) => self.publish(Update::Sync {
-                status: "同步失败，已完成的批次保存在本地，可以重试。".into(),
-                busy: false,
-            }),
+            None => {
+                self.store = None;
+                self.updates.publish(Update::Sync {
+                    status: "同步失败，已完成的批次保存在本地，可以重试。".into(),
+                    busy: false,
+                });
+            }
         }
     }
 }

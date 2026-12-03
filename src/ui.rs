@@ -28,7 +28,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::app::{Backend, Update};
+use crate::app::{Backend, ReportTarget, Update};
 use crate::domain::{Breakdown, GroupBy, Query, Report, Source, app_label};
 
 use draw::{Box2, Canvas, Theme, scale, unscale, wide};
@@ -464,7 +464,7 @@ impl Drop for InstanceMutex {
     }
 }
 
-pub fn run(backend: Backend) -> Result<(), String> {
+pub fn run() -> Result<(), String> {
     unsafe {
         SetLastError(ERROR_SUCCESS);
         let mutex = CreateMutexW(null(), 0, wide("Local\\LiteToken.Desktop.v1").as_ptr());
@@ -489,6 +489,7 @@ pub fn run(backend: Backend) -> Result<(), String> {
             return Err("LiteToken 正在启动，请稍后再试。".into());
         }
 
+        let backend = Backend::open()?;
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         #[cfg(feature = "slint-ui")]
         slint_main::configure()?;
@@ -1092,25 +1093,28 @@ fn request(kind: Kind, clear: bool) {
         }
         ui.next_request = ui.next_request.wrapping_add(1);
         let id = ui.next_request;
-        let query = match kind {
+        let (target, query) = match kind {
             Kind::Main => {
                 ui.main.report_error = None;
-                ui.main.query()
+                (ReportTarget::Main, ui.main.query())
             }
             Kind::Quick => {
                 let (start, end) = ui.quick.range.bounds();
-                Query {
-                    start,
-                    end,
-                    source: None,
-                    model: None,
-                    group: GroupBy::Day,
-                }
+                (
+                    ReportTarget::Quick,
+                    Query {
+                        start,
+                        end,
+                        source: None,
+                        model: None,
+                        group: GroupBy::Day,
+                    },
+                )
             }
         };
         ui.surface(kind).request = id;
         ui.surface(kind).pending = true;
-        ui.backend.request_report(id, query);
+        ui.backend.request_report(target, id, query);
         ui.surface(kind).hwnd
     });
     if let Some(hwnd) = hwnd.filter(|hwnd| !hwnd.is_null()) {
@@ -1122,9 +1126,11 @@ fn request(kind: Kind, clear: bool) {
 }
 
 fn drain_updates() {
-    let Some((main, quick, refresh, animate_chart)) = with_ui(|ui| {
+    let Some((surfaces, refresh, animate_chart)) = with_ui(|ui| {
         let mut refresh = false;
         let mut animate_chart = false;
+        let mut main_changed = false;
+        let mut quick_changed = false;
         while let Some(update) = ui.backend.try_recv() {
             match update {
                 Update::Report {
@@ -1134,6 +1140,7 @@ fn drain_updates() {
                 } => {
                     if !ui.main.surface.hwnd.is_null() && ui.main.surface.request == request_id {
                         animate_chart |= ui.main.apply_report(query, report);
+                        main_changed = true;
                     } else if !ui.quick.surface.hwnd.is_null()
                         && ui.quick.surface.request == request_id
                     {
@@ -1142,6 +1149,7 @@ fn drain_updates() {
                             query,
                             data: report,
                         });
+                        quick_changed = true;
                     }
                 }
                 Update::ReportError {
@@ -1151,9 +1159,11 @@ fn drain_updates() {
                     if ui.main.surface.request == request_id {
                         ui.main.surface.pending = false;
                         ui.main.report_error = Some(message);
+                        main_changed = true;
                     } else if ui.quick.surface.request == request_id {
                         ui.quick.surface.pending = false;
                         ui.quick.report = None;
+                        quick_changed = true;
                     }
                 }
                 Update::Sync { status, busy } => {
@@ -1161,6 +1171,8 @@ fn drain_updates() {
                     ui.busy = busy;
                     ui.error = false;
                     refresh |= !busy;
+                    main_changed = true;
+                    quick_changed = true;
                 }
                 Update::CodexReviewPricingChanged => {
                     refresh = true;
@@ -1171,26 +1183,32 @@ fn drain_updates() {
                     ui.busy = false;
                     ui.main.surface.pending = false;
                     ui.quick.surface.pending = false;
+                    main_changed = true;
+                    quick_changed = true;
                 }
             }
         }
         (
-            ui.main.surface.hwnd,
-            ui.quick.surface.hwnd,
+            [
+                (Kind::Main, ui.main.surface.hwnd, main_changed),
+                (Kind::Quick, ui.quick.surface.hwnd, quick_changed),
+            ],
             refresh,
             animate_chart,
         )
     }) else {
         return;
     };
-    for (kind, hwnd) in [(Kind::Main, main), (Kind::Quick, quick)] {
-        if !hwnd.is_null() {
-            if refresh {
-                request(kind, false);
-            }
-            if kind == Kind::Main && animate_chart {
-                start_chart_transition(hwnd);
-            }
+    for (kind, hwnd, changed) in surfaces {
+        if hwnd.is_null() {
+            continue;
+        }
+        if kind == Kind::Main && animate_chart {
+            start_chart_transition(hwnd);
+        }
+        if refresh {
+            request(kind, false);
+        } else if changed {
             invalidate(hwnd);
         }
     }

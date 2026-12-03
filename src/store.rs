@@ -4,7 +4,9 @@ use std::{
 };
 
 use chrono::{Datelike, Days, Local, NaiveDate, NaiveTime, Offset, TimeZone};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, ToSql, Transaction, params, params_from_iter,
+};
 
 use crate::domain::{
     Breakdown, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Query, Report, Source,
@@ -104,15 +106,33 @@ const SELECT_EVENTS: &str = "
 SELECT timestamp, source, model, input_tokens, output_tokens, total_tokens, cache_read_tokens,
        cache_write_tokens, cache_write_extended_tokens, recorded_cost_units
 FROM usage_events
-WHERE timestamp BETWEEN ?1 AND ?2
-    AND (?3 IS NULL OR source = ?3)
-    AND (?4 IS NULL OR COALESCE(model, '') = ?4);
+WHERE 1
 ";
 
 pub struct Store {
     connection: Connection,
-    has_saved_history: bool,
-    codex_review_luna: bool,
+}
+
+pub(crate) struct ReportReader {
+    connection: Connection,
+}
+
+impl ReportReader {
+    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { connection })
+    }
+
+    pub(crate) fn report(
+        &self,
+        query: &Query,
+        codex_review_luna: bool,
+    ) -> rusqlite::Result<Report> {
+        report_in_timezone(&self.connection, query, &Local, codex_review_luna)
+    }
 }
 
 impl Store {
@@ -144,23 +164,7 @@ impl Store {
             }
             transaction.commit()?;
         }
-        // v0.3 could save daily snapshots directly in this database.
-        let has_saved_history = connection.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
-             WHERE type = 'table' AND name = 'imported_daily_usage')",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(Self {
-            connection,
-            has_saved_history,
-            codex_review_luna: false,
-        })
-    }
-
-    pub(crate) fn with_codex_review_luna(mut self, enabled: bool) -> Self {
-        self.codex_review_luna = enabled;
-        self
+        Ok(Self { connection })
     }
 
     pub fn cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
@@ -197,137 +201,188 @@ impl Store {
     }
 
     pub fn report(&self, query: &Query) -> rusqlite::Result<Report> {
-        self.report_in_timezone(query, &Local)
+        report_in_timezone(&self.connection, query, &Local, false)
     }
 
+    #[cfg(test)]
     fn report_in_timezone(
         &self,
         query: &Query,
         timezone: &impl TimeZone,
     ) -> rusqlite::Result<Report> {
-        let (earliest, latest) = timestamp_bounds(query);
-        let history = self.saved_history(query)?;
-        let mut preferences = BTreeMap::<NaiveDate, BTreeMap<&str, bool>>::new();
-        for day in &history {
-            preferences
-                .entry(day.date)
-                .or_default()
-                .insert(&day.app, day.preferred);
-        }
-        let mut local_days = BTreeSet::new();
-        // A day's precedence must include all its models even when a single model is visible.
-        let sql_model = if history.is_empty() {
-            query.model.as_deref()
+        report_in_timezone(&self.connection, query, timezone, false)
+    }
+}
+
+fn report_in_timezone(
+    connection: &Connection,
+    query: &Query,
+    timezone: &impl TimeZone,
+    codex_review_luna: bool,
+) -> rusqlite::Result<Report> {
+    // Keep historical precedence, local events, and filter options on one WAL snapshot.
+    let snapshot = connection.unchecked_transaction()?;
+    let report = read_report(&snapshot, query, timezone, codex_review_luna)?;
+    snapshot.commit()?;
+    Ok(report)
+}
+
+fn read_report(
+    connection: &Connection,
+    query: &Query,
+    timezone: &impl TimeZone,
+    codex_review_luna: bool,
+) -> rusqlite::Result<Report> {
+    let has_saved_history = history::has_saved_history(connection)?;
+    let history = if has_saved_history {
+        history::saved_history(connection, query)?
+    } else {
+        Vec::new()
+    };
+    let mut preferences = BTreeMap::<NaiveDate, BTreeMap<&str, bool>>::new();
+    for day in &history {
+        preferences
+            .entry(day.date)
+            .or_default()
+            .insert(&day.app, day.preferred);
+    }
+    let mut local_days = BTreeSet::new();
+    let mut sql = String::from(SELECT_EVENTS);
+    let mut arguments: Vec<&dyn ToSql> = Vec::with_capacity(4);
+    let (earliest, latest) = timestamp_bounds(query);
+    if query.start.is_some() || query.end.is_some() {
+        sql.push_str(" AND timestamp BETWEEN ? AND ?");
+        arguments.extend([&earliest as &dyn ToSql, &latest]);
+    }
+    if let Some(source) = &query.source {
+        sql.push_str(" AND source = ?");
+        arguments.push(source);
+    }
+    // A day's precedence must include all its models even when a single model is visible.
+    if history.is_empty()
+        && let Some(model) = &query.model
+    {
+        if model.is_empty() {
+            sql.push_str(" AND (model IS NULL OR model = '')");
         } else {
-            None
+            sql.push_str(" AND model = ?");
+            arguments.push(model);
+        }
+    }
+    let mut events = connection.prepare_cached(&sql)?;
+    let mut rows = events.query(arguments.as_slice())?;
+    let mut result = ReportBuilder::default();
+    result.fees.review_luna = codex_review_luna;
+
+    while let Some(row) = rows.next()? {
+        let Some(date) = local_date(timezone, row.get(0)?) else {
+            continue;
         };
-        let mut events = self.connection.prepare_cached(SELECT_EVENTS)?;
-        let mut rows = events.query(params![
-            earliest,
-            latest,
-            query.source.as_deref(),
-            sql_model
-        ])?;
-        let mut result = ReportBuilder::default();
-        result.fees.review_luna = self.codex_review_luna;
-
-        while let Some(row) = rows.next()? {
-            let Some(date) = local_date(timezone, row.get(0)?) else {
-                continue;
-            };
-            if !in_range(query, date) {
-                continue;
-            }
-            let source_id: String = row.get(1)?;
-            if let Some((app, prefer_history)) = preferences
-                .get(&date)
-                .and_then(|apps| apps.get_key_value(source_id.as_str()))
-            {
-                if *prefer_history {
-                    continue;
-                }
-                local_days.insert((date, *app));
-            }
-            let model: Option<String> = row.get(2)?;
-            if !matches_filter(query.model.as_deref(), model.as_deref().unwrap_or("")) {
-                continue;
-            }
-            let input = decode_count(row.get(3)?);
-            let output = decode_count(row.get(4)?);
-            let reported_total = decode_count(row.get(5)?);
-            let tokens = Tokens {
-                input,
-                output,
-                // Response fragments can independently supply input and output counts.
-                total: reported_total.or_else(|| input?.checked_add(output?)),
-                cache_read: decode_count(row.get(6)?),
-                cache_write: decode_count(row.get(7)?),
-                cache_write_extended: decode_count(row.get(8)?),
-            };
-            let recorded: Option<String> = row.get(9)?;
-            let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
-            let is_review = source_id == Source::Codex.id()
-                && model.as_deref() == Some(CODEX_AUTO_REVIEW_MODEL)
-                && recorded.is_none();
-            if is_review {
-                result.note_review_date(date);
-            }
-            let price = if let Some(recorded) = recorded {
-                Ok(recorded)
-            } else if is_review && self.codex_review_luna {
-                estimate_model(Some(CODEX_AUTO_REVIEW_LUNA_MODEL), tokens)
-            } else if is_review {
-                Ok(0)
-            } else {
-                estimate_model(model.as_deref(), tokens)
-            };
-            result.add(
-                date,
-                &source_id,
-                model.as_deref().unwrap_or(""),
-                &event_totals(tokens, price, recorded.is_some()),
-                is_review,
-            );
+        if !in_range(query, date) {
+            continue;
         }
-
-        for day in &history {
-            if !local_days.contains(&(day.date, day.app.as_str()))
-                && matches_filter(query.model.as_deref(), &day.model)
-            {
-                result.add(day.date, &day.app, &day.model, &day.totals, false);
+        let source_id: String = row.get(1)?;
+        if let Some((app, prefer_history)) = preferences
+            .get(&date)
+            .and_then(|apps| apps.get_key_value(source_id.as_str()))
+        {
+            if *prefer_history {
+                continue;
             }
+            local_days.insert((date, *app));
         }
-        let (model_names, source_names) = self.available_names(query.source.as_deref())?;
-        Ok(result.finish(query.group, model_names, source_names))
+        let model: Option<String> = row.get(2)?;
+        if !matches_filter(query.model.as_deref(), model.as_deref().unwrap_or("")) {
+            continue;
+        }
+        let input = decode_count(row.get(3)?);
+        let output = decode_count(row.get(4)?);
+        let reported_total = decode_count(row.get(5)?);
+        let tokens = Tokens {
+            input,
+            output,
+            // Response fragments can independently supply input and output counts.
+            total: reported_total.or_else(|| input?.checked_add(output?)),
+            cache_read: decode_count(row.get(6)?),
+            cache_write: decode_count(row.get(7)?),
+            cache_write_extended: decode_count(row.get(8)?),
+        };
+        let recorded: Option<String> = row.get(9)?;
+        let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
+        let is_review = source_id == Source::Codex.id()
+            && model.as_deref() == Some(CODEX_AUTO_REVIEW_MODEL)
+            && recorded.is_none();
+        if is_review {
+            result.note_review_date(date);
+        }
+        let price = if let Some(recorded) = recorded {
+            Ok(recorded)
+        } else if is_review && codex_review_luna {
+            estimate_model(Some(CODEX_AUTO_REVIEW_LUNA_MODEL), tokens)
+        } else if is_review {
+            Ok(0)
+        } else {
+            estimate_model(model.as_deref(), tokens)
+        };
+        result.add(
+            date,
+            &source_id,
+            model.as_deref().unwrap_or(""),
+            &event_totals(tokens, price, recorded.is_some()),
+            is_review,
+        );
     }
 
-    fn available_names(
-        &self,
-        source: Option<&str>,
-    ) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
-        let model_query = if self.has_saved_history {
-            "SELECT DISTINCT COALESCE(model, '') FROM usage_events WHERE ?1 IS NULL OR source = ?1
-             UNION SELECT DISTINCT model FROM imported_daily_usage WHERE ?1 IS NULL OR app = ?1
-             ORDER BY 1"
-        } else {
-            "SELECT DISTINCT COALESCE(model, '') FROM usage_events
-             WHERE ?1 IS NULL OR source = ?1 ORDER BY 1"
-        };
-        let mut models = self.connection.prepare_cached(model_query)?;
-        let model_names = models
-            .query_map([source], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut source_names: BTreeSet<_> = Source::ALL.iter().map(|s| s.id().to_owned()).collect();
-        if self.has_saved_history {
-            let mut imported = self
-                .connection
-                .prepare_cached("SELECT DISTINCT app FROM imported_daily_usage")?;
-            for name in imported.query_map([], |row| row.get(0))? {
-                source_names.insert(name?);
-            }
+    for day in &history {
+        if !local_days.contains(&(day.date, day.app.as_str()))
+            && matches_filter(query.model.as_deref(), &day.model)
+        {
+            result.add(day.date, &day.app, &day.model, &day.totals, false);
         }
-        Ok((model_names, source_names.into_iter().collect()))
     }
+    let (model_names, source_names) =
+        available_names(connection, has_saved_history, query.source.as_deref())?;
+    Ok(result.finish(query.group, model_names, source_names))
+}
+
+fn available_names(
+    connection: &Connection,
+    has_saved_history: bool,
+    source: Option<&str>,
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+    // Match the covering index, then combine the distinct names across sources in memory.
+    let model_query = if source.is_some() {
+        "SELECT DISTINCT source, model FROM usage_events WHERE source = ?1"
+    } else {
+        "SELECT DISTINCT source, model FROM usage_events"
+    };
+    let mut models = connection.prepare_cached(model_query)?;
+    let mut model_names = models
+        .query_map(params_from_iter(source), |row| {
+            Ok(row.get::<_, Option<String>>(1)?.unwrap_or_default())
+        })?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut source_names: BTreeSet<_> = Source::ALL.iter().map(|s| s.id().to_owned()).collect();
+    if has_saved_history {
+        let model_query = if source.is_some() {
+            "SELECT DISTINCT model FROM imported_daily_usage WHERE app = ?1"
+        } else {
+            "SELECT DISTINCT model FROM imported_daily_usage"
+        };
+        let mut imported_models = connection.prepare_cached(model_query)?;
+        for name in imported_models.query_map(params_from_iter(source), |row| row.get(0))? {
+            model_names.insert(name?);
+        }
+        let mut imported_sources =
+            connection.prepare_cached("SELECT DISTINCT app FROM imported_daily_usage")?;
+        for name in imported_sources.query_map([], |row| row.get(0))? {
+            source_names.insert(name?);
+        }
+    }
+    Ok((
+        model_names.into_iter().collect(),
+        source_names.into_iter().collect(),
+    ))
 }
 
 pub(crate) struct UsageBatch<'a>(Transaction<'a>);

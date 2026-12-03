@@ -21,7 +21,7 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 - `slint-ui` 构建使用 Slint 绘制主窗口和用量浮窗。两者共用配色、控件、Winit 软件渲染和 Windows 系统字体，界面定义和图标编译到同一个 EXE。任务栏图标与设置窗口由 Win32 提供。Windows 启用高对比度时使用 Win32/GDI 界面。[Slint Winit 后端](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/)
 - 托盘参考 CC Switch 将系统图标与无边框浮窗分开的做法。CC Switch 用 Tauri 注册托盘图标，在 Windows 用 WebView2 显示 React 面板。LiteToken 通过 `Shell_NotifyIconGetRect` 取图标位置，按当前显示器的工作区和缩放摆放 Slint 浮窗。[CC Switch 托盘注册](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/lib.rs#L1173-L1189) · [浮窗实现](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/tray_panel.rs#L412-L447) · [Tauri Windows WebView2](https://v2.tauri.app/reference/webview-versions/#webview2-windows)
 - 逐行读取会话日志，用 `serde_json` 解析统计所需字段，使用 `rusqlite` 将 SQLite 静态链接进程序。Release 构建使用 MSVC 目标与 Windows GUI 子系统，静态链接 C 运行库，在干净的 Windows 11 环境核对可执行文件的依赖与离线启动。[SQLite 静态构建](https://github.com/rusqlite/rusqlite#notes-on-building-rusqlite-and-libsqlite3-sys) · [Rust C 运行库链接](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)
-- 单进程运行，后台线程负责聚合查询和分批导入，浮窗与主窗口共用查询逻辑。启动、打开用量界面或手动同步时按需检查增量，合并重叠的同步请求。关闭界面时释放绘制资源，导入时限制读取缓冲和写入批次。用量数据库与配置存放于 `%LOCALAPPDATA%\LiteToken`。
+- 单进程运行，同步线程负责分批导入，查询线程通过 SQLite WAL 读取已提交的快照。浮窗与主窗口共用查询逻辑，各自保留最新的待处理筛选请求。启动、打开用量界面或手动同步时按需检查增量，合并重叠的同步请求。关闭界面时释放绘制资源，导入时限制读取缓冲和写入批次。用量数据库与配置存放于 `%LOCALAPPDATA%\LiteToken`。
 
 ## 并行任务
 
@@ -52,6 +52,29 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 ### 二版发布与 UI 选型
 
 二版继续交付解压后可直接运行的 Windows x64 便携包。EXE、字体、图标和必要的运行库可以作为配套文件分发。评估 UI 原型时，以 v0.6.1 的实测数据为基线，对比完整 ZIP 体积、解压后运行文件总量，以及主窗口和托盘驻留的工作集与空闲 CPU。随包发布的所有资源和 DLL 都计入体积。
+
+### v0.8.6 后台同步与查询响应
+
+后台导入期间可筛选已提交的用量，统计与筛选选项取自同一次数据库快照。同步完成后重新查询当前选择，连续切换筛选时优先处理最新选择。
+
+Windows 11 x64（内部版本 26300.9974、100% 缩放）使用固定的 1 GiB 合成样本，包含 Claude Code 和 Codex CLI 共 100,000 条记录。首次导入取三轮中位数，已有库重启取七轮中位数。各筛选操作测量 30 次，从触发操作计到主窗口显示对应的记录数。
+
+| 指标 | v0.8.5 | v0.8.6 |
+| --- | ---: | ---: |
+| 首次导入普通日志 | 1.89 秒 | 1.72 秒 |
+| 首次导入含 1,463 份压缩归档的日志 | 7.26 秒 | 6.45 秒 |
+| 已有库重启到首个近 7 天报表 | 316 毫秒 | 169 毫秒 |
+| 导入进行时切到「今天」 | 11.77 秒（同步结束后显示） | 23 毫秒（同步仍在进行） |
+| 今天 P95 | 230 毫秒 | 32 毫秒 |
+| 近 7 天 P95 | 304 毫秒 | 62 毫秒 |
+| 选择模型 P95 | 168 毫秒 | 34 毫秒 |
+| 清除模型筛选 P95 | 225 毫秒 | 61 毫秒 |
+| 近 30 天 P95 | 751 毫秒 | 171 毫秒 |
+| 全部日期 P95 | 848 毫秒 | 123 毫秒 |
+
+同步期间的测试从已有 100,000 条记录开始，再导入 1 GiB、100,000 条更早的归档记录。两版导入记录数与总 Token 均一致，固定样本合计 21,049,908 Token。单独的带价样本在两版均为 4,002,100 Token、$5.07。Windows 桌面验证了主窗口与托盘同范围合计、旧库重启和重复启动唤回。两种 Release 构建各通过 43 项 Rust 测试，Slint 构建通过 Clippy。
+
+主窗口和托盘各采样 60 秒。0.8.5 至 0.8.6 的主窗口最大工作集从 32.77 MiB 增至 35.33 MiB，单逻辑核心空闲 CPU 从 0.00% 增至 0.08%。托盘最大工作集从 31.98 MiB 增至 33.39 MiB，超过原定的 30 MiB 目标，两版托盘空闲 CPU 均为 0.00%。首次导入峰值从 39.17 MiB 降至 34.67 MiB。单 EXE 为 11.44 MiB，便携 ZIP 为 6.01 MiB。
 
 ### v0.8.5 再次点击清除模型筛选
 
