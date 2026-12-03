@@ -1,0 +1,409 @@
+use crate::domain::Tokens;
+
+// Rates are microdollars per million tokens. Multiplication by the token
+// count produces units of 10^-12 USD, so reports only round when displayed.
+pub const UNITS_PER_USD: u128 = 1_000_000_000_000;
+const UNITS_PER_CENT: u128 = UNITS_PER_USD / 100;
+pub const PRICE_TABLE_DATE: &str = "2026-12-02";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rates {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cache_write_extended: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceError {
+    UnknownModel,
+    MissingCounts,
+    InvalidCounts,
+    MissingRate,
+}
+
+impl Rates {
+    pub fn estimate(self, tokens: Tokens) -> Option<u128> {
+        self.estimate_checked(tokens).ok()
+    }
+
+    pub fn estimate_checked(self, tokens: Tokens) -> Result<u128, PriceError> {
+        let input = tokens.input.ok_or(PriceError::MissingCounts)?;
+        let output = tokens.output.ok_or(PriceError::MissingCounts)?;
+        let read = match tokens.cache_read {
+            Some(read) => read,
+            None if input == 0 || self.cache_read == 0 => 0,
+            None => return Err(PriceError::MissingCounts),
+        };
+        // Older Codex logs omit writes. When only the write total is available,
+        // apply the standard retention rate to the entire count.
+        let extended = tokens.cache_write_extended.unwrap_or_default();
+        let write = match tokens.cache_write {
+            Some(write) => write,
+            None if extended == 0 => 0,
+            None => return Err(PriceError::MissingCounts),
+        };
+        let uncached = input
+            .checked_sub(read)
+            .and_then(|remaining| remaining.checked_sub(write))
+            .ok_or(PriceError::InvalidCounts)?;
+        let standard_write = write
+            .checked_sub(extended)
+            .ok_or(PriceError::InvalidCounts)?;
+
+        let components = [
+            (uncached, self.input),
+            (output, self.output),
+            (read, self.cache_read),
+            (standard_write, self.cache_write),
+            (extended, self.cache_write_extended),
+        ];
+        if components
+            .iter()
+            .any(|&(count, rate)| count > 0 && rate == 0)
+        {
+            return Err(PriceError::MissingRate);
+        }
+        components
+            .into_iter()
+            .map(|(count, rate)| u128::from(count) * u128::from(rate))
+            .try_fold(0u128, u128::checked_add)
+            .ok_or(PriceError::InvalidCounts)
+    }
+}
+
+pub fn estimate_model(model: Option<&str>, tokens: Tokens) -> Result<u128, PriceError> {
+    model
+        .and_then(model_rates)
+        .ok_or(PriceError::UnknownModel)?
+        .estimate_checked(tokens)
+}
+
+pub fn model_rates(model: &str) -> Option<Rates> {
+    let model = model.trim();
+    let model = match model.split_once('/') {
+        Some(("openai", id)) if id.starts_with("gpt-") => id,
+        Some(("anthropic", id)) if id.starts_with("claude-") => id,
+        Some(("google" | "models", id)) if id.starts_with("gemini-") => id,
+        Some(_) => return None,
+        None => model,
+    };
+    published_rates(without_snapshot_date(model)).or_else(|| {
+        let base = without_reasoning_effort(model)?;
+        published_rates(without_snapshot_date(base))
+    })
+}
+
+// Published standard short-context text API rates. The two write columns
+// correspond to 30 min / 12 h for GPT and 5 min / 1 h for Claude.
+fn published_rates(model: &str) -> Option<Rates> {
+    let (input, output, cache_read, cache_write, cache_write_extended) = match model {
+        "gpt-6.2-astra" => (8_000_000, 40_000_000, 400_000, 10_000_000, 20_000_000),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => (2_000_000, 10_000_000, 100_000, 2_500_000, 5_000_000),
+        "gpt-6-astra" => (10_000_000, 50_000_000, 1_000_000, 12_500_000, 25_000_000),
+        "gpt-6.1-terra" => (1_000_000, 5_000_000, 50_000, 1_250_000, 2_500_000),
+        "gpt-6-luna" => (100_000, 500_000, 10_000, 125_000, 250_000),
+        "gpt-6-sol" => (2_000_000, 10_000_000, 200_000, 2_500_000, 5_000_000),
+        "gpt-5.6" | "gpt-5.6-sol" => (5_000_000, 30_000_000, 500_000, 6_250_000, 12_500_000),
+        "gpt-5.6-terra" => (2_000_000, 12_000_000, 200_000, 2_500_000, 5_000_000),
+        "gpt-5.6-luna" => (200_000, 1_200_000, 20_000, 250_000, 500_000),
+        "gpt-5.5" => (5_000_000, 30_000_000, 500_000, 0, 0),
+        "gpt-5.5-pro" | "gpt-5.4-pro" => (30_000_000, 180_000_000, 0, 0, 0),
+        "gpt-5.4" => (2_500_000, 15_000_000, 250_000, 0, 0),
+        "gpt-5.4-mini" => (750_000, 4_500_000, 75_000, 0, 0),
+        "gpt-5.4-nano" => (200_000, 1_250_000, 20_000, 0, 0),
+        "gpt-5.3-codex" | "gpt-5.2-codex" | "gpt-5.2" => (1_750_000, 14_000_000, 175_000, 0, 0),
+        "gpt-5.2-pro" => (21_000_000, 168_000_000, 0, 0, 0),
+        "gpt-5.1" | "gpt-5.1-codex" | "gpt-5.1-codex-max" | "gpt-5-codex" | "gpt-5" => {
+            (1_250_000, 10_000_000, 125_000, 0, 0)
+        }
+        "gpt-5-pro" => (15_000_000, 120_000_000, 0, 0, 0),
+        "gpt-5-mini" | "gpt-5.1-codex-mini" => (250_000, 2_000_000, 25_000, 0, 0),
+        "gpt-5-nano" => (50_000, 400_000, 5_000, 0, 0),
+        "gemini-4-carbon" | "gemini-4-argon" => (4_000_000, 20_000_000, 200_000, 0, 0),
+        "gemini-4-neon" => (3_000_000, 15_000_000, 150_000, 0, 0),
+        "gemini-4-hydrogen" => (1_500_000, 7_500_000, 75_000, 0, 0),
+        "gemini-3.8-flash" => (750_000, 3_750_000, 75_000, 0, 0),
+        "gemini-3.1-pro-preview" => (2_000_000, 12_000_000, 200_000, 0, 0),
+        "gemini-2.5-flash-lite" => (100_000, 400_000, 10_000, 0, 0),
+        "claude-fable-5-2" | "claude-mythos-5-2" => {
+            (8_000_000, 40_000_000, 200_000, 10_000_000, 16_000_000)
+        }
+        "claude-fable-5-1" | "claude-mythos-5-1" => {
+            (10_000_000, 50_000_000, 250_000, 12_500_000, 20_000_000)
+        }
+        "claude-fable-5" | "claude-mythos-5" => {
+            (10_000_000, 50_000_000, 1_000_000, 12_500_000, 20_000_000)
+        }
+        "claude-opus-5-5" => (4_000_000, 20_000_000, 200_000, 5_000_000, 8_000_000),
+        "claude-sonnet-5-5" => (2_000_000, 10_000_000, 100_000, 2_500_000, 4_000_000),
+        "claude-haiku-5-5" => (100_000, 500_000, 10_000, 125_000, 200_000),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
+        | "claude-opus-4-5" => (5_000_000, 25_000_000, 500_000, 6_250_000, 10_000_000),
+        "claude-opus-4-1" | "claude-opus-4" => {
+            (15_000_000, 75_000_000, 1_500_000, 18_750_000, 30_000_000)
+        }
+        "claude-sonnet-5" => (2_000_000, 10_000_000, 200_000, 2_500_000, 4_000_000),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" => {
+            (3_000_000, 15_000_000, 300_000, 3_750_000, 6_000_000)
+        }
+        "claude-haiku-4-5" => (1_000_000, 5_000_000, 100_000, 1_250_000, 2_000_000),
+        _ => return None,
+    };
+    Some(Rates {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_extended,
+    })
+}
+
+fn without_reasoning_effort(model: &str) -> Option<&str> {
+    let (base, effort) = model.rsplit_once([':', '@']).or_else(|| {
+        if model.starts_with("gpt-") || model.starts_with("gemini-") {
+            model.rsplit_once('-')
+        } else {
+            None
+        }
+    })?;
+    matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+    .then_some(base)
+}
+
+fn without_snapshot_date(model: &str) -> &str {
+    for (length, format) in [(8, "%Y%m%d"), (10, "%Y-%m-%d")] {
+        let Some(split) = model.len().checked_sub(length) else {
+            continue;
+        };
+        if let Some((base, suffix)) = model.split_at_checked(split)
+            && let Some(base) = base.strip_suffix('-')
+            && suffix.starts_with("20")
+            && chrono::NaiveDate::parse_from_str(suffix, format).is_ok()
+        {
+            return base;
+        }
+    }
+    model
+}
+
+pub fn usd(amount: Option<u128>) -> String {
+    let Some(amount) = amount else {
+        return "—".to_owned();
+    };
+    if amount > 0 && amount < UNITS_PER_CENT {
+        return "<$0.01".to_owned();
+    }
+    let cents = amount / UNITS_PER_CENT + u128::from(amount % UNITS_PER_CENT >= UNITS_PER_CENT / 2);
+    let digits = (cents / 100).to_string();
+    let mut display = String::with_capacity(digits.len() + digits.len() / 3 + 4);
+    display.push('$');
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            display.push(',');
+        }
+        display.push(digit);
+    }
+    use std::fmt::Write;
+    let _ = write!(display, ".{:02}", cents % 100);
+    display
+}
+
+pub fn rate_label(rate: u64) -> String {
+    let whole = rate / 1_000_000;
+    let fraction = rate % 1_000_000;
+    if fraction == 0 {
+        format!("${whole}")
+    } else {
+        format!(
+            "${whole}.{}",
+            format!("{fraction:06}").trim_end_matches('0')
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_tokens_use_their_own_rates_without_counting_as_uncached_input() {
+        let samples = [("gpt-6.2-sol", "$2.67"), ("claude-sonnet-4-6", "$4.04")];
+        for (model, expected) in samples {
+            let rate = model_rates(model).unwrap();
+            let amount = rate.estimate(Tokens {
+                input: Some(1_000_000),
+                output: Some(100_000),
+                cache_read: Some(200_000),
+                cache_write: Some(100_000),
+                ..Tokens::default()
+            });
+            assert_eq!(usd(amount), expected);
+        }
+    }
+
+    #[test]
+    fn uses_explicit_extended_writes_and_standard_retention_for_legacy_counts() {
+        let usage = Tokens {
+            input: Some(1_000_000),
+            output: Some(100_000),
+            cache_read: Some(200_000),
+            cache_write: Some(100_000),
+            cache_write_extended: Some(40_000),
+            ..Tokens::default()
+        };
+        assert_eq!(
+            estimate_model(Some("gpt-6.2-sol"), usage),
+            Ok(2_770_000_000_000)
+        );
+        assert_eq!(
+            estimate_model(Some("claude-fable-5-2"), usage),
+            Ok(10_880_000_000_000)
+        );
+        assert_eq!(
+            estimate_model(
+                Some("claude-fable-5-2"),
+                Tokens {
+                    cache_write_extended: None,
+                    ..usage
+                }
+            ),
+            Ok(10_640_000_000_000)
+        );
+    }
+
+    #[test]
+    fn normalizes_documented_aliases_without_pricing_unverified_variants() {
+        let sol = model_rates("gpt-5.6-sol").unwrap();
+        assert_eq!(sol.input, 5_000_000);
+        assert_eq!(sol.output, 30_000_000);
+        assert_eq!(sol.cache_read, 500_000);
+        assert_eq!(sol.cache_write, 6_250_000);
+        assert_eq!(sol.cache_write_extended, 12_500_000);
+        for alias in [
+            "gpt-5.6",
+            "openai/gpt-5.6-sol-xhigh",
+            "openai/gpt-5.6-sol-2026-07-09:medium",
+        ] {
+            assert_eq!(model_rates(alias), Some(sol), "{alias}");
+        }
+        assert_eq!(
+            model_rates("gpt-5.1-codex-max"),
+            model_rates("gpt-5.1-codex")
+        );
+        assert_ne!(model_rates("gpt-5.4-pro"), model_rates("gpt-5.4"));
+        for unknown in [
+            "codex-auto-review",
+            "gpt-5.3-codex-spark",
+            "gpt-5.3-codex-spark:xhigh",
+            "gpt-5.6-sol-preview",
+            "gpt-5.6-sol-2026-02-30",
+            "anthropic/gpt-5.6-sol",
+        ] {
+            assert_eq!(model_rates(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn recognizes_released_snapshots_and_leaves_unknown_models_or_counts_unpriced() {
+        assert_eq!(model_rates("gpt-5.4-2026-03-05"), model_rates("gpt-5.4"));
+        assert_eq!(
+            model_rates("anthropic/claude-haiku-4-5-20251001"),
+            model_rates("claude-haiku-4-5")
+        );
+        assert!(model_rates("gpt-5.4-proxy").is_none());
+        let rate = model_rates("gpt-6.2-sol").unwrap();
+        let sample = Tokens {
+            input: Some(100),
+            output: Some(3),
+            ..Tokens::default()
+        };
+        assert!(rate.estimate(sample).is_none());
+        assert!(
+            rate.estimate(Tokens {
+                cache_read: Some(101),
+                ..sample
+            })
+            .is_none()
+        );
+        assert_eq!(
+            usd(rate.estimate(Tokens {
+                cache_read: Some(10),
+                ..sample
+            })),
+            "<$0.01"
+        );
+    }
+
+    #[test]
+    fn distinguishes_unpriced_records_and_checks_for_overflow() {
+        let usage = Tokens {
+            input: Some(20),
+            output: Some(10),
+            cache_read: Some(2),
+            cache_write: Some(9),
+            cache_write_extended: Some(2),
+            ..Tokens::default()
+        };
+        assert_eq!(estimate_model(None, usage), Err(PriceError::UnknownModel));
+        assert_eq!(
+            estimate_model(Some("gpt-5.5"), usage),
+            Err(PriceError::MissingRate)
+        );
+        let rates = model_rates("gpt-6.2-sol").unwrap();
+        assert_eq!(
+            rates.estimate_checked(Tokens {
+                cache_read: None,
+                ..usage
+            }),
+            Err(PriceError::MissingCounts)
+        );
+        assert_eq!(
+            rates.estimate_checked(Tokens {
+                cache_write: None,
+                ..usage
+            }),
+            Err(PriceError::MissingCounts)
+        );
+        assert_eq!(
+            rates.estimate_checked(Tokens {
+                cache_write_extended: Some(10),
+                ..usage
+            }),
+            Err(PriceError::InvalidCounts)
+        );
+        assert_eq!(
+            rates.estimate_checked(Tokens {
+                cache_read: Some(12),
+                ..usage
+            }),
+            Err(PriceError::InvalidCounts)
+        );
+        let extreme = Rates {
+            input: u64::MAX,
+            output: u64::MAX,
+            ..rates
+        };
+        assert_eq!(
+            extreme.estimate_checked(Tokens {
+                input: Some(u64::MAX),
+                output: Some(u64::MAX),
+                cache_read: Some(0),
+                ..Tokens::default()
+            }),
+            Err(PriceError::InvalidCounts)
+        );
+    }
+
+    #[test]
+    fn keeps_cent_rounding_and_rate_precision() {
+        assert_eq!(usd(Some(0)), "$0.00");
+        assert_eq!(usd(Some(1_245_675 * UNITS_PER_CENT)), "$12,456.75");
+        assert_eq!(rate_label(75_000), "$0.075");
+        assert_eq!(rate_label(10_000_000), "$10");
+    }
+}

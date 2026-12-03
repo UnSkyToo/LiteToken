@@ -1,0 +1,663 @@
+use chrono::{FixedOffset, Utc};
+
+use super::*;
+
+fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+}
+
+fn time(date: NaiveDate, hour: u32, minute: u32, second: u32) -> i64 {
+    date.and_hms_opt(hour, minute, second)
+        .unwrap()
+        .and_utc()
+        .timestamp()
+}
+
+fn event(source: Source, key: &str, timestamp: i64, model: Option<&str>, count: u64) -> UsageEvent {
+    UsageEvent {
+        source,
+        key: key.to_owned(),
+        timestamp,
+        model: model.map(str::to_owned),
+        tokens: Tokens {
+            input: Some(count),
+            output: Some(0),
+            total: Some(count),
+            ..Tokens::default()
+        },
+        recorded_cost: None,
+        revision: None,
+    }
+}
+
+#[test]
+fn daily_buckets_sum_tokens_and_known_costs_across_date_boundaries() {
+    let day = |date, total, cost| Period {
+        date,
+        totals: Totals {
+            total: Some(total),
+            estimated_usd: cost,
+            records: 1,
+            ..Totals::default()
+        },
+    };
+    let daily = [
+        day(date(2026, 1, 30), 100, Some(20)),
+        day(date(2026, 2, 1), 250, Some(30)),
+        day(date(2026, 2, 7), 700, None),
+        day(date(2026, 2, 8), 9, Some(4)),
+        day(date(2026, 2, 9), 11, None),
+    ];
+    let buckets = daily_buckets(&daily, 4);
+    assert_eq!(buckets.len(), 4);
+    let first = buckets[0].as_ref().unwrap();
+    assert_eq!(
+        (first.start, first.end),
+        (date(2026, 1, 30), date(2026, 2, 1))
+    );
+    assert_eq!(first.totals.total, Some(350));
+    assert_eq!(first.totals.estimated_usd, Some(50));
+    assert!(buckets[1].is_none());
+    let unpaid = buckets[2].as_ref().unwrap();
+    assert_eq!(
+        (unpaid.start, unpaid.end),
+        (date(2026, 2, 5), date(2026, 2, 7))
+    );
+    assert_eq!(unpaid.totals.estimated_usd, None);
+    let last = buckets[3].as_ref().unwrap();
+    assert_eq!((last.start, last.end), (date(2026, 2, 8), date(2026, 2, 9)));
+    assert_eq!(last.totals.total, Some(20));
+    assert_eq!(last.totals.estimated_usd, Some(4));
+
+    let all = daily_buckets(&daily, 1).pop().flatten().unwrap();
+    assert_eq!(all.totals.total, Some(1_070));
+    assert_eq!(all.totals.estimated_usd, Some(54));
+    assert_eq!(daily_buckets(&daily[..1], 60).len(), 1);
+    assert!(daily_buckets(&[], 60).is_empty());
+}
+
+#[test]
+fn replays_refine_a_stable_event_and_the_cursor_survives_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("用量 数据库.sqlite");
+    let initial = Cursor {
+        offset: 100,
+        state: "first".into(),
+        guard: "guard-1".into(),
+    };
+    let final_cursor = Cursor {
+        offset: 600,
+        state: "last".into(),
+        guard: "guard-2".into(),
+    };
+    let first_day = date(2025, 8, 31);
+    let second_day = date(2025, 9, 1);
+    let mut fragment = event(
+        Source::Claude,
+        "shared-id",
+        time(second_day, 0, 0, 1),
+        None,
+        3,
+    );
+    fragment.tokens.output = None;
+    fragment.tokens.total = None;
+    let mut full = event(
+        Source::Claude,
+        "shared-id",
+        time(first_day, 23, 59, 59),
+        Some("claude-test"),
+        8,
+    );
+    full.tokens.output = Some(5);
+    full.tokens.total = Some(13);
+    full.tokens.cache_read = Some(2);
+    let other_source = event(
+        Source::Codex,
+        "shared-id",
+        time(second_day, 1, 0, 0),
+        Some("codex-test"),
+        5,
+    );
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.cursor("文件 A").unwrap(), None);
+    assert_eq!(
+        store
+            .apply_batch("文件 A", &initial, std::slice::from_ref(&fragment))
+            .unwrap(),
+        1
+    );
+    let persisted_events = [full, other_source];
+    assert_eq!(
+        store
+            .apply_batch("文件 A", &final_cursor, &persisted_events)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .apply_batch("文件 A", &final_cursor, &persisted_events)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .apply_batch("文件 B", &final_cursor, &[fragment])
+            .unwrap(),
+        0
+    );
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.cursor("文件 A").unwrap(), Some(final_cursor.clone()));
+    assert_eq!(store.cursor("文件 B").unwrap(), Some(final_cursor));
+    let report = store.report_in_timezone(&Query::default(), &Utc).unwrap();
+    assert_eq!(
+        report.totals,
+        Totals {
+            input: Some(13),
+            fresh_input: Some(6),
+            output: Some(5),
+            total: Some(18),
+            cache_read: Some(2),
+            cache_write: None,
+            records: 2,
+            unpriced: UnpricedCounts {
+                unknown_model: 2,
+                ..UnpricedCounts::default()
+            },
+            incomplete: false,
+            ..Totals::default()
+        }
+    );
+    assert_eq!(report.daily[0].date, first_day);
+    assert_eq!(report.daily[0].totals.total, Some(13));
+    assert_eq!(report.daily[1].date, second_day);
+    assert_eq!(report.models[0].name, "claude-test");
+    assert_eq!(report.sources[0].name, Source::Claude.id());
+}
+
+#[test]
+fn a_failed_batch_keeps_the_committed_events_and_cursor() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let initial = Cursor {
+        offset: 10,
+        ..Cursor::default()
+    };
+    let next = Cursor {
+        offset: 20,
+        ..Cursor::default()
+    };
+    let events = [
+        event(Source::Claude, "accepted", 1, None, 3),
+        event(Source::Codex, "rejected", 2, None, 5),
+    ];
+    store.apply_batch("file", &initial, &[]).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER fail_sync BEFORE UPDATE ON sync_cursors
+         BEGIN SELECT RAISE(ABORT, 'synthetic cursor write failure'); END;",
+        )
+        .unwrap();
+
+    assert!(store.apply_batch("file", &next, &events).is_err());
+    assert_eq!(store.cursor("file").unwrap(), Some(initial));
+    assert_eq!(
+        store
+            .report_in_timezone(&Query::default(), &Utc)
+            .unwrap()
+            .totals
+            .records,
+        0
+    );
+
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_sync")
+        .unwrap();
+    assert_eq!(store.apply_batch("file", &next, &events).unwrap(), 2);
+    assert_eq!(store.cursor("file").unwrap(), Some(next));
+    assert_eq!(
+        store
+            .report_in_timezone(&Query::default(), &Utc)
+            .unwrap()
+            .totals
+            .total,
+        Some(8)
+    );
+}
+
+#[test]
+fn upgrading_an_existing_database_replays_only_claude_without_dropping_usage() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("旧库.sqlite3");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(&SCHEMA.replace("    cache_write_extended_tokens INTEGER,\n", ""))
+        .unwrap();
+    old.execute(
+        "INSERT INTO usage_events (source,event_key,timestamp,model,input_tokens,output_tokens,
+            total_tokens,cache_read_tokens,cache_write_tokens)
+         VALUES ('claude','original',1,'claude-sonnet-4-6',?1,?2,?3,?4,?5)",
+        params![
+            encode_count(Some(30)),
+            encode_count(Some(2)),
+            encode_count(Some(32)),
+            encode_count(Some(5)),
+            encode_count(Some(10))
+        ],
+    )
+    .unwrap();
+    old.execute_batch(
+        "INSERT INTO sync_cursors VALUES ('claude:fixture',123,'old','old');
+         INSERT INTO sync_cursors VALUES ('codex:fixture',456,'old','old');",
+    )
+    .unwrap();
+    drop(old);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.cursor("claude:fixture").unwrap().unwrap().offset, 0);
+    assert_eq!(store.cursor("codex:fixture").unwrap().unwrap().offset, 456);
+    let earlier = store.report(&Query::default()).unwrap().totals;
+    assert_eq!(earlier.records, 1);
+    assert_eq!(earlier.total, Some(32));
+    let mut replay = event(Source::Claude, "original", 1, Some("claude-sonnet-4-6"), 30);
+    replay.tokens.output = Some(2);
+    replay.tokens.total = Some(32);
+    replay.tokens.cache_read = Some(5);
+    replay.tokens.cache_write = Some(10);
+    replay.tokens.cache_write_extended = Some(10);
+    let cursor = Cursor {
+        offset: 123,
+        ..Cursor::default()
+    };
+    assert_eq!(
+        store
+            .apply_batch("claude:fixture", &cursor, &[replay])
+            .unwrap(),
+        1
+    );
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.cursor("claude:fixture").unwrap().unwrap().offset, 123);
+    let updated = store.report(&Query::default()).unwrap().totals;
+    assert_eq!(updated.records, 1);
+    assert_eq!(updated.total, Some(32));
+    assert!(updated.estimated_usd > earlier.estimated_usd);
+}
+
+#[test]
+fn opening_v03_preserves_saved_days_and_their_precedence() {
+    let first = date(2026, 10, 29);
+    let second = first.succ_opt().unwrap();
+    let at = |day: NaiveDate| {
+        Local
+            .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("已保存的历史.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    assert!(!store.has_saved_history);
+    store
+        .apply_batch(
+            "local",
+            &Cursor::default(),
+            &[
+                event(Source::Codex, "c", at(second), Some("local-only"), 60),
+                event(Source::Claude, "a", at(second), Some("other"), 60),
+            ],
+        )
+        .unwrap();
+
+    // Re-create the persisted schema and selections from an earlier version.
+    store
+        .connection
+        .execute_batch(
+            "CREATE TABLE imported_daily_usage (
+            date TEXT NOT NULL, app TEXT NOT NULL, model TEXT NOT NULL,
+            records INTEGER NOT NULL, input_tokens INTEGER, fresh_input_tokens INTEGER,
+            output_tokens INTEGER, total_tokens INTEGER, cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER, cost_units TEXT, incomplete INTEGER NOT NULL,
+            preferred INTEGER NOT NULL, PRIMARY KEY(date, app, model)
+        ) WITHOUT ROWID;",
+        )
+        .unwrap();
+    for (day, app, model, tokens, records, amount, preferred) in [
+        (first, "codex", "history-only", 100, 3, "10000", false),
+        (second, "codex", "overlap", 200, 4, "20000", true),
+        (second, "opencode", "imported", 300, 5, "30000", false),
+    ] {
+        store
+            .connection
+            .execute(
+                "INSERT INTO imported_daily_usage
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?5, ?6, ?6, ?7, 0, ?8)",
+                params![
+                    day.to_string(),
+                    app,
+                    model,
+                    encode_count(Some(records)),
+                    encode_count(Some(tokens)),
+                    encode_count(Some(0)),
+                    amount,
+                    preferred
+                ],
+            )
+            .unwrap();
+    }
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let report = store.report(&Query::default()).unwrap();
+    assert_eq!(report.totals.total, Some(660));
+    assert_eq!(report.totals.historical_records, 12);
+    assert_eq!(report.totals.estimated_usd, Some(60_000));
+    assert!(report.source_names.contains(&"opencode".into()));
+
+    store
+        .apply_batch(
+            "archive",
+            &Cursor::default(),
+            &[event(
+                Source::Codex,
+                "d",
+                at(first),
+                Some("late-discovery"),
+                40,
+            )],
+        )
+        .unwrap();
+    let filter = |model: &str| Query {
+        source: Some("codex".into()),
+        model: Some(model.into()),
+        ..Query::default()
+    };
+    assert_eq!(
+        store
+            .report(&filter("history-only"))
+            .unwrap()
+            .totals
+            .records,
+        0
+    );
+    let report = store.report(&Query::default()).unwrap();
+    assert_eq!(report.totals.total, Some(600));
+    assert_eq!(report.totals.historical_records, 9);
+    assert_eq!(
+        store.report(&filter("local-only")).unwrap().totals.records,
+        0
+    );
+    for table in ["usage_events", "imported_daily_usage"] {
+        let count: i64 = store
+            .connection
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 3);
+    }
+}
+
+#[test]
+fn unknown_counts_and_models_remain_queryable_with_observed_zeroes() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut unknown = event(Source::Claude, "a", 1, Some(""), 0);
+    unknown.tokens.output = None;
+    unknown.tokens.total = None;
+    unknown.tokens.cache_read = Some(0);
+    let events = [
+        unknown,
+        event(Source::Claude, "b", 2, Some("other-claude"), 50),
+        event(Source::Claude, "c", 3, None, 20),
+        event(Source::Codex, "d", 4, Some("only-codex"), 100),
+    ];
+    store
+        .apply_batch("file", &Cursor::default(), &events)
+        .unwrap();
+
+    let query = Query {
+        source: Some(Source::Claude.id().into()),
+        model: Some(String::new()),
+        ..Query::default()
+    };
+    let report = store.report_in_timezone(&query, &Utc).unwrap();
+    assert_eq!(
+        report.totals,
+        Totals {
+            input: Some(20),
+            fresh_input: Some(0),
+            output: Some(0),
+            total: Some(20),
+            cache_read: Some(0),
+            cache_write: None,
+            records: 2,
+            unpriced: UnpricedCounts {
+                unknown_model: 2,
+                ..UnpricedCounts::default()
+            },
+            incomplete: true,
+            ..Totals::default()
+        }
+    );
+    assert_eq!(report.model_names, ["", "other-claude"]);
+    assert_eq!(report.models[0].name, "");
+    assert_eq!(report.models[0].totals, report.totals);
+    assert_eq!(report.sources[0].name, Source::Claude.id());
+
+    let report = store
+        .report_in_timezone(
+            &Query {
+                start: Some(date(1970, 1, 2)),
+                ..query
+            },
+            &Utc,
+        )
+        .unwrap();
+    assert_eq!(report.totals, Totals::default());
+    assert!(report.daily.is_empty());
+    assert_eq!(report.model_names, ["", "other-claude"]);
+}
+
+#[test]
+fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
+    use crate::pricing::usd;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("usage.sqlite3");
+    let monday = date(2026, 1, 5);
+    let tuesday = monday.succ_opt().unwrap();
+    let mut codex = event(
+        Source::Codex,
+        "codex",
+        time(monday, 12, 0, 0),
+        Some("gpt-6.2-sol"),
+        600_000,
+    );
+    codex.tokens.output = Some(50_000);
+    codex.tokens.total = Some(650_000);
+    codex.tokens.cache_read = Some(500_000);
+    let mut claude = event(
+        Source::Claude,
+        "claude",
+        time(tuesday, 12, 0, 0),
+        Some("claude-sonnet-4-6"),
+        1_000_000,
+    );
+    claude.tokens.output = Some(100_000);
+    claude.tokens.total = Some(1_100_000);
+    claude.tokens.cache_read = Some(200_000);
+    claude.tokens.cache_write = Some(200_000);
+    let unknown = event(
+        Source::Claude,
+        "unknown",
+        time(tuesday, 13, 0, 0),
+        Some("custom-model"),
+        500,
+    );
+    let cursor = Cursor {
+        offset: 128,
+        ..Cursor::default()
+    };
+    Store::open(&path)
+        .unwrap()
+        .apply_batch("persisted", &cursor, &[codex, claude, unknown])
+        .unwrap();
+
+    let store = Store::open(&path).unwrap();
+    let query = Query {
+        group: GroupBy::Week,
+        ..Query::default()
+    };
+    let report = store.report_in_timezone(&query, &Utc).unwrap();
+    assert_eq!(store.cursor("persisted").unwrap(), Some(cursor));
+    assert_eq!(report.totals.records, 3);
+    assert_eq!(report.totals.priced_records, 2);
+    assert_eq!(usd(report.totals.estimated_usd), "$4.86");
+    assert_eq!(usd(report.daily[0].totals.estimated_usd), "$0.75");
+    assert_eq!(usd(report.daily[1].totals.estimated_usd), "$4.11");
+    assert_eq!(
+        report.series[0].totals.estimated_usd,
+        report.totals.estimated_usd
+    );
+    let unpriced = report
+        .models
+        .iter()
+        .find(|model| model.name == "custom-model")
+        .unwrap();
+    assert_eq!(unpriced.totals.estimated_usd, None);
+    assert_eq!(unpriced.totals.priced_records, 0);
+
+    let codex = store
+        .report_in_timezone(
+            &Query {
+                source: Some(Source::Codex.id().into()),
+                ..query
+            },
+            &Utc,
+        )
+        .unwrap();
+    assert_eq!(codex.totals.priced_records, 1);
+    assert_eq!(usd(codex.totals.estimated_usd), "$0.75");
+}
+
+#[test]
+fn total_can_be_derived_from_response_fragments_without_replacing_a_reported_total() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut first = event(Source::Claude, "fragments", 1, None, 12);
+    first.tokens.output = None;
+    first.tokens.total = None;
+    store
+        .apply_batch("file", &Cursor::default(), &[first])
+        .unwrap();
+    let initial = store.report_in_timezone(&Query::default(), &Utc).unwrap();
+    assert_eq!(initial.totals.total, None);
+    assert!(initial.totals.incomplete);
+
+    let mut second = event(Source::Claude, "fragments", 2, None, 0);
+    second.tokens.input = None;
+    second.tokens.output = Some(7);
+    second.tokens.total = None;
+    store
+        .apply_batch("file", &Cursor::default(), std::slice::from_ref(&second))
+        .unwrap();
+    let combined = store.report_in_timezone(&Query::default(), &Utc).unwrap();
+    assert_eq!(combined.totals.total, Some(19));
+    assert!(!combined.totals.incomplete);
+
+    second.tokens.total = Some(20);
+    store
+        .apply_batch("file", &Cursor::default(), &[second])
+        .unwrap();
+    let reported = store.report_in_timezone(&Query::default(), &Utc).unwrap();
+    assert_eq!(reported.totals.total, Some(20));
+    assert!(!reported.totals.incomplete);
+}
+
+#[test]
+fn local_midnight_monday_and_month_boundaries_share_the_same_daily_totals() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let sunday = date(2025, 8, 31);
+    let monday = date(2025, 9, 1);
+    let tuesday = date(2025, 9, 2);
+    let timezone = FixedOffset::east_opt(8 * 3600).unwrap();
+    let events = [
+        event(Source::Codex, "a", time(sunday, 15, 59, 59), None, 2),
+        event(Source::Codex, "b", time(sunday, 16, 0, 0), None, 3),
+        event(Source::Codex, "c", time(monday, 15, 59, 59), None, 5),
+        event(Source::Codex, "d", time(monday, 16, 0, 0), None, 7),
+    ];
+    store
+        .apply_batch("file", &Cursor::default(), &events)
+        .unwrap();
+
+    let mut query = Query {
+        start: Some(sunday),
+        end: Some(tuesday),
+        group: GroupBy::Week,
+        ..Query::default()
+    };
+    let weekly = store.report_in_timezone(&query, &timezone).unwrap();
+    let values = |periods: &[Period]| {
+        periods
+            .iter()
+            .map(|p| (p.date, p.totals.total))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        values(&weekly.daily),
+        [(sunday, Some(2)), (monday, Some(8)), (tuesday, Some(7))]
+    );
+    assert_eq!(
+        values(&weekly.series),
+        [(date(2025, 8, 25), Some(2)), (monday, Some(15))]
+    );
+
+    query.group = GroupBy::Month;
+    let monthly = store.report_in_timezone(&query, &timezone).unwrap();
+    assert_eq!(monthly.daily, weekly.daily);
+    assert_eq!(
+        values(&monthly.series),
+        [(date(2025, 8, 1), Some(2)), (monday, Some(15))]
+    );
+
+    query.group = GroupBy::Day;
+    query.start = Some(monday);
+    query.end = Some(monday);
+    let daily = store.report_in_timezone(&query, &timezone).unwrap();
+    assert_eq!(daily.daily, daily.series);
+    assert_eq!(values(&daily.series), [(monday, Some(8))]);
+}
+
+#[test]
+fn token_counts_support_the_unsigned_range_and_flag_overflow() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let cursor = Cursor::default();
+    let mut huge = event(Source::Claude, "a", 1, None, i64::MAX as u64);
+    store
+        .apply_batch("file", &cursor, std::slice::from_ref(&huge))
+        .unwrap();
+    let huge_count = u64::MAX - 3;
+    huge.tokens.input = Some(huge_count);
+    huge.tokens.total = Some(huge_count);
+    assert_eq!(store.apply_batch("file", &cursor, &[huge]).unwrap(), 1);
+
+    let query = Query::default();
+    let report = store.report_in_timezone(&query, &Utc).unwrap();
+    assert_eq!(report.totals.total, Some(huge_count));
+    assert!(!report.totals.incomplete);
+
+    let extra = event(Source::Claude, "b", 2, None, 3);
+    store.apply_batch("file", &cursor, &[extra]).unwrap();
+    let report = store.report_in_timezone(&query, &Utc).unwrap();
+    assert_eq!(report.totals.total, Some(u64::MAX));
+    assert!(!report.totals.incomplete);
+
+    let overflow = event(Source::Claude, "c", 3, None, 1);
+    store.apply_batch("file", &cursor, &[overflow]).unwrap();
+    let report = store.report_in_timezone(&query, &Utc).unwrap();
+    assert_eq!(report.totals.total, Some(u64::MAX));
+    assert!(report.totals.incomplete);
+}

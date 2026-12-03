@@ -1,0 +1,418 @@
+use std::fs::{self, File};
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use super::{
+    Batch, Format, ScanError, SourceStats, archive_stamp, complete_file_result, disjoint_tokens,
+    file_key, home, import, metadata, nonempty_env, usable_model, visit_directory,
+};
+use crate::domain::{Cursor, Source, UsageEvent};
+use crate::store::Store;
+
+const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
+
+pub(super) fn sync(
+    configured: &str,
+    store: &mut Store,
+    stats: &mut SourceStats,
+    progress: &mut impl FnMut(&SourceStats),
+) -> rusqlite::Result<()> {
+    let data = nonempty_env("XDG_DATA_HOME")
+        .filter(|path| path.is_absolute())
+        .or_else(|| home().map(|home| home.join(".local").join("share")))
+        .map(|root| root.join("opencode"));
+    let explicit = if !configured.is_empty() {
+        Some(PathBuf::from(configured))
+    } else {
+        nonempty_env("OPENCODE_DB").and_then(|path| {
+            if path == Path::new(":memory:") {
+                None
+            } else if path.is_absolute() {
+                Some(path)
+            } else {
+                data.as_ref().map(|root| root.join(path))
+            }
+        })
+    };
+    let roots = if let Some(path) = explicit {
+        vec![path]
+    } else {
+        data.into_iter().collect()
+    };
+    for root in roots {
+        let Some(info) = metadata(&root, stats) else {
+            continue;
+        };
+        stats.found = true;
+        if info.is_file() {
+            if root
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                import(
+                    Source::OpenCode,
+                    Format::OpenCodeJson,
+                    &root,
+                    store,
+                    stats,
+                    progress,
+                )?;
+            } else {
+                import_database(&root, store, stats, progress)?;
+            }
+        } else if info.is_dir() {
+            let Ok(files) = fs::read_dir(&root) else {
+                stats.io_errors += 1;
+                continue;
+            };
+            let mut databases = Vec::new();
+            for file in files {
+                let Ok(file) = file else {
+                    stats.io_errors += 1;
+                    continue;
+                };
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if (name.as_ref() == "opencode.db"
+                    || (name.starts_with("opencode-") && name.ends_with(".db")))
+                    && file.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    databases.push(file.path());
+                }
+            }
+            let mut messages = root.join("storage").join("message");
+            if !messages.is_dir() && !configured.is_empty() && databases.is_empty() {
+                messages = root.join("message");
+                if !messages.is_dir() {
+                    messages = root;
+                }
+            }
+            if messages.is_dir() {
+                let mut discover = |entry: PathBuf, stats: &mut SourceStats| {
+                    if entry
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    {
+                        import(
+                            Source::OpenCode,
+                            Format::OpenCodeJson,
+                            &entry,
+                            store,
+                            stats,
+                            progress,
+                        )?;
+                    }
+                    Ok(())
+                };
+                visit_directory(&messages, stats, &mut discover)?;
+            }
+            databases.sort();
+            for path in databases {
+                import_database(&path, store, stats, progress)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn import_database(
+    path: &Path,
+    store: &mut Store,
+    stats: &mut SourceStats,
+    progress: &mut impl FnMut(&SourceStats),
+) -> rusqlite::Result<()> {
+    stats.files += 1;
+    complete_file_result(scan_database(path, store, stats, progress), stats)
+}
+
+fn database_stamp(path: &Path) -> std::io::Result<String> {
+    let base = archive_stamp(&File::open(path)?)?;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = match File::open(wal) {
+        Ok(file) => archive_stamp(&file)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    Ok(format!("sqlite:{base}:{wal}"))
+}
+
+fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+const V1: &str = "SELECT id, session_id, time_created, time_updated, NULL AS kind,
+    CASE WHEN length(CAST(data AS BLOB)) <= 2097152 THEN data END AS body, 1 AS layout
+    FROM message";
+const V2: &str = "SELECT id, session_id, time_created, time_updated, type AS kind,
+    CASE WHEN length(CAST(data AS BLOB)) <= 2097152 THEN data END AS body, 2 AS layout
+    FROM session_message WHERE type IN ('assistant','compaction')";
+
+fn scan_database(
+    path: &Path,
+    store: &mut Store,
+    stats: &mut SourceStats,
+    progress: &mut impl FnMut(&SourceStats),
+) -> Result<(), ScanError> {
+    let stamp = database_stamp(path)?;
+    let key = file_key(Source::OpenCode, path);
+    if store
+        .cursor(&key)?
+        .is_some_and(|cursor| cursor.guard == stamp)
+    {
+        return Ok(());
+    }
+    let source_error = |_| ScanError::File;
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
+    )
+    .map_err(source_error)?;
+    connection
+        .execute_batch(
+            "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048; BEGIN;",
+        )
+        .map_err(source_error)?;
+    let query = match (
+        table(&connection, "message").map_err(source_error)?,
+        table(&connection, "session_message").map_err(source_error)?,
+    ) {
+        (true, true) => {
+            format!("{V1} UNION ALL {V2} ORDER BY id, session_id, time_updated DESC, layout DESC")
+        }
+        (true, false) => format!("{V1} ORDER BY id"),
+        (false, true) => format!("{V2} ORDER BY id"),
+        (false, false) => return Err(ScanError::File),
+    };
+    let mut batch = Batch::new(store, stats, progress, key);
+    let mut previous: Option<(String, String)> = None;
+    {
+        let mut statement = connection.prepare(&query).map_err(source_error)?;
+        let mut rows = statement.query([]).map_err(source_error)?;
+        while let Some(row) = rows.next().map_err(source_error)? {
+            let id: String = row.get(0).map_err(source_error)?;
+            let session: String = row.get(1).map_err(source_error)?;
+            if previous
+                .as_ref()
+                .is_some_and(|(last_id, last_session)| last_id == &id && last_session == &session)
+            {
+                continue;
+            }
+            let created: i64 = row.get(2).map_err(source_error)?;
+            let updated: i64 = row.get(3).map_err(source_error)?;
+            let kind: Option<String> = row.get(4).map_err(source_error)?;
+            let data = row.get_ref(5).map_err(source_error)?.as_str();
+            let Ok(data) = data else {
+                batch.skip();
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Message<'_>>(data) else {
+                batch.skip();
+                continue;
+            };
+            if let Some(event) = value.event(kind.as_deref(), &session, &id, created, updated, true)
+            {
+                batch.push(event)?;
+                previous = Some((id, session));
+            }
+        }
+    }
+    connection.execute_batch("COMMIT").map_err(source_error)?;
+    drop(connection);
+    let cursor = (database_stamp(path)? == stamp).then(|| Cursor {
+        offset: 0,
+        state: String::new(),
+        guard: stamp,
+    });
+    batch.finish(cursor)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Clock {
+    created: Option<i64>,
+    completed: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Cache {
+    read: u64,
+    write: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Usage {
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cache: Cache,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Message<'a> {
+    #[serde(borrow)]
+    message: Option<Box<Message<'a>>>,
+    id: Option<String>,
+    #[serde(rename = "sessionID", alias = "session_id")]
+    session: Option<String>,
+    role: String,
+    status: String,
+    #[serde(rename = "modelID")]
+    model_id: Option<String>,
+    #[serde(borrow)]
+    model: Option<&'a RawValue>,
+    time: Clock,
+    tokens: Option<Usage>,
+    #[serde(borrow)]
+    cost: Option<&'a RawValue>,
+}
+
+impl Message<'_> {
+    fn event(
+        &self,
+        kind: Option<&str>,
+        session: &str,
+        id: &str,
+        created: i64,
+        updated: i64,
+        from_db: bool,
+    ) -> Option<UsageEvent> {
+        let value = self.message.as_deref().unwrap_or(self);
+        let complete = match kind {
+            Some("compaction") => matches!(value.status.as_str(), "completed" | "failed"),
+            Some("assistant") => value.time.completed.is_some(),
+            None => value.role == "assistant" && value.time.completed.is_some(),
+            _ => false,
+        };
+        if !complete || session.is_empty() || id.is_empty() {
+            return None;
+        }
+        let usage = value.tokens.as_ref()?;
+        let output = usage.output.checked_add(usage.reasoning)?;
+        let tokens = disjoint_tokens(usage.input, output, usage.cache.read, usage.cache.write)?;
+        let millis = value
+            .time
+            .created
+            .filter(|time| *time > 0)
+            .unwrap_or(created);
+        if millis <= 0 {
+            return None;
+        }
+        let revision = if from_db {
+            updated
+                .max(value.time.completed.unwrap_or(0))
+                .saturating_mul(1_000)
+                .saturating_add(1)
+        } else {
+            value.time.completed.unwrap_or(millis).saturating_mul(1_000)
+        };
+        let model = value
+            .model_id
+            .clone()
+            .or_else(|| value.model.and_then(model_identifier))
+            .filter(|value| usable_model(value).is_some());
+        Some(UsageEvent {
+            source: Source::OpenCode,
+            key: format!("message:{}:{session}:{id}", session.len()),
+            timestamp: millis / 1_000,
+            model,
+            tokens,
+            recorded_cost: value
+                .cost
+                .and_then(|value| cost_units(value.get()))
+                .filter(|amount| *amount != 0),
+            revision: Some(revision),
+        })
+    }
+}
+
+fn model_identifier(raw: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Identity {
+        id: String,
+    }
+    serde_json::from_str::<String>(raw.get()).ok().or_else(|| {
+        serde_json::from_str::<Identity>(raw.get())
+            .ok()
+            .map(|model| model.id)
+    })
+}
+
+pub(super) fn legacy(
+    reader: &mut impl BufRead,
+    path: &Path,
+    batch: &mut Batch<'_>,
+) -> Result<bool, ScanError> {
+    // A legacy file has one message. Borrow only the metadata from its bounded buffer.
+    let mut data = Vec::new();
+    reader
+        .take((MAX_MESSAGE_BYTES + 1) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_MESSAGE_BYTES {
+        batch.skip();
+        return Ok(true);
+    }
+    let Ok(message) = serde_json::from_slice::<Message<'_>>(&data) else {
+        batch.skip();
+        return Ok(false);
+    };
+    let value = message.message.as_deref().unwrap_or(&message);
+    let id = value
+        .id
+        .as_deref()
+        .or_else(|| path.file_stem()?.to_str())
+        .unwrap_or("");
+    let session = value
+        .session
+        .as_deref()
+        .or_else(|| path.parent()?.file_name()?.to_str())
+        .unwrap_or("");
+    if let Some(event) = message.event(None, session, id, 0, 0, false) {
+        batch.push(event)?;
+    }
+    Ok(true)
+}
+
+fn cost_units(raw: &str) -> Option<u128> {
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (raw, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty()
+        || whole
+            .bytes()
+            .chain(fraction.bytes())
+            .any(|ch| !ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits: u128 = format!("{whole}{fraction}").parse().ok()?;
+    let scale = 12_i32
+        .checked_add(exponent)?
+        .checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    if digits == 0 {
+        return Some(0);
+    }
+    if scale >= 0 {
+        digits.checked_mul(10_u128.checked_pow(scale as u32)?)
+    } else {
+        let power = scale.unsigned_abs();
+        if power > 38 {
+            return Some(0);
+        }
+        let divisor = 10_u128.checked_pow(power)?;
+        Some(digits / divisor + u128::from(digits % divisor >= divisor / 2))
+    }
+}
