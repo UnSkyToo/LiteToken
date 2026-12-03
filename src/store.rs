@@ -7,10 +7,12 @@ use chrono::{Datelike, Days, Local, NaiveDate, NaiveTime, Offset, TimeZone};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::domain::{
-    Breakdown, Cursor, DateBucket, GroupBy, Period, Query, Report, Source, Tokens, Totals,
-    UnpricedCounts, UsageEvent,
+    Breakdown, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Query, Report, Source,
+    Tokens, Totals, UnpricedCounts, UsageEvent,
 };
-use crate::pricing::{PriceError, estimate_model};
+use crate::pricing::{
+    CODEX_AUTO_REVIEW_LUNA_MODEL, CODEX_AUTO_REVIEW_MODEL, PriceError, estimate_model,
+};
 
 mod history;
 
@@ -110,6 +112,7 @@ WHERE timestamp BETWEEN ?1 AND ?2
 pub struct Store {
     connection: Connection,
     has_saved_history: bool,
+    codex_review_luna: bool,
 }
 
 impl Store {
@@ -151,7 +154,13 @@ impl Store {
         Ok(Self {
             connection,
             has_saved_history,
+            codex_review_luna: false,
         })
+    }
+
+    pub(crate) fn with_codex_review_luna(mut self, enabled: bool) -> Self {
+        self.codex_review_luna = enabled;
+        self
     }
 
     pub fn cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
@@ -220,6 +229,7 @@ impl Store {
             sql_model
         ])?;
         let mut result = ReportBuilder::default();
+        result.fees.review_luna = self.codex_review_luna;
 
         while let Some(row) = rows.next()? {
             let Some(date) = local_date(timezone, row.get(0)?) else {
@@ -256,11 +266,27 @@ impl Store {
             };
             let recorded: Option<String> = row.get(9)?;
             let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
+            let is_review = source_id == Source::Codex.id()
+                && model.as_deref() == Some(CODEX_AUTO_REVIEW_MODEL)
+                && recorded.is_none();
+            if is_review {
+                result.note_review_date(date);
+            }
+            let price = if let Some(recorded) = recorded {
+                Ok(recorded)
+            } else if is_review && self.codex_review_luna {
+                estimate_model(Some(CODEX_AUTO_REVIEW_LUNA_MODEL), tokens)
+            } else if is_review {
+                Ok(0)
+            } else {
+                estimate_model(model.as_deref(), tokens)
+            };
             result.add(
                 date,
                 &source_id,
                 model.as_deref().unwrap_or(""),
-                &event_totals(tokens, model.as_deref(), recorded),
+                &event_totals(tokens, price, recorded.is_some()),
+                is_review,
             );
         }
 
@@ -268,7 +294,7 @@ impl Store {
             if !local_days.contains(&(day.date, day.app.as_str()))
                 && matches_filter(query.model.as_deref(), &day.model)
             {
-                result.add(day.date, &day.app, &day.model, &day.totals);
+                result.add(day.date, &day.app, &day.model, &day.totals, false);
             }
         }
         let (model_names, source_names) = self.available_names(query.source.as_deref())?;
@@ -414,8 +440,7 @@ fn period_start(date: NaiveDate, group: &GroupBy) -> NaiveDate {
     }
 }
 
-fn event_totals(tokens: Tokens, model: Option<&str>, recorded: Option<u128>) -> Totals {
-    let price = recorded.map_or_else(|| estimate_model(model, tokens), Ok);
+fn event_totals(tokens: Tokens, price: Result<u128, PriceError>, recorded: bool) -> Totals {
     let mut unpriced = UnpricedCounts::default();
     match price {
         Err(PriceError::UnknownModel) => unpriced.unknown_model = 1,
@@ -441,7 +466,7 @@ fn event_totals(tokens: Tokens, model: Option<&str>, recorded: Option<u128>) -> 
         cache_write: tokens.cache_write,
         estimated_usd: price.ok(),
         priced_records: u64::from(price.is_ok()),
-        recorded_cost_records: u64::from(recorded.is_some()),
+        recorded_cost_records: u64::from(recorded),
         unpriced,
         records: 1,
         incomplete: tokens.input.is_none() || tokens.output.is_none() || tokens.total.is_none(),
@@ -455,17 +480,53 @@ struct ReportBuilder {
     daily: BTreeMap<NaiveDate, Totals>,
     models: BTreeMap<String, Totals>,
     sources: BTreeMap<String, Totals>,
+    fees: FeeDetails,
+    fee_gaps: BTreeMap<(String, String), UnpricedCounts>,
 }
 
 impl ReportBuilder {
-    fn add(&mut self, date: NaiveDate, app: &str, model: &str, usage: &Totals) {
+    fn note_review_date(&mut self, date: NaiveDate) {
+        self.fees.review_dates =
+            Some(self.fees.review_dates.map_or((date, date), |(start, end)| {
+                (start.min(date), end.max(date))
+            }));
+    }
+
+    fn add(&mut self, date: NaiveDate, app: &str, model: &str, usage: &Totals, is_review: bool) {
         merge_totals(&mut self.totals, usage);
         merge_totals(self.daily.entry(date).or_default(), usage);
         merge_totals(self.models.entry(model.to_owned()).or_default(), usage);
         merge_totals(self.sources.entry(app.to_owned()).or_default(), usage);
+        if usage.unpriced.count() != 0 {
+            self.fee_gaps
+                .entry((app.to_owned(), model.to_owned()))
+                .or_default()
+                .merge(&usage.unpriced);
+        }
+        if let Some(amount) = usage.estimated_usd {
+            let subtotal = if is_review {
+                self.fees.review_priced_records = self
+                    .fees
+                    .review_priced_records
+                    .saturating_add(usage.records);
+                &mut self.fees.review_usd
+            } else if usage.historical_records != 0 {
+                &mut self.fees.historical_usd
+            } else if usage.recorded_cost_records != 0 {
+                &mut self.fees.recorded_usd
+            } else {
+                &mut self.fees.reference_usd
+            };
+            *subtotal = Some(subtotal.unwrap_or(0).saturating_add(amount));
+        }
     }
 
-    fn finish(self, group: GroupBy, model_names: Vec<String>, source_names: Vec<String>) -> Report {
+    fn finish(
+        mut self,
+        group: GroupBy,
+        model_names: Vec<String>,
+        source_names: Vec<String>,
+    ) -> Report {
         let daily = periods(self.daily);
         let series = if group == GroupBy::Day {
             daily.clone()
@@ -479,6 +540,18 @@ impl ReportBuilder {
             }
             periods(grouped)
         };
+        self.fees.gaps = self
+            .fee_gaps
+            .into_iter()
+            .map(|((source, model), reasons)| FeeGap {
+                source,
+                model,
+                reasons,
+            })
+            .collect();
+        self.fees
+            .gaps
+            .sort_by_key(|gap| std::cmp::Reverse(gap.reasons.count()));
         Report {
             totals: self.totals,
             series,
@@ -487,6 +560,7 @@ impl ReportBuilder {
             sources: breakdowns(self.sources),
             model_names,
             source_names,
+            fees: self.fees,
         }
     }
 }
@@ -500,22 +574,7 @@ fn merge_totals(total: &mut Totals, item: &Totals) {
     total.historical_records = total
         .historical_records
         .saturating_add(item.historical_records);
-    total.unpriced.unknown_model = total
-        .unpriced
-        .unknown_model
-        .saturating_add(item.unpriced.unknown_model);
-    total.unpriced.missing_counts = total
-        .unpriced
-        .missing_counts
-        .saturating_add(item.unpriced.missing_counts);
-    total.unpriced.invalid_counts = total
-        .unpriced
-        .invalid_counts
-        .saturating_add(item.unpriced.invalid_counts);
-    total.unpriced.missing_rate = total
-        .unpriced
-        .missing_rate
-        .saturating_add(item.unpriced.missing_rate);
+    total.unpriced.merge(&item.unpriced);
     total.incomplete |= item.incomplete;
     if let Some(cost) = item.estimated_usd {
         let sum = total.estimated_usd.unwrap_or(0).checked_add(cost);

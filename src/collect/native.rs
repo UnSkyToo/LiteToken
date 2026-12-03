@@ -146,7 +146,11 @@ fn scan_file(
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     let stamp = archive_stamp(&file)?;
-    let stamp = format!("snapshot:{stamp}");
+    let prefix = match format {
+        Format::OpenCodeJson => "snapshot:opencode-fees-v2:",
+        _ => "snapshot:",
+    };
+    let stamp = format!("{prefix}{stamp}");
     let key = file_key(source, path);
     if store
         .cursor(&key)?
@@ -173,7 +177,7 @@ fn scan_file(
     }?;
     let stamp = if complete {
         let current = File::open(path)?;
-        (format!("snapshot:{}", archive_stamp(&current)?) == stamp).then_some(stamp)
+        (format!("{prefix}{}", archive_stamp(&current)?) == stamp).then_some(stamp)
     } else {
         None
     };

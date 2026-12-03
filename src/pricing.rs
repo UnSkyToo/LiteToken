@@ -4,7 +4,9 @@ use crate::domain::Tokens;
 // count produces units of 10^-12 USD, so reports only round when displayed.
 pub const UNITS_PER_USD: u128 = 1_000_000_000_000;
 const UNITS_PER_CENT: u128 = UNITS_PER_USD / 100;
-pub const PRICE_TABLE_DATE: &str = "2026-12-02";
+pub const PRICE_TABLE_DATE: &str = "2026-12-03";
+pub const CODEX_AUTO_REVIEW_MODEL: &str = "codex-auto-review";
+pub const CODEX_AUTO_REVIEW_LUNA_MODEL: &str = "gpt-5.6-luna";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rates {
@@ -86,6 +88,8 @@ pub fn model_rates(model: &str) -> Option<Rates> {
         Some(("openai", id)) if id.starts_with("gpt-") => id,
         Some(("anthropic", id)) if id.starts_with("claude-") => id,
         Some(("google" | "models", id)) if id.starts_with("gemini-") => id,
+        Some(("moonshotai" | "moonshot", "kimi-k3")) => "kimi-k3",
+        Some(("deepseek", "deepseek-v4-pro")) => "deepseek-v4-pro",
         Some(_) => return None,
         None => model,
     };
@@ -107,7 +111,7 @@ fn published_rates(model: &str) -> Option<Rates> {
         "gpt-6-sol" => (2_000_000, 10_000_000, 200_000, 2_500_000, 5_000_000),
         "gpt-5.6" | "gpt-5.6-sol" => (5_000_000, 30_000_000, 500_000, 6_250_000, 12_500_000),
         "gpt-5.6-terra" => (2_000_000, 12_000_000, 200_000, 2_500_000, 5_000_000),
-        "gpt-5.6-luna" => (200_000, 1_200_000, 20_000, 250_000, 500_000),
+        CODEX_AUTO_REVIEW_LUNA_MODEL => (200_000, 1_200_000, 20_000, 250_000, 500_000),
         "gpt-5.5" => (5_000_000, 30_000_000, 500_000, 0, 0),
         "gpt-5.5-pro" | "gpt-5.4-pro" => (30_000_000, 180_000_000, 0, 0, 0),
         "gpt-5.4" => (2_500_000, 15_000_000, 250_000, 0, 0),
@@ -127,6 +131,9 @@ fn published_rates(model: &str) -> Option<Rates> {
         "gemini-3.8-flash" => (750_000, 3_750_000, 75_000, 0, 0),
         "gemini-3.1-pro-preview" => (2_000_000, 12_000_000, 200_000, 0, 0),
         "gemini-2.5-flash-lite" => (100_000, 400_000, 10_000, 0, 0),
+        "kimi-k3" => (3_000_000, 15_000_000, 300_000, 3_000_000, 0),
+        // Use the published peak API reference rate for V4 Pro.
+        "deepseek-v4-pro" => (1_320_000, 3_960_000, 44_000, 0, 0),
         "claude-fable-5-2" | "claude-mythos-5-2" => {
             (8_000_000, 40_000_000, 200_000, 10_000_000, 16_000_000)
         }
@@ -306,6 +313,25 @@ mod tests {
         ] {
             assert_eq!(model_rates(unknown), None, "{unknown}");
         }
+    }
+
+    #[test]
+    fn prices_kimi_k3_and_deepseek_v4_pro_at_documented_reference_rates() {
+        let sample = Tokens {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cache_read: Some(500_000),
+            ..Tokens::default()
+        };
+        assert_eq!(
+            usd(estimate_model(Some("moonshotai/kimi-k3"), sample).ok()),
+            "$16.65"
+        );
+        assert_eq!(
+            estimate_model(Some("deepseek/deepseek-v4-pro"), sample),
+            Ok(4_642_000_000_000)
+        );
+        assert!(model_rates("custom/kimi-k3").is_none());
     }
 
     #[test]

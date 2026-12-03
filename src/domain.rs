@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -107,6 +107,27 @@ pub struct Query {
     pub group: GroupBy,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReviewExemption {
+    start_day: i32,
+    end_day: i32,
+}
+
+impl ReviewExemption {
+    pub fn new(start: NaiveDate, end: NaiveDate) -> Option<Self> {
+        (start <= end).then(|| Self {
+            start_day: start.num_days_from_ce(),
+            end_day: end.num_days_from_ce(),
+        })
+    }
+
+    pub fn dates(self) -> Option<(NaiveDate, NaiveDate)> {
+        let start = NaiveDate::from_num_days_from_ce_opt(self.start_day)?;
+        let end = NaiveDate::from_num_days_from_ce_opt(self.end_day)?;
+        (start <= end).then_some((start, end))
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
     pub input: Option<u64>,
@@ -130,6 +151,22 @@ pub struct UnpricedCounts {
     pub missing_counts: u64,
     pub invalid_counts: u64,
     pub missing_rate: u64,
+}
+
+impl UnpricedCounts {
+    pub fn count(&self) -> u64 {
+        self.unknown_model
+            .saturating_add(self.missing_counts)
+            .saturating_add(self.invalid_counts)
+            .saturating_add(self.missing_rate)
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.unknown_model = self.unknown_model.saturating_add(other.unknown_model);
+        self.missing_counts = self.missing_counts.saturating_add(other.missing_counts);
+        self.invalid_counts = self.invalid_counts.saturating_add(other.invalid_counts);
+        self.missing_rate = self.missing_rate.saturating_add(other.missing_rate);
+    }
 }
 
 pub fn app_label(app: &str) -> &str {
@@ -168,6 +205,25 @@ pub struct Breakdown {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FeeDetails {
+    pub recorded_usd: Option<u128>,
+    pub reference_usd: Option<u128>,
+    pub historical_usd: Option<u128>,
+    pub review_usd: Option<u128>,
+    pub review_priced_records: u64,
+    pub review_luna: bool,
+    pub review_dates: Option<(NaiveDate, NaiveDate)>,
+    pub gaps: Vec<FeeGap>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeGap {
+    pub source: String,
+    pub model: String,
+    pub reasons: UnpricedCounts,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Report {
     pub totals: Totals,
     pub series: Vec<Period>,
@@ -176,4 +232,5 @@ pub struct Report {
     pub sources: Vec<Breakdown>,
     pub model_names: Vec<String>,
     pub source_names: Vec<String>,
+    pub fees: FeeDetails,
 }

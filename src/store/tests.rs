@@ -544,6 +544,113 @@ fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
 }
 
 #[test]
+fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
+    use crate::pricing::UNITS_PER_USD;
+
+    let first = date(2026, 12, 1);
+    let next = date(2026, 12, 2);
+    let model = Some(CODEX_AUTO_REVIEW_MODEL);
+    let mut logged = event(Source::Codex, "logged", time(first, 3, 0, 0), model, 30);
+    logged.recorded_cost = Some(2 * UNITS_PER_USD);
+    let mut kimi = event(
+        Source::OpenCode,
+        "kimi",
+        time(first, 3, 0, 0),
+        Some("kimi-k3"),
+        1_000_000,
+    );
+    kimi.tokens.cache_read = Some(0);
+    let mut first_review = event(
+        Source::Codex,
+        "first",
+        time(first, 2, 0, 0),
+        model,
+        1_000_000,
+    );
+    first_review.tokens.cache_read = Some(0);
+    let mut next_review = event(Source::Codex, "next", time(next, 2, 0, 0), model, 1_000_000);
+    next_review.tokens.cache_read = Some(200_000);
+    next_review.tokens.output = Some(100_000);
+    next_review.tokens.total = Some(1_100_000);
+    let entries = [
+        first_review,
+        next_review,
+        event(
+            Source::OpenCode,
+            "other-tool",
+            time(first, 2, 0, 0),
+            model,
+            8,
+        ),
+        logged,
+        kimi,
+    ];
+
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .apply_batch("fee-fixture", &Cursor::default(), &entries)
+        .unwrap();
+    let all = Query::default();
+    let original = store.report_in_timezone(&all, &Utc).unwrap();
+    assert_eq!(original.totals.priced_records, 4);
+    assert_eq!(original.fees.review_usd, Some(0));
+    assert_eq!(original.fees.review_priced_records, 2);
+    assert!(!original.fees.review_luna);
+    assert_eq!(original.fees.gaps[0].source, "opencode");
+    assert_eq!(original.fees.gaps[0].reasons.count(), 1);
+    assert_eq!(original.fees.review_dates, Some((first, next)));
+
+    let store = store.with_codex_review_luna(true);
+    let updated = store.report_in_timezone(&all, &Utc).unwrap();
+    assert_eq!(updated.totals.records, 5);
+    assert_eq!(updated.totals.priced_records, 4);
+    assert_eq!(updated.fees.review_priced_records, 2);
+    assert!(updated.fees.review_luna);
+    assert_eq!(updated.fees.review_usd, Some(484_000_000_000));
+    assert_eq!(updated.fees.gaps.len(), 1);
+    assert_eq!(
+        updated
+            .fees
+            .gaps
+            .iter()
+            .map(|gap| gap.reasons.count())
+            .sum::<u64>(),
+        1
+    );
+    assert_eq!(updated.fees.recorded_usd, Some(2 * UNITS_PER_USD));
+    assert_eq!(updated.fees.reference_usd, Some(3 * UNITS_PER_USD));
+    assert_eq!(
+        updated.totals.estimated_usd,
+        Some(5 * UNITS_PER_USD + 484_000_000_000)
+    );
+    assert_eq!(original.totals.total, updated.totals.total);
+
+    let filtered = store
+        .report_in_timezone(
+            &Query {
+                start: Some(first),
+                end: Some(first),
+                source: Some(Source::Codex.id().into()),
+                ..all.clone()
+            },
+            &Utc,
+        )
+        .unwrap();
+    assert_eq!(filtered.totals.records, 2);
+    assert!(filtered.fees.gaps.is_empty());
+    assert_eq!(filtered.fees.review_priced_records, 1);
+    assert_eq!(filtered.fees.review_usd, Some(200_000_000_000));
+    assert_eq!(filtered.fees.recorded_usd, Some(2 * UNITS_PER_USD));
+    assert_eq!(
+        store
+            .with_codex_review_luna(false)
+            .report_in_timezone(&all, &Utc)
+            .unwrap(),
+        original
+    );
+}
+
+#[test]
 fn total_can_be_derived_from_response_fragments_without_replacing_a_reported_total() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let mut first = event(Source::Claude, "fragments", 1, None, 12);

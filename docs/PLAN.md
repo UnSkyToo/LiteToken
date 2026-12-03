@@ -12,6 +12,7 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 - 右键托盘图标，在图标上方打开集成用量与操作的无边框浮窗。左键单击在系统双击等待时间后打开同一浮窗。失焦或按 Esc 时收起并释放窗口。日期可选今天、近 7 天、近 30 天和全部，趋势可切换 Token 或费用。「全部」按连续日期区间汇总，悬停显示对应起止日期与指标合计。底部提供打开主界面、立即同步和退出。[Windows 双击消息](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttondblclk)
 - Slint 主窗口将标题和操作放在同一顶栏，自选日期与快捷日期共用一组控件。宽窗口将总 Token、预估费用以及输入、输出和缓存明细放在一行，窄窗口将明细排到第二行。趋势或月历热力图与排行共用一个面板，窄窗口上下排列。趋势支持日、周、月聚合，短日期范围的刻度与柱对齐。点击热力图中的某一天可查看当天用量。
 - 切换筛选时继续显示上次报表和日期，并标明更新中。新报表和对应日期一起显示。主窗口切换日期、Token／费用或趋势／日历时，图表和对应坐标轴、单位一起更新，再以约 180 毫秒渐显。连续点击以最后一次选择为准，动画遵循 Windows 的动画偏好。
+- 预估费用旁的图标打开「费用详情」，依据当前报表显示计价覆盖率、日志金额、公开 API 估算、历史日汇总和自动审查估算。未计价记录按工具与模型列出原因。自动审查默认按 $0，勾选后按 GPT-5.6 Luna 估算。
 - 浮窗先展示已有用量，再按需在后台同步。主窗口底部固定显示同步状态、数据覆盖和「关于」。首次导入时显示进度，数据源未找到或筛选结果为空时显示相应提示。
 
 ## 技术路线
@@ -51,6 +52,26 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 ### 二版发布与 UI 选型
 
 二版继续交付解压后可直接运行的 Windows x64 便携包。EXE、字体、图标和必要的运行库可以作为配套文件分发。评估 UI 原型时，以 v0.6.1 的实测数据为基线，对比完整 ZIP 体积、解压后运行文件总量，以及主窗口和托盘驻留的工作集与空闲 CPU。随包发布的所有资源和 DLL 都计入体积。
+
+### v0.8.2 自动审查计价选项
+
+「费用详情」入口改为图标，保留可访问名称。自动审查的估算选项保存到本地设置，切换后重算当前报表。GPT-5.6 Luna 费率采用表内的普通输入、缓存和输出参考价。
+
+Windows 正式构建使用单 EXE 独立运行，EXE 为 11.42 MiB，便携 ZIP 为 6.01 MiB。用合成记录验证了费用图标入口、默认零价、开启 Luna 估算后主窗口与托盘的合计，以及重启后的选项恢复。
+
+### v0.8.1 Codex 自动审查零价试算
+
+应用报告对 Codex 日志中的 `codex-auto-review` 使用本地 $0 估算，日期筛选也覆盖相应历史记录。费用详情单列零价估算的金额和条数。日志有明确费用时采用日志金额。
+
+在 Windows 11 x64 用同一合成库验证从 v0.8.0 升级。计价覆盖率从 66.7% 提升至 100%，费用合计为 $5.07，Token 用量为 4,002,100。两种构建各通过 42 项 Rust 测试，Slint 构建通过 Clippy。单 EXE 为 11.45 MiB，便携 ZIP 为 6.02 MiB。
+
+### v0.8.0 费用详情与费率
+
+内置参考费率加入 Kimi K3 与 DeepSeek V4 Pro。DeepSeek V4 Pro 使用发布时的公开高峰 API 费率。OpenCode 已给出的正值费用优先。带 OpenCode 提供商标识且明确记录零金额的 Big Pickle 和 MiMo V2 Pro Free 作为日志金额。首次同步重新读取 OpenCode 快照，使用原事件键更新金额。[Kimi API 参考价](https://platform.kimi.ai/zh-hans) · [DeepSeek API 参考价](https://api-docs.deepseek.com/quick_start/pricing/) · [OpenCode 历史免费型号](https://github.com/anomalyco/opencode/blob/a7ea93528b83d18823c9bcef55115bd90412e93b/packages/web/src/content/docs/zen.mdx)
+
+2026 年 12 月 3 日在 Windows 11 x64、100% 缩放下用合成数据核对旧库升级、首次同步补回零金额、分项合计、免计日期范围、重启恢复、撤销和托盘唤回。合成金额由 $0.75 日志金额与 $4.32 公开费率估算合计为 $5.07，免计前后金额一致。两种构建各通过 42 项 Rust 测试，Slint 构建通过 Clippy。
+
+单 EXE 为 11.44 MiB，便携 ZIP 为 6.01 MiB，解压后含说明与许可证共 13.67 MiB。主窗口工作集为 34.39 MiB，托盘驻留为 31.06 MiB。两者各采样 60 秒，空闲 CPU 分别为单逻辑核心的 0.21% 和 0.00%。
 
 ### v0.7.4 主窗口与托盘配色复测
 
@@ -205,7 +226,7 @@ Windows 11 x64 Release 便携 ZIP 为 1.05 MiB，解压后为 3.62 MiB。升级�
 - Claude Code 核对同一模型响应跨多行记录时的去重依据。Codex CLI 核对单次用量与会话累计量的语义，覆盖重复快照、会话恢复与计数重置。未写完的日志尾行留待下次同步，已确定损坏的记录计入诊断。[Claude Code 会话日志](https://code.claude.com/docs/en/hooks) · [Codex 会话日志实现](https://github.com/openai/codex/blob/main/codex-rs/rollout/src/recorder.rs) · [Codex 重复快照案例](https://github.com/openai/codex/issues/14489)
 - Codex CLI 支持 `sessions` 和 `archived_sessions` 下的普通和压缩 JSONL，兼容 `token_count` 与 `token_usage_record`。同一逻辑文件的两种形态共享解压后偏移身份。压缩归档通过流式校验后分批导入，物理内容未变化时利用已有游标跳过解压。[CC Switch 采集参考](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/services/session_usage_codex.rs) · [Codex 压缩归档实现](https://github.com/openai/codex/blob/main/codex-rs/rollout/src/compression.rs)
 - 新读入的 Codex 记录按原始线程和响应标识处理重放，分叉有明确继承边界时跳过已有历史。旧式分叉缺少来源标识时，继承用量仍可能重计。升级保留已入库的 Codex 明细。
-- 本地费用采用 2026 年 12 月 2 日核对的标准短上下文 API 单价。普通输入、缓存读写和输出分别计价。Claude 日志中的 1 小时写入按相应费率计，时长缺失时按 Claude 5 分钟和对应 OpenAI 模型 30 分钟估算。主窗口列出模型无价、计数缺失、计数冲突和缺少费率。[OpenAI 标准定价](https://developers.openai.com/api/docs/pricing?context-length=short) · [OpenAI 缓存计费](https://developers.openai.com/api/docs/guides/prompt-caching) · [Claude 标准定价](https://platform.claude.com/docs/en/about-claude/pricing)
+- 本地费用使用公开短上下文 API 参考费率。普通输入、缓存读写和输出分别计价。Claude 日志中的 1 小时写入按相应费率计，时长缺失时按 Claude 5 分钟和对应 OpenAI 模型 30 分钟估算。主窗口列出模型无价、计数缺失、计数冲突和缺少费率。[OpenAI 标准定价](https://developers.openai.com/api/docs/pricing?context-length=short) · [OpenAI 缓存计费](https://developers.openai.com/api/docs/guides/prompt-caching) · [Claude 标准定价](https://platform.claude.com/docs/en/about-claude/pricing)
 
 ## 新数据源
 

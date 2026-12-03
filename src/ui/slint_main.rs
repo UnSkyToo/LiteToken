@@ -14,7 +14,7 @@ use crate::pricing::{model_rates, rate_label, usd};
 use super::draw::scale;
 use super::view::{
     date_text, empty_trend, format_count, model_name, period_index, period_label, period_start,
-    token_count,
+    review_price_note, token_count,
 };
 use super::{
     Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
@@ -148,6 +148,9 @@ fn hook_controls(window: &Overview) {
         if let Some(page) = with_ui(|ui| ui.main.rank_page.saturating_add_signed(delta as isize)) {
             dispatch(Action::RankPage(page));
         }
+    });
+    window.on_set_codex_review_luna(|enabled| {
+        with_ui(|ui| ui.backend.set_codex_review_luna(enabled));
     });
     window.window().on_close_requested(|| {
         if let Some(owner) = with_ui(|ui| ui.owner) {
@@ -446,7 +449,126 @@ fn snapshot(ui: &Ui) -> (OverviewData, Vec<Option<String>>, Vec<Option<String>>)
         fill_plot(&mut state, main);
     }
     fill_ranking(&mut state, main);
+    state.fees = fee_view(ui);
     (state, sources, models)
+}
+
+fn fee_view(ui: &Ui) -> FeeView {
+    let Some(shown) = ui.main.report.as_ref() else {
+        return FeeView::default();
+    };
+    let report = &shown.data;
+    let totals = &report.totals;
+    let count = totals.records.saturating_sub(totals.historical_records);
+    let priced = totals
+        .priced_records
+        .saturating_sub(totals.historical_records);
+    let review_dates = report.fees.review_dates;
+    let review_luna = ui.backend.codex_review_luna();
+    let review_range = |range: Option<(NaiveDate, NaiveDate)>| {
+        range.map_or_else(String::new, |(start, end)| {
+            date_text((Some(start), Some(end)))
+        })
+    };
+    let gaps = report
+        .fees
+        .gaps
+        .iter()
+        .map(|gap| {
+            let unknown = if gap.model.is_empty() {
+                "缺少模型名"
+            } else {
+                "模型未收录单价"
+            };
+            let reasons = [
+                (unknown, gap.reasons.unknown_model),
+                ("缺少 Token 计数", gap.reasons.missing_counts),
+                ("Token 计数冲突", gap.reasons.invalid_counts),
+                ("缺少对应费率", gap.reasons.missing_rate),
+            ];
+            let mut descriptions = vec![app_label(&gap.source).to_owned()];
+            for (label, count) in reasons {
+                if count != 0 {
+                    descriptions.push(format!("{label} {} 条", format_count(Some(count))));
+                }
+            }
+            FeeGapRow {
+                title: model_name(&gap.model).into(),
+                reason: descriptions.join(" · ").into(),
+                count: format!("{} 条", format_count(Some(gap.reasons.count()))).into(),
+            }
+        })
+        .collect();
+    FeeView {
+        available: true,
+        scope: format!(
+            "{} · {} · {}",
+            date_text(ui.main.displayed_dates()),
+            shown.query.source.as_deref().map_or("全部工具", app_label),
+            shown.query.model.as_deref().map_or("全部模型", model_name)
+        )
+        .into(),
+        data_range: report
+            .daily
+            .first()
+            .zip(report.daily.last())
+            .map_or_else(String::new, |(start, end)| {
+                format!(
+                    "数据覆盖 · {}",
+                    date_text((Some(start.date), Some(end.date)))
+                )
+            })
+            .into(),
+        coverage: if count == 0 {
+            "—".into()
+        } else {
+            format!("{:.1}%", priced as f64 * 100.0 / count as f64).into()
+        },
+        priced_note: format!(
+            "{} / {} 条逐条记录",
+            format_count(Some(priced)),
+            format_count(Some(count))
+        )
+        .into(),
+        unpriced: format_count(Some(count.saturating_sub(priced))).into(),
+        total: usd(totals.estimated_usd).into(),
+        recorded: usd(report.fees.recorded_usd).into(),
+        reference: usd(report.fees.reference_usd).into(),
+        historical: if totals.historical_records != 0 {
+            usd(report.fees.historical_usd).into()
+        } else {
+            SharedString::default()
+        },
+        history_note: if totals.historical_records != 0 {
+            format!(
+                "{} 条历史日汇总记录单独展示。覆盖率按逐条记录计算。",
+                format_count(Some(totals.historical_records))
+            )
+            .into()
+        } else {
+            SharedString::default()
+        },
+        review_amount: report
+            .fees
+            .review_usd
+            .map_or_else(String::new, |amount| {
+                format!(
+                    "{} · {} 条",
+                    usd(Some(amount)),
+                    format_count(Some(report.fees.review_priced_records))
+                )
+            })
+            .into(),
+        gaps: list(gaps),
+        review_range: review_range(review_dates).into(),
+        review_luna,
+        review_updating: ui.main.surface.pending && report.fees.review_luna != review_luna,
+        error: if ui.error {
+            ui.status.as_str().into()
+        } else {
+            SharedString::default()
+        },
+    }
 }
 
 fn fill_plot(state: &mut OverviewData, main: &Main) {
@@ -618,6 +740,9 @@ fn fill_ranking(state: &mut OverviewData, main: &Main) {
     let rows = ranking_rows(main);
     let pages = rows.len().div_ceil(ROWS_PER_PAGE);
     let page = main.rank_page.min(pages.saturating_sub(1));
+    let review_luna = main
+        .displayed_report()
+        .is_some_and(|report| report.fees.review_luna);
     if pages > 1 {
         state.page = format!("{} / {} 页", page + 1, pages).into();
         state.can_back = page > 0;
@@ -646,6 +771,8 @@ fn fill_ranking(state: &mut OverviewData, main: &Main) {
                     "含历史估算".into()
                 } else if row.totals.recorded_cost_records > 0 {
                     "含日志记录费用".into()
+                } else if let Some(note) = review_price_note(row, review_luna) {
+                    note.into()
                 } else {
                     model_rates(&row.name).map_or_else(
                         || "未计价".into(),

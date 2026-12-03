@@ -31,7 +31,11 @@ Slint 版的用量浮窗在托盘图标旁打开，点击别处或按 Esc 即可
 
 首次同步读取已有日志，之后按保存的位置增量同步。标准化用量和同步游标保存在 `%LOCALAPPDATA%\LiteToken\usage.sqlite3`，数据源设置和最近同步状态保存在同目录的 `settings.json`。同步期间 SQLite 可能在该目录生成 `usage.sqlite3-wal` 和 `usage.sqlite3-shm`。Codex 压缩归档按文件提交，校验通过后用量和游标同时入库。升级沿用原有用量库，包括旧版已保存的日汇总和日期优先策略。
 
-本地用量以新增输入、输出、缓存读取和缓存写入展示。预估费用以 USD 显示。OpenCode 自身记有正值费用时采用该值，其余已知模型按内置的公开标准短上下文 API 单价估算。日志有缓存写入时长时使用对应费率。主窗口列出未计价原因。实际扣费以使用渠道的账单为准。[OpenAI API 定价](https://developers.openai.com/api/docs/pricing?context-length=short) · [Claude API 定价](https://platform.claude.com/docs/en/about-claude/pricing) · [Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing)
+本地用量以新增输入、输出、缓存读取和缓存写入展示。预估费用以 USD 显示。OpenCode 记录的正值费用和已知免费渠道记录的零金额按日志保留。其余已知模型按公开 API 参考价估算，DeepSeek V4 Pro 采用公开高峰费率。实际扣费以使用渠道的账单为准。[OpenAI API 定价](https://developers.openai.com/api/docs/pricing?context-length=short) · [Claude API 定价](https://platform.claude.com/docs/en/about-claude/pricing) · [Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing) · [Kimi API 单价](https://platform.kimi.ai/zh-hans) · [DeepSeek API 单价](https://api-docs.deepseek.com/quick_start/pricing/)
+
+在 Slint 主窗口点预估费用旁的图标可打开「费用详情」，查看当前筛选的计价覆盖率、数据日期、金额来源和按工具、模型整理的未计价原因。历史日汇总的金额单独展示，覆盖率按逐条记录计算。
+
+Codex 日志中的 `codex-auto-review` 默认按 $0 估算。勾选「按 GPT-5.6 Luna 估算」后，程序按内置的 Luna 费率重算历史和当前记录。「费用详情」单列审查金额和记录数，明确的日志金额优先，实际费用以使用渠道的账单为准。
 
 ## 构建
 

@@ -1,6 +1,8 @@
 import { AboutSlint, Button, ComboBox, ScrollView } from "std-widgets.slint";
 import { Appearance, Choice, Label, Panel, SegmentGroup } from "slint_controls.slint";
+import { FeeDetailsButton, FeeDetailsPanel, FeeView } from "slint_fees.slint";
 export { Appearance }
+export { FeeGapRow, FeeView } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 
 export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, day: int }
@@ -16,6 +18,7 @@ export struct OverviewData {
     plot-start: string, plot-end: string, plot-empty: string,
     days: [CalendarCell], calendar-title: string, can-prev: bool, can-next: bool,
     ranks: [RankingRow], by-model: bool, page: string, can-back: bool, can-forward: bool,
+    fees: FeeView,
 }
 
 component HeadlineStat inherits VerticalLayout {
@@ -78,6 +81,7 @@ export component Overview inherits Window {
     );
     property <string> hover-detail;
     property <bool> about-open: false;
+    property <bool> fees-open: false;
     callback settings();
     callback sync-now();
     callback select-range(int);
@@ -93,6 +97,7 @@ export component Overview inherits Window {
     callback select-ranking(bool);
     callback select-rank-row(int);
     callback page-step(int);
+    callback set-codex-review-luna(bool);
     changed data => { root.hover-detail = ""; }
 
     toolbar := Rectangle {
@@ -197,6 +202,13 @@ export component Overview inherits Window {
                     caption: "预估费用 · USD";
                     amount: root.data.spent;
                     note: root.data.price-note;
+                }
+                FeeDetailsButton {
+                    x: metrics.headline-width * 2 - self.width - 12px;
+                    y: 8px;
+                    width: 29px;
+                    height: 27px;
+                    clicked => { root.fees-open = true; }
                 }
                 for divider in [1, 2, 3] : Rectangle {
                     visible: !root.narrow || divider == 2;
@@ -478,6 +490,20 @@ export component Overview inherits Window {
             height: 28px;
             text: "关于";
             clicked => { root.about-open = true; }
+        }
+    }
+
+    if root.fees-open : Rectangle {
+        background: #10232866;
+        TouchArea { clicked => { root.fees-open = false; } }
+        FeeDetailsPanel {
+            width: min(parent.width - 32px, 642px);
+            height: min(parent.height - 30px, 590px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            data: root.data.fees;
+            close => { root.fees-open = false; }
+            set-review-luna(enabled) => { root.set-codex-review-luna(enabled); }
         }
     }
 

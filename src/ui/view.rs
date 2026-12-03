@@ -6,7 +6,7 @@ use windows_sys::Win32::{
 };
 
 use crate::domain::{Breakdown, GroupBy, Period, Totals, app_label};
-use crate::pricing::{UNITS_PER_USD, model_rates, rate_label, usd};
+use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD, model_rates, rate_label, usd};
 
 use super::draw::{Box2, Canvas, Color, Theme, blend};
 use super::{Action, Chart, DateBounds, Hit, Main, Metric, Quick, Range, Rank, Surface, today};
@@ -202,6 +202,14 @@ pub(super) fn price_note(totals: Option<&Totals>) -> String {
     } else {
         String::new()
     }
+}
+
+pub(super) fn review_price_note(row: &Breakdown, use_luna: bool) -> Option<&'static str> {
+    (row.name == CODEX_AUTO_REVIEW_MODEL && row.totals.priced_records != 0).then_some(if use_luna {
+        "含 GPT-5.6 Luna 估算"
+    } else {
+        "含本地零价估算"
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1220,12 +1228,16 @@ impl<'a> Scene<'a> {
             .max()
             .unwrap_or(0);
         let rows = &items[page * PAGE_SIZE..];
+        let review_luna = main
+            .displayed_report()
+            .is_some_and(|report| report.fees.review_luna);
         for (idx, row) in rows.iter().take(PAGE_SIZE).enumerate() {
             self.rank_row(
                 Box2::new(x, top + idx as i32 * row_h, w, row_h),
                 row,
                 peak,
                 main.rank,
+                review_luna,
             );
         }
         if pages > 1 {
@@ -1258,7 +1270,7 @@ impl<'a> Scene<'a> {
         }
     }
 
-    fn rank_row(&mut self, rect: Box2, row: &Breakdown, peak: u64, rank: Rank) {
+    fn rank_row(&mut self, rect: Box2, row: &Breakdown, peak: u64, rank: Rank, review_luna: bool) {
         let t = self.theme;
         let (label, action) = match rank {
             Rank::Models => (
@@ -1292,6 +1304,8 @@ impl<'a> Scene<'a> {
                 "含已保存的历史估算".to_owned()
             } else if row.totals.recorded_cost_records != 0 {
                 "含日志记录费用".to_owned()
+            } else if let Some(note) = review_price_note(row, review_luna) {
+                note.to_owned()
             } else {
                 model_rates(&row.name).map_or_else(
                     || "未定价".to_owned(),

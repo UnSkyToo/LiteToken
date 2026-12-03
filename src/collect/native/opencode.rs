@@ -138,7 +138,7 @@ fn database_stamp(path: &Path) -> std::io::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(format!("sqlite:{base}:{wal}"))
+    Ok(format!("sqlite:fees-v2:{base}:{wal}"))
 }
 
 fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -270,6 +270,8 @@ struct Message<'a> {
     status: String,
     #[serde(rename = "modelID")]
     model_id: Option<String>,
+    #[serde(rename = "providerID", alias = "providerId")]
+    provider_id: Option<String>,
     #[serde(borrow)]
     model: Option<&'a RawValue>,
     time: Clock,
@@ -322,6 +324,9 @@ impl Message<'_> {
             .clone()
             .or_else(|| value.model.and_then(model_identifier))
             .filter(|value| usable_model(value).is_some());
+        // Zero is often a placeholder. These exact OpenCode Zen routes advertised free usage.
+        let free_route = value.provider_id.as_deref() == Some("opencode")
+            && matches!(model.as_deref(), Some("big-pickle" | "mimo-v2-pro-free"));
         Some(UsageEvent {
             source: Source::OpenCode,
             key: format!("message:{}:{session}:{id}", session.len()),
@@ -331,7 +336,7 @@ impl Message<'_> {
             recorded_cost: value
                 .cost
                 .and_then(|value| cost_units(value.get()))
-                .filter(|amount| *amount != 0),
+                .filter(|amount| *amount != 0 || free_route),
             revision: Some(revision),
         })
     }
@@ -414,5 +419,39 @@ fn cost_units(raw: &str) -> Option<u128> {
         }
         let divisor = 10_u128.checked_pow(power)?;
         Some(digits / divisor + u128::from(digits % divisor >= divisor / 2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_zero_only_for_documented_free_opencode_routes() {
+        let recorded = |provider, model, cost: serde_json::Value| {
+            let body = serde_json::json!({
+                "role": "assistant", "modelID": model, "providerID": provider,
+                "time": { "created": 1000, "completed": 2000 },
+                "tokens": { "input": 100, "output": 10 }, "cost": cost,
+            })
+            .to_string();
+            let message: Message<'_> = serde_json::from_str(&body).unwrap();
+            message
+                .event(None, "test-session", "test-message", 1000, 2000, true)
+                .unwrap()
+                .recorded_cost
+        };
+        assert_eq!(recorded("opencode", "mimo-v2-pro-free", 0.into()), Some(0));
+        assert_eq!(recorded("opencode", "big-pickle", 0.into()), Some(0));
+        assert_eq!(recorded("custom", "big-pickle", 0.into()), None);
+        assert_eq!(recorded("opencode", "kimi-k3", 0.into()), None);
+        assert_eq!(
+            recorded("opencode", "big-pickle", serde_json::Value::Null),
+            None
+        );
+        assert_eq!(
+            recorded("opencode", "big-pickle", 1.into()),
+            Some(1_000_000_000_000)
+        );
     }
 }

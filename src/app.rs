@@ -12,7 +12,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use crate::collect::{self, SourceStats, SyncStats};
-use crate::domain::{Query, Report, Source, SourcePaths};
+use crate::domain::{Query, Report, ReviewExemption, Source, SourcePaths};
 use crate::store::Store;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
@@ -40,6 +40,7 @@ pub enum Update {
         status: String,
         busy: bool,
     },
+    CodexReviewPricingChanged,
     Error(String),
 }
 
@@ -47,6 +48,7 @@ enum Request {
     Report(u64, Query),
     Sync(bool),
     SourcePaths(SourcePaths),
+    CodexReviewPricing(bool),
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -54,6 +56,10 @@ enum Request {
 struct Preferences {
     paths: SourcePaths,
     status: Option<String>,
+    codex_review_luna: bool,
+    // Preserve date confirmations saved by older versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_exemption: Option<ReviewExemption>,
 }
 
 struct Worker {
@@ -125,6 +131,14 @@ impl Backend {
         let _ = self.requests.send(Request::SourcePaths(paths));
     }
 
+    pub fn codex_review_luna(&self) -> bool {
+        self.preferences.lock().unwrap().codex_review_luna
+    }
+
+    pub fn set_codex_review_luna(&self, enabled: bool) {
+        let _ = self.requests.send(Request::CodexReviewPricing(enabled));
+    }
+
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
         let wake: Wake = Arc::new(wake);
         *self.wake.lock().unwrap() = Some(Arc::clone(&wake));
@@ -162,7 +176,11 @@ impl Worker {
     fn handle(&mut self, request: Request) {
         match request {
             Request::Report(request_id, query) => {
-                match self.store().and_then(|store| store.report(&query)) {
+                let review_luna = self.preferences.lock().unwrap().codex_review_luna;
+                match self
+                    .store()
+                    .and_then(|store| store.with_codex_review_luna(review_luna).report(&query))
+                {
                     Ok(report) => self.publish(Update::Report {
                         request_id,
                         query,
@@ -193,6 +211,16 @@ impl Worker {
                 }
                 *self.preferences.lock().unwrap() = preferences;
                 self.sync(true);
+            }
+            Request::CodexReviewPricing(enabled) => {
+                let mut preferences = self.preferences.lock().unwrap().clone();
+                preferences.codex_review_luna = enabled;
+                if save_preferences(&self.directory, &preferences).is_err() {
+                    self.publish(Update::Error("无法保存自动审查估算选项。".into()));
+                    return;
+                }
+                *self.preferences.lock().unwrap() = preferences;
+                self.publish(Update::CodexReviewPricingChanged);
             }
         }
     }

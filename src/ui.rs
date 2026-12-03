@@ -1137,6 +1137,9 @@ fn drain_updates() {
                     ui.error = false;
                     refresh |= !busy;
                 }
+                Update::CodexReviewPricingChanged => {
+                    refresh = true;
+                }
                 Update::Error(error) => {
                     ui.status = error;
                     ui.error = true;
