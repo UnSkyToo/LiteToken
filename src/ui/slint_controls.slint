@@ -1,0 +1,73 @@
+export global Appearance {
+    in property <bool> dark;
+    in property <bool> motion-enabled;
+    out property <color> canvas: dark ? #151f22 : #f1f5f6;
+    out property <color> panel: dark ? #1e2a2e : #ffffff;
+    out property <color> border: dark ? #3b5156 : #ccd9dc;
+    out property <color> grid: dark ? #314448 : #dce6e8;
+    out property <color> ink: dark ? #edf5f5 : #202b30;
+    out property <color> muted: dark ? #b7c9cc : #4a5c63;
+    out property <color> accent: dark ? #9ae4e8 : #07545e;
+    out property <color> selection: dark ? #2b535b : #c9e8eb;
+    out property <color> soft: dark ? #28383c : #e9eff0;
+    out property <color> bar: dark ? #4db8c3 : #14818b;
+    out property <color> heat-low: dark ? #29474e : #d5eef0;
+    out property <color> heat-mid: dark ? #355a62 : #a6d9de;
+    out property <color> heat-high: dark ? #42717a : #75bbc4;
+    out property <color> heat-peak: dark ? #87d8df : #0b6b76;
+    out property <color> on-heat-peak: dark ? #102228 : #ffffff;
+}
+
+export component Label inherits Text {
+    color: Appearance.ink;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Panel inherits Rectangle {
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Appearance.border;
+    background: Appearance.panel;
+}
+
+export component SegmentGroup inherits Rectangle {
+    border-radius: 6px;
+    background: Appearance.soft;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        @children
+    }
+}
+
+export component Choice inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback chosen();
+    min-height: 24px;
+    min-width: 32px;
+    horizontal-stretch: 1;
+    border-radius: 4px;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: Appearance.accent;
+    background: root.selected ? Appearance.selection : pointer.has-hover ? Appearance.panel : transparent;
+    animate background { duration: 110ms; easing: ease-out; enabled: Appearance.motion-enabled; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.chosen(); }
+    Label {
+        text: root.text;
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 400;
+        color: root.selected ? Appearance.accent : Appearance.ink;
+        horizontal-alignment: center;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.chosen(); accept } else { reject }
+        }
+    }
+    pointer := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.chosen(); } }
+}

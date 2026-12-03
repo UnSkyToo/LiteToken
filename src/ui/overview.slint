@@ -1,0 +1,501 @@
+import { AboutSlint, Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Appearance, Choice, Label, Panel, SegmentGroup } from "slint_controls.slint";
+export { Appearance }
+export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
+
+export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, day: int }
+export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, day: int }
+export struct RankingRow { title: string, note: string, usage: string, cost: string, ratio: float, index: int }
+export struct OverviewData {
+    period: int, range-caption: string, source-index: int, model-index: int,
+    sources: [string], models: [string], total: string, spent: string, records: string, price-note: string,
+    input: string, output: string, cache-read: string, cache-write: string,
+    pending: bool, busy: bool, status: string, coverage: string,
+    cost: bool, calendar: bool, group: int, unit: string,
+    bars: [PlotBar], axis-peak: string, axis-middle: string, axis-zero: string,
+    plot-start: string, plot-end: string, plot-empty: string,
+    days: [CalendarCell], calendar-title: string, can-prev: bool, can-next: bool,
+    ranks: [RankingRow], by-model: bool, page: string, can-back: bool, can-forward: bool,
+}
+
+component HeadlineStat inherits VerticalLayout {
+    in property <string> caption;
+    in property <string> amount;
+    in property <string> note;
+    horizontal-stretch: 1;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    spacing: 1px;
+    Label { text: root.caption; font-size: 12px; color: Appearance.muted; height: 19px; }
+    Label { text: root.amount; font-size: 26px; font-weight: 600; height: 30px; }
+    Label { text: root.note; font-size: 11px; color: Appearance.muted; height: 15px; }
+}
+
+component CounterLine inherits HorizontalLayout {
+    in property <string> caption;
+    in property <string> amount;
+    height: 20px;
+    spacing: 8px;
+    Label { text: root.caption; font-size: 12px; color: Appearance.muted; }
+    Label {
+        text: root.amount;
+        font-size: 14px;
+        font-weight: 600;
+        horizontal-stretch: 1;
+        horizontal-alignment: right;
+    }
+}
+
+component CounterGroup inherits VerticalLayout {
+    height: 44px;
+    padding-left: 16px;
+    padding-right: 16px;
+    spacing: 4px;
+    @children
+}
+
+export component Overview inherits Window {
+    title: "LiteToken";
+    preferred-width: 1120px;
+    preferred-height: 664px;
+    min-width: 680px;
+    min-height: 520px;
+    background: Appearance.canvas;
+    default-font-family: "Microsoft YaHei UI";
+    in property <OverviewData> data;
+    in property <float> plot-opacity: 1;
+    in property <bool> animate-plot: false;
+    in property <int> plot-generation;
+    property <bool> narrow: root.width < 870px;
+    property <bool> inline-range: root.width >= 940px;
+    property <length> report-height: clamp(
+        scroll.height - filters.height - metrics.height
+            - content.padding-top - content.padding-bottom - 2 * content.spacing,
+        326px,
+        408px
+    );
+    property <string> hover-detail;
+    property <bool> about-open: false;
+    callback settings();
+    callback sync-now();
+    callback select-range(int);
+    callback custom-range();
+    callback select-source(int);
+    callback select-model(int);
+    callback select-metric(bool);
+    callback select-calendar(bool);
+    callback select-group(int);
+    callback calendar-step(int);
+    callback choose-day(int);
+    callback choose-period(int);
+    callback select-ranking(bool);
+    callback select-rank-row(int);
+    callback page-step(int);
+    changed data => { root.hover-detail = ""; }
+
+    toolbar := Rectangle {
+        x: 0px;
+        y: 0px;
+        height: 44px;
+        background: Appearance.panel;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Appearance.border; }
+        HorizontalLayout {
+            y: 7px;
+            height: 30px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 8px;
+            Label { text: "用量概览"; font-size: 19px; font-weight: 600; }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "设置"; width: 52px; clicked => { root.settings(); } }
+            Button {
+                text: root.data.busy ? "正在同步…" : "立即同步";
+                width: 90px;
+                enabled: !root.data.busy;
+                clicked => { root.sync-now(); }
+            }
+        }
+    }
+
+    scroll := ScrollView {
+        y: toolbar.height;
+        height: root.height - self.y - footer.height;
+        width: root.width;
+        content-width: self.visible-width;
+        content := VerticalLayout {
+            width: scroll.visible-width;
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 12px;
+            padding-bottom: 14px;
+            spacing: 12px;
+            filters := Rectangle {
+                height: root.inline-range ? 32px : 54px;
+                filter-controls := HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    height: 32px;
+                    width: root.narrow ? 558px : 628px;
+                    spacing: 8px;
+                    SegmentGroup {
+                        width: 296px;
+                        for label[index] in ["今天", "近7天", "近30天", "全部"] : Choice {
+                            text: label;
+                            selected: root.data.period == index;
+                            chosen => { root.select-range(index); }
+                        }
+                        Choice {
+                            text: "自选日期";
+                            min-width: 66px;
+                            selected: root.data.period < 0;
+                            chosen => { root.custom-range(); }
+                        }
+                    }
+                    ComboBox {
+                        width: root.narrow ? 104px : 120px;
+                        model: root.data.sources;
+                        current-index: root.data.source-index;
+                        selected(_) => { root.select-source(self.current-index); }
+                    }
+                    ComboBox {
+                        width: root.narrow ? 142px : 196px;
+                        model: root.data.models;
+                        current-index: root.data.model-index;
+                        selected(_) => { root.select-model(self.current-index); }
+                    }
+                }
+                Label {
+                    x: root.inline-range ? filter-controls.width + 12px : 0px;
+                    y: root.inline-range ? 0px : 36px;
+                    width: parent.width - self.x;
+                    height: root.inline-range ? 32px : 18px;
+                    text: root.data.range-caption;
+                    font-size: 12px;
+                    color: root.data.pending ? Appearance.accent : Appearance.muted;
+                    horizontal-alignment: root.inline-range ? right : left;
+                }
+            }
+            metrics := Panel {
+                height: root.narrow ? 132px : 84px;
+                property <length> headline-width: root.narrow ? self.width / 2 : self.width / 4;
+                HeadlineStat {
+                    x: 0px;
+                    y: root.narrow ? 1px : 3px;
+                    width: metrics.headline-width;
+                    height: 78px;
+                    caption: "总 Token";
+                    amount: root.data.total;
+                    note: root.data.records;
+                }
+                HeadlineStat {
+                    x: metrics.headline-width;
+                    y: root.narrow ? 1px : 3px;
+                    width: metrics.headline-width;
+                    height: 78px;
+                    caption: "预估费用 · USD";
+                    amount: root.data.spent;
+                    note: root.data.price-note;
+                }
+                for divider in [1, 2, 3] : Rectangle {
+                    visible: !root.narrow || divider == 2;
+                    x: parent.width * divider / 4;
+                    y: 14px;
+                    width: 1px;
+                    height: root.narrow ? parent.height - 28px : 56px;
+                    background: Appearance.border;
+                }
+                if root.narrow : Rectangle {
+                    x: 1px;
+                    y: 79px;
+                    width: parent.width - 2px;
+                    height: 1px;
+                    background: Appearance.border;
+                }
+                CounterGroup {
+                    x: root.narrow ? 0px : metrics.headline-width * 2;
+                    y: root.narrow ? 83px : (parent.height - self.height) / 2;
+                    width: metrics.headline-width;
+                    CounterLine { caption: "新增输入"; amount: root.data.input; }
+                    CounterLine { caption: "输出"; amount: root.data.output; }
+                }
+                CounterGroup {
+                    x: root.narrow ? metrics.headline-width : metrics.headline-width * 3;
+                    y: root.narrow ? 83px : (parent.height - self.height) / 2;
+                    width: metrics.headline-width;
+                    CounterLine { caption: "缓存读取"; amount: root.data.cache-read; }
+                    CounterLine { caption: "缓存写入"; amount: root.data.cache-write; }
+                }
+            }
+
+            Panel {
+                height: root.narrow ? graph.height + ranking.height + 1px : graph.height;
+                graph := Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: root.narrow ? parent.width : parent.width - ranking.width - 1px;
+                    height: root.narrow ? 340px : root.report-height;
+                    Label { x: 16px; y: 10px; height: 30px; text: "用量分布"; font-size: 16px; font-weight: 600; }
+                    HorizontalLayout {
+                        x: parent.width - self.width - 14px;
+                        y: 10px;
+                        width: root.data.calendar ? 222px : 348px;
+                        height: 30px;
+                        spacing: 8px;
+                        if !root.data.calendar : SegmentGroup {
+                            width: 118px;
+                            for title[index] in ["日", "周", "月"] : Choice {
+                                text: title;
+                                selected: root.data.group == index;
+                                chosen => { root.hover-detail = ""; root.select-group(index); }
+                            }
+                        }
+                        SegmentGroup {
+                            width: 110px;
+                            Choice { text: "Token"; selected: !root.data.cost; chosen => { root.hover-detail = ""; root.select-metric(false); } }
+                            Choice { text: "费用"; selected: root.data.cost; chosen => { root.hover-detail = ""; root.select-metric(true); } }
+                        }
+                        SegmentGroup {
+                            width: 104px;
+                            Choice { text: "趋势"; selected: !root.data.calendar; chosen => { root.hover-detail = ""; root.select-calendar(false); } }
+                            Choice { text: "日历"; selected: root.data.calendar; chosen => { root.hover-detail = ""; root.select-calendar(true); } }
+                        }
+                    }
+                    plot := Rectangle {
+                        x: 16px;
+                        y: 49px;
+                        width: parent.width - 32px;
+                        height: parent.height - 63px;
+                        opacity: root.plot-opacity;
+                        animate opacity { duration: 180ms; easing: ease-out; enabled: root.animate-plot; }
+                        Label { x: parent.width - 62px; y: 0px; width: 62px; height: 29px; text: root.data.unit; color: Appearance.muted; font-size: 12px; horizontal-alignment: right; }
+                        if !root.data.calendar : Rectangle {
+                            Label { x: 0px; y: 0px; width: parent.width - 68px; height: 29px; text: root.hover-detail; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
+                            if root.data.plot-empty != "" : Label {
+                                y: 44px;
+                                height: parent.height - 62px;
+                                text: root.data.plot-empty;
+                                horizontal-alignment: center;
+                                color: Appearance.muted;
+                            }
+                            if root.data.plot-empty == "" : Rectangle {
+                                y: 34px;
+                                height: parent.height - 64px;
+                                for tick[index] in [root.data.axis-peak, root.data.axis-middle, root.data.axis-zero] : Label {
+                                    x: 0px;
+                                    y: min(parent.height - 20px, max(0px, index * parent.height / 2 - 9px));
+                                    width: 62px;
+                                    height: 20px;
+                                    text: tick;
+                                    font-size: 11px;
+                                    color: Appearance.muted;
+                                    horizontal-alignment: right;
+                                }
+                                grid := Rectangle {
+                                    x: 68px;
+                                    width: parent.width - 68px;
+                                    for level in [0, 1, 2] : Rectangle {
+                                        y: min(parent.height - 1px, level * parent.height / 2);
+                                        height: 1px;
+                                        background: Appearance.grid;
+                                    }
+                                    for bar[index] in root.data.bars : Rectangle {
+                                        x: index * parent.width / max(1, root.data.bars.length);
+                                        width: parent.width / max(1, root.data.bars.length);
+                                        Rectangle {
+                                            x: (parent.width - self.width) / 2;
+                                            width: min(34px, max(2px, parent.width * 0.66));
+                                            height: bar.present ? max(2px, (parent.height - 1px) * bar.ratio) : 1px;
+                                            y: parent.height - self.height;
+                                            border-radius: 3px;
+                                            background: !bar.present ? Appearance.grid : bar.selected || hit.has-hover ? Appearance.accent : Appearance.bar;
+                                            animate height { duration: 180ms; easing: ease-out; enabled: Appearance.motion-enabled; }
+                                            animate background { duration: 95ms; enabled: Appearance.motion-enabled; }
+                                        }
+                                        if root.data.bars.length <= 7 : Label {
+                                            y: parent.height + 5px;
+                                            height: 19px;
+                                            text: bar.label;
+                                            font-size: 11px;
+                                            color: Appearance.muted;
+                                            horizontal-alignment: center;
+                                        }
+                                        hit := TouchArea {
+                                            enabled: bar.present;
+                                            clicked => { root.choose-period(bar.day); }
+                                            changed has-hover => {
+                                                if self.has-hover { root.hover-detail = bar.label + " · " + bar.detail; }
+                                                else { root.hover-detail = ""; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.data.bars.length > 7 : Label { x: 68px; y: parent.height + 5px; width: (parent.width - 68px) / 2; height: 19px; text: root.data.plot-start; font-size: 11px; color: Appearance.muted; }
+                                if root.data.bars.length > 7 : Label { x: 68px + self.width; y: parent.height + 5px; width: (parent.width - 68px) / 2; height: 19px; text: root.data.plot-end; font-size: 11px; color: Appearance.muted; horizontal-alignment: right; }
+                            }
+                        }
+                        if root.data.calendar : Rectangle {
+                            property <length> row-height: clamp((self.height - 100px) / 6, 26px, 44px);
+                            HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: 284px;
+                                height: 29px;
+                                spacing: 8px;
+                                Button { text: "‹"; enabled: root.data.can-prev; width: 32px; clicked => { root.calendar-step(-1); } }
+                                Button { text: "›"; enabled: root.data.can-next; width: 32px; clicked => { root.calendar-step(1); } }
+                                Label { text: root.data.calendar-title; font-size: 14px; font-weight: 600; }
+                            }
+                            for day[index] in ["一", "二", "三", "四", "五", "六", "日"] : Label {
+                                x: index * parent.width / 7;
+                                y: 39px;
+                                width: parent.width / 7 - 5px;
+                                height: 22px;
+                                text: day;
+                                horizontal-alignment: center;
+                                font-size: 12px;
+                                color: Appearance.muted;
+                            }
+                            for cell in root.data.days : Rectangle {
+                                x: cell.column * parent.width / 7;
+                                y: 64px + cell.row * parent.row-height;
+                                width: parent.width / 7 - 5px;
+                                height: parent.row-height - 5px;
+                                border-radius: 5px;
+                                background: !cell.inside ? transparent : cell.intensity <= 0 ? Appearance.soft
+                                    : cell.intensity < 0.25 ? Appearance.heat-low : cell.intensity < 0.50 ? Appearance.heat-mid
+                                    : cell.intensity < 0.75 ? Appearance.heat-high : Appearance.heat-peak;
+                                Label {
+                                    text: cell.label;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    color: !cell.inside ? Appearance.muted : cell.intensity < 0.75 ? Appearance.ink : Appearance.on-heat-peak;
+                                }
+                                TouchArea {
+                                    enabled: cell.inside;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.choose-day(cell.day); }
+                                    changed has-hover => { root.hover-detail = self.has-hover ? cell.detail : ""; }
+                                }
+                            }
+                            Label { x: 0px; y: parent.height - 24px; width: parent.width - 112px; height: 20px; font-size: 12px; text: root.hover-detail == "" ? "选择一天查看用量" : root.hover-detail; color: Appearance.muted; }
+                            Label { x: parent.width - 106px; y: parent.height - 24px; width: 20px; height: 20px; font-size: 11px; text: "少"; color: Appearance.muted; }
+                            for shade[index] in [Appearance.soft, Appearance.heat-low, Appearance.heat-mid, Appearance.heat-high, Appearance.heat-peak] : Rectangle {
+                                x: parent.width - 84px + index * 12px; y: parent.height - 18px;
+                                width: 9px; height: 9px; border-radius: 2px; background: shade;
+                            }
+                            Label { x: parent.width - 19px; y: parent.height - 24px; width: 18px; height: 20px; font-size: 11px; text: "多"; color: Appearance.muted; }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: root.narrow ? 16px : graph.width;
+                    y: root.narrow ? graph.height : 14px;
+                    width: root.narrow ? parent.width - 32px : 1px;
+                    height: root.narrow ? 1px : parent.height - 28px;
+                    background: Appearance.border;
+                }
+                ranking := Rectangle {
+                    x: root.narrow ? 0px : graph.width + 1px;
+                    y: root.narrow ? graph.height + 1px : 0px;
+                    width: root.narrow ? parent.width : min(372px, max(280px, parent.width * 0.32));
+                    height: root.narrow ? 316px : graph.height;
+                    Label { x: 16px; y: 10px; height: 30px; text: "用量排行"; font-size: 16px; font-weight: 600; }
+                    SegmentGroup {
+                        x: parent.width - self.width - 13px;
+                        y: 10px;
+                        width: 104px;
+                        height: 30px;
+                        Choice { text: "模型"; selected: root.data.by-model; chosen => { root.select-ranking(true); } }
+                        Choice { text: "工具"; selected: !root.data.by-model; chosen => { root.select-ranking(false); } }
+                    }
+                    Label { x: 16px; y: 46px; height: 22px; font-size: 12px; text: root.data.by-model ? "单价 · USD / 百万 Token" : "按 Token 用量排序"; color: Appearance.muted; }
+                    if root.data.ranks.length == 0 : Label { y: 88px; height: 182px; horizontal-alignment: center; text: "这个范围内暂无排行"; color: Appearance.muted; }
+                    for row[index] in root.data.ranks : Rectangle {
+                        x: 14px;
+                        y: 71px + index * 51px;
+                        width: parent.width - 28px;
+                        height: 49px;
+                        border-radius: 6px;
+                        background: entry.has-hover ? Appearance.soft : transparent;
+                        Label { x: 4px; y: 0px; width: parent.width - 101px; height: 22px; text: row.title; font-size: 13px; font-weight: 600; }
+                        Label { x: parent.width - 94px; y: 0px; width: 90px; height: 22px; text: row.cost; font-size: 13px; horizontal-alignment: right; }
+                        Label { x: 4px; y: 22px; width: parent.width - 101px; height: 18px; text: row.note; font-size: 11px; color: Appearance.muted; }
+                        Label { x: parent.width - 94px; y: 22px; width: 90px; height: 18px; text: row.usage; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
+                        Rectangle {
+                            x: 4px;
+                            y: 43px;
+                            width: parent.width - 8px;
+                            height: 3px;
+                            border-radius: 1.5px;
+                            background: Appearance.grid;
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * row.ratio;
+                                height: parent.height;
+                                border-radius: 1.5px;
+                                background: Appearance.bar;
+                                animate width { duration: 150ms; enabled: Appearance.motion-enabled; }
+                            }
+                        }
+                        entry := TouchArea { mouse-cursor: pointer; clicked => { root.select-rank-row(row.index); } }
+                    }
+                    if root.data.page != "" : HorizontalLayout {
+                        x: 14px;
+                        y: 77px + root.data.ranks.length * 51px;
+                        width: parent.width - 28px;
+                        height: 28px;
+                        spacing: 5px;
+                        Label { text: root.data.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
+                        Button { text: "‹"; enabled: root.data.can-back; width: 30px; clicked => { root.page-step(-1); } }
+                        Button { text: "›"; enabled: root.data.can-forward; width: 30px; clicked => { root.page-step(1); } }
+                    }
+                }
+            }
+        }
+    }
+
+    footer := Rectangle {
+        x: 0px;
+        y: root.height - self.height;
+        height: 44px;
+        background: Appearance.canvas;
+        Rectangle { y: 0px; height: 1px; background: Appearance.border; }
+        VerticalLayout {
+            x: 20px;
+            y: (parent.height - self.height) / 2;
+            width: parent.width - 102px;
+            height: root.data.coverage == "" ? 20px : 34px;
+            Label { height: 17px; text: root.data.status; color: Appearance.muted; font-size: 11px; }
+            if root.data.coverage != "" : Label { height: 17px; text: root.data.coverage; color: Appearance.muted; font-size: 11px; }
+        }
+        Button {
+            x: parent.width - self.width - 20px;
+            y: 8px;
+            width: 52px;
+            height: 28px;
+            text: "关于";
+            clicked => { root.about-open = true; }
+        }
+    }
+
+    if root.about-open : Rectangle {
+        background: #10232866;
+        TouchArea { clicked => { root.about-open = false; } }
+        Panel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 420px;
+            height: 226px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Label { text: "关于 LiteToken"; font-size: 21px; font-weight: 600; height: 30px; }
+                AboutSlint { }
+                Button { text: "关闭"; clicked => { root.about-open = false; } }
+            }
+        }
+    }
+}

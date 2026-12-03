@@ -28,6 +28,15 @@ impl Box2 {
     pub fn inset(self, d: i32) -> Self {
         Self::new(self.x + d, self.y + d, self.w - d * 2, self.h - d * 2)
     }
+
+    pub fn pixels(self, dpi: u32, scroll: i32) -> RECT {
+        RECT {
+            left: scale(self.x, dpi),
+            top: scale(self.y - scroll, dpi),
+            right: scale(self.x + self.w, dpi),
+            bottom: scale(self.y + self.h - scroll, dpi),
+        }
+    }
 }
 
 pub struct Theme {
@@ -37,6 +46,7 @@ pub struct Theme {
     pub text: Color,
     pub muted: Color,
     pub line: Color,
+    pub grid: Color,
     pub subdued: Color,
     pub selection: Color,
     pub accent: Color,
@@ -45,12 +55,26 @@ pub struct Theme {
     pub primary_hover: Color,
     pub on_primary: Color,
     pub danger: Color,
+    pub bar: Color,
     pub heat: [Color; 5],
     pub heat_text: [Color; 5],
 }
 
 pub const fn rgb(hex: u32) -> Color {
     ((hex >> 16) & 255) | (hex & 0xFF00) | ((hex & 255) << 16)
+}
+
+pub fn blend(background: Color, foreground: Color, opacity: u8) -> Color {
+    if opacity == 255 {
+        return foreground;
+    }
+    let weight = u32::from(opacity);
+    let channel = |shift: u32| -> Color {
+        let bg = (background >> shift) & 255_u32;
+        let fg = (foreground >> shift) & 255_u32;
+        ((bg * (255 - weight) + fg * weight + 127_u32) / 255_u32) << shift
+    };
+    channel(0) | channel(8) | channel(16)
 }
 
 impl Theme {
@@ -67,6 +91,7 @@ impl Theme {
                 text,
                 muted: text,
                 line: text,
+                grid: text,
                 subdued: bg,
                 selection: bg,
                 accent: selection,
@@ -75,6 +100,7 @@ impl Theme {
                 primary_hover: selection,
                 on_primary,
                 danger: text,
+                bar: selection,
                 heat: [bg, selection, selection, selection, selection],
                 heat_text: [text, on_primary, on_primary, on_primary, on_primary],
             };
@@ -82,40 +108,44 @@ impl Theme {
         if dark {
             Self {
                 high_contrast: false,
-                bg: rgb(0x171E1B),
-                surface: rgb(0x222B26),
-                text: rgb(0xEAF0ED),
-                muted: rgb(0xADBAB3),
-                line: rgb(0x39463F),
-                subdued: rgb(0x2B3630),
-                selection: rgb(0x314C41),
-                accent: rgb(0x78C7A9),
-                accent_dark: rgb(0x9ADBC3),
-                primary: rgb(0x7AC8AD),
-                primary_hover: rgb(0x94D6BF),
-                on_primary: rgb(0x14251E),
+                bg: rgb(0x151F22),
+                surface: rgb(0x1E2A2E),
+                text: rgb(0xEDF5F5),
+                muted: rgb(0xB7C9CC),
+                line: rgb(0x3B5156),
+                grid: rgb(0x314448),
+                subdued: rgb(0x28383C),
+                selection: rgb(0x2B535B),
+                accent: rgb(0x9AE4E8),
+                accent_dark: rgb(0x9AE4E8),
+                primary: rgb(0x9AE4E8),
+                primary_hover: rgb(0xB9F1F3),
+                on_primary: rgb(0x102228),
                 danger: rgb(0xFFB7BC),
-                heat: [0x2B3630, 0x305448, 0x427262, 0x64A58D, 0x80C8AD].map(rgb),
-                heat_text: [0xEAF0ED, 0xEAF0ED, 0xFFFFFF, 0x14251E, 0x14251E].map(rgb),
+                bar: rgb(0x4DB8C3),
+                heat: [0x28383C, 0x29474E, 0x355A62, 0x42717A, 0x87D8DF].map(rgb),
+                heat_text: [0xEDF5F5, 0xEDF5F5, 0xEDF5F5, 0xEDF5F5, 0x102228].map(rgb),
             }
         } else {
             Self {
                 high_contrast: false,
-                bg: rgb(0xF3F6F4),
+                bg: rgb(0xF1F5F6),
                 surface: rgb(0xFFFFFF),
-                text: rgb(0x202A26),
-                muted: rgb(0x53625B),
-                line: rgb(0xD9E2DE),
-                subdued: rgb(0xE9EFEB),
-                selection: rgb(0xDFEEE8),
-                accent: rgb(0x287C64),
-                accent_dark: rgb(0x17634F),
-                primary: rgb(0x1E6B55),
-                primary_hover: rgb(0x195845),
+                text: rgb(0x202B30),
+                muted: rgb(0x4A5C63),
+                line: rgb(0xCCD9DC),
+                grid: rgb(0xDCE6E8),
+                subdued: rgb(0xE9EFF0),
+                selection: rgb(0xC9E8EB),
+                accent: rgb(0x07545E),
+                accent_dark: rgb(0x07545E),
+                primary: rgb(0x0B6B76),
+                primary_hover: rgb(0x07545E),
                 on_primary: rgb(0xFFFFFF),
                 danger: rgb(0x9E3740),
-                heat: [0xEEF2F0, 0xDCEDE5, 0xAFDCCB, 0x70AE9A, 0x277760].map(rgb),
-                heat_text: [0x202A26, 0x202A26, 0x202A26, 0x202A26, 0xFFFFFF].map(rgb),
+                bar: rgb(0x14818B),
+                heat: [0xE9EFF0, 0xD5EEF0, 0xA6D9DE, 0x75BBC4, 0x0B6B76].map(rgb),
+                heat_text: [0x202B30, 0x202B30, 0x202B30, 0x202B30, 0xFFFFFF].map(rgb),
             }
         }
     }
@@ -139,16 +169,18 @@ pub struct Canvas {
     bitmap: HBITMAP,
     old_bitmap: HGDIOBJ,
     saved: i32,
-    width: i32,
-    height: i32,
+    dirty: RECT,
+    area: RECT,
     dpi: u32,
     scroll: i32,
     fonts: Vec<(i32, bool, HFONT)>,
 }
 
 impl Canvas {
-    pub fn new(dest: HDC, width: i32, height: i32, dpi: u32, scroll: i32) -> Self {
+    pub fn new(dest: HDC, dirty: RECT, dpi: u32, scroll: i32) -> Self {
         unsafe {
+            let width = dirty.right - dirty.left;
+            let height = dirty.bottom - dirty.top;
             let mut dc = CreateCompatibleDC(dest);
             let bitmap = if dc.is_null() {
                 null_mut()
@@ -172,8 +204,17 @@ impl Canvas {
                 bitmap,
                 old_bitmap,
                 saved,
-                width,
-                height,
+                dirty,
+                area: if bitmap.is_null() {
+                    dirty
+                } else {
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    }
+                },
                 dpi,
                 scroll,
                 fonts: Vec::with_capacity(8),
@@ -182,26 +223,25 @@ impl Canvas {
     }
 
     pub fn rect(&self, b: Box2) -> RECT {
-        RECT {
-            left: scale(b.x, self.dpi),
-            top: scale(b.y - self.scroll, self.dpi),
-            right: scale(b.x + b.w, self.dpi),
-            bottom: scale(b.y + b.h - self.scroll, self.dpi),
+        let mut rect = b.pixels(self.dpi, self.scroll);
+        if !self.bitmap.is_null() {
+            rect.left -= self.dirty.left;
+            rect.right -= self.dirty.left;
+            rect.top -= self.dirty.top;
+            rect.bottom -= self.dirty.top;
         }
+        rect
     }
 
     fn visible(&self, r: RECT) -> bool {
-        r.right > 0 && r.left < self.width && r.bottom > 0 && r.top < self.height
+        r.right > self.area.left
+            && r.left < self.area.right
+            && r.bottom > self.area.top
+            && r.top < self.area.bottom
     }
 
     pub fn fill_view(&self, color: Color) {
-        let r = RECT {
-            left: 0,
-            top: 0,
-            right: self.width,
-            bottom: self.height,
-        };
-        self.fill_rect(r, color);
+        self.fill_rect(self.area, color);
     }
 
     fn fill_rect(&self, r: RECT, color: Color) {
@@ -369,10 +409,10 @@ impl Drop for Canvas {
             if !self.bitmap.is_null() {
                 BitBlt(
                     self.dest,
-                    0,
-                    0,
-                    self.width,
-                    self.height,
+                    self.dirty.left,
+                    self.dirty.top,
+                    self.dirty.right - self.dirty.left,
+                    self.dirty.bottom - self.dirty.top,
                     self.dc,
                     0,
                     0,

@@ -1,12 +1,15 @@
 [package]
 name = "litetoken"
-version = "0.5.6"
+version = "0.7.4"
 edition = "2024"
 autobins = false
 
 [[bin]]
 name = "LiteToken"
 path = "src/main.rs"
+
+[features]
+slint-ui = ["dep:slint", "dep:slint-build", "dep:raw-window-handle"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -17,6 +20,11 @@ serde_json = { version = "1.0", features = ["raw_value"] }
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+slint = { version = "=1.19.1", default-features = false, optional = true, features = [
+    "std", "backend-winit", "software-renderer-systemfonts", "accessibility",
+    "compat-1-2", "raw-window-handle-06", "unstable-winit-030",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -35,6 +43,7 @@ windows-sys = { version = "0.61", features = [
 
 [build-dependencies]
 find-msvc-tools = "0.1"
+slint-build = { version = "=1.19.1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

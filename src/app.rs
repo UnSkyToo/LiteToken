@@ -29,6 +29,7 @@ pub struct Backend {
 pub enum Update {
     Report {
         request_id: u64,
+        query: Query,
         report: Box<Report>,
     },
     ReportError {
@@ -164,6 +165,7 @@ impl Worker {
                 match self.store().and_then(|store| store.report(&query)) {
                     Ok(report) => self.publish(Update::Report {
                         request_id,
+                        query,
                         report: Box::new(report),
                     }),
                     Err(_) => self.publish(Update::ReportError {

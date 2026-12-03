@@ -8,36 +8,45 @@ use windows_sys::Win32::{
 use crate::domain::{Breakdown, GroupBy, Period, Totals, app_label};
 use crate::pricing::{UNITS_PER_USD, model_rates, rate_label, usd};
 
-use super::draw::{Box2, Canvas, Color, Theme};
-use super::{Action, Chart, Hit, Main, Metric, Quick, Range, Rank, Surface, today};
+use super::draw::{Box2, Canvas, Color, Theme, blend};
+use super::{Action, Chart, DateBounds, Hit, Main, Metric, Quick, Range, Rank, Surface, today};
 
 pub const QUICK_WIDTH: i32 = 366;
 pub const QUICK_HEIGHT: i32 = 429;
 pub(super) const BRAND_SIZE: i32 = 32;
 const PANEL_GAP: i32 = 16;
 const METRIC_GAP: i32 = 12;
-const METRIC_HEIGHT: i32 = 108;
+const METRIC_HEIGHT: i32 = 96;
+const DETAIL_GAP: i32 = 8;
+const DETAIL_HEIGHT: i32 = 48;
 const CHART_HEIGHT: i32 = 310;
 const STACKED_RANK_HEIGHT: i32 = 284;
+const CHART_UNIT_WIDTH: i32 = 56;
 
 struct MainLayout {
     stacked: bool,
     metrics_top: i32,
-    charts_top: i32,
+    chart: Box2,
     footer_top: i32,
 }
 
 impl MainLayout {
     fn new(width: i32) -> Self {
         let stacked = width < 770;
-        let metrics_top = if stacked { 228 } else { 186 };
-        let metrics_height = if stacked {
-            METRIC_HEIGHT * 2 + METRIC_GAP
+        let metrics_top = if stacked { 226 } else { 184 };
+        let content_width = width - 48;
+        let chart_width = if stacked {
+            content_width
         } else {
-            METRIC_HEIGHT
+            content_width - (content_width * 34 / 100).max(255) - PANEL_GAP
         };
-        let charts_top = metrics_top + metrics_height + PANEL_GAP;
-        let footer_top = charts_top
+        let chart = Box2::new(
+            24,
+            metrics_top + METRIC_HEIGHT + DETAIL_GAP + DETAIL_HEIGHT + PANEL_GAP,
+            chart_width,
+            CHART_HEIGHT,
+        );
+        let footer_top = chart.y
             + CHART_HEIGHT
             + PANEL_GAP
             + if stacked {
@@ -48,7 +57,7 @@ impl MainLayout {
         Self {
             stacked,
             metrics_top,
-            charts_top,
+            chart,
             footer_top,
         }
     }
@@ -58,7 +67,11 @@ pub fn main_height(width: i32) -> i32 {
     MainLayout::new(width).footer_top + 76
 }
 
-fn format_count(value: Option<u64>) -> String {
+pub(super) fn main_chart_bounds(width: i32) -> Box2 {
+    MainLayout::new(width).chart
+}
+
+pub(super) fn format_count(value: Option<u64>) -> String {
     let Some(value) = value else {
         return "—".to_owned();
     };
@@ -73,7 +86,7 @@ fn format_count(value: Option<u64>) -> String {
     output
 }
 
-fn token_count(value: Option<u64>) -> String {
+pub(super) fn token_count(value: Option<u64>) -> String {
     let Some(count) = value.filter(|&count| count >= 10_000) else {
         return format_count(value);
     };
@@ -124,25 +137,32 @@ fn compact_usd(value: Option<u128>) -> String {
 }
 
 impl Metric {
-    fn value(self, totals: &Totals) -> Option<u128> {
+    pub(super) fn unit(self) -> &'static str {
+        match self {
+            Self::Tokens => "Token",
+            Self::Cost => "USD",
+        }
+    }
+
+    pub(super) fn value(self, totals: &Totals) -> Option<u128> {
         match self {
             Self::Tokens => totals.total.map(u128::from),
             Self::Cost => totals.estimated_usd,
         }
     }
 
-    fn detail(self, totals: &Totals) -> String {
+    pub(super) fn detail(self, totals: &Totals) -> String {
         self.detail_value(self.value(totals))
     }
 
-    fn detail_value(self, value: Option<u128>) -> String {
+    pub(super) fn detail_value(self, value: Option<u128>) -> String {
         match self {
             Self::Tokens => format!("{} Token", token_count(value.map(|v| v as u64))),
             Self::Cost => usd(value),
         }
     }
 
-    fn tick(self, value: u128) -> String {
+    pub(super) fn tick(self, value: u128) -> String {
         match self {
             Self::Tokens => token_count(Some(value as u64)),
             Self::Cost => compact_usd(Some(value)),
@@ -154,8 +174,8 @@ pub fn short_date(date: NaiveDate) -> String {
     format!("{}/{}", date.month(), date.day())
 }
 
-pub fn date_text(range: Range) -> String {
-    match range.bounds() {
+pub(super) fn date_text(bounds: DateBounds) -> String {
+    match bounds {
         (Some(start), Some(end)) if start == end => start.format("%Y-%m-%d").to_string(),
         (Some(start), Some(end)) => format!(
             "{}  —  {}",
@@ -166,11 +186,46 @@ pub fn date_text(range: Range) -> String {
     }
 }
 
+pub(super) fn price_note(totals: Option<&Totals>) -> String {
+    let Some(totals) = totals else {
+        return String::new();
+    };
+    let missing = totals.records.saturating_sub(totals.priced_records);
+    if missing != 0 {
+        format!("{} 条未计价", format_count(Some(missing)))
+    } else if totals.historical_records > 0 {
+        "含已保存的历史估算".into()
+    } else if totals.recorded_cost_records > 0 {
+        "含日志记录费用".into()
+    } else if totals.estimated_usd.is_some() {
+        "按标准 API 单价".into()
+    } else {
+        String::new()
+    }
+}
+
 #[derive(Clone, Copy)]
-struct TrendBar {
-    start: NaiveDate,
-    end: NaiveDate,
-    value: Option<u128>,
+pub(super) struct TrendBar {
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    pub value: Option<u128>,
+}
+
+impl TrendBar {
+    pub(super) fn tooltip(self, metric: Metric) -> (String, String) {
+        let start = self.start.format("%Y-%m-%d");
+        let date = if self.start == self.end {
+            start.to_string()
+        } else {
+            format!("{start} 至 {}", self.end.format("%Y-%m-%d"))
+        };
+        let value = if metric == Metric::Cost && self.value.is_none() {
+            "未计价".to_owned()
+        } else {
+            metric.detail_value(self.value)
+        };
+        (date, value)
+    }
 }
 
 pub struct Scene<'a> {
@@ -181,6 +236,7 @@ pub struct Scene<'a> {
     focus: Option<&'a Action>,
     hover: Option<&'a Action>,
     pointer: Option<(i32, i32)>,
+    chart_opacity: u8,
 }
 
 impl<'a> Scene<'a> {
@@ -198,6 +254,7 @@ impl<'a> Scene<'a> {
             focus: surface.focus.as_ref(),
             hover: surface.hover.as_ref(),
             pointer: surface.pointer,
+            chart_opacity: 255,
         }
     }
 
@@ -219,6 +276,10 @@ impl<'a> Scene<'a> {
         let t = self.theme;
         self.canvas
             .rounded(rect, 12, t.surface, t.high_contrast.then_some(t.line));
+    }
+
+    fn plot_color(&self, ink: Color) -> Color {
+        blend(self.theme.surface, ink, self.chart_opacity)
     }
 
     fn button(&mut self, rect: Box2, label: &str, action: Action, selected: bool, primary: bool) {
@@ -283,13 +344,13 @@ impl<'a> Scene<'a> {
             .icon(Box2::new(x, y, BRAND_SIZE, BRAND_SIZE), self.brand);
     }
 
-    fn empty(&mut self, rect: Box2, loading: bool, text: &str) {
+    fn empty(&mut self, rect: Box2, loading: bool, text: &str, ink: Color) {
         let label = if loading {
             "正在读取用量…"
         } else {
             text
         };
-        self.canvas.center(rect, label, 14, false, self.theme.muted);
+        self.canvas.center(rect, label, 14, false, ink);
     }
 
     pub fn main(
@@ -324,13 +385,38 @@ impl<'a> Scene<'a> {
         );
         self.canvas
             .left(Box2::new(24, 73, 275, 44), "Token 用量", 30, true, t.text);
+        let report = main.displayed_report();
+        let update_note = match (
+            main.surface.pending,
+            main.report_error.is_some(),
+            report.is_some(),
+        ) {
+            (true, _, true) => Some("正在更新 · 显示上次结果"),
+            (true, _, false) => Some("正在读取用量"),
+            (false, true, true) => Some("更新失败 · 显示上次结果"),
+            (false, true, false) => Some("更新失败"),
+            _ => None,
+        };
         self.canvas.right(
-            Box2::new(width - 284, 82, 260, 27),
-            &date_text(main.range),
+            Box2::new(width - 284, 77, 260, 27),
+            &date_text(main.displayed_dates()),
             13,
             false,
             t.muted,
         );
+        if let Some(note) = update_note {
+            self.canvas.right(
+                Box2::new(width - 284, 104, 260, 16),
+                note,
+                12,
+                false,
+                if main.report_error.is_some() {
+                    t.danger
+                } else {
+                    t.muted
+                },
+            );
+        }
 
         self.segment(Box2::new(24, 132, 258, 34), &range_choices(main.range));
         let custom = matches!(main.range, Range::Dates(..));
@@ -368,25 +454,24 @@ impl<'a> Scene<'a> {
             false,
         );
 
-        let totals = main.report.as_ref().map(|report| &report.totals);
+        let totals = report.map(|report| &report.totals);
         self.metrics(
             Box2::new(24, layout.metrics_top, w, METRIC_HEIGHT),
             totals,
             main.surface.pending,
-            layout.stacked,
         );
-        let rank_width = (w * 34 / 100).max(255);
-        let chart_width = if layout.stacked {
-            w
-        } else {
-            w - rank_width - PANEL_GAP
-        };
-        let chart = Box2::new(24, layout.charts_top, chart_width, CHART_HEIGHT);
+        let chart = layout.chart;
+        self.chart_opacity = main.chart_opacity();
         self.chart(chart, main);
         let rank_rect = if layout.stacked {
             Box2::new(24, chart.y + chart.h + PANEL_GAP, w, STACKED_RANK_HEIGHT)
         } else {
-            Box2::new(chart.x + chart.w + PANEL_GAP, chart.y, rank_width, chart.h)
+            Box2::new(
+                chart.x + chart.w + PANEL_GAP,
+                chart.y,
+                w - chart.w - PANEL_GAP,
+                chart.h,
+            )
         };
         self.ranking(rank_rect, main);
 
@@ -406,7 +491,7 @@ impl<'a> Scene<'a> {
             if error { t.danger } else { t.muted },
             DT_LEFT | DT_WORDBREAK,
         );
-        if let Some(report) = &main.report {
+        if let Some(report) = report {
             let coverage = match (report.daily.first(), report.daily.last()) {
                 (Some(first), Some(last)) => format!("覆盖 {} 至 {}", first.date, last.date),
                 _ => "所选范围暂无记录".into(),
@@ -449,55 +534,48 @@ impl<'a> Scene<'a> {
         self.finish(main.surface.keyboard_focus, Action::Sync)
     }
 
-    fn metrics(&mut self, rect: Box2, totals: Option<&Totals>, pending: bool, stacked: bool) {
-        let (token, cost, input, cache) = if stacked {
-            let left = (rect.w - METRIC_GAP) / 2;
-            let right = rect.w - left - METRIC_GAP;
-            let x2 = rect.x + left + METRIC_GAP;
-            let y2 = rect.y + rect.h + METRIC_GAP;
-            (
-                Box2::new(rect.x, rect.y, left, rect.h),
-                Box2::new(x2, rect.y, right, rect.h),
-                Box2::new(rect.x, y2, left, rect.h),
-                Box2::new(x2, y2, right, rect.h),
-            )
-        } else {
-            let available = rect.w - 3 * METRIC_GAP;
-            let token_w = available * 28 / 100;
-            let cost_w = available * 25 / 100;
-            let detail_w = available * 23 / 100;
-            let cost_x = rect.x + token_w + METRIC_GAP;
-            let input_x = cost_x + cost_w + METRIC_GAP;
-            (
-                Box2::new(rect.x, rect.y, token_w, rect.h),
-                Box2::new(cost_x, rect.y, cost_w, rect.h),
-                Box2::new(input_x, rect.y, detail_w, rect.h),
-                Box2::new(
-                    input_x + detail_w + METRIC_GAP,
-                    rect.y,
-                    available - token_w - cost_w - detail_w,
-                    rect.h,
-                ),
-            )
-        };
+    fn metrics(&mut self, rect: Box2, totals: Option<&Totals>, pending: bool) {
+        let left = (rect.w - METRIC_GAP) / 2;
+        let token = Box2::new(rect.x, rect.y, left, rect.h);
+        let cost = Box2::new(
+            rect.x + left + METRIC_GAP,
+            rect.y,
+            rect.w - left - METRIC_GAP,
+            rect.h,
+        );
         self.token_card(token, totals, pending, 34);
         self.cost_card(cost, totals, 30);
-        self.token_details(
-            input,
-            "Token 明细",
-            [
-                ("新增输入", totals.and_then(|t| t.fresh_input)),
-                ("输出", totals.and_then(|t| t.output)),
-            ],
-        );
-        self.token_details(
-            cache,
-            "缓存用量",
-            [
-                ("读取", totals.and_then(|t| t.cache_read)),
-                ("写入", totals.and_then(|t| t.cache_write)),
-            ],
-        );
+
+        let details = Box2::new(rect.x, rect.y + rect.h + DETAIL_GAP, rect.w, DETAIL_HEIGHT);
+        self.panel(details);
+        let column_width = details.w / 4;
+        for (index, (label, value)) in [
+            ("新增输入", totals.and_then(|t| t.fresh_input)),
+            ("输出", totals.and_then(|t| t.output)),
+            ("缓存读取", totals.and_then(|t| t.cache_read)),
+            ("缓存写入", totals.and_then(|t| t.cache_write)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = details.x + index as i32 * column_width + 14;
+            let width = column_width - 28;
+            self.canvas.left(
+                Box2::new(x, details.y + 5, width, 17),
+                label,
+                12,
+                false,
+                self.theme.muted,
+            );
+            let (number, size) = fitting_count(value, width, 16);
+            self.canvas.left(
+                Box2::new(x, details.y + 22, width, 22),
+                &number,
+                size,
+                true,
+                self.theme.text,
+            );
+        }
     }
 
     fn summary_card(&mut self, rect: Box2, label: &str, value: (&str, i32, Color), note: &str) {
@@ -555,56 +633,12 @@ impl<'a> Scene<'a> {
             display = compact_usd(amount);
         }
         let size = fitting_size(&display, width).clamp(13, max_size);
-        let missing = totals.map_or(0, |t| t.records.saturating_sub(t.priced_records));
-        let note = if missing != 0 {
-            format!("{} 条未计价", format_count(Some(missing)))
-        } else if totals.is_some_and(|t| t.historical_records > 0) {
-            "含已保存的历史估算".into()
-        } else if totals.is_some_and(|t| t.recorded_cost_records > 0) {
-            "含日志记录费用".into()
-        } else if amount.is_some() {
-            "按标准 API 单价".into()
-        } else {
-            String::new()
-        };
         self.summary_card(
             rect,
             "预估费用 · USD",
             (&display, size, self.theme.text),
-            &note,
+            &price_note(totals),
         );
-    }
-
-    fn token_details(&mut self, rect: Box2, title: &str, rows: [(&str, Option<u64>); 2]) {
-        let t = self.theme;
-        self.panel(rect);
-        self.canvas.left(
-            Box2::new(rect.x + 14, rect.y + 10, rect.w - 28, 21),
-            title,
-            13,
-            true,
-            t.muted,
-        );
-        for (idx, (label, value)) in rows.into_iter().enumerate() {
-            let y = rect.y + 43 + idx as i32 * 27;
-            let label_width = self.canvas.text_width(label, 13, false);
-            let value_width = rect.w - label_width - 36;
-            self.canvas.left(
-                Box2::new(rect.x + 14, y, label_width, 23),
-                label,
-                13,
-                false,
-                t.muted,
-            );
-            let (number, size) = fitting_count(value, value_width, 16);
-            self.canvas.right(
-                Box2::new(rect.x + 22 + label_width, y, value_width, 23),
-                &number,
-                size,
-                true,
-                t.text,
-            );
-        }
     }
 
     fn chart(&mut self, rect: Box2, main: &Main) {
@@ -634,6 +668,13 @@ impl<'a> Scene<'a> {
                 ),
             ],
         );
+        self.canvas.right(
+            Box2::new(x + inner - CHART_UNIT_WIDTH, y + 57, CHART_UNIT_WIDTH, 29),
+            main.metric.unit(),
+            12,
+            false,
+            self.plot_color(t.muted),
+        );
         match main.chart {
             Chart::Trend => {
                 self.segment(
@@ -660,8 +701,9 @@ impl<'a> Scene<'a> {
                     Some(Action::Period(date)) => Some(*date),
                     _ => main.selected_period,
                 };
+                let group = main.displayed_group();
                 let point = selected.and_then(|date| {
-                    let points = &main.report.as_ref()?.series;
+                    let points = &main.displayed_report()?.series;
                     points
                         .binary_search_by_key(&date, |p| p.date)
                         .ok()
@@ -670,30 +712,34 @@ impl<'a> Scene<'a> {
                 if let Some(point) = point {
                     let caption = format!(
                         "{} · {}",
-                        period_label(point.date, main.group),
+                        period_label(point.date, group),
                         main.metric.detail(&point.totals)
                     );
                     self.canvas.right(
-                        Box2::new(x + 131, y + 59, inner - 131, 27),
+                        Box2::new(x + 131, y + 59, inner - 139 - CHART_UNIT_WIDTH, 27),
                         &caption,
                         12,
                         false,
-                        t.muted,
+                        self.plot_color(t.muted),
                     );
                 }
                 let chart = Box2::new(x, y + 101, inner, 183);
                 let series = main
-                    .report
-                    .as_ref()
+                    .displayed_report()
                     .map(|r| r.series.as_slice())
                     .unwrap_or_default();
                 if let Some(message) = empty_trend(series, main.metric) {
-                    self.empty(chart, main.surface.pending, message);
+                    self.empty(
+                        chart,
+                        main.surface.pending && main.displayed_report().is_none(),
+                        message,
+                        self.plot_color(t.muted),
+                    );
                 } else {
                     self.series(
                         chart,
                         series,
-                        (main.group, main.range),
+                        (group, main.displayed_dates()),
                         main.metric,
                         selected,
                         false,
@@ -708,13 +754,13 @@ impl<'a> Scene<'a> {
         &mut self,
         rect: Box2,
         series: &[Period],
-        grouping: (GroupBy, Range),
+        grouping: (GroupBy, DateBounds),
         metric: Metric,
         selected: Option<NaiveDate>,
         small: bool,
     ) {
         let t = self.theme;
-        let (group, range) = grouping;
+        let (group, (first, last)) = grouping;
         let left = if small {
             0
         } else if metric == Metric::Cost {
@@ -726,13 +772,12 @@ impl<'a> Scene<'a> {
         if body.w <= 0 || body.h <= 0 {
             return;
         }
-        let (first, last) = range.bounds();
+        let sum_intervals = small && first.is_none() && last.is_none();
         let first = period_start(first.unwrap_or(series[0].date), group);
         let last = period_start(last.unwrap_or(series[series.len() - 1].date), group);
         let from = period_index(first, group);
         let span = (period_index(last, group) - from + 1).max(1);
         let slots = i64::from((body.w / 5).max(1)).min(span) as usize;
-        let sum_intervals = small && range == Range::All;
         let bars: Vec<Option<TrendBar>> = if sum_intervals {
             daily_buckets(series, slots)
                 .into_iter()
@@ -768,8 +813,10 @@ impl<'a> Scene<'a> {
             .unwrap_or(0);
         for division in [0, 1, 2] {
             let line_y = body.y + division * body.h / 2;
-            self.canvas
-                .fill(Box2::new(body.x, line_y, body.w, 1), t.line);
+            self.canvas.fill(
+                Box2::new(body.x, line_y, body.w, 1),
+                self.plot_color(t.grid),
+            );
             if !small {
                 let tick = [peak, peak / 2, 0][division as usize];
                 self.canvas.left(
@@ -777,7 +824,7 @@ impl<'a> Scene<'a> {
                     &metric.tick(tick),
                     11,
                     false,
-                    t.muted,
+                    self.plot_color(t.muted),
                 );
             }
         }
@@ -822,7 +869,7 @@ impl<'a> Scene<'a> {
             } else if v == 0 {
                 t.line
             } else {
-                t.heat[3]
+                t.bar
             };
             let x = start_x + i as i32 * slot_width;
             let gap = if slot_width > 30 {
@@ -838,8 +885,12 @@ impl<'a> Scene<'a> {
                 slot_width - gap * 2,
                 height,
             );
-            self.canvas
-                .rounded(bar, if slot_width > 8 { 3 } else { 1 }, color, None);
+            self.canvas.rounded(
+                bar,
+                if slot_width > 8 { 3 } else { 1 },
+                self.plot_color(color),
+                None,
+            );
             if let Some(action) = action {
                 self.hits.push(Hit {
                     rect: Box2::new(x, body.y, slot_width, body.h),
@@ -855,7 +906,7 @@ impl<'a> Scene<'a> {
             &period_label(first, group),
             11,
             false,
-            t.muted,
+            self.plot_color(t.muted),
         );
         if first != last {
             self.canvas.right(
@@ -863,7 +914,7 @@ impl<'a> Scene<'a> {
                 &period_label(last, group),
                 11,
                 false,
-                t.muted,
+                self.plot_color(t.muted),
             );
         }
         if span > slots as i64 {
@@ -876,7 +927,7 @@ impl<'a> Scene<'a> {
                 },
                 11,
                 false,
-                t.muted,
+                self.plot_color(t.muted),
             );
         }
         if let Some((index, point)) = hovered {
@@ -886,17 +937,7 @@ impl<'a> Scene<'a> {
     }
 
     fn trend_tooltip(&mut self, chart: Box2, slot: Box2, point: TrendBar, metric: Metric) {
-        let start = point.start.format("%Y-%m-%d");
-        let date = if point.start == point.end {
-            start.to_string()
-        } else {
-            format!("{start} 至 {}", point.end.format("%Y-%m-%d"))
-        };
-        let value = if metric == Metric::Cost && point.value.is_none() {
-            "未计价".to_owned()
-        } else {
-            metric.detail_value(point.value)
-        };
+        let (date, value) = point.tooltip(metric);
         let date_width = self.canvas.text_width(&date, 12, false);
         let value_width = self.canvas.text_width(&value, 14, true);
         let width = (date_width.max(value_width) + 20).min(chart.w);
@@ -938,15 +979,10 @@ impl<'a> Scene<'a> {
 
     fn calendar(&mut self, rect: Box2, main: &Main) {
         let t = self.theme;
-        let (start, end) = main.range.bounds();
-        let recent = main
-            .report
-            .as_ref()
-            .and_then(|report| report.daily.last().map(|p| p.date));
-        let first = main
-            .report
-            .as_ref()
-            .and_then(|report| report.daily.first().map(|p| p.date));
+        let (start, end) = main.displayed_dates();
+        let report = main.displayed_report();
+        let recent = report.and_then(|report| report.daily.last().map(|p| p.date));
+        let first = report.and_then(|report| report.daily.first().map(|p| p.date));
         let date = main.calendar_month.or(end).or(recent).unwrap_or_else(today);
         let month = date.with_day(1).unwrap_or(date);
         if let Some(prev) = month.pred_opt().and_then(|p| p.with_day(1))
@@ -974,11 +1010,11 @@ impl<'a> Scene<'a> {
         }
         let label = format!("{} 年 {} 月", month.year(), month.month());
         self.canvas.left(
-            Box2::new(rect.x + 77, rect.y, rect.w - 77, 27),
+            Box2::new(rect.x + 77, rect.y, rect.w - 85 - CHART_UNIT_WIDTH, 27),
             &label,
             15,
             true,
-            t.text,
+            self.plot_color(t.text),
         );
 
         let column_w = rect.w / 7;
@@ -993,15 +1029,11 @@ impl<'a> Scene<'a> {
                 label,
                 12,
                 false,
-                t.muted,
+                self.plot_color(t.muted),
             );
         }
 
-        let points = main
-            .report
-            .as_ref()
-            .map(|r| r.daily.as_slice())
-            .unwrap_or_default();
+        let points = report.map(|r| r.daily.as_slice()).unwrap_or_default();
         let peak = points
             .iter()
             .filter(|p| p.date >= month && next.is_none_or(|n| p.date < n))
@@ -1039,14 +1071,19 @@ impl<'a> Scene<'a> {
                     t.heat[strength]
                 };
                 self.canvas
-                    .rounded(cell, 4, color, hovered.then_some(t.accent));
+                    .rounded(cell, 4, self.plot_color(color), hovered.then_some(t.accent));
                 let foreground = if hovered {
                     t.accent_dark
                 } else {
                     t.heat_text[strength]
                 };
-                self.canvas
-                    .center(cell, &day.day().to_string(), 12, count > 0, foreground);
+                self.canvas.center(
+                    cell,
+                    &day.day().to_string(),
+                    12,
+                    count > 0,
+                    self.plot_color(foreground),
+                );
                 self.hits.push(Hit {
                     rect: cell,
                     action,
@@ -1054,8 +1091,13 @@ impl<'a> Scene<'a> {
                 });
                 first_focus = false;
             } else {
-                self.canvas
-                    .center(cell, &day.day().to_string(), 12, false, t.muted);
+                self.canvas.center(
+                    cell,
+                    &day.day().to_string(),
+                    12,
+                    false,
+                    self.plot_color(t.muted),
+                );
             }
             let Some(next_day) = day.succ_opt() else {
                 break;
@@ -1069,7 +1111,7 @@ impl<'a> Scene<'a> {
                 let Action::Day(day) = action else {
                     return None;
                 };
-                main.report.as_ref()?;
+                report?;
                 let totals = points
                     .binary_search_by_key(day, |p| p.date)
                     .ok()
@@ -1089,20 +1131,20 @@ impl<'a> Scene<'a> {
             &hint,
             12,
             false,
-            t.muted,
+            self.plot_color(t.muted),
         );
         self.canvas.right(
             Box2::new(rect.x + rect.w - 114, rect.y + 205, 22, 20),
             "少",
             11,
             false,
-            t.muted,
+            self.plot_color(t.muted),
         );
         for (idx, color) in t.heat.into_iter().enumerate() {
             self.canvas.rounded(
                 Box2::new(rect.x + rect.w - 86 + idx as i32 * 13, rect.y + 210, 10, 10),
                 2,
-                color,
+                self.plot_color(color),
                 None,
             );
         }
@@ -1111,7 +1153,7 @@ impl<'a> Scene<'a> {
             "多",
             11,
             false,
-            t.muted,
+            self.plot_color(t.muted),
         );
     }
 
@@ -1142,7 +1184,7 @@ impl<'a> Scene<'a> {
                 ),
             ],
         );
-        let items = main.report.as_ref().map(|report| match main.rank {
+        let items = main.displayed_report().map(|report| match main.rank {
             Rank::Models => &report.models,
             Rank::Sources => &report.sources,
         });
@@ -1161,8 +1203,9 @@ impl<'a> Scene<'a> {
         let Some(items) = items.filter(|list| !list.is_empty()) else {
             self.empty(
                 Box2::new(x, top, w, rect.h - 75),
-                main.surface.pending,
+                main.surface.pending && items.is_none(),
                 "暂无排行数据",
+                t.muted,
             );
             return;
         };
@@ -1276,14 +1319,14 @@ impl<'a> Scene<'a> {
             false,
             t.muted,
         );
-        let rail = Box2::new(rect.x + 4, rect.y + 35, rect.w - 8, 2);
+        let rail = Box2::new(rect.x + 4, rect.y + 35, rect.w - 8, 3);
         self.canvas.rounded(rail, 2, t.subdued, None);
         if let Some(value) = row.totals.total.filter(|value| *value > 0 && peak > 0) {
             let fill = (value as f64 / peak as f64 * rail.w as f64).round() as i32;
             self.canvas.rounded(
                 Box2::new(rail.x, rail.y, fill.max(2), rail.h),
                 2,
-                t.heat[3],
+                t.bar,
                 None,
             );
         }
@@ -1301,7 +1344,7 @@ impl<'a> Scene<'a> {
         let inset = 16;
         let w = width - 2 * inset;
         let footer = height - 49;
-        let totals = quick.report.as_ref().map(|report| &report.totals);
+        let totals = quick.displayed_report().map(|report| &report.totals);
         self.canvas.fill_view(t.bg);
         if t.high_contrast {
             self.canvas.focus(Box2::new(0, 0, width, height), t.line);
@@ -1364,17 +1407,16 @@ impl<'a> Scene<'a> {
             );
             let chart = Box2::new(30, 292, w - 28, footer - 306);
             let data = quick
-                .report
-                .as_ref()
+                .displayed_report()
                 .map(|report| report.series.as_slice())
                 .unwrap_or_default();
             if let Some(message) = empty_trend(data, quick.metric) {
-                self.empty(chart, quick.surface.pending || busy, message);
+                self.empty(chart, quick.surface.pending || busy, message, t.muted);
             } else {
                 self.series(
                     chart,
                     data,
-                    (GroupBy::Day, quick.range),
+                    (GroupBy::Day, quick.displayed_dates()),
                     quick.metric,
                     None,
                     true,
@@ -1411,7 +1453,7 @@ impl<'a> Scene<'a> {
     }
 }
 
-fn empty_trend(series: &[Period], metric: Metric) -> Option<&'static str> {
+pub(super) fn empty_trend(series: &[Period], metric: Metric) -> Option<&'static str> {
     if series.is_empty() {
         Some("这个范围内暂无用量")
     } else if metric == Metric::Cost
@@ -1439,14 +1481,14 @@ fn metric_choices(metric: Metric) -> [(&'static str, Action, bool); 2] {
 fn range_choices(current: Range) -> [(&'static str, Action, bool); 4] {
     [
         ("今天", Range::Today),
-        ("近 7 天", Range::Week),
-        ("近 30 天", Range::Month),
+        ("近7天", Range::Week),
+        ("近30天", Range::Month),
         ("全部", Range::All),
     ]
     .map(|(label, range)| (label, Action::Range(range), range == current))
 }
 
-fn period_label(date: NaiveDate, group: GroupBy) -> String {
+pub(super) fn period_label(date: NaiveDate, group: GroupBy) -> String {
     if group == GroupBy::Month {
         date.format("%Y/%m").to_string()
     } else {
@@ -1454,7 +1496,7 @@ fn period_label(date: NaiveDate, group: GroupBy) -> String {
     }
 }
 
-fn period_start(date: NaiveDate, group: GroupBy) -> NaiveDate {
+pub(super) fn period_start(date: NaiveDate, group: GroupBy) -> NaiveDate {
     match group {
         GroupBy::Day => date,
         GroupBy::Week => date
@@ -1466,7 +1508,7 @@ fn period_start(date: NaiveDate, group: GroupBy) -> NaiveDate {
     }
 }
 
-fn period_index(date: NaiveDate, group: GroupBy) -> i64 {
+pub(super) fn period_index(date: NaiveDate, group: GroupBy) -> i64 {
     let days = i64::from(date.num_days_from_ce());
     match group {
         GroupBy::Day => days,

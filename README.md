@@ -13,6 +13,8 @@ LiteToken 是一个带系统托盘的原生 Windows 桌面应用。它从本机 
 
 解压便携 ZIP，双击 `LiteToken.exe` 即可打开主窗口。关闭主窗口后应用留在托盘。右键托盘图标打开用量浮窗，双击托盘图标直接打开主窗口。Windows 可能先把图标放在任务栏上箭头里的隐藏图标区域。升级时，从旧版托盘退出，再运行新版。
 
+Slint 版的用量浮窗在托盘图标旁打开，点击别处或按 Esc 即可收起。浮窗收起时释放窗口资源。
+
 托盘趋势的「全部」视图会把连续日期分段，按段汇总 Token 和预估费用。鼠标悬停在柱上可查看起止日期和当前指标的合计。Token 数达到一万后使用万、亿或万亿，保留一位小数。
 
 | 来源 | 默认日志目录 |
@@ -41,3 +43,5 @@ cargo build --release --locked
 ```
 
 可执行文件位于 `target\release\LiteToken.exe`。[并行开发方案与资源预算](docs/PLAN.md)
+
+使用 `cargo build --release --locked --features slint-ui` 构建 Slint 版，主窗口和用量浮窗都编译进同一个 EXE，字体由 Windows 提供。主窗口底部的「关于」可查看 Slint 授权信息。常规构建使用 Win32/GDI。

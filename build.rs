@@ -7,6 +7,13 @@ fn main() {
         return;
     }
 
+    #[cfg(feature = "slint-ui")]
+    slint_build::compile_with_config(
+        "src/ui/overview.slint",
+        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
+    )
+    .expect("Could not compile the Slint dashboard");
+
     let target = env::var("TARGET").expect("Cargo did not set TARGET");
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
     let resource = output.join("LiteToken.res");

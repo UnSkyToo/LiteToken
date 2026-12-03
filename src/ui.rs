@@ -1,6 +1,10 @@
 mod dialog;
 mod draw;
 mod icon;
+#[cfg(feature = "slint-ui")]
+mod slint_main;
+#[cfg(feature = "slint-ui")]
+mod slint_quick;
 mod view;
 
 use std::cell::RefCell;
@@ -36,8 +40,17 @@ const TRAY_ID: u32 = 1;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_ACTIVATE_MAIN: u32 = WM_APP + 2;
 const WM_BACKEND: u32 = WM_APP + 3;
+#[cfg(feature = "slint-ui")]
+const WM_CLOSE_OVERVIEW: u32 = WM_APP + 4;
+#[cfg(feature = "slint-ui")]
+const WM_CLOSE_QUICK: u32 = WM_APP + 5;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const TRAY_CLICK_TIMER: usize = 1;
+const CHART_TRANSITION_TIMER: usize = 2;
+const CHART_TRANSITION_DURATION: Duration = Duration::from_millis(180);
+const CHART_INITIAL_OPACITY: u8 = 163;
+
+type DateBounds = (Option<NaiveDate>, Option<NaiveDate>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Range {
@@ -53,7 +66,7 @@ fn today() -> NaiveDate {
 }
 
 impl Range {
-    fn bounds(self) -> (Option<NaiveDate>, Option<NaiveDate>) {
+    fn bounds(self) -> DateBounds {
         let end = today();
         match self {
             Self::Today => (Some(end), Some(end)),
@@ -135,6 +148,34 @@ impl Surface {
     }
 }
 
+struct DisplayedReport {
+    query: Query,
+    data: Box<Report>,
+}
+
+#[derive(Clone, Copy)]
+struct ChartTransition {
+    started: Instant,
+    from: u8,
+}
+
+impl ChartTransition {
+    fn retarget(previous: Option<Self>, now: Instant) -> Self {
+        let from = previous
+            .map(|transition| transition.opacity(now))
+            .filter(|&opacity| opacity < 255)
+            .unwrap_or(CHART_INITIAL_OPACITY);
+        Self { started: now, from }
+    }
+
+    fn opacity(self, now: Instant) -> u8 {
+        let elapsed = now.saturating_duration_since(self.started);
+        let progress =
+            (elapsed.as_secs_f64() / CHART_TRANSITION_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+        (255.0 - f64::from(255 - self.from) * (1.0 - progress).powi(3)).round() as u8
+    }
+}
+
 struct Main {
     surface: Surface,
     range: Range,
@@ -147,8 +188,9 @@ struct Main {
     rank_page: usize,
     calendar_month: Option<NaiveDate>,
     selected_period: Option<NaiveDate>,
-    report: Option<Box<Report>>,
+    report: Option<DisplayedReport>,
     report_error: Option<String>,
+    chart_transition: Option<ChartTransition>,
 }
 
 impl Main {
@@ -167,6 +209,7 @@ impl Main {
             selected_period: None,
             report: None,
             report_error: None,
+            chart_transition: None,
         }
     }
 
@@ -180,13 +223,152 @@ impl Main {
             group: self.group,
         }
     }
+
+    fn displayed_report(&self) -> Option<&Report> {
+        self.report.as_ref().map(|shown| shown.data.as_ref())
+    }
+
+    fn displayed_dates(&self) -> DateBounds {
+        self.report.as_ref().map_or_else(
+            || self.range.bounds(),
+            |shown| (shown.query.start, shown.query.end),
+        )
+    }
+
+    fn displayed_group(&self) -> GroupBy {
+        self.report
+            .as_ref()
+            .map_or(self.group, |shown| shown.query.group)
+    }
+
+    fn apply_report(&mut self, query: Query, data: Box<Report>) -> bool {
+        let dates_changed = self
+            .report
+            .as_ref()
+            .is_some_and(|shown| (shown.query.start, shown.query.end) != (query.start, query.end));
+        if self
+            .report
+            .as_ref()
+            .is_none_or(|shown| shown.query != query)
+        {
+            self.selected_period = None;
+            self.rank_page = 0;
+            self.surface.hover = None;
+        }
+        if dates_changed {
+            self.calendar_month = None;
+        }
+        self.report = Some(DisplayedReport { query, data });
+        self.report_error = None;
+        self.surface.pending = false;
+        dates_changed
+    }
+
+    fn chart_opacity(&self) -> u8 {
+        self.chart_transition
+            .map_or(255, |transition| transition.opacity(Instant::now()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_popup_uses_the_icons_monitor_and_taskbar_edge() {
+        let work = RECT {
+            left: -1920,
+            top: 240,
+            right: 0,
+            bottom: 1280,
+        };
+        let bottom = RECT {
+            left: -56,
+            top: 1280,
+            right: -24,
+            bottom: 1312,
+        };
+        let rect = quick_window_rect(bottom, work, (344, 414), 144);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (-540, 647, -24, 1268)
+        );
+
+        let top = RECT {
+            left: -56,
+            top: 208,
+            right: -24,
+            bottom: 240,
+        };
+        let rect = quick_window_rect(top, work, (344, 414), 144);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (-540, 252, -24, 873)
+        );
+    }
+
+    #[test]
+    fn switching_again_continues_from_the_current_chart_opacity() {
+        let start = Instant::now();
+        let original = ChartTransition::retarget(None, start);
+        let clicked = start + Duration::from_millis(45);
+        let shown = original.opacity(clicked);
+        assert!(shown > CHART_INITIAL_OPACITY && shown < 255);
+        let latest = ChartTransition::retarget(Some(original), clicked);
+        assert_eq!(latest.opacity(clicked), shown);
+        let settled = clicked + CHART_TRANSITION_DURATION;
+        assert_eq!(latest.opacity(settled), 255);
+        assert_eq!(
+            ChartTransition::retarget(Some(latest), settled).from,
+            CHART_INITIAL_OPACITY
+        );
+    }
+
+    #[test]
+    fn displayed_dates_follow_the_report_during_a_range_change() {
+        let mut main = Main::new();
+        let end = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let week = Query {
+            start: end.checked_sub_days(Days::new(6)),
+            end: Some(end),
+            ..Query::default()
+        };
+        let month = Query {
+            start: end.checked_sub_days(Days::new(29)),
+            ..week.clone()
+        };
+        assert!(!main.apply_report(week.clone(), Box::default()));
+
+        main.range = Range::Month;
+        main.surface.pending = true;
+        assert_eq!(main.displayed_dates(), (week.start, week.end));
+        assert!(main.displayed_report().is_some());
+
+        assert!(main.apply_report(month.clone(), Box::default()));
+        assert_eq!(main.displayed_dates(), (month.start, month.end));
+        assert!(!main.surface.pending);
+        assert!(!main.apply_report(month, Box::default()));
+    }
 }
 
 struct Quick {
     surface: Surface,
     range: Range,
     metric: Metric,
-    report: Option<Box<Report>>,
+    report: Option<DisplayedReport>,
+}
+
+impl Quick {
+    fn displayed_report(&self) -> Option<&Report> {
+        self.report.as_ref().map(|shown| shown.data.as_ref())
+    }
+
+    fn displayed_dates(&self) -> DateBounds {
+        self.report.as_ref().map_or_else(
+            || self.range.bounds(),
+            |shown| (shown.query.start, shown.query.end),
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,9 +395,21 @@ struct Ui {
     next_request: u64,
     main: Main,
     quick: Quick,
+    #[cfg(feature = "slint-ui")]
+    dashboard: Option<slint_main::Dashboard>,
+    #[cfg(feature = "slint-ui")]
+    quick_panel: Option<slint_main::QuickPanel>,
 }
 
 impl Ui {
+    fn quick_is_open(&self) -> bool {
+        #[cfg(feature = "slint-ui")]
+        if self.quick_panel.is_some() {
+            return true;
+        }
+        !self.quick.surface.hwnd.is_null()
+    }
+
     fn surface(&mut self, kind: Kind) -> &mut Surface {
         match kind {
             Kind::Main => &mut self.main.surface,
@@ -271,6 +465,8 @@ pub fn run(backend: Backend) -> Result<(), String> {
         }
 
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        #[cfg(feature = "slint-ui")]
+        slint_main::configure()?;
         let instance = GetModuleHandleW(null());
         let mut icons = AppIcons::new(instance);
         let window_icons = icons.window(GetDpiForSystem());
@@ -304,6 +500,10 @@ pub fn run(backend: Backend) -> Result<(), String> {
                     metric: Metric::Tokens,
                     report: None,
                 },
+                #[cfg(feature = "slint-ui")]
+                dashboard: None,
+                #[cfg(feature = "slint-ui")]
+                quick_panel: None,
             })
         });
         let owner = CreateWindowExW(
@@ -333,25 +533,38 @@ pub fn run(backend: Backend) -> Result<(), String> {
         });
         register_tray();
         show_main(None);
-        if with_ui(|ui| ui.main.surface.hwnd.is_null()).unwrap_or(true) {
+        if with_ui(|ui| {
+            #[cfg(feature = "slint-ui")]
+            if ui.dashboard.is_some() {
+                return false;
+            }
+            ui.main.surface.hwnd.is_null()
+        })
+        .unwrap_or(true)
+        {
             DestroyWindow(owner);
             UI.with(|cell| cell.borrow_mut().take());
             return Err("无法打开 LiteToken 主窗口。".into());
         }
         PostMessageW(owner, WM_BACKEND, 0, 0);
 
-        let mut msg: MSG = zeroed();
-        let result = loop {
-            match GetMessageW(&mut msg, null_mut(), 0, 0) {
-                0 => break Ok(()),
-                -1 => break Err(format!("LiteToken 消息循环失败（{}）", GetLastError())),
-                _ => {
-                    let modal = with_ui(|ui| ui.dialog).unwrap_or(null_mut());
-                    if !modal.is_null() && dialog::process_message(modal, &mut msg) {
-                        continue;
+        #[cfg(feature = "slint-ui")]
+        let result = slint::run_event_loop_until_quit().map_err(|error| error.to_string());
+        #[cfg(not(feature = "slint-ui"))]
+        let result = {
+            let mut msg: MSG = zeroed();
+            loop {
+                match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                    0 => break Ok(()),
+                    -1 => break Err(format!("LiteToken 消息循环失败（{}）", GetLastError())),
+                    _ => {
+                        let modal = with_ui(|ui| ui.dialog).unwrap_or(null_mut());
+                        if !modal.is_null() && dialog::process_message(modal, &mut msg) {
+                            continue;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
                     }
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
                 }
             }
         };
@@ -472,11 +685,30 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             show_main(None);
         }
         WM_BACKEND => drain_updates(),
+        #[cfg(feature = "slint-ui")]
+        WM_CLOSE_OVERVIEW => {
+            if !with_ui(|ui| ui.tray_ready).unwrap_or(false) && !register_tray() {
+                quit();
+            } else {
+                slint_main::close();
+            }
+        }
+        #[cfg(feature = "slint-ui")]
+        WM_CLOSE_QUICK => {
+            if with_ui(|ui| ui.quick_panel.is_some() && ui.quick.surface.hwnd as usize == wp)
+                .unwrap_or(false)
+            {
+                close_quick();
+            }
+        }
         WM_ENDSESSION if wp != 0 => quit(),
         WM_CLOSE => quit(),
         WM_DESTROY => {
             unregister_tray(hwnd);
             with_ui(|ui| ui.backend.set_waker(|| {}));
+            #[cfg(feature = "slint-ui")]
+            let _ = slint::quit_event_loop();
+            #[cfg(not(feature = "slint-ui"))]
             unsafe {
                 PostQuitMessage(0);
             }
@@ -534,12 +766,11 @@ fn cancel_tray_click(owner: HWND) -> bool {
 }
 
 fn toggle_quick(owner: HWND, wait_for_double_click: bool) {
-    let Some((quick, blurred)) =
-        with_ui(|ui| (ui.quick.surface.hwnd, ui.quick_blurred_at_tray.take()))
+    let Some((open, blurred)) = with_ui(|ui| (ui.quick_is_open(), ui.quick_blurred_at_tray.take()))
     else {
         return;
     };
-    if quick.is_null() {
+    if !open {
         let milliseconds = unsafe { GetDoubleClickTime() };
         let delay = Duration::from_millis(milliseconds as u64);
         if blurred.is_none_or(|instant| instant.elapsed() > delay) {
@@ -552,9 +783,7 @@ fn toggle_quick(owner: HWND, wait_for_double_click: bool) {
             }
         }
     } else {
-        unsafe {
-            DestroyWindow(quick);
-        }
+        close_quick();
     }
 }
 
@@ -657,6 +886,15 @@ fn show_main(selection: Option<(Range, Metric)>) {
         return;
     }
 
+    #[cfg(feature = "slint-ui")]
+    if slint_main::show() {
+        return;
+    }
+
+    show_classic_main(instance);
+}
+
+fn show_classic_main(instance: HINSTANCE) {
     unsafe {
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
@@ -697,9 +935,14 @@ fn show_main(selection: Option<(Range, Metric)>) {
 }
 
 fn show_quick(owner: HWND) {
-    let Some((existing, instance)) = with_ui(|ui| (ui.dialog, ui.instance)) else {
+    let Some((existing, instance, open)) =
+        with_ui(|ui| (ui.dialog, ui.instance, ui.quick_is_open()))
+    else {
         return;
     };
+    if open {
+        return;
+    }
     if !existing.is_null() {
         unsafe {
             SetForegroundWindow(existing);
@@ -707,6 +950,39 @@ fn show_quick(owner: HWND) {
         return;
     }
     let anchor = tray_anchor(owner);
+    #[cfg(feature = "slint-ui")]
+    if slint_quick::show(owner, anchor) {
+        return;
+    }
+
+    show_classic_quick(owner, instance, anchor);
+}
+
+fn quick_window_rect(anchor: RECT, work: RECT, size: (i32, i32), dpi: u32) -> RECT {
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    let gap = scale(8, dpi);
+    let x_gap = gap.min((work_width - 1) / 2);
+    let y_gap = gap.min((work_height - 1) / 2);
+    let width = scale(size.0, dpi).min(work_width - 2 * x_gap);
+    let height = scale(size.1, dpi).min(work_height - 2 * y_gap);
+    let x = (anchor.right - width).clamp(work.left + x_gap, work.left + work_width - width - x_gap);
+    let above = anchor.top - y_gap - height;
+    let y = if above >= work.top {
+        above
+    } else {
+        anchor.bottom + y_gap
+    };
+    let y = y.clamp(work.top + y_gap, work.top + work_height - height - y_gap);
+    RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    }
+}
+
+fn show_classic_quick(owner: HWND, instance: HINSTANCE, anchor: RECT) {
     unsafe {
         let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
         let work = work_area(monitor);
@@ -735,20 +1011,21 @@ fn show_quick(owner: HWND) {
             (&corner as *const u32).cast(),
             size_of::<u32>() as u32,
         );
-        let dpi = dpi(hwnd);
-        let gap = scale(8, dpi);
-        let w = scale(view::QUICK_WIDTH, dpi).min((work.right - work.left - 2 * gap).max(1));
-        let h = scale(view::QUICK_HEIGHT, dpi).min((work.bottom - work.top - 2 * gap).max(1));
-        let x = (anchor.right - w)
-            .max(work.left + gap)
-            .min(work.right - w - gap);
-        let preferred = if anchor.top - gap - h >= work.top {
-            anchor.top - gap - h
-        } else {
-            anchor.bottom + gap
-        };
-        let y = preferred.max(work.top + gap).min(work.bottom - h - gap);
-        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        let rect = quick_window_rect(
+            anchor,
+            work,
+            (view::QUICK_WIDTH, view::QUICK_HEIGHT),
+            dpi(hwnd),
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_SHOWWINDOW,
+        );
         SetForegroundWindow(hwnd);
     }
     request(Kind::Quick, true);
@@ -756,6 +1033,10 @@ fn show_quick(owner: HWND) {
 }
 
 fn close_quick() {
+    #[cfg(feature = "slint-ui")]
+    if slint_quick::close() {
+        return;
+    }
     let popup = with_ui(|ui| ui.quick.surface.hwnd).unwrap_or(null_mut());
     if !popup.is_null() {
         unsafe {
@@ -765,16 +1046,12 @@ fn close_quick() {
 }
 
 fn quit() {
-    if let Some((owner, main, quick, dialog)) = with_ui(|ui| {
-        (
-            ui.owner,
-            ui.main.surface.hwnd,
-            ui.quick.surface.hwnd,
-            ui.dialog,
-        )
-    }) {
+    close_quick();
+    #[cfg(feature = "slint-ui")]
+    slint_main::close();
+    if let Some((owner, main, dialog)) = with_ui(|ui| (ui.owner, ui.main.surface.hwnd, ui.dialog)) {
         unsafe {
-            for hwnd in [dialog, quick, main, owner] {
+            for hwnd in [dialog, main, owner] {
                 if IsWindow(hwnd) != 0 {
                     DestroyWindow(hwnd);
                 }
@@ -792,18 +1069,10 @@ fn request(kind: Kind, clear: bool) {
         let id = ui.next_request;
         let query = match kind {
             Kind::Main => {
-                if clear {
-                    ui.main.report = None;
-                    ui.main.selected_period = None;
-                    ui.main.rank_page = 0;
-                }
                 ui.main.report_error = None;
                 ui.main.query()
             }
             Kind::Quick => {
-                if clear {
-                    ui.quick.report = None;
-                }
                 let (start, end) = ui.quick.range.bounds();
                 Query {
                     start,
@@ -819,26 +1088,35 @@ fn request(kind: Kind, clear: bool) {
         ui.backend.request_report(id, query);
         ui.surface(kind).hwnd
     });
-    if let Some(hwnd) = hwnd {
+    if let Some(hwnd) = hwnd.filter(|hwnd| !hwnd.is_null()) {
+        if kind == Kind::Main && clear {
+            stop_chart_transition(hwnd);
+        }
         invalidate(hwnd);
     }
 }
 
 fn drain_updates() {
-    let Some((main, quick, refresh)) = with_ui(|ui| {
+    let Some((main, quick, refresh, animate_chart)) = with_ui(|ui| {
         let mut refresh = false;
+        let mut animate_chart = false;
         while let Some(update) = ui.backend.try_recv() {
             match update {
-                Update::Report { request_id, report } => {
+                Update::Report {
+                    request_id,
+                    query,
+                    report,
+                } => {
                     if !ui.main.surface.hwnd.is_null() && ui.main.surface.request == request_id {
-                        ui.main.surface.pending = false;
-                        ui.main.report = Some(report);
-                        ui.main.report_error = None;
+                        animate_chart |= ui.main.apply_report(query, report);
                     } else if !ui.quick.surface.hwnd.is_null()
                         && ui.quick.surface.request == request_id
                     {
                         ui.quick.surface.pending = false;
-                        ui.quick.report = Some(report);
+                        ui.quick.report = Some(DisplayedReport {
+                            query,
+                            data: report,
+                        });
                     }
                 }
                 Update::ReportError {
@@ -847,7 +1125,6 @@ fn drain_updates() {
                 } => {
                     if ui.main.surface.request == request_id {
                         ui.main.surface.pending = false;
-                        ui.main.report = None;
                         ui.main.report_error = Some(message);
                     } else if ui.quick.surface.request == request_id {
                         ui.quick.surface.pending = false;
@@ -869,7 +1146,12 @@ fn drain_updates() {
                 }
             }
         }
-        (ui.main.surface.hwnd, ui.quick.surface.hwnd, refresh)
+        (
+            ui.main.surface.hwnd,
+            ui.quick.surface.hwnd,
+            refresh,
+            animate_chart,
+        )
     }) else {
         return;
     };
@@ -878,6 +1160,9 @@ fn drain_updates() {
             if refresh {
                 request(kind, false);
             }
+            if kind == Kind::Main && animate_chart {
+                start_chart_transition(hwnd);
+            }
             invalidate(hwnd);
         }
     }
@@ -885,9 +1170,81 @@ fn drain_updates() {
 
 fn invalidate(hwnd: HWND) {
     if !hwnd.is_null() {
+        #[cfg(feature = "slint-ui")]
+        if slint_main::refresh(hwnd) || slint_quick::refresh(hwnd) {
+            return;
+        }
         unsafe {
             InvalidateRect(hwnd, null(), 0);
         }
+    }
+}
+
+fn start_chart_transition(hwnd: HWND) {
+    #[cfg(feature = "slint-ui")]
+    if slint_main::is_window(hwnd) {
+        return;
+    }
+    let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+    if visible
+        && animations_enabled()
+        && !high_contrast()
+        && unsafe { SetTimer(hwnd, CHART_TRANSITION_TIMER, 16, None) } != 0
+    {
+        with_ui(|ui| {
+            ui.main.chart_transition = Some(ChartTransition::retarget(
+                ui.main.chart_transition,
+                Instant::now(),
+            ));
+        });
+    } else {
+        stop_chart_transition(hwnd);
+    }
+}
+
+fn animations_enabled() -> bool {
+    let mut enabled = 0_i32;
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    result != 0 && enabled != 0
+}
+
+fn stop_chart_transition(hwnd: HWND) {
+    if with_ui(|ui| ui.main.chart_transition.take().is_some()).unwrap_or(false) {
+        unsafe { KillTimer(hwnd, CHART_TRANSITION_TIMER) };
+    }
+}
+
+fn chart_transition_tick(hwnd: HWND) {
+    let Some(transition) = with_ui(|ui| ui.main.chart_transition).flatten() else {
+        return;
+    };
+    if transition.started.elapsed() >= CHART_TRANSITION_DURATION {
+        stop_chart_transition(hwnd);
+    }
+    invalidate_main_chart(hwnd);
+}
+
+fn invalidate_main_chart(hwnd: HWND) {
+    #[cfg(feature = "slint-ui")]
+    if slint_main::refresh(hwnd) {
+        return;
+    }
+    let Some(scroll) = with_ui(|ui| ui.main.surface.scroll) else {
+        return;
+    };
+    let mut client = RECT::default();
+    let dpi = dpi(hwnd);
+    unsafe {
+        GetClientRect(hwnd, &mut client);
+        let chart = view::main_chart_bounds(unscale(client.right, dpi)).pixels(dpi, scroll);
+        InvalidateRect(hwnd, &chart, 0);
     }
 }
 
@@ -955,6 +1312,9 @@ unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     };
     match msg {
         WM_PAINT => paint(hwnd, kind),
+        WM_TIMER if kind == Kind::Main && wp == CHART_TRANSITION_TIMER => {
+            chart_transition_tick(hwnd)
+        }
         WM_ERASEBKGND => return 1,
         WM_CLOSE => {
             if kind == Kind::Main
@@ -969,6 +1329,9 @@ unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
         }
         WM_DESTROY => {
+            if kind == Kind::Main {
+                stop_chart_transition(hwnd);
+            }
             with_ui(|ui| {
                 if ui.surface(kind).hwnd != hwnd {
                     return;
@@ -1008,12 +1371,19 @@ unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             invalidate(hwnd);
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            if kind == Kind::Main {
+                stop_chart_transition(hwnd);
+            }
             set_title_theme(hwnd);
             invalidate(hwnd);
         }
         WM_SIZE => {
-            if kind == Kind::Main && wp != SIZE_MINIMIZED as usize {
-                adjust_scroll(hwnd, None);
+            if kind == Kind::Main {
+                if wp == SIZE_MINIMIZED as usize {
+                    stop_chart_transition(hwnd);
+                } else {
+                    adjust_scroll(hwnd, None);
+                }
             }
             invalidate(hwnd);
         }
@@ -1083,13 +1453,15 @@ fn paint(hwnd: HWND, kind: Kind) {
         GetClientRect(hwnd, &mut rect);
         let dpi = dpi(hwnd);
         let width = unscale(rect.right, dpi);
-        if rect.right > 0 && rect.bottom > 0 {
+        let dirty = paint.rcPaint;
+        if rect.right > 0 && rect.bottom > 0 && dirty.right > dirty.left && dirty.bottom > dirty.top
+        {
             with_ui(|ui| {
                 let theme = Theme::new(dark(), high_contrast());
                 let brand_size = scale(view::BRAND_SIZE, dpi);
                 let brand = ui.icons.load(brand_size, brand_size);
                 let surface = ui.surface(kind);
-                let mut canvas = Canvas::new(hdc, rect.right, rect.bottom, dpi, surface.scroll);
+                let mut canvas = Canvas::new(hdc, dirty, dpi, surface.scroll);
                 match kind {
                     Kind::Main => {
                         let hits = view::Scene::new(&mut canvas, &theme, &ui.main.surface, brand)
@@ -1343,6 +1715,18 @@ fn menu_position(hwnd: HWND, action: &Action) -> POINT {
     point
 }
 
+fn change_main_chart(hwnd: HWND, update: impl FnOnce(&mut Main) -> bool) {
+    let Some(has_report) =
+        with_ui(|ui| update(&mut ui.main).then_some(ui.main.report.is_some())).flatten()
+    else {
+        return;
+    };
+    if has_report {
+        start_chart_transition(hwnd);
+    }
+    invalidate_main_chart(hwnd);
+}
+
 fn handle_action(hwnd: HWND, kind: Kind, action: Action) {
     match action {
         Action::Settings => dialog::show(hwnd, dialog::Kind::Settings),
@@ -1353,10 +1737,7 @@ fn handle_action(hwnd: HWND, kind: Kind, action: Action) {
         Action::Exit => quit(),
         Action::Range(range) => {
             with_ui(|ui| match kind {
-                Kind::Main => {
-                    ui.main.range = range;
-                    ui.main.calendar_month = None;
-                }
+                Kind::Main => ui.main.range = range,
                 Kind::Quick => ui.quick.range = range,
             });
             request(kind, true);
@@ -1367,8 +1748,7 @@ fn handle_action(hwnd: HWND, kind: Kind, action: Action) {
                 (
                     ui.main.source.clone(),
                     ui.main
-                        .report
-                        .as_ref()
+                        .displayed_report()
                         .map(|r| r.source_names.clone())
                         .unwrap_or_else(|| {
                             Source::ALL
@@ -1405,8 +1785,7 @@ fn handle_action(hwnd: HWND, kind: Kind, action: Action) {
                 (
                     ui.main.model.clone(),
                     ui.main
-                        .report
-                        .as_ref()
+                        .displayed_report()
                         .map(|r| r.model_names.clone())
                         .unwrap_or_default(),
                 )
@@ -1453,16 +1832,19 @@ fn handle_action(hwnd: HWND, kind: Kind, action: Action) {
             request(kind, true);
         }
         Action::Chart(chart) => {
-            with_ui(|ui| ui.main.chart = chart);
-            invalidate(hwnd);
-        }
-        Action::Metric(metric) => {
-            with_ui(|ui| match kind {
-                Kind::Main => ui.main.metric = metric,
-                Kind::Quick => ui.quick.metric = metric,
+            change_main_chart(hwnd, |main| {
+                std::mem::replace(&mut main.chart, chart) != chart
             });
-            invalidate(hwnd);
         }
+        Action::Metric(metric) => match kind {
+            Kind::Main => change_main_chart(hwnd, |main| {
+                std::mem::replace(&mut main.metric, metric) != metric
+            }),
+            Kind::Quick => {
+                with_ui(|ui| ui.quick.metric = metric);
+                invalidate(hwnd);
+            }
+        },
         Action::Rank(rank) => {
             with_ui(|ui| {
                 ui.main.rank = rank;

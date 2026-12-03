@@ -1,0 +1,672 @@
+use std::time::Duration;
+
+use chrono::{Datelike, Days, Months};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::winit_030::winit::{
+    event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
+};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+
+use crate::domain::{Breakdown, app_label};
+use crate::pricing::{model_rates, rate_label, usd};
+
+use super::draw::scale;
+use super::view::{
+    date_text, empty_trend, format_count, model_name, period_index, period_label, period_start,
+    token_count,
+};
+use super::{
+    Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
+    WM_CLOSE_OVERVIEW, animations_enabled, dialog, dpi, handle_action, high_contrast, request,
+    set_title_theme, set_window_icons, today, with_ui, work_area,
+};
+
+slint::include_modules!();
+
+const ROWS_PER_PAGE: usize = 4;
+
+pub(super) struct Dashboard {
+    window: Overview,
+    sources: Vec<Option<String>>,
+    models: Vec<Option<String>>,
+    shown_query: Option<Query>,
+}
+
+pub(super) fn configure() -> Result<(), String> {
+    let mut builder = EventLoop::with_user_event();
+    builder.with_dpi_aware(false).with_msg_hook(|msg| {
+        let modal = with_ui(|ui| ui.dialog).unwrap_or_default();
+        if modal.is_null() {
+            return false;
+        }
+        let mut message = unsafe { msg.cast::<MSG>().read() };
+        dialog::process_message(modal, &mut message)
+    });
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .with_winit_event_loop_builder(builder)
+        .with_winit_window_attributes_hook(super::slint_quick::window_attributes)
+        .select()
+        .map_err(|error| format!("无法初始化 Slint 窗口后端（{error}）"))
+}
+
+fn dispatch(action: Action) {
+    if let Some(hwnd) = with_ui(|ui| ui.main.surface.hwnd).filter(|hwnd| !hwnd.is_null()) {
+        handle_action(hwnd, Kind::Main, action);
+    }
+}
+
+fn hook_controls(window: &Overview) {
+    window.on_settings(|| dispatch(Action::Settings));
+    window.on_sync_now(|| dispatch(Action::Sync));
+    window.on_custom_range(|| dispatch(Action::CustomRange));
+    window.on_select_range(|index| {
+        if let Some(&range) =
+            [Range::Today, Range::Week, Range::Month, Range::All].get(index as usize)
+        {
+            dispatch(Action::Range(range));
+        }
+    });
+    window.on_select_source(|index| {
+        if let Some(Some(source)) =
+            with_ui(|ui| ui.dashboard.as_ref()?.sources.get(index as usize).cloned())
+        {
+            dispatch(Action::Source(source));
+        }
+    });
+    window.on_select_model(|index| {
+        if let Some(Some(model)) =
+            with_ui(|ui| ui.dashboard.as_ref()?.models.get(index as usize).cloned())
+        {
+            dispatch(Action::Model(model));
+        }
+    });
+    window.on_select_metric(|cost| {
+        dispatch(Action::Metric(if cost {
+            Metric::Cost
+        } else {
+            Metric::Tokens
+        }))
+    });
+    window.on_select_calendar(|calendar| {
+        dispatch(Action::Chart(if calendar {
+            Chart::Calendar
+        } else {
+            Chart::Trend
+        }))
+    });
+    window.on_select_group(|index| {
+        if let Some(&group) = [GroupBy::Day, GroupBy::Week, GroupBy::Month].get(index as usize) {
+            dispatch(Action::Group(group));
+        }
+    });
+    window.on_calendar_step(|delta| {
+        if let Some(Some(month)) = with_ui(|ui| {
+            let month = calendar_month(&ui.main);
+            if delta < 0 {
+                month.checked_sub_months(Months::new(1))
+            } else {
+                month.checked_add_months(Months::new(1))
+            }
+        }) {
+            dispatch(Action::CalendarMonth(month));
+        }
+    });
+    window.on_choose_day(|day| {
+        if let Some(date) = NaiveDate::from_num_days_from_ce_opt(day) {
+            dispatch(Action::Day(date));
+        }
+    });
+    window.on_choose_period(|day| {
+        if let Some(date) = NaiveDate::from_num_days_from_ce_opt(day) {
+            dispatch(Action::Period(date));
+        }
+    });
+    window.on_select_ranking(|models| {
+        dispatch(Action::Rank(if models {
+            Rank::Models
+        } else {
+            Rank::Sources
+        }))
+    });
+    window.on_select_rank_row(|index| {
+        let action = with_ui(|ui| {
+            let row = ranking_rows(&ui.main).get(index as usize)?;
+            Some(match ui.main.rank {
+                Rank::Models => Action::Model(Some(row.name.clone())),
+                Rank::Sources => Action::Source(Some(row.name.clone())),
+            })
+        })
+        .flatten();
+        if let Some(action) = action {
+            dispatch(action);
+        }
+    });
+    window.on_page_step(|delta| {
+        if let Some(page) = with_ui(|ui| ui.main.rank_page.saturating_add_signed(delta as isize)) {
+            dispatch(Action::RankPage(page));
+        }
+    });
+    window.window().on_close_requested(|| {
+        if let Some(owner) = with_ui(|ui| ui.owner) {
+            unsafe { PostMessageW(owner, WM_CLOSE_OVERVIEW, 0, 0) };
+        }
+        CloseRequestResponse::HideWindow
+    });
+}
+
+pub(super) fn show() -> bool {
+    if high_contrast() {
+        return false;
+    }
+    if with_ui(|ui| ui.dashboard.is_some()).unwrap_or(false) {
+        return true;
+    }
+    let Ok(window) = Overview::new() else {
+        return false;
+    };
+    let Some((data, sources, models)) = with_ui(|ui| snapshot(ui)) else {
+        return false;
+    };
+    hook_controls(&window);
+    window.global::<Appearance>().set_dark(super::dark());
+    window
+        .global::<Appearance>()
+        .set_motion_enabled(animations_enabled());
+    window.set_data(data);
+    if window.show().is_err() {
+        return false;
+    }
+    with_ui(|ui| {
+        ui.dashboard = Some(Dashboard {
+            window: window.clone_strong(),
+            sources,
+            models,
+            shown_query: None,
+        });
+    });
+    if !attach_native_window(&window) {
+        wait_for_native_window(window.as_weak(), 50);
+    }
+    true
+}
+
+fn wait_for_native_window(window: slint::Weak<Overview>, attempts: u8) {
+    slint::Timer::single_shot(Duration::from_millis(20), move || {
+        let Some(view) = window.upgrade() else {
+            return;
+        };
+        if attach_native_window(&view) {
+            return;
+        }
+        if attempts > 1 {
+            wait_for_native_window(window, attempts - 1);
+        } else {
+            close();
+            if let Some(instance) = with_ui(|ui| ui.instance) {
+                super::show_classic_main(instance);
+            }
+        }
+    });
+}
+
+pub(super) fn native_handle(window: &slint::Window) -> Option<HWND> {
+    let handle = window.window_handle();
+    let native = handle.window_handle().ok()?;
+    let RawWindowHandle::Win32(native) = native.as_raw() else {
+        return None;
+    };
+    Some(native.hwnd.get() as HWND)
+}
+
+fn attach_native_window(window: &Overview) -> bool {
+    let Some(hwnd) = native_handle(window.window()) else {
+        return false;
+    };
+    with_ui(|ui| ui.main.surface.hwnd = hwnd);
+    set_title_theme(hwnd);
+    set_window_icons(hwnd);
+    unsafe {
+        let bounds = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+        let dpi = dpi(hwnd);
+        let width = scale(1_148, dpi).min(bounds.right - bounds.left - 24);
+        let height = scale(708, dpi).min(bounds.bottom - bounds.top - 24);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            bounds.left + (bounds.right - bounds.left - width) / 2,
+            bounds.top + (bounds.bottom - bounds.top - height) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        SetForegroundWindow(hwnd);
+    }
+    request(Kind::Main, true);
+    with_ui(|ui| ui.backend.sync(false));
+    true
+}
+
+pub(super) fn close() {
+    let previous = with_ui(|ui| {
+        let dashboard = ui.dashboard.take()?;
+        ui.main.surface = Surface::default();
+        ui.main.report = None;
+        Some(dashboard)
+    })
+    .flatten();
+    if let Some(previous) = previous {
+        let _ = previous.window.hide();
+    }
+}
+
+pub(super) fn is_window(hwnd: HWND) -> bool {
+    with_ui(|ui| ui.dashboard.is_some() && ui.main.surface.hwnd == hwnd).unwrap_or(false)
+}
+
+pub(super) fn refresh(hwnd: HWND) -> bool {
+    let Some((window, state, report_changed)) = with_ui(|ui| {
+        if ui.main.surface.hwnd != hwnd || ui.dashboard.is_none() {
+            return None;
+        }
+        let (state, sources, models) = snapshot(ui);
+        let query = ui.main.report.as_ref().map(|report| &report.query);
+        let dashboard = ui.dashboard.as_mut()?;
+        dashboard.sources = sources;
+        dashboard.models = models;
+        let report_changed = dashboard
+            .shown_query
+            .as_ref()
+            .zip(query)
+            .is_some_and(|(old, current)| old != current);
+        dashboard.shown_query = query.cloned();
+        Some((dashboard.window.clone_strong(), state, report_changed))
+    })
+    .flatten() else {
+        return false;
+    };
+
+    let appearance = window.global::<Appearance>();
+    appearance.set_dark(super::dark());
+    let motion_enabled = animations_enabled();
+    appearance.set_motion_enabled(motion_enabled);
+    let old = window.get_data();
+    let changed = report_changed || old.cost != state.cost || old.calendar != state.calendar;
+    window.set_data(state);
+    if changed && motion_enabled {
+        let generation = window.get_plot_generation().wrapping_add(1);
+        window.set_plot_generation(generation);
+        window.set_animate_plot(false);
+        window.set_plot_opacity(0.72);
+        let weak = window.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(20), move || {
+            if let Some(window) = weak.upgrade()
+                && window.get_plot_generation() == generation
+            {
+                window.set_animate_plot(true);
+                window.set_plot_opacity(1.0);
+            }
+        });
+    }
+    true
+}
+
+pub(super) fn list<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
+}
+
+fn filter_keys(names: &[String], selected: Option<&str>) -> (Vec<Option<String>>, i32) {
+    let mut keys = vec![None];
+    keys.extend(names.iter().cloned().map(Some));
+    let mut index = keys.iter().position(|name| name.as_deref() == selected);
+    if index.is_none()
+        && let Some(name) = selected
+    {
+        index = Some(keys.len());
+        keys.push(Some(name.to_owned()));
+    }
+    (keys, index.unwrap_or(0) as i32)
+}
+
+fn snapshot(ui: &Ui) -> (OverviewData, Vec<Option<String>>, Vec<Option<String>>) {
+    let main = &ui.main;
+    let report = main.displayed_report();
+    let (sources, source_index) = filter_keys(
+        report.map_or(&[], |report| report.source_names.as_slice()),
+        main.source.as_deref(),
+    );
+    let (models, model_index) = filter_keys(
+        report.map_or(&[], |report| report.model_names.as_slice()),
+        main.model.as_deref(),
+    );
+    let mut state = OverviewData {
+        period: match main.range {
+            Range::Today => 0,
+            Range::Week => 1,
+            Range::Month => 2,
+            Range::All => 3,
+            Range::Dates(..) => -1,
+        },
+        range_caption: date_text(main.displayed_dates()).into(),
+        source_index,
+        model_index,
+        sources: list(
+            sources
+                .iter()
+                .map(|item| item.as_deref().map_or("全部工具", app_label).into())
+                .collect(),
+        ),
+        models: list(
+            models
+                .iter()
+                .map(|item| item.as_deref().map_or("全部模型", model_name).into())
+                .collect(),
+        ),
+        status: SharedString::from(main.report_error.as_deref().unwrap_or(&ui.status)),
+        busy: ui.busy,
+        pending: main.surface.pending,
+        cost: main.metric == Metric::Cost,
+        calendar: main.chart == Chart::Calendar,
+        group: match main.group {
+            GroupBy::Day => 0,
+            GroupBy::Week => 1,
+            GroupBy::Month => 2,
+        },
+        unit: main.metric.unit().into(),
+        by_model: main.rank == Rank::Models,
+        ..OverviewData::default()
+    };
+    if main.surface.pending && report.is_some() {
+        state.range_caption = format!("{} · 正在更新", state.range_caption).into();
+    } else if main.report_error.is_some() && report.is_some() {
+        state.range_caption = format!("{} · 上次结果", state.range_caption).into();
+    }
+    let totals = report.map(|report| &report.totals);
+    state.total = token_count(totals.and_then(|totals| totals.total)).into();
+    state.spent = usd(totals.and_then(|totals| totals.estimated_usd)).into();
+    state.input = token_count(totals.and_then(|totals| totals.fresh_input)).into();
+    state.output = token_count(totals.and_then(|totals| totals.output)).into();
+    state.cache_read = token_count(totals.and_then(|totals| totals.cache_read)).into();
+    state.cache_write = token_count(totals.and_then(|totals| totals.cache_write)).into();
+    if let Some(totals) = totals {
+        state.records = format!("{} 条用量记录", format_count(Some(totals.records))).into();
+        let unpriced = totals.records.saturating_sub(totals.priced_records);
+        state.price_note = if unpriced != 0 {
+            format!("{} 条未计价", format_count(Some(unpriced))).into()
+        } else if totals.historical_records > 0 {
+            "含已保存的历史估算".into()
+        } else if totals.recorded_cost_records > 0 {
+            "含日志记录费用".into()
+        } else if totals.estimated_usd.is_some() {
+            "按标准 API 单价".into()
+        } else {
+            SharedString::default()
+        };
+    }
+    if let Some(report) = report
+        && let Some(coverage) = report.daily.first().zip(report.daily.last())
+    {
+        let mut notes = vec![format!(
+            "数据覆盖 {} 至 {}",
+            coverage.0.date, coverage.1.date
+        )];
+        let totals = &report.totals;
+        if totals.historical_records > 0 {
+            notes.push(format!(
+                "{} 条历史记录",
+                format_count(Some(totals.historical_records))
+            ));
+        }
+        if totals.recorded_cost_records > 0 {
+            notes.push(format!(
+                "{} 条采用日志费用",
+                format_count(Some(totals.recorded_cost_records))
+            ));
+        }
+        if totals.incomplete {
+            notes.push("部分计数缺失".into());
+        }
+        for (label, count) in [
+            ("模型无价", totals.unpriced.unknown_model),
+            ("缺少计数", totals.unpriced.missing_counts),
+            ("计数冲突", totals.unpriced.invalid_counts),
+            ("缺少费率", totals.unpriced.missing_rate),
+        ] {
+            if count != 0 {
+                notes.push(format!("{label} {}", format_count(Some(count))));
+            }
+        }
+        state.coverage = notes.join(" · ").into();
+    }
+    if state.calendar {
+        fill_calendar(&mut state, main);
+    } else {
+        fill_plot(&mut state, main);
+    }
+    fill_ranking(&mut state, main);
+    (state, sources, models)
+}
+
+fn fill_plot(state: &mut OverviewData, main: &Main) {
+    let points = main
+        .displayed_report()
+        .map_or(&[][..], |report| &report.series[..]);
+    if let Some(reason) = empty_trend(points, main.metric) {
+        state.plot_empty = if main.surface.pending && main.displayed_report().is_none() {
+            "正在读取用量…"
+        } else {
+            reason
+        }
+        .into();
+        return;
+    }
+    let group = main.displayed_group();
+    let (start, end) = main.displayed_dates();
+    let start = period_start(start.unwrap_or(points[0].date), group);
+    let end = period_start(end.unwrap_or(points[points.len() - 1].date), group);
+    let first = period_index(start, group);
+    let span = (period_index(end, group) - first + 1).max(1);
+    let count = span.min(58);
+    let mut columns = vec![None; count as usize];
+    for point in points {
+        let index = ((period_index(point.date, group) - first) * count / span).clamp(0, count - 1);
+        let value = main.metric.value(&point.totals).unwrap_or(0);
+        let slot = &mut columns[index as usize];
+        if slot.is_none_or(|(_, largest)| value >= largest) {
+            *slot = Some((point, value));
+        }
+    }
+    let peak = columns
+        .iter()
+        .flatten()
+        .map(|(_, sum)| *sum)
+        .max()
+        .unwrap_or(0);
+    let selected = main.selected_period.or_else(|| {
+        columns
+            .iter()
+            .rev()
+            .flatten()
+            .find(|(_, value)| *value > 0)
+            .map(|(point, _)| point.date)
+    });
+    state.axis_peak = main.metric.tick(peak).into();
+    state.axis_middle = main.metric.tick(peak / 2).into();
+    state.axis_zero = main.metric.tick(0).into();
+    state.plot_start = period_label(start, group).into();
+    state.plot_end = if start == end {
+        SharedString::default()
+    } else {
+        period_label(end, group).into()
+    };
+    state.bars = list(
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(offset, slot)| {
+                if let Some((point, value)) = slot {
+                    return PlotBar {
+                        ratio: (value as f64 / peak.max(1) as f64) as f32,
+                        present: true,
+                        label: period_label(point.date, group).into(),
+                        detail: main.metric.detail(&point.totals).into(),
+                        selected: Some(point.date) == selected,
+                        day: point.date.num_days_from_ce(),
+                    };
+                }
+                if span > 7 {
+                    return PlotBar::default();
+                }
+                let date = match group {
+                    GroupBy::Day => start.checked_add_days(Days::new(offset as u64)),
+                    GroupBy::Week => start.checked_add_days(Days::new(offset as u64 * 7)),
+                    GroupBy::Month => start.checked_add_months(Months::new(offset as u32)),
+                };
+                PlotBar {
+                    label: date.map_or_else(SharedString::default, |date| {
+                        period_label(date, group).into()
+                    }),
+                    ..PlotBar::default()
+                }
+            })
+            .collect(),
+    );
+}
+
+fn calendar_month(main: &Main) -> NaiveDate {
+    let (_, end) = main.displayed_dates();
+    let recent = main
+        .displayed_report()
+        .and_then(|report| report.daily.last())
+        .map(|point| point.date);
+    let date = main.calendar_month.or(end).or(recent).unwrap_or_else(today);
+    date.with_day(1).unwrap_or(date)
+}
+
+fn fill_calendar(state: &mut OverviewData, main: &Main) {
+    let month = calendar_month(main);
+    let (start, end) = main.displayed_dates();
+    let points = main
+        .displayed_report()
+        .map_or(&[][..], |report| &report.daily[..]);
+    let next = month.checked_add_months(Months::new(1));
+    state.calendar_title = format!("{} 年 {} 月", month.year(), month.month()).into();
+    state.can_prev = month
+        > start
+            .or_else(|| points.first().map(|point| point.date))
+            .unwrap_or_else(today);
+    state.can_next = next.is_some_and(|next| {
+        next <= end
+            .or_else(|| points.last().map(|point| point.date))
+            .unwrap_or_else(today)
+    });
+    let peak = points
+        .iter()
+        .filter(|point| point.date >= month && next.is_none_or(|date| point.date < date))
+        .filter_map(|point| main.metric.value(&point.totals))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut day = month;
+    let weekday = month.weekday().num_days_from_monday();
+    let mut cells = Vec::with_capacity(31);
+    while day.month() == month.month() {
+        let index = (weekday + day.day() - 1) as i32;
+        let totals = points
+            .binary_search_by_key(&day, |point| point.date)
+            .ok()
+            .map(|index| &points[index].totals);
+        let usage = totals
+            .and_then(|totals| main.metric.value(totals))
+            .unwrap_or(0);
+        cells.push(CalendarCell {
+            column: index % 7,
+            row: index / 7,
+            label: day.day().to_string().into(),
+            detail: format!(
+                "{} · {}",
+                day,
+                totals.map_or_else(
+                    || main.metric.detail_value(Some(0)),
+                    |totals| main.metric.detail(totals)
+                )
+            )
+            .into(),
+            intensity: (usage as f64 / peak as f64) as f32,
+            inside: start.is_none_or(|start| day >= start) && end.is_none_or(|end| day <= end),
+            day: day.num_days_from_ce(),
+        });
+        let Some(next) = day.succ_opt() else {
+            break;
+        };
+        day = next;
+    }
+    state.days = list(cells);
+}
+
+fn ranking_rows(main: &Main) -> &[Breakdown] {
+    main.displayed_report()
+        .map_or(&[], |report| match main.rank {
+            Rank::Models => &report.models,
+            Rank::Sources => &report.sources,
+        })
+}
+
+fn fill_ranking(state: &mut OverviewData, main: &Main) {
+    let rows = ranking_rows(main);
+    let pages = rows.len().div_ceil(ROWS_PER_PAGE);
+    let page = main.rank_page.min(pages.saturating_sub(1));
+    if pages > 1 {
+        state.page = format!("{} / {} 页", page + 1, pages).into();
+        state.can_back = page > 0;
+        state.can_forward = page + 1 < pages;
+    }
+    let peak = rows
+        .iter()
+        .filter_map(|row| row.totals.total)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    state.ranks = list(
+        rows.iter()
+            .enumerate()
+            .skip(page * ROWS_PER_PAGE)
+            .take(ROWS_PER_PAGE)
+            .map(|(index, row)| {
+                let title = if main.rank == Rank::Models {
+                    model_name(&row.name)
+                } else {
+                    app_label(&row.name)
+                };
+                let note = if main.rank == Rank::Sources {
+                    format!("{} 条记录", format_count(Some(row.totals.records)))
+                } else if row.totals.historical_records > 0 {
+                    "含历史估算".into()
+                } else if row.totals.recorded_cost_records > 0 {
+                    "含日志记录费用".into()
+                } else {
+                    model_rates(&row.name).map_or_else(
+                        || "未计价".into(),
+                        |rates| {
+                            format!(
+                                "输入 {} · 输出 {}",
+                                rate_label(rates.input),
+                                rate_label(rates.output)
+                            )
+                        },
+                    )
+                };
+                RankingRow {
+                    title: title.into(),
+                    note: note.into(),
+                    usage: token_count(row.totals.total).into(),
+                    cost: usd(row.totals.estimated_usd).into(),
+                    ratio: row.totals.total.unwrap_or(0) as f32 / peak as f32,
+                    index: index as i32,
+                }
+            })
+            .collect(),
+    );
+}
