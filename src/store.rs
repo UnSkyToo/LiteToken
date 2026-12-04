@@ -137,6 +137,10 @@ impl ReportReader {
     pub(crate) fn coverage(&self, dates: &Query) -> rusqlite::Result<SourceCoverages> {
         coverage_in_timezone(&self.connection, dates, &Local)
     }
+
+    pub(crate) fn release_cache(&self) {
+        let _ = self.connection.release_memory();
+    }
 }
 
 impl Store {

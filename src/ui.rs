@@ -11,6 +11,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use chrono::{Days, Local, NaiveDate};
+use slint::{Timer, TimerMode};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
@@ -44,6 +45,7 @@ const WM_CLOSE_OVERVIEW: u32 = WM_APP + 4;
 const WM_CLOSE_QUICK: u32 = WM_APP + 5;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const TRAY_CLICK_TIMER: usize = 1;
+const REPORT_CACHE_IDLE_DELAY: Duration = Duration::from_secs(30);
 
 type DateBounds = (Option<NaiveDate>, Option<NaiveDate>);
 
@@ -333,6 +335,7 @@ struct Ui {
     tray_click_pending: bool,
     skip_tray_selection: bool,
     quick_blurred_at_tray: Option<Instant>,
+    report_cache_timer: Timer,
     sync_details: Option<sync_details::Details>,
     status: String,
     busy: bool,
@@ -349,6 +352,23 @@ impl Ui {
         match kind {
             Kind::Main => self.dashboard.is_some(),
             Kind::Quick => self.quick_panel.is_some(),
+        }
+    }
+
+    fn has_open_report_window(&self) -> bool {
+        self.is_open(Kind::Main) || self.is_open(Kind::Quick)
+    }
+
+    fn schedule_report_cache_release(&self) {
+        if !self.has_open_report_window() {
+            self.report_cache_timer
+                .start(TimerMode::SingleShot, REPORT_CACHE_IDLE_DELAY, || {
+                    with_ui(|ui| {
+                        if !ui.has_open_report_window() {
+                            ui.backend.release_report_cache();
+                        }
+                    });
+                });
         }
     }
 
@@ -431,6 +451,7 @@ pub fn run() -> Result<(), String> {
                 tray_click_pending: false,
                 skip_tray_selection: false,
                 quick_blurred_at_tray: None,
+                report_cache_timer: Timer::default(),
                 sync_details: None,
                 status: "正在检查本地数据源…".into(),
                 busy: false,
@@ -602,14 +623,14 @@ unsafe extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             if !with_ui(|ui| ui.tray_ready).unwrap_or(false) && !register_tray() {
                 quit();
             } else {
-                slint_main::close();
+                close_report_window(Kind::Main);
             }
         }
         WM_CLOSE_QUICK => {
             if with_ui(|ui| ui.quick_panel.is_some() && ui.quick.surface.hwnd as usize == wp)
                 .unwrap_or(false)
             {
-                slint_quick::close();
+                close_report_window(Kind::Quick);
             }
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
@@ -694,7 +715,7 @@ fn toggle_quick(owner: HWND, wait_for_double_click: bool) {
             }
         }
     } else {
-        slint_quick::close();
+        close_report_window(Kind::Quick);
     }
 }
 
@@ -739,6 +760,7 @@ fn activate_main(selection: Option<(Range, Metric)>) {
 }
 
 fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
+    with_ui(|ui| ui.report_cache_timer.stop());
     slint_quick::close();
     if slint_dialogs::focus_open() {
         return Ok(());
@@ -758,7 +780,10 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
     })
     .ok_or_else(|| "无法初始化 LiteToken 主窗口。".to_owned())?;
     if !open {
-        slint_main::show()?;
+        if let Err(error) = slint_main::show() {
+            with_ui(|ui| ui.schedule_report_cache_release());
+            return Err(error);
+        }
     } else if !hwnd.is_null() {
         unsafe {
             if IsIconic(hwnd) != 0 {
@@ -776,7 +801,9 @@ fn show_quick(owner: HWND) {
     if slint_dialogs::focus_open() || with_ui(|ui| ui.is_open(Kind::Quick)).unwrap_or(true) {
         return;
     }
+    with_ui(|ui| ui.report_cache_timer.stop());
     if let Err(error) = slint_quick::show(owner, tray_anchor(owner)) {
+        with_ui(|ui| ui.schedule_report_cache_release());
         eprintln!("{error}");
     }
 }
@@ -805,7 +832,19 @@ fn quick_window_rect(anchor: RECT, work: RECT, size: (i32, i32), dpi: u32) -> RE
     }
 }
 
+fn close_report_window(kind: Kind) {
+    if !with_ui(|ui| ui.is_open(kind)).unwrap_or(false) {
+        return;
+    }
+    match kind {
+        Kind::Main => slint_main::close(),
+        Kind::Quick => slint_quick::close(),
+    }
+    with_ui(|ui| ui.schedule_report_cache_release());
+}
+
 fn quit() {
+    with_ui(|ui| ui.report_cache_timer.stop());
     slint_quick::close();
     slint_main::close();
     if let Some(owner) = with_ui(|ui| ui.owner) {

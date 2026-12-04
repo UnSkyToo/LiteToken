@@ -73,10 +73,13 @@ enum ReadTarget {
     Coverage,
 }
 
-struct ReadRequest {
-    target: ReadTarget,
-    id: u64,
-    query: Query,
+enum ReadRequest {
+    Query {
+        target: ReadTarget,
+        id: u64,
+        query: Query,
+    },
+    ReleaseCache,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -296,19 +299,31 @@ impl Backend {
     }
 
     fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
-        let request = ReadRequest {
+        let request = ReadRequest::Query {
             target,
             id: request_id,
             query,
         };
         let mut pending = self.reports.lock().unwrap();
-        if let Some(previous) = pending.iter_mut().find(|pending| pending.target == target) {
+        pending.retain(|pending| !matches!(pending, ReadRequest::ReleaseCache));
+        if let Some(previous) = pending.iter_mut().find(|pending| {
+            matches!(pending, ReadRequest::Query { target: queued, .. } if *queued == target)
+        }) {
             *previous = request;
         } else {
             pending.push_back(request);
         }
         drop(pending);
         // A queued wakeup is enough for all pending reads.
+        let _ = self.report_ready.try_send(());
+    }
+
+    pub fn release_report_cache(&self) {
+        let mut pending = self.reports.lock().unwrap();
+        if !matches!(pending.back(), Some(ReadRequest::ReleaseCache)) {
+            pending.push_back(ReadRequest::ReleaseCache);
+        }
+        drop(pending);
         let _ = self.report_ready.try_send(());
     }
 
@@ -344,12 +359,18 @@ fn run_reports(
     preferences: &Mutex<Preferences>,
     updates: &UpdateSender,
 ) {
-    let mut reader = None;
+    let mut reader: Option<ReportReader> = None;
     loop {
         let next = reports.lock().unwrap().pop_front();
-        let Some(ReadRequest { target, id, query }) = next else {
+        let Some(request) = next else {
             if wakeups.recv().is_err() {
                 return;
+            }
+            continue;
+        };
+        let ReadRequest::Query { target, id, query } = request else {
+            if let Some(reader) = &reader {
+                reader.release_cache();
             }
             continue;
         };
