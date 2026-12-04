@@ -8,17 +8,19 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 
 参考 CC Switch 的主窗口和托盘用量概览。LiteToken 使用系统字体，以卡片、留白和色阶区分统计层级。主窗口和托盘共用冷灰底、深灰文字和青蓝色，图表、排行、热力图和选中项使用同一色系。[CC Switch 用量统计](https://github.com/farion1231/cc-switch/blob/main/docs/user-manual/zh/4-proxy/4.4-usage.md)
 
+- 当前界面语言为简体中文，工具名、模型名和路径支持中英文混排。
 - 双击可执行文件或托盘图标打开主窗口，重复启动时唤起现有主窗口。关闭主窗口后保留托盘图标。
 - 右键托盘图标，在图标上方打开集成用量与操作的无边框浮窗。左键单击在系统双击等待时间后打开同一浮窗。失焦或按 Esc 时收起并释放窗口。日期可选今天、近 7 天、近 30 天和全部，趋势可切换 Token 或费用。「全部」按连续日期区间汇总，悬停显示对应起止日期与指标合计。底部提供打开主界面、立即同步和退出。[Windows 双击消息](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttondblclk)
 - Slint 主窗口将标题和操作放在同一顶栏，自选日期与快捷日期共用一组控件。宽窗口将总 Token、预估费用以及输入、输出和缓存明细放在一行，窄窗口将明细排到第二行。趋势或月历热力图与排行共用一个面板，窄窗口上下排列。「模型／工具」页签位于排行标题旁。排行按可用高度调整每页行数，仅有多页时在列表底部显示页码和翻页按钮。趋势支持日、周、月聚合，短日期范围的刻度与柱对齐。点击热力图中的某一天可查看当天用量。
+- 「设置」和「自选日期」在主窗口内打开 Slint 对话框。数据源路径可粘贴或清空后恢复自动查找。日期可输入或从日历选择，统计包含起止两天。按 Esc 关闭对话框。
 - 切换筛选时继续显示上次报表和日期，并标明更新中。新报表和对应日期一起显示。主窗口切换日期、Token／费用或趋势／日历时，图表和对应坐标轴、单位一起更新，再以约 180 毫秒渐显。连续点击以最后一次选择为准，动画遵循 Windows 的动画偏好。
 - 预估费用旁的图标打开「费用详情」，依据当前报表显示计价覆盖率、日志金额、公开 API 估算、历史日汇总和自动审查估算。未计价记录按工具与模型列出原因。自动审查默认按 $0，勾选后按 GPT-5.6 Luna 估算。
 - 浮窗先展示已有用量，再按需在后台同步。主窗口底部固定显示同步状态、数据覆盖和「关于」。首次导入时显示进度，数据源未找到或筛选结果为空时显示相应提示。
 
 ## 技术路线
 
-- 用 Rust 和 `windows-sys` 调用 Win32。托盘图标由 `Shell_NotifyIconW` 注册，窗口、菜单和编辑控件使用系统 API，趋势和热力图使用 GDI 绘制。界面按需重绘，窗口关闭时销毁绘制资源。[Windows Rust 绑定](https://github.com/microsoft/windows-rs) · [系统托盘](https://learn.microsoft.com/en-us/windows/win32/shell/notification-area) · [原生绘制](https://learn.microsoft.com/en-us/windows/win32/gdi/windows-gdi)
-- `slint-ui` 构建使用 Slint 绘制主窗口和用量浮窗。两者共用配色、控件、Winit 软件渲染和 Windows 系统字体，界面定义和图标编译到同一个 EXE。任务栏图标与设置窗口由 Win32 提供。Windows 启用高对比度时使用 Win32/GDI 界面。[Slint Winit 后端](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/)
+- 所有应用界面都由 Slint 绘制，包括主窗口、托盘用量浮窗、设置、自选日期、详情和启动错误提示。界面共用配色、Winit 软件渲染和 Windows 系统字体，定义和图标编译到同一个 EXE。Windows 启用高对比度时，Slint 使用系统高对比度配色。[Slint Winit 后端](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/)
+- 通过 `windows-sys` 接入系统托盘、单实例唤起、主题与 DPI。托盘图标由 `Shell_NotifyIconW` 注册，隐藏消息窗口接收 Windows 通知。界面关闭时释放 Slint 窗口资源。[Windows Rust 绑定](https://github.com/microsoft/windows-rs) · [系统托盘](https://learn.microsoft.com/en-us/windows/win32/shell/notification-area)
 - 托盘参考 CC Switch 将系统图标与无边框浮窗分开的做法。CC Switch 用 Tauri 注册托盘图标，在 Windows 用 WebView2 显示 React 面板。LiteToken 通过 `Shell_NotifyIconGetRect` 取图标位置，按当前显示器的工作区和缩放摆放 Slint 浮窗。[CC Switch 托盘注册](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/lib.rs#L1173-L1189) · [浮窗实现](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/tray_panel.rs#L412-L447) · [Tauri Windows WebView2](https://v2.tauri.app/reference/webview-versions/#webview2-windows)
 - 逐行读取会话日志，用 `serde_json` 解析统计所需字段，使用 `rusqlite` 将 SQLite 静态链接进程序。Release 构建使用 MSVC 目标与 Windows GUI 子系统，静态链接 C 运行库，在干净的 Windows 11 环境核对可执行文件的依赖与离线启动。[SQLite 静态构建](https://github.com/rusqlite/rusqlite#notes-on-building-rusqlite-and-libsqlite3-sys) · [Rust C 运行库链接](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)
 - 单进程运行，同步线程负责分批导入，查询线程通过 SQLite WAL 读取已提交的快照。浮窗与主窗口共用查询逻辑，各自保留最新的待处理筛选请求。启动、打开用量界面或手动同步时按需检查增量，合并重叠的同步请求。关闭界面时释放绘制资源，导入时限制读取缓冲和写入批次。用量数据库与配置存放于 `%LOCALAPPDATA%\LiteToken`。
@@ -49,9 +51,43 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 
 空闲工作集使用稳定后 60 秒内每秒采样的最大值，首次导入使用进程峰值工作集。保存测试环境的 Windows 版本、缩放比例和样本信息，以便复测。[Windows 进程内存指标](https://learn.microsoft.com/en-us/windows/win32/psapi/process-memory-usage-information)
 
-### 二版发布与 UI 选型
+### 二版发布
 
-二版继续交付解压后可直接运行的 Windows x64 便携包。EXE、字体、图标和必要的运行库可以作为配套文件分发。评估 UI 原型时，以 v0.6.1 的实测数据为基线，对比完整 ZIP 体积、解压后运行文件总量，以及主窗口和托盘驻留的工作集与空闲 CPU。随包发布的所有资源和 DLL 都计入体积。
+二版继续交付解压后可直接运行的 Windows x64 便携包。EXE、字体、图标和必要的运行库可以作为配套文件分发。用完整的 Slint Release 构建验收 ZIP 体积、解压后程序文件总量，以及主窗口和托盘驻留的工作集与空闲 CPU。随包发布的所有资源和 DLL 都计入体积。
+
+### Slint 统一界面
+
+Windows x64 Release 单 EXE 为 8.97 MiB。使用独立应用数据目录和 100,000 条合成记录验收了中英文路径设置、取消与恢复自动查找、中文日历、日期校验、同步详情、启动错误提示和托盘交互。默认 Slint 构建通过 46 项 Rust 测试。
+
+主窗口与关闭界面后的托盘各采样 60 秒。峰值工作集分别为 33.16 MiB 和 30.07 MiB，空闲 CPU 均为单逻辑核心的 0.00%。托盘峰值比 30 MiB 目标高 0.07 MiB。
+
+### v0.8.8 Slint 排版数据精简
+
+Slint 1.19.1 在桌面构建中启用 Parley 的附加断词词典。为简体中文界面和中英文混排保留基础 Unicode 排版，发布构建使用 `vendor/parley` 中的 Parley 0.12.0。补丁只在 Cargo 清单中停止转发 `complex-scripts` 特性。升级 Slint 或 Parley 时检查能否用上游选项移除此补丁，并核对中文以及中英文混合路径的显示和换行。[Parley 0.12.0 源码](https://github.com/linebender/parley/tree/6e1143dda817360dd3a2a64f9133c6e5dfabd881/parley)
+
+同一版本的 Windows x64 Release EXE 从 11.70 MiB 降到 8.78 MiB，减少 24.9%。仅压缩 EXE 的 ZIP 从 6.01 MiB 降到 3.91 MiB。把精简版 EXE 单独复制到空目录后，核对了主窗口、经托盘消息打开的用量浮窗，以及同步详情中换行显示的中英文长路径。
+
+在 Windows 11 x64（内部版本 26300.9974）用已有的 100,000 条合成记录，分别采样主窗口和关闭界面后的托盘驻留各 60 秒。工作集峰值分别为 40.44 MiB 和 36.96 MiB，空闲 CPU 均为单逻辑核心的 0.00%。托盘工作集高于原定的 30 MiB 目标。Slint 和 Win32 两种 Release 构建各通过 45 项测试。
+
+### v0.8.8 Slint 同步详情
+
+主窗口内嵌同步详情面板，工具选择、统计项和路径沿用主窗口的配色与字体。右上角关闭图标、Esc 或点击面板外都可关闭。检查路径支持选择和复制。
+
+使用独立 Windows 版验证了关闭图标、路径栏内按 Esc、点背景关闭、切换工具和同步完成后刷新。路径栏通过可访问性接口确认为只读，并核对了完整的合成路径。
+
+用同一份 100,000 条记录的样本打开并关闭详情后，各采样 60 秒。主窗口最大工作集为 39.66 MiB、单逻辑核心空闲 CPU 为 0.08%。托盘分别为 36.64 MiB 和 0.00%。0.8.7 同样在打开并关闭详情后的托盘工作集为 40.46 MiB。单 EXE 为 11.70 MiB，便携 ZIP 为 6.11 MiB。
+
+### v0.8.7 同步详情与数据覆盖
+
+点击主窗口的同步状态可以按工具查看最近检查结果。同步摘要记录实际检查的文件或目录、文件和错误计数及最近成功同步时间。同步成功时间取最近一次检查了文件且无读取异常的时间，跳过的记录另行列出。修改读取路径会重新开始记录该工具的同步状态。
+
+同步详情按需查询用量库的已提交快照，展示各工具已入库的最早、最晚日期和主窗口所选日期内是否有记录。旧版保存的历史日汇总也纳入覆盖范围。同步完成时会刷新已打开的详情。
+
+Windows 桌面验证使用合成日志和含中文及空格的路径，覆盖路径未找到、目录无日志、跳过坏行、压缩归档读取异常、日期空档和日志移出后的本地历史覆盖。保持写入事务时可以打开详情查看上一次已提交的用量，日志追加同步完成后会刷新日期。读取异常后仍保留此前成功同步的时间。
+
+沿用 0.8.6 的 1 GiB、100,000 条记录样本，每种筛选复测 30 次。今天、近 7 天、近 30 天、全部、选中模型和清除模型的 P95 分别为 31、49、155、110、33 和 58 毫秒。两种 Release 构建各通过 45 项 Rust 测试，Slint 构建通过 Clippy。
+
+常规托盘驻留的 60 秒最大工作集为 36.11 MiB，0.8.6 同类场景为 33.39 MiB。打开并关闭同步详情后，主窗口和托盘的 60 秒最大工作集分别为 43.63 MiB 和 40.46 MiB。两种托盘场景的单逻辑核心空闲 CPU 均为 0.00%，工作集高于原定的 30 MiB 目标。单 EXE 为 11.48 MiB，便携 ZIP 为 6.03 MiB。
 
 ### v0.8.6 后台同步与查询响应
 

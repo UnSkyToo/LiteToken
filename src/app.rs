@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io;
@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::collect::{self, SourceStats, SyncStats};
-use crate::domain::{Query, Report, ReviewExemption, Source, SourcePaths};
+use crate::domain::{Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths};
 use crate::store::{ReportReader, Store};
 
 #[cfg(test)]
@@ -25,7 +25,7 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Backend {
     requests: Sender<Request>,
-    reports: Arc<Mutex<VecDeque<ReportRequest>>>,
+    reports: Arc<Mutex<VecDeque<ReadRequest>>>,
     report_ready: SyncSender<()>,
     updates: Receiver<Update>,
     preferences: Arc<Mutex<Preferences>>,
@@ -49,6 +49,10 @@ pub enum Update {
         request_id: u64,
         message: String,
     },
+    Coverage {
+        request_id: u64,
+        coverage: Option<SourceCoverages>,
+    },
     Sync {
         status: String,
         busy: bool,
@@ -63,10 +67,28 @@ enum Request {
     CodexReviewPricing(bool),
 }
 
-struct ReportRequest {
-    target: ReportTarget,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadTarget {
+    Report(ReportTarget),
+    Coverage,
+}
+
+struct ReadRequest {
+    target: ReadTarget,
     id: u64,
     query: Query,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SourceSync {
+    pub paths: Vec<String>,
+    pub checked_at: i64,
+    pub last_success_at: Option<i64>,
+    pub found: bool,
+    pub files: u64,
+    pub compressed_files: u64,
+    pub skipped: u64,
+    pub io_errors: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -75,9 +97,48 @@ struct Preferences {
     paths: SourcePaths,
     status: Option<String>,
     codex_review_luna: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    source_sync: BTreeMap<String, SourceSync>,
     // Preserve date confirmations saved by older versions.
     #[serde(skip_serializing_if = "Option::is_none")]
     review_exemption: Option<ReviewExemption>,
+}
+
+impl Preferences {
+    fn apply_paths(&mut self, paths: SourcePaths) {
+        for source in Source::ALL {
+            if self.paths.get(source) != paths.get(source) {
+                self.source_sync.remove(source.id());
+            }
+        }
+        self.paths = paths;
+    }
+
+    fn record_sync(&mut self, checked: i64, stats: SyncStats) {
+        for (source, stats) in Source::ALL.into_iter().zip(stats) {
+            let last_success_at = if stats.files != 0 && stats.io_errors == 0 {
+                Some(checked)
+            } else {
+                self.source_sync
+                    .get(source.id())
+                    .filter(|previous| previous.paths == stats.paths)
+                    .and_then(|previous| previous.last_success_at)
+            };
+            self.source_sync.insert(
+                source.id().to_owned(),
+                SourceSync {
+                    paths: stats.paths,
+                    checked_at: checked,
+                    last_success_at,
+                    found: stats.found,
+                    files: stats.files,
+                    compressed_files: stats.compressed_files,
+                    skipped: stats.skipped,
+                    io_errors: stats.io_errors,
+                },
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -187,6 +248,14 @@ impl Backend {
         self.preferences.lock().unwrap().paths.clone()
     }
 
+    pub fn source_sync(&self, source: Source) -> (String, Option<SourceSync>) {
+        let preferences = self.preferences.lock().unwrap();
+        (
+            preferences.paths.get(source).to_owned(),
+            preferences.source_sync.get(source.id()).cloned(),
+        )
+    }
+
     pub fn set_paths(&self, paths: SourcePaths) {
         let _ = self.requests.send(Request::SourcePaths(paths));
     }
@@ -206,7 +275,28 @@ impl Backend {
     }
 
     pub fn request_report(&self, target: ReportTarget, request_id: u64, query: Query) {
-        let request = ReportRequest {
+        self.request_read(ReadTarget::Report(target), request_id, query);
+    }
+
+    pub fn request_coverage(
+        &self,
+        request_id: u64,
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+    ) {
+        self.request_read(
+            ReadTarget::Coverage,
+            request_id,
+            Query {
+                start,
+                end,
+                ..Query::default()
+            },
+        );
+    }
+
+    fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
+        let request = ReadRequest {
             target,
             id: request_id,
             query,
@@ -218,7 +308,7 @@ impl Backend {
             pending.push_back(request);
         }
         drop(pending);
-        // A queued wakeup is enough, even when both surfaces have pending reports.
+        // A queued wakeup is enough for all pending reads.
         let _ = self.report_ready.try_send(());
     }
 
@@ -249,7 +339,7 @@ impl UpdateSender {
 
 fn run_reports(
     database: &Path,
-    reports: &Mutex<VecDeque<ReportRequest>>,
+    reports: &Mutex<VecDeque<ReadRequest>>,
     wakeups: Receiver<()>,
     preferences: &Mutex<Preferences>,
     updates: &UpdateSender,
@@ -257,33 +347,47 @@ fn run_reports(
     let mut reader = None;
     loop {
         let next = reports.lock().unwrap().pop_front();
-        let Some(ReportRequest { id, query, .. }) = next else {
+        let Some(ReadRequest { target, id, query }) = next else {
             if wakeups.recv().is_err() {
                 return;
             }
             continue;
         };
-        let review_luna = preferences.lock().unwrap().codex_review_luna;
         if reader.is_none() {
             reader = ReportReader::open(database).ok();
         }
-        match reader
-            .as_ref()
-            .and_then(|reader| reader.report(&query, review_luna).ok())
-        {
-            Some(report) => updates.publish(Update::Report {
-                request_id: id,
-                query,
-                report: Box::new(report),
-            }),
-            None => {
-                reader = None;
-                updates.publish(Update::ReportError {
-                    request_id: id,
-                    message: "无法读取本地用量数据库。".into(),
-                });
+        let update = match target {
+            ReadTarget::Report(_) => {
+                let review_luna = preferences.lock().unwrap().codex_review_luna;
+                match reader
+                    .as_ref()
+                    .and_then(|reader| reader.report(&query, review_luna).ok())
+                {
+                    Some(report) => Update::Report {
+                        request_id: id,
+                        query,
+                        report: Box::new(report),
+                    },
+                    None => Update::ReportError {
+                        request_id: id,
+                        message: "无法读取本地用量数据库。".into(),
+                    },
+                }
             }
+            ReadTarget::Coverage => Update::Coverage {
+                request_id: id,
+                coverage: reader
+                    .as_ref()
+                    .and_then(|reader| reader.coverage(&query).ok()),
+            },
+        };
+        if matches!(
+            &update,
+            Update::ReportError { .. } | Update::Coverage { coverage: None, .. }
+        ) {
+            reader = None;
         }
+        updates.publish(update);
     }
 }
 
@@ -296,13 +400,13 @@ impl SyncWorker {
             }
             Request::SourcePaths(paths) => {
                 let mut preferences = self.preferences.lock().unwrap().clone();
-                preferences.paths = SourcePaths {
+                preferences.apply_paths(SourcePaths {
                     claude: paths.claude.trim().to_owned(),
                     codex: paths.codex.trim().to_owned(),
                     opencode: paths.opencode.trim().to_owned(),
                     gemini: paths.gemini.trim().to_owned(),
                     antigravity: paths.antigravity.trim().to_owned(),
-                };
+                });
                 if save_preferences(&self.directory, &preferences).is_err() {
                     self.updates
                         .publish(Update::Error("无法保存日志路径。".into()));
@@ -365,6 +469,7 @@ impl SyncWorker {
                 let status = sync_status(&stats);
                 let mut preferences = self.preferences.lock().unwrap().clone();
                 preferences.status = Some(status.clone());
+                preferences.record_sync(Local::now().timestamp(), stats);
                 let _ = save_preferences(&self.directory, &preferences);
                 *self.preferences.lock().unwrap() = preferences;
                 self.updates.publish(Update::Sync {

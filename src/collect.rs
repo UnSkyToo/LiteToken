@@ -20,12 +20,22 @@ const ZSTD_WINDOW_LOG: u32 = 23;
 
 #[derive(Default)]
 pub(crate) struct SourceStats {
+    pub paths: Vec<String>,
     pub found: bool,
     pub files: u64,
     pub compressed_files: u64,
     pub changes: usize,
     pub skipped: u64,
     pub io_errors: u64,
+}
+
+impl SourceStats {
+    fn record_roots(&mut self, roots: &[PathBuf]) {
+        self.paths = roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+    }
 }
 
 pub(crate) type SyncStats = [SourceStats; Source::ALL.len()];
@@ -62,7 +72,9 @@ pub(crate) fn synchronize(
             }
             Ok(())
         };
-        for root in roots(source, paths.get(source)) {
+        let roots = roots(source, paths.get(source));
+        stats.record_roots(&roots);
+        for root in roots {
             let Some(metadata) = metadata(&root, stats) else {
                 continue;
             };

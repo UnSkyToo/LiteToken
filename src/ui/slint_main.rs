@@ -5,21 +5,29 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::{
     event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
 };
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+use slint::{CloseRequestResponse, Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use windows_sys::Win32::{
+    Foundation::HWND,
+    Graphics::Gdi::{
+        COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
+        MONITOR_DEFAULTTONEAREST, MonitorFromWindow, SYS_COLOR_INDEX,
+    },
+    UI::WindowsAndMessaging::{
+        PostMessageW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    },
+};
 
-use crate::domain::app_label;
+use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
-use super::draw::scale;
 use super::view::{
     date_text, empty_trend, format_count, model_name, period_index, period_label, period_start,
     review_price_note, token_count,
 };
 use super::{
     Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
-    WM_CLOSE_OVERVIEW, animations_enabled, dialog, dpi, handle_action, high_contrast, request,
-    set_title_theme, set_window_icons, today, with_ui, work_area,
+    WM_CLOSE_OVERVIEW, animations_enabled, dpi, handle_action, high_contrast, scale,
+    set_title_theme, set_window_icons, slint_dialogs, sync_details, today, with_ui, work_area,
 };
 
 slint::include_modules!();
@@ -33,14 +41,7 @@ pub(super) struct Dashboard {
 
 pub(super) fn configure() -> Result<(), String> {
     let mut builder = EventLoop::with_user_event();
-    builder.with_dpi_aware(false).with_msg_hook(|msg| {
-        let modal = with_ui(|ui| ui.dialog).unwrap_or_default();
-        if modal.is_null() {
-            return false;
-        }
-        let mut message = unsafe { msg.cast::<MSG>().read() };
-        dialog::process_message(modal, &mut message)
-    });
+    builder.with_dpi_aware(false);
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -51,14 +52,80 @@ pub(super) fn configure() -> Result<(), String> {
 }
 
 fn dispatch(action: Action) {
-    if let Some(hwnd) = with_ui(|ui| ui.main.surface.hwnd).filter(|hwnd| !hwnd.is_null()) {
-        handle_action(hwnd, Kind::Main, action);
-    }
+    handle_action(Kind::Main, action);
+}
+
+pub(super) fn main_window() -> Option<Overview> {
+    with_ui(|ui| {
+        ui.dashboard
+            .as_ref()
+            .map(|dashboard| dashboard.window.clone_strong())
+    })
+    .flatten()
+}
+
+pub(super) fn apply_appearance(appearance: Appearance<'_>) {
+    let contrast = high_contrast();
+    let dark = if contrast {
+        let canvas = system_color(COLOR_WINDOW);
+        let luminance = 299 * u32::from(canvas.red())
+            + 587 * u32::from(canvas.green())
+            + 114 * u32::from(canvas.blue());
+        appearance.set_system_palette(SystemPalette {
+            canvas,
+            ink: system_color(COLOR_WINDOWTEXT),
+            selection: system_color(COLOR_HIGHLIGHT),
+            selected_ink: system_color(COLOR_HIGHLIGHTTEXT),
+        });
+        luminance < 128_000
+    } else {
+        super::dark()
+    };
+    appearance.set_dark(dark);
+    appearance.set_high_contrast(contrast);
+    appearance.set_motion_enabled(!contrast && animations_enabled());
+}
+
+fn system_color(index: SYS_COLOR_INDEX) -> Color {
+    let color = unsafe { GetSysColor(index) };
+    Color::from_rgb_u8(color as u8, (color >> 8) as u8, (color >> 16) as u8)
+}
+
+pub(super) fn show_startup_error(message: &str) {
+    let Ok(window) = StartupError::new() else {
+        return;
+    };
+    apply_appearance(window.global::<Appearance>());
+    window.set_message(message.into());
+    let weak = window.as_weak();
+    window.on_dismiss(move || {
+        if let Some(window) = weak.upgrade() {
+            let _ = window.hide();
+        }
+    });
+    let _ = window.run();
 }
 
 fn hook_controls(window: &Overview) {
+    slint_dialogs::hook_controls(window);
     window.on_settings(|| dispatch(Action::Settings));
     window.on_sync_now(|| dispatch(Action::Sync));
+    window.on_sync_details(|| dispatch(Action::SyncDetails));
+    window.on_close_sync_details(|| {
+        with_ui(|ui| ui.sync_details = None);
+        refresh_sync_details();
+    });
+    window.on_select_sync_tool(|index| {
+        let index = index as usize;
+        if index < Source::ALL.len() {
+            with_ui(|ui| {
+                if let Some(details) = ui.sync_details.as_mut() {
+                    details.tool_index = index;
+                }
+            });
+            refresh_sync_details();
+        }
+    });
     window.on_custom_range(|| dispatch(Action::CustomRange));
     window.on_select_range(|index| {
         if let Some(&range) =
@@ -157,16 +224,19 @@ fn hook_controls(window: &Overview) {
         }
     });
     window.on_rank_capacity_changed(|| {
-        let _ = slint::invoke_from_event_loop(|| {
-            if let Some(hwnd) = with_ui(|ui| ui.main.surface.hwnd) {
-                super::invalidate(hwnd);
-            }
-        });
+        let _ = slint::invoke_from_event_loop(refresh);
     });
     window.on_set_codex_review_luna(|enabled| {
         with_ui(|ui| ui.backend.set_codex_review_luna(enabled));
     });
-    window.window().on_close_requested(|| {
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade()
+            && window.get_editor_open()
+        {
+            window.invoke_close_editor();
+            return CloseRequestResponse::KeepWindowShown;
+        }
         if let Some(owner) = with_ui(|ui| ui.owner) {
             unsafe { PostMessageW(owner, WM_CLOSE_OVERVIEW, 0, 0) };
         }
@@ -174,29 +244,20 @@ fn hook_controls(window: &Overview) {
     });
 }
 
-pub(super) fn show() -> bool {
-    if high_contrast() {
-        return false;
-    }
-    if with_ui(|ui| ui.dashboard.is_some()).unwrap_or(false) {
-        return true;
-    }
-    let Ok(window) = Overview::new() else {
-        return false;
-    };
-    let Some((data, sources, models)) = with_ui(|ui| snapshot(ui, window.get_rank_capacity()))
-    else {
-        return false;
-    };
+pub(super) fn show() -> Result<(), String> {
+    let window =
+        Overview::new().map_err(|error| format!("无法打开 LiteToken 主窗口（{error}）"))?;
+    let (data, sources, models) = with_ui(|ui| snapshot(ui, window.get_rank_capacity()))
+        .ok_or_else(|| "无法加载 LiteToken 主窗口。".to_owned())?;
     hook_controls(&window);
-    window.global::<Appearance>().set_dark(super::dark());
-    window
-        .global::<Appearance>()
-        .set_motion_enabled(animations_enabled());
+    apply_appearance(window.global::<Appearance>());
     window.set_data(data);
-    if window.show().is_err() {
-        return false;
-    }
+    window.set_sync_tools(list(
+        Source::ALL.iter().map(|tool| tool.label().into()).collect(),
+    ));
+    window
+        .show()
+        .map_err(|error| format!("无法显示 LiteToken 主窗口（{error}）"))?;
     with_ui(|ui| {
         ui.dashboard = Some(Dashboard {
             window: window.clone_strong(),
@@ -208,7 +269,7 @@ pub(super) fn show() -> bool {
     if !attach_native_window(&window) {
         wait_for_native_window(window.as_weak(), 50);
     }
-    true
+    Ok(())
 }
 
 fn wait_for_native_window(window: slint::Weak<Overview>, attempts: u8) {
@@ -216,16 +277,8 @@ fn wait_for_native_window(window: slint::Weak<Overview>, attempts: u8) {
         let Some(view) = window.upgrade() else {
             return;
         };
-        if attach_native_window(&view) {
-            return;
-        }
-        if attempts > 1 {
+        if !attach_native_window(&view) && attempts > 1 {
             wait_for_native_window(window, attempts - 1);
-        } else {
-            close();
-            if let Some(instance) = with_ui(|ui| ui.instance) {
-                super::show_classic_main(instance);
-            }
         }
     });
 }
@@ -262,8 +315,6 @@ fn attach_native_window(window: &Overview) -> bool {
         );
         SetForegroundWindow(hwnd);
     }
-    request(Kind::Main, true);
-    with_ui(|ui| ui.backend.sync(false));
     true
 }
 
@@ -272,6 +323,7 @@ pub(super) fn close() {
         let dashboard = ui.dashboard.take()?;
         ui.main.surface = Surface::default();
         ui.main.report = None;
+        ui.sync_details = None;
         Some(dashboard)
     })
     .flatten();
@@ -280,15 +332,39 @@ pub(super) fn close() {
     }
 }
 
-pub(super) fn is_window(hwnd: HWND) -> bool {
-    with_ui(|ui| ui.dashboard.is_some() && ui.main.surface.hwnd == hwnd).unwrap_or(false)
+pub(super) fn refresh_sync_details() {
+    let Some((window, view)) = with_ui(|ui| {
+        let window = ui.dashboard.as_ref()?.window.clone_strong();
+        let view = ui
+            .sync_details
+            .as_ref()
+            .and_then(|details| {
+                let text = sync_details::view(ui, details.tool_index)?;
+                Some(SyncDetailsView {
+                    open: true,
+                    tool_index: details.tool_index as i32,
+                    scope: text.scope.into(),
+                    status: text.status.into(),
+                    warning: text.warning,
+                    counts: text.counts.into(),
+                    checked: text.checked.into(),
+                    last_success: text.last_success.into(),
+                    coverage: text.coverage.into(),
+                    date_hint: text.date_hint.into(),
+                    paths: text.paths.into(),
+                })
+            })
+            .unwrap_or_default();
+        Some((window, view))
+    })
+    .flatten() else {
+        return;
+    };
+    window.set_sync_details_view(view);
 }
 
-pub(super) fn refresh(hwnd: HWND) -> bool {
+pub(super) fn refresh() {
     let Some((window, state, report_changed)) = with_ui(|ui| {
-        if ui.main.surface.hwnd != hwnd {
-            return None;
-        }
         let capacity = ui.dashboard.as_ref()?.window.get_rank_capacity();
         let (state, sources, models) = snapshot(ui, capacity);
         let query = ui.main.report.as_ref().map(|report| &report.query);
@@ -304,13 +380,12 @@ pub(super) fn refresh(hwnd: HWND) -> bool {
         Some((dashboard.window.clone_strong(), state, report_changed))
     })
     .flatten() else {
-        return false;
+        return;
     };
 
     let appearance = window.global::<Appearance>();
-    appearance.set_dark(super::dark());
-    let motion_enabled = animations_enabled();
-    appearance.set_motion_enabled(motion_enabled);
+    apply_appearance(window.global::<Appearance>());
+    let motion_enabled = appearance.get_motion_enabled();
     let old = window.get_data();
     let changed = report_changed || old.cost != state.cost || old.calendar != state.calendar;
     window.set_data(state);
@@ -329,7 +404,6 @@ pub(super) fn refresh(hwnd: HWND) -> bool {
             }
         });
     }
-    true
 }
 
 pub(super) fn list<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {

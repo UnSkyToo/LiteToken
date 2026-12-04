@@ -107,6 +107,14 @@ pub struct Query {
     pub group: GroupBy,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SourceCoverage {
+    pub dates: Option<(NaiveDate, NaiveDate)>,
+    pub in_range: bool,
+}
+
+pub type SourceCoverages = [SourceCoverage; Source::ALL.len()];
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReviewExemption {
     start_day: i32,

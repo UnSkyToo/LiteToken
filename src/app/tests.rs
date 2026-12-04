@@ -100,6 +100,28 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     backend.request_report(ReportTarget::Quick, 3, all.clone());
     assert_eq!(await_report(&backend, 2, &claude).totals.total, Some(20));
     assert_eq!(await_report(&backend, 3, &all).totals.total, Some(20));
+    backend.request_coverage(6, None, None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match backend
+            .updates
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            Update::Coverage {
+                request_id: 6,
+                coverage: Some(coverage),
+            } => {
+                assert!(coverage[0].in_range);
+                assert_eq!(coverage[1], crate::domain::SourceCoverage::default());
+                break;
+            }
+            Update::Coverage { .. } | Update::Sync { busy: false, .. } => {
+                panic!("coverage should arrive from committed data during sync");
+            }
+            _ => {}
+        }
+    }
 
     batch.commit("pending", &Cursor::default()).unwrap();
     drop(writer);
@@ -135,4 +157,44 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
         updates.recv_timeout(Duration::from_secs(3)),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_change() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(
+        directory.path().join("settings.json"),
+        r#"{"paths":{"codex":"合成 归档"},"status":null}"#,
+    )
+    .unwrap();
+    let (mut preferences, error) = load_preferences(directory.path());
+    assert!(!error);
+    assert!(preferences.source_sync.is_empty());
+    let run = |io_errors| {
+        let mut stats: SyncStats = std::array::from_fn(|_| SourceStats::default());
+        stats[1] = SourceStats {
+            paths: vec!["合成 归档".into()],
+            found: true,
+            files: 1,
+            compressed_files: 1,
+            io_errors,
+            ..SourceStats::default()
+        };
+        stats
+    };
+    preferences.record_sync(100, run(0));
+    preferences.record_sync(200, run(1));
+    save_preferences(directory.path(), &preferences).unwrap();
+    let (mut refreshed, error) = load_preferences(directory.path());
+    assert!(!error);
+    let codex = &refreshed.source_sync["codex"];
+    assert_eq!(codex.checked_at, 200);
+    assert_eq!(codex.last_success_at, Some(100));
+    assert_eq!(codex.io_errors, 1);
+    refreshed.apply_paths(SourcePaths {
+        codex: "另一目录".into(),
+        ..SourcePaths::default()
+    });
+    assert!(!refreshed.source_sync.contains_key("codex"));
+    assert!(refreshed.source_sync.contains_key("claude"));
 }

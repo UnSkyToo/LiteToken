@@ -16,18 +16,22 @@ use slint::winit_030::{
 use slint::{CloseRequestResponse, ComponentHandle};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
-    Graphics::{Dwm::*, Gdi::*},
+    Graphics::{
+        Dwm::*,
+        Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect},
+    },
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
 use crate::{domain::Period, pricing::usd};
 
-use super::slint_main::{Appearance, QuickBar, QuickData, QuickPanel, list, native_handle};
+use super::slint_main::{
+    Appearance, QuickBar, QuickData, QuickPanel, apply_appearance, list, native_handle,
+};
 use super::view::{TrendBar, empty_trend, format_count, price_note, short_date, token_count};
 use super::{
-    Action, DateBounds, Kind, Metric, Range, Surface, Ui, WM_CLOSE_QUICK, animations_enabled,
-    close_quick_on_blur, dpi, draw::scale, handle_action, high_contrast, quick_window_rect,
-    request, show_classic_quick, with_ui, work_area,
+    Action, DateBounds, Kind, Metric, Range, Surface, Ui, WM_CLOSE_QUICK, close_quick_on_blur, dpi,
+    handle_action, quick_window_rect, request, with_ui, work_area,
 };
 
 const POPUP_SIZE: (i32, i32) = (344, 414);
@@ -63,10 +67,7 @@ pub(super) fn window_attributes(attributes: WindowAttributes) -> WindowAttribute
         ))
 }
 
-pub(super) fn show(owner: HWND, anchor: RECT) -> bool {
-    if high_contrast() {
-        return false;
-    }
+pub(super) fn show(owner: HWND, anchor: RECT) -> Result<(), String> {
     let monitor = unsafe { MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST) };
     let mut effective_dpi = 0;
     let mut vertical_dpi = 0;
@@ -82,10 +83,6 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> bool {
         effective_dpi = dpi(owner);
     }
     let rect = quick_window_rect(anchor, work_area(monitor), POPUP_SIZE, effective_dpi);
-    let minimum = scale(250, effective_dpi);
-    if rect.right - rect.left < minimum || rect.bottom - rect.top < minimum {
-        return false;
-    }
     let placement = Placement { owner, rect };
     let popup = PENDING_PLACEMENT.with(|pending| {
         pending.set(Some(placement));
@@ -93,20 +90,21 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> bool {
         pending.set(None);
         popup
     });
-    let (Ok(popup), Some(data)) = (popup, with_ui(|ui| snapshot(ui))) else {
-        return false;
-    };
+    let popup = popup.map_err(|error| format!("无法打开 LiteToken 托盘浮窗（{error}）"))?;
+    let data = with_ui(|ui| snapshot(ui)).ok_or_else(|| "无法获取托盘用量。".to_owned())?;
     hook_controls(&popup);
     set_data(&popup, data);
     with_ui(|ui| ui.quick_panel = Some(popup.clone_strong()));
-    if popup.show().is_err() {
+    if let Err(error) = popup.show() {
         close();
-        return false;
+        return Err(format!("无法显示 LiteToken 托盘浮窗（{error}）"));
     }
     if !attach_window(&popup, rect) {
-        wait_for_window(popup.as_weak(), placement, anchor, 20);
+        wait_for_window(popup.as_weak(), rect, 20);
     }
-    true
+    request(Kind::Quick);
+    with_ui(|ui| ui.backend.sync(false));
+    Ok(())
 }
 
 fn hook_controls(popup: &QuickPanel) {
@@ -173,30 +171,18 @@ fn dispatch(action: Action) {
         if with_ui(|ui| ui.quick_panel.is_some() && ui.quick.surface.hwnd as usize == target)
             .unwrap_or(false)
         {
-            handle_action(target as HWND, Kind::Quick, action);
+            handle_action(Kind::Quick, action);
         }
     });
 }
 
-fn wait_for_window(
-    popup: slint::Weak<QuickPanel>,
-    placement: Placement,
-    anchor: RECT,
-    attempts: u8,
-) {
+fn wait_for_window(popup: slint::Weak<QuickPanel>, rect: RECT, attempts: u8) {
     slint::Timer::single_shot(Duration::from_millis(20), move || {
         let Some(view) = popup.upgrade() else {
             return;
         };
-        if attach_window(&view, placement.rect) {
-            return;
-        }
-        if attempts > 1 {
-            wait_for_window(popup, placement, anchor, attempts - 1);
-        } else if close()
-            && let Some(instance) = with_ui(|ui| ui.instance)
-        {
-            show_classic_quick(placement.owner, instance, anchor);
+        if !attach_window(&view, rect) && attempts > 1 {
+            wait_for_window(popup, rect, attempts - 1);
         }
     });
 }
@@ -225,12 +211,10 @@ fn attach_window(popup: &QuickPanel, rect: RECT) -> bool {
         );
         SetForegroundWindow(hwnd);
     }
-    request(Kind::Quick, true);
-    with_ui(|ui| ui.backend.sync(false));
     true
 }
 
-pub(super) fn close() -> bool {
+pub(super) fn close() {
     let popup = with_ui(|ui| {
         let popup = ui.quick_panel.take()?;
         ui.quick.surface = Surface::default();
@@ -240,31 +224,22 @@ pub(super) fn close() -> bool {
     .flatten();
     if let Some(popup) = popup {
         let _ = popup.hide();
-        true
-    } else {
-        false
     }
 }
 
-pub(super) fn refresh(hwnd: HWND) -> bool {
+pub(super) fn refresh() {
     let Some((popup, data)) = with_ui(|ui| {
-        if ui.quick.surface.hwnd != hwnd {
-            return None;
-        }
         let popup = ui.quick_panel.as_ref()?.clone_strong();
         Some((popup, snapshot(ui)))
     })
     .flatten() else {
-        return false;
+        return;
     };
     set_data(&popup, data);
-    true
 }
 
 fn set_data(popup: &QuickPanel, data: QuickData) {
-    let appearance = popup.global::<Appearance>();
-    appearance.set_dark(super::dark());
-    appearance.set_motion_enabled(animations_enabled());
+    apply_appearance(popup.global::<Appearance>());
     popup.set_data(data);
 }
 

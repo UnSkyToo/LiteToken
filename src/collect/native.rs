@@ -39,6 +39,7 @@ pub(super) fn sync(
     } else {
         vec![PathBuf::from(configured)]
     };
+    stats.record_roots(&roots);
     for root in roots {
         let Some(info) = metadata(&root, stats) else {
             continue;

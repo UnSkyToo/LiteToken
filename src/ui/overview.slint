@@ -1,9 +1,13 @@
 import { AboutSlint, Button, ComboBox, ScrollView } from "std-widgets.slint";
-import { Appearance, Choice, Label, Panel, SegmentGroup } from "slint_controls.slint";
+import { Appearance, Choice, Label, Panel, SegmentGroup, SystemPalette } from "slint_controls.slint";
+import { DateCalendar, DateEditor, SettingsEditor, SourceInputs } from "slint_dialogs.slint";
 import { FeeDetailsButton, FeeDetailsPanel, FeeView } from "slint_fees.slint";
-export { Appearance }
+import { SyncDetailsPanel, SyncDetailsView } from "slint_sync_details.slint";
+export { Appearance, SystemPalette }
+export { DateCalendar, DateChoice, SourceInputs, StartupError } from "slint_dialogs.slint";
 export { FeeGapRow, FeeView } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
+export { SyncDetailsView } from "slint_sync_details.slint";
 
 export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, day: int }
 export struct RankingCapacity { with-pager: int, without-pager: int }
@@ -69,6 +73,14 @@ export component Overview inherits Window {
     background: Appearance.canvas;
     default-font-family: "Microsoft YaHei UI";
     in property <OverviewData> data;
+    in property <SyncDetailsView> sync-details-view;
+    in property <[string]> sync-tools;
+    in property <SourceInputs> source-inputs;
+    in property <string> start-date;
+    in property <string> end-date;
+    in property <string> date-error;
+    in property <DateCalendar> editor-calendar;
+    out property <bool> editor-open: editor.is-open;
     in property <float> plot-opacity: 1;
     in property <bool> animate-plot: false;
     in property <int> plot-generation;
@@ -83,12 +95,20 @@ export component Overview inherits Window {
     property <string> hover-detail;
     property <bool> about-open: false;
     property <bool> fees-open: false;
+    property <bool> edit-settings: false;
     out property <RankingCapacity> rank-capacity: {
         with-pager: floor((ranking.pager-top - 6px - ranking.rows-top) / ranking.rows-step),
         without-pager: floor((ranking.height - 12px - ranking.rows-top) / ranking.rows-step),
     };
     callback settings();
+    callback save-settings(SourceInputs);
+    callback apply-date-range(string, string);
+    callback open-editor-calendar(string);
+    callback editor-calendar-step(int, string);
     callback sync-now();
+    callback sync-details();
+    callback close-sync-details();
+    callback select-sync-tool(int);
     callback select-range(int);
     callback custom-range();
     callback select-source(int);
@@ -111,6 +131,13 @@ export component Overview inherits Window {
         model-filter.current-index = root.data.model-index;
     }
     changed rank-capacity => { root.rank-capacity-changed(); }
+
+    public function open-editor(settings: bool) {
+        root.edit-settings = settings;
+        editor.show();
+    }
+
+    public function close-editor() { editor.close(); }
 
     toolbar := Rectangle {
         x: 0px;
@@ -504,7 +531,36 @@ export component Overview inherits Window {
             y: (parent.height - self.height) / 2;
             width: parent.width - 102px;
             height: root.data.coverage == "" ? 20px : 34px;
-            Label { height: 17px; text: root.data.status; color: Appearance.muted; font-size: 11px; }
+            Rectangle {
+                height: 17px;
+                border-radius: 3px;
+                border-width: sync-focus.has-focus ? 1px : 0px;
+                border-color: Appearance.accent;
+                accessible-role: button;
+                accessible-label: "同步详情";
+                accessible-action-default => { root.sync-details(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Label {
+                        text: root.data.status;
+                        color: sync-link.has-hover ? Appearance.accent : Appearance.muted;
+                        font-size: 11px;
+                        horizontal-stretch: 1;
+                    }
+                    Label { width: 10px; text: "›"; color: Appearance.accent; font-size: 12px; }
+                }
+                sync-focus := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " {
+                            root.sync-details();
+                            accept
+                        } else {
+                            reject
+                        }
+                    }
+                }
+                sync-link := TouchArea { mouse-cursor: pointer; clicked => { root.sync-details(); } }
+            }
             if root.data.coverage != "" : Label { height: 17px; text: root.data.coverage; color: Appearance.muted; font-size: 11px; }
         }
         Button {
@@ -545,6 +601,57 @@ export component Overview inherits Window {
                 Label { text: "关于 LiteToken"; font-size: 21px; font-weight: 600; height: 30px; }
                 AboutSlint { }
                 Button { text: "关闭"; clicked => { root.about-open = false; } }
+            }
+        }
+    }
+
+    if root.sync-details-view.open : Rectangle {
+        background: #10232866;
+        TouchArea { clicked => { root.close-sync-details(); sync-focus.focus(); } }
+        SyncDetailsPanel {
+            width: min(parent.width - 40px, 660px);
+            height: min(parent.height - 36px, 420px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            view: root.sync-details-view;
+            tools: root.sync-tools;
+            close => { root.close-sync-details(); sync-focus.focus(); }
+            select-tool(index) => { root.select-sync-tool(index); }
+        }
+    }
+
+    editor := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+
+        Rectangle {
+            background: #10232866;
+            TouchArea { clicked => { root.close-editor(); } }
+            if root.editor-open && root.edit-settings : SettingsEditor {
+                width: min(parent.width - 32px, 524px);
+                height: 444px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                initial-paths: root.source-inputs;
+                dismiss => { root.close-editor(); }
+                apply(paths) => { root.save-settings(paths); root.close-editor(); }
+            }
+            if root.editor-open && !root.edit-settings : DateEditor {
+                width: min(parent.width - 32px, 504px);
+                height: self.panel-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                initial-start: root.start-date;
+                initial-end: root.end-date;
+                error: root.date-error;
+                calendar: root.editor-calendar;
+                dismiss => { root.close-editor(); }
+                apply(start, end) => { root.apply-date-range(start, end); }
+                open-calendar(value) => { root.open-editor-calendar(value); }
+                calendar-step(direction, value) => { root.editor-calendar-step(direction, value); }
             }
         }
     }

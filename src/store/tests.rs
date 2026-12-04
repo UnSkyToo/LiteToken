@@ -361,6 +361,27 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     assert_eq!(report.totals.historical_records, 12);
     assert_eq!(report.totals.estimated_usd, Some(60_000));
     assert!(report.source_names.contains(&"openclaw".into()));
+    let coverage = reader
+        .coverage(&Query {
+            start: Some(first),
+            end: Some(first),
+            ..Query::default()
+        })
+        .unwrap();
+    assert_eq!(
+        coverage[1],
+        SourceCoverage {
+            dates: Some((first, second)),
+            in_range: true
+        },
+    );
+    assert_eq!(
+        coverage[0],
+        SourceCoverage {
+            dates: Some((second, second)),
+            in_range: false
+        },
+    );
 
     let batch = store.begin_batch().unwrap();
     batch
@@ -413,6 +434,48 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
             .unwrap();
         assert_eq!(count, 3);
     }
+}
+
+#[test]
+fn source_coverage_checks_for_actual_records_between_its_first_and_last_dates() {
+    let zone = FixedOffset::east_opt(8 * 3600).unwrap();
+    let first = date(2026, 1, 31);
+    let last = date(2026, 2, 2);
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .apply_batch(
+            "coverage",
+            &Cursor::default(),
+            &[
+                event(
+                    Source::Claude,
+                    "first",
+                    time(first.pred_opt().unwrap(), 20, 0, 0),
+                    None,
+                    1,
+                ),
+                event(Source::Claude, "last", time(last, 5, 0, 0), None, 1),
+            ],
+        )
+        .unwrap();
+    let for_day = |day| {
+        coverage_in_timezone(
+            &store.connection,
+            &Query {
+                start: Some(day),
+                end: Some(day),
+                ..Query::default()
+            },
+            &zone,
+        )
+        .unwrap()
+    };
+    let empty_day = for_day(first.succ_opt().unwrap());
+    assert_eq!(empty_day[0].dates, Some((first, last)));
+    assert!(!empty_day[0].in_range);
+    assert_eq!(empty_day[1], SourceCoverage::default());
+    assert!(for_day(first)[0].in_range);
+    assert!(for_day(last)[0].in_range);
 }
 
 #[test]

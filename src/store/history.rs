@@ -1,7 +1,7 @@
 use super::decode_count;
 use crate::domain::{Query, Totals};
 use chrono::NaiveDate;
-use rusqlite::{Connection, params, types::Type};
+use rusqlite::{Connection, Row, params, types::Type};
 
 pub(super) struct SavedDay {
     pub date: NaiveDate,
@@ -18,6 +18,13 @@ pub(super) fn has_saved_history(connection: &Connection) -> rusqlite::Result<boo
              WHERE type = 'table' AND name = 'imported_daily_usage')",
         )?
         .query_row([], |row| row.get(0))
+}
+
+pub(super) fn parse_date(row: &Row<'_>, column: usize) -> rusqlite::Result<NaiveDate> {
+    let date: String = row.get(column)?;
+    NaiveDate::parse_from_str(&date, "%Y-%m-%d").map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+    })
 }
 
 // Read snapshots already saved in LiteToken by v0.3. Keep the recorded prices
@@ -38,10 +45,7 @@ pub(super) fn saved_history(
     )?;
     statement
         .query_map(params![start, end, query.source.as_deref()], |row| {
-            let date: String = row.get(0)?;
-            let date = NaiveDate::parse_from_str(&date, "%Y-%m-%d").map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
-            })?;
+            let date = parse_date(row, 0)?;
             let cost: Option<String> = row.get(10)?;
             let estimated_usd = cost
                 .map(|digits| {

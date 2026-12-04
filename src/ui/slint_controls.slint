@@ -1,21 +1,27 @@
+export struct SystemPalette { canvas: color, ink: color, selection: color, selected-ink: color }
+
 export global Appearance {
     in property <bool> dark;
     in property <bool> motion-enabled;
-    out property <color> canvas: dark ? #151f22 : #f1f5f6;
-    out property <color> panel: dark ? #1e2a2e : #ffffff;
-    out property <color> border: dark ? #3b5156 : #ccd9dc;
-    out property <color> grid: dark ? #314448 : #dce6e8;
-    out property <color> ink: dark ? #edf5f5 : #202b30;
-    out property <color> muted: dark ? #b7c9cc : #4a5c63;
-    out property <color> accent: dark ? #9ae4e8 : #07545e;
-    out property <color> selection: dark ? #2b535b : #c9e8eb;
-    out property <color> soft: dark ? #28383c : #e9eff0;
-    out property <color> bar: dark ? #4db8c3 : #14818b;
-    out property <color> heat-low: dark ? #29474e : #d5eef0;
-    out property <color> heat-mid: dark ? #355a62 : #a6d9de;
-    out property <color> heat-high: dark ? #42717a : #75bbc4;
-    out property <color> heat-peak: dark ? #87d8df : #0b6b76;
-    out property <color> on-heat-peak: dark ? #102228 : #ffffff;
+    in property <bool> high-contrast;
+    in property <SystemPalette> system-palette;
+    out property <color> canvas: high-contrast ? system-palette.canvas : dark ? #151f22 : #f1f5f6;
+    out property <color> panel: high-contrast ? canvas : dark ? #1e2a2e : #ffffff;
+    out property <color> border: high-contrast ? ink : dark ? #3b5156 : #ccd9dc;
+    out property <color> grid: high-contrast ? ink : dark ? #314448 : #dce6e8;
+    out property <color> ink: high-contrast ? system-palette.ink : dark ? #edf5f5 : #202b30;
+    out property <color> muted: high-contrast ? ink : dark ? #b7c9cc : #4a5c63;
+    out property <color> accent: high-contrast ? ink : dark ? #9ae4e8 : #07545e;
+    out property <color> selection: high-contrast ? system-palette.selection : dark ? #2b535b : #c9e8eb;
+    out property <color> selected-ink: high-contrast ? system-palette.selected-ink : accent;
+    out property <color> soft: high-contrast ? canvas : dark ? #28383c : #e9eff0;
+    out property <color> warning: high-contrast ? ink : dark ? #ffbea7 : #923d29;
+    out property <color> bar: high-contrast ? selection : dark ? #4db8c3 : #14818b;
+    out property <color> heat-low: high-contrast ? ink.with-alpha(0.20) : dark ? #29474e : #d5eef0;
+    out property <color> heat-mid: high-contrast ? ink.with-alpha(0.38) : dark ? #355a62 : #a6d9de;
+    out property <color> heat-high: high-contrast ? ink.with-alpha(0.55) : dark ? #42717a : #75bbc4;
+    out property <color> heat-peak: high-contrast ? selection : dark ? #87d8df : #0b6b76;
+    out property <color> on-heat-peak: high-contrast ? selected-ink : dark ? #102228 : #ffffff;
 }
 
 export component Label inherits Text {
@@ -61,7 +67,7 @@ export component Choice inherits Rectangle {
         text: root.text;
         font-size: 12px;
         font-weight: root.selected ? 600 : 400;
-        color: root.selected ? Appearance.accent : Appearance.ink;
+        color: root.selected ? Appearance.selected-ink : Appearance.ink;
         horizontal-alignment: center;
     }
     focus := FocusScope {
@@ -70,4 +76,45 @@ export component Choice inherits Rectangle {
         }
     }
     pointer := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.chosen(); } }
+}
+
+export component CloseIcon inherits Rectangle {
+    callback pressed();
+    border-radius: 7px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Appearance.accent;
+    background: pointer.pressed ? Appearance.selection : pointer.has-hover ? Appearance.soft : transparent;
+    animate background { duration: 100ms; enabled: Appearance.motion-enabled; }
+    accessible-role: button;
+    accessible-label: "关闭";
+    accessible-action-default => { root.pressed(); }
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: pointer.has-hover ? Appearance.ink : Appearance.muted;
+        stroke-width: 1.6px;
+        MoveTo { x: 4; y: 4; }
+        LineTo { x: 12; y: 12; }
+        MoveTo { x: 12; y: 4; }
+        LineTo { x: 4; y: 12; }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.pressed();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+    pointer := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.pressed(); }
+    }
 }

@@ -10,7 +10,7 @@ use rusqlite::{
 
 use crate::domain::{
     Breakdown, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Query, Report, Source,
-    Tokens, Totals, UnpricedCounts, UsageEvent,
+    SourceCoverage, SourceCoverages, Tokens, Totals, UnpricedCounts, UsageEvent,
 };
 use crate::pricing::{
     CODEX_AUTO_REVIEW_LUNA_MODEL, CODEX_AUTO_REVIEW_MODEL, PriceError, estimate_model,
@@ -133,6 +133,10 @@ impl ReportReader {
     ) -> rusqlite::Result<Report> {
         report_in_timezone(&self.connection, query, &Local, codex_review_luna)
     }
+
+    pub(crate) fn coverage(&self, dates: &Query) -> rusqlite::Result<SourceCoverages> {
+        coverage_in_timezone(&self.connection, dates, &Local)
+    }
 }
 
 impl Store {
@@ -211,6 +215,51 @@ impl Store {
         timezone: &impl TimeZone,
     ) -> rusqlite::Result<Report> {
         report_in_timezone(&self.connection, query, timezone, false)
+    }
+}
+
+fn coverage_in_timezone(
+    connection: &Connection,
+    dates: &Query,
+    timezone: &impl TimeZone,
+) -> rusqlite::Result<SourceCoverages> {
+    let snapshot = connection.unchecked_transaction()?;
+    let mut totals = [SourceCoverage::default(); Source::ALL.len()];
+    {
+        let mut statement =
+            snapshot.prepare_cached("SELECT source, timestamp FROM usage_events")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(date) = local_date(timezone, row.get(1)?) {
+                let source: String = row.get(0)?;
+                include_coverage(&mut totals, &source, date, dates);
+            }
+        }
+    }
+    if history::has_saved_history(&snapshot)? {
+        let mut statement =
+            snapshot.prepare_cached("SELECT DISTINCT app, date FROM imported_daily_usage")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            include_coverage(&mut totals, &source, history::parse_date(row, 1)?, dates);
+        }
+    }
+    snapshot.commit()?;
+    Ok(totals)
+}
+
+fn include_coverage(
+    totals: &mut SourceCoverages,
+    source: &str,
+    date: NaiveDate,
+    requested: &Query,
+) {
+    if let Some(index) = Source::ALL.iter().position(|app| app.id() == source) {
+        let coverage = &mut totals[index];
+        let (first, last) = coverage.dates.unwrap_or((date, date));
+        coverage.dates = Some((first.min(date), last.max(date)));
+        coverage.in_range |= in_range(requested, date);
     }
 }
 

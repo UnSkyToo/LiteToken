@@ -1,0 +1,316 @@
+import { Button, LineEdit } from "std-widgets.slint";
+import { Appearance, Choice, CloseIcon, Label, Panel } from "slint_controls.slint";
+
+export struct SourceInputs {
+    claude: string,
+    codex: string,
+    opencode: string,
+    gemini: string,
+    antigravity: string,
+}
+
+component EditorPanel inherits Panel {
+    in property <string> title;
+    callback dismiss();
+    border-radius: 12px;
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                accept
+            } else {
+                reject
+            }
+        }
+        TouchArea { }
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            alignment: start;
+
+            HorizontalLayout {
+                height: 28px;
+                Label {
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    font-size: 19px;
+                    font-weight: 600;
+                }
+                CloseIcon {
+                    width: 28px;
+                    height: 28px;
+                    accessible-label: "关闭" + root.title;
+                    pressed => { root.dismiss(); }
+                }
+            }
+            @children
+        }
+    }
+}
+
+component PathField inherits VerticalLayout {
+    in property <string> caption;
+    in-out property <string> value <=> input.text;
+    callback submit();
+    public function focus-input() { input.focus(); }
+    spacing: 4px;
+
+    Label { text: root.caption; height: 17px; font-size: 12px; color: Appearance.muted; }
+    input := LineEdit {
+        height: 30px;
+        font-size: 13px;
+        accessible-label: root.caption;
+        placeholder-text: "自动查找";
+        accepted(_) => { root.submit(); }
+    }
+}
+
+export component SettingsEditor inherits EditorPanel {
+    in property <SourceInputs> initial-paths;
+    callback apply(SourceInputs);
+    title: "数据源设置";
+    init => { claude.focus-input(); }
+
+    function submit-paths() {
+        root.apply({
+            claude: claude.value,
+            codex: codex.value,
+            opencode: opencode.value,
+            gemini: gemini.value,
+            antigravity: antigravity.value,
+        });
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+        claude := PathField {
+            caption: "Claude Code 日志目录";
+            value: root.initial-paths.claude;
+            submit => { root.submit-paths(); }
+        }
+        codex := PathField {
+            caption: "Codex CLI 日志目录";
+            value: root.initial-paths.codex;
+            submit => { root.submit-paths(); }
+        }
+        opencode := PathField {
+            caption: "OpenCode 数据库或目录";
+            value: root.initial-paths.opencode;
+            submit => { root.submit-paths(); }
+        }
+        gemini := PathField {
+            caption: "Gemini CLI 会话目录";
+            value: root.initial-paths.gemini;
+            submit => { root.submit-paths(); }
+        }
+        antigravity := PathField {
+            caption: "Antigravity 会话目录";
+            value: root.initial-paths.antigravity;
+            submit => { root.submit-paths(); }
+        }
+    }
+
+    Label { text: "留空时自动查找。保存后将检查增量用量。"; height: 20px; font-size: 12px; color: Appearance.muted; }
+
+    HorizontalLayout {
+        height: 32px;
+        spacing: 8px;
+        Button {
+            text: "恢复自动查找";
+            clicked => {
+                claude.value = "";
+                codex.value = "";
+                opencode.value = "";
+                gemini.value = "";
+                antigravity.value = "";
+                claude.focus-input();
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: "取消"; clicked => { root.dismiss(); } }
+        Button { text: "保存"; primary: true; clicked => { root.submit-paths(); } }
+    }
+}
+
+export struct DateChoice { row: int, column: int, date: string, day: string, selected: bool }
+export struct DateCalendar {
+    month: int,
+    title: string,
+    days: [DateChoice],
+    can-previous: bool,
+    can-next: bool,
+}
+
+component DateField inherits VerticalLayout {
+    in property <string> caption;
+    in-out property <string> value <=> input.text;
+    callback submit();
+    callback show-calendar();
+    public function focus-input() { input.focus(); }
+    horizontal-stretch: 1;
+    spacing: 4px;
+
+    Label { text: root.caption; height: 18px; font-size: 12px; color: Appearance.muted; }
+    HorizontalLayout {
+        height: 32px;
+        spacing: 5px;
+        input := LineEdit {
+            horizontal-stretch: 1;
+            accessible-label: root.caption;
+            placeholder-text: "YYYY-MM-DD";
+            accepted(_) => { root.submit(); }
+        }
+        Button {
+            text: "日历";
+            accessible-label: "选择" + root.caption;
+            clicked => { root.show-calendar(); }
+        }
+    }
+}
+
+component CalendarGrid inherits VerticalLayout {
+    in property <DateCalendar> data;
+    callback step(int);
+    callback choose(string);
+    spacing: 4px;
+
+    HorizontalLayout {
+        height: 28px;
+        spacing: 8px;
+        Button {
+            width: 32px;
+            text: "‹";
+            enabled: root.data.can-previous;
+            accessible-label: "上个月";
+            clicked => { root.step(-1); }
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.data.title;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Button {
+            width: 32px;
+            text: "›";
+            enabled: root.data.can-next;
+            accessible-label: "下个月";
+            clicked => { root.step(1); }
+        }
+    }
+    HorizontalLayout {
+        height: 20px;
+        for weekday in ["一", "二", "三", "四", "五", "六", "日"] : Label {
+            text: weekday;
+            horizontal-stretch: 1;
+            horizontal-alignment: center;
+            font-size: 12px;
+            color: Appearance.muted;
+        }
+    }
+    Rectangle {
+        height: 168px;
+        for item in root.data.days : Choice {
+            x: item.column * parent.width / 7;
+            y: item.row * 28px;
+            width: parent.width / 7;
+            height: 26px;
+            text: item.day;
+            accessible-label: item.date;
+            selected: item.selected;
+            chosen => { root.choose(item.date); }
+        }
+    }
+}
+
+export component DateEditor inherits EditorPanel {
+    in property <string> initial-start;
+    in property <string> initial-end;
+    in property <string> error;
+    in property <DateCalendar> calendar;
+    out property <length> panel-height: calendar-target < 0 ? 206px : 446px;
+    property <int> calendar-target: -1;
+    callback apply(string, string);
+    callback open-calendar(string);
+    callback calendar-step(int, string);
+    title: "自选日期";
+    init => { start.focus-input(); }
+
+    function toggle-calendar(target: int, value: string) {
+        root.calendar-target = root.calendar-target == target ? -1 : target;
+        if root.calendar-target >= 0 { root.open-calendar(value); }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        start := DateField {
+            caption: "开始日期";
+            value: root.initial-start;
+            submit => { root.apply(start.value, end.value); }
+            show-calendar => { root.toggle-calendar(0, start.value); }
+        }
+        end := DateField {
+            caption: "结束日期";
+            value: root.initial-end;
+            submit => { root.apply(start.value, end.value); }
+            show-calendar => { root.toggle-calendar(1, end.value); }
+        }
+    }
+
+    if root.calendar-target >= 0 : CalendarGrid {
+        data: root.calendar;
+        step(direction) => { root.calendar-step(direction, root.calendar-target == 0 ? start.value : end.value); }
+        choose(value) => {
+            if root.calendar-target == 0 {
+                start.value = value;
+                start.focus-input();
+            } else {
+                end.value = value;
+                end.focus-input();
+            }
+            root.calendar-target = -1;
+        }
+    }
+
+    Label {
+        text: root.error == "" ? "按系统时区统计，包含起止两天。" : root.error;
+        height: 22px;
+        font-size: 12px;
+        color: root.error == "" ? Appearance.muted : Appearance.warning;
+    }
+
+    HorizontalLayout {
+        height: 32px;
+        spacing: 8px;
+        Rectangle { horizontal-stretch: 1; }
+        Button { text: "取消"; clicked => { root.dismiss(); } }
+        Button { text: "应用"; primary: true; clicked => { root.apply(start.value, end.value); } }
+    }
+}
+
+export component StartupError inherits Window {
+    in property <string> message;
+    callback dismiss();
+    title: "LiteToken";
+    preferred-width: 430px;
+    min-width: 320px;
+    min-height: 158px;
+    default-font-family: "Microsoft YaHei UI";
+    background: Appearance.canvas;
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+        Label { text: "无法启动 LiteToken"; height: 28px; font-size: 18px; font-weight: 600; }
+        Text { text: root.message; wrap: char-wrap; color: Appearance.ink; font-size: 13px; }
+        HorizontalLayout {
+            height: 32px;
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "关闭"; primary: true; clicked => { root.dismiss(); } }
+        }
+    }
+}

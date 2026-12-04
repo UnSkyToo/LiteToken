@@ -1,0 +1,149 @@
+import { TextEdit } from "std-widgets.slint";
+import { Appearance, Choice, CloseIcon, Label, Panel } from "slint_controls.slint";
+
+export struct SyncDetailsView {
+    open: bool,
+    tool-index: int,
+    scope: string,
+    status: string,
+    warning: bool,
+    counts: string,
+    checked: string,
+    last-success: string,
+    coverage: string,
+    date-hint: string,
+    paths: string,
+}
+
+component DetailLine inherits HorizontalLayout {
+    in property <string> caption;
+    in property <string> value;
+    height: 25px;
+    spacing: 8px;
+    Label { width: 104px; text: root.caption; color: Appearance.muted; font-size: 12px; }
+    Label { text: root.value; horizontal-stretch: 1; font-size: 13px; }
+}
+
+export component SyncDetailsPanel inherits Panel {
+    in property <SyncDetailsView> view;
+    in property <[string]> tools;
+    callback close();
+    callback select-tool(int);
+    border-radius: 12px;
+    init => { panel-keys.focus(); }
+
+    panel-keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close();
+                accept
+            } else {
+                reject
+            }
+        }
+        TouchArea { }
+        Label {
+            x: 20px;
+            y: 14px;
+            width: parent.width - 76px;
+            height: 28px;
+            text: "同步详情";
+            font-size: 19px;
+            font-weight: 600;
+        }
+        Label {
+            x: 20px;
+            y: 43px;
+            width: parent.width - 68px;
+            height: 20px;
+            text: root.view.scope;
+            color: Appearance.muted;
+            font-size: 12px;
+        }
+        CloseIcon {
+            accessible-label: "关闭同步详情";
+            x: parent.width - 45px;
+            y: 13px;
+            width: 32px;
+            height: 32px;
+            pressed => { root.close(); }
+        }
+        Rectangle {
+            x: 20px;
+            y: 73px;
+            width: parent.width - 40px;
+            height: 1px;
+            background: Appearance.border;
+        }
+        HorizontalLayout {
+            x: 20px;
+            y: 90px;
+            width: parent.width - 40px;
+            height: parent.height - 110px;
+            spacing: 20px;
+
+            Rectangle {
+                width: 144px;
+                border-radius: 8px;
+                background: Appearance.canvas;
+                VerticalLayout {
+                    padding: 6px;
+                    spacing: 4px;
+                    alignment: start;
+                    for name[index] in root.tools : Choice {
+                        height: 34px;
+                        text: name;
+                        selected: index == root.view.tool-index;
+                        chosen => { root.select-tool(index); }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Label {
+                    text: root.view.status;
+                    font-size: 15px;
+                    font-weight: 600;
+                    height: 23px;
+                    color: root.view.warning ? Appearance.warning : Appearance.ink;
+                }
+                if root.view.counts != "" : Label {
+                    text: root.view.counts;
+                    color: Appearance.muted;
+                    height: 19px;
+                    font-size: 12px;
+                }
+                Rectangle { height: 1px; background: Appearance.border; }
+                DetailLine { caption: "最近检查"; value: root.view.checked; }
+                DetailLine { caption: "最近成功同步"; value: root.view.last-success; }
+                DetailLine { caption: "已入库日期"; value: root.view.coverage; }
+                if root.view.date-hint != "" : Label {
+                    text: root.view.date-hint;
+                    color: Appearance.muted;
+                    height: 18px;
+                    font-size: 12px;
+                }
+                Label { text: "检查路径"; color: Appearance.muted; height: 19px; font-size: 12px; }
+                TextEdit {
+                    min-height: 58px;
+                    text: root.view.paths;
+                    read-only: true;
+                    wrap: char-wrap;
+                    font-size: 12px;
+                    accessible-label: "检查路径";
+                    key-pressed(event) => {
+                        if event.text == Key.Escape {
+                            root.close();
+                            accept
+                        } else {
+                            reject
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

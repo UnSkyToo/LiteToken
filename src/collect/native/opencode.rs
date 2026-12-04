@@ -43,6 +43,7 @@ pub(super) fn sync(
     } else {
         data.into_iter().collect()
     };
+    stats.record_roots(&roots);
     for root in roots {
         let Some(info) = metadata(&root, stats) else {
             continue;
