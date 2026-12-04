@@ -48,6 +48,10 @@ slint-build = { version = "=1.19.1", optional = true }
 [dev-dependencies]
 tempfile = "3"
 
+[patch.crates-io]
+# Keep basic Unicode line breaking while omitting the large layout dictionaries.
+parley = { path = "vendor/parley" }
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
