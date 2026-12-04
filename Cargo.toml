@@ -50,7 +50,7 @@ parley = { path = "vendor/parley" }
 
 [profile.release]
 codegen-units = 1
-lto = "thin"
+lto = "fat"
 opt-level = "s"
 panic = "abort"
 strip = "symbols"
