@@ -3,6 +3,7 @@ mod slint_dialogs;
 mod slint_main;
 mod slint_quick;
 mod sync_details;
+mod usage_details;
 mod view;
 
 use std::cell::RefCell;
@@ -141,6 +142,7 @@ struct Main {
     selected_period: Option<NaiveDate>,
     report: Option<DisplayedReport>,
     report_error: Option<String>,
+    usage_details: usage_details::Details,
 }
 
 impl Main {
@@ -159,6 +161,7 @@ impl Main {
             selected_period: None,
             report: None,
             report_error: None,
+            usage_details: usage_details::Details::default(),
         }
     }
 
@@ -866,6 +869,7 @@ fn request(kind: Kind) {
         let (target, query) = match kind {
             Kind::Main => {
                 ui.main.report_error = None;
+                ui.main.usage_details.cancel();
                 (ReportTarget::Main, ui.main.query())
             }
             Kind::Quick => {
@@ -894,12 +898,21 @@ fn request(kind: Kind) {
 }
 
 fn drain_updates() {
-    let Some((surfaces, request_report, details_changed, details_refresh)) = with_ui(|ui| {
+    let Some((
+        surfaces,
+        request_report,
+        details_changed,
+        details_refresh,
+        usage_reload,
+        usage_changed,
+    )) = with_ui(|ui| {
         let mut refresh = false;
         let mut main_changed = false;
         let mut quick_changed = false;
         let mut details_changed = false;
         let mut details_refresh = false;
+        let mut usage_reload = false;
+        let mut usage_changed = false;
         while let Some(update) = ui.backend.try_recv() {
             match update {
                 Update::Report {
@@ -910,6 +923,7 @@ fn drain_updates() {
                     if ui.is_open(Kind::Main) && ui.main.surface.request == request_id {
                         ui.main.apply_report(query, report);
                         main_changed = true;
+                        usage_reload = true;
                     } else if ui.is_open(Kind::Quick) && ui.quick.surface.request == request_id {
                         ui.quick.surface.pending = false;
                         ui.quick.report = Some(DisplayedReport {
@@ -947,6 +961,11 @@ fn drain_updates() {
                         details_changed = true;
                     }
                 }
+                Update::UsagePage { request_id, page } => {
+                    if ui.is_open(Kind::Main) {
+                        usage_changed |= ui.main.usage_details.apply(request_id, page);
+                    }
+                }
                 Update::Sync { status, busy } => {
                     details_changed |= ui.sync_details.is_some() && (ui.busy != busy || !busy);
                     details_refresh |= ui.sync_details.is_some() && !busy;
@@ -976,8 +995,11 @@ fn drain_updates() {
             refresh,
             details_changed,
             details_refresh,
+            usage_reload,
+            usage_changed,
         )
-    }) else {
+    })
+    else {
         return;
     };
     for (kind, changed) in surfaces {
@@ -992,6 +1014,11 @@ fn drain_updates() {
     }
     if details_changed {
         slint_main::refresh_sync_details();
+    }
+    if usage_reload && !request_report {
+        usage_details::first_page();
+    } else if usage_changed {
+        slint_main::refresh_usage_details();
     }
 }
 

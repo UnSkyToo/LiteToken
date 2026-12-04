@@ -27,7 +27,8 @@ use super::view::{
 use super::{
     Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
     WM_CLOSE_OVERVIEW, animations_enabled, dpi, handle_action, high_contrast, scale,
-    set_title_theme, set_window_icons, slint_dialogs, sync_details, today, with_ui, work_area,
+    set_title_theme, set_window_icons, slint_dialogs, sync_details, today, usage_details, with_ui,
+    work_area,
 };
 
 slint::include_modules!();
@@ -226,6 +227,8 @@ fn hook_controls(window: &Overview) {
     window.on_rank_capacity_changed(|| {
         let _ = slint::invoke_from_event_loop(refresh);
     });
+    window.on_usage_page_step(usage_details::step);
+    window.on_reload_usage_details(usage_details::first_page);
     window.on_set_codex_review_luna(|enabled| {
         with_ui(|ui| ui.backend.set_codex_review_luna(enabled));
     });
@@ -323,6 +326,7 @@ pub(super) fn close() {
         let dashboard = ui.dashboard.take()?;
         ui.main.surface = Surface::default();
         ui.main.report = None;
+        ui.main.usage_details = usage_details::Details::default();
         ui.sync_details = None;
         Some(dashboard)
     })
@@ -363,10 +367,22 @@ pub(super) fn refresh_sync_details() {
     window.set_sync_details_view(view);
 }
 
+pub(super) fn refresh_usage_details() {
+    let Some((window, view)) = with_ui(|ui| {
+        let window = ui.dashboard.as_ref()?.window.clone_strong();
+        Some((window, usage_details::view(ui)))
+    })
+    .flatten() else {
+        return;
+    };
+    window.set_usage_details(view);
+}
+
 pub(super) fn refresh() {
-    let Some((window, state, report_changed)) = with_ui(|ui| {
+    let Some((window, state, usage, report_changed)) = with_ui(|ui| {
         let capacity = ui.dashboard.as_ref()?.window.get_rank_capacity();
         let (state, sources, models) = snapshot(ui, capacity);
+        let usage = usage_details::view(ui);
         let query = ui.main.report.as_ref().map(|report| &report.query);
         let dashboard = ui.dashboard.as_mut()?;
         dashboard.sources = sources;
@@ -377,7 +393,12 @@ pub(super) fn refresh() {
             .zip(query)
             .is_some_and(|(old, current)| old != current);
         dashboard.shown_query = query.cloned();
-        Some((dashboard.window.clone_strong(), state, report_changed))
+        Some((
+            dashboard.window.clone_strong(),
+            state,
+            usage,
+            report_changed,
+        ))
     })
     .flatten() else {
         return;
@@ -389,6 +410,7 @@ pub(super) fn refresh() {
     let old = window.get_data();
     let changed = report_changed || old.cost != state.cost || old.calendar != state.calendar;
     window.set_data(state);
+    window.set_usage_details(usage);
     if changed && motion_enabled {
         let generation = window.get_plot_generation().wrapping_add(1);
         window.set_plot_generation(generation);

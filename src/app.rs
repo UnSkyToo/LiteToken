@@ -13,7 +13,9 @@ use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::collect::{self, SourceStats, SyncStats};
-use crate::domain::{Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths};
+use crate::domain::{
+    Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths, UsagePage, UsagePosition,
+};
 use crate::store::{ReportReader, Store};
 
 #[cfg(test)]
@@ -53,6 +55,10 @@ pub enum Update {
         request_id: u64,
         coverage: Option<SourceCoverages>,
     },
+    UsagePage {
+        request_id: u64,
+        page: Option<UsagePage>,
+    },
     Sync {
         status: String,
         busy: bool,
@@ -67,10 +73,20 @@ enum Request {
     CodexReviewPricing(bool),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadTarget {
     Report(ReportTarget),
     Coverage,
+    UsagePage(UsagePosition),
+}
+
+impl ReadTarget {
+    fn same_slot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Report(a), Self::Report(b)) => a == b,
+            (Self::Coverage, Self::Coverage) | (Self::UsagePage(_), Self::UsagePage(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 enum ReadRequest {
@@ -281,6 +297,10 @@ impl Backend {
         self.request_read(ReadTarget::Report(target), request_id, query);
     }
 
+    pub fn request_usage_page(&self, request_id: u64, query: Query, position: UsagePosition) {
+        self.request_read(ReadTarget::UsagePage(position), request_id, query);
+    }
+
     pub fn request_coverage(
         &self,
         request_id: u64,
@@ -299,16 +319,25 @@ impl Backend {
     }
 
     fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
+        let mut pending = self.reports.lock().unwrap();
+        let refresh_main = matches!(&target, ReadTarget::Report(ReportTarget::Main));
+        pending.retain(|pending| match pending {
+            ReadRequest::ReleaseCache => false,
+            ReadRequest::Query {
+                target: ReadTarget::UsagePage(_),
+                ..
+            } => !refresh_main,
+            _ => true,
+        });
+        let previous = pending.iter_mut().find(|pending| {
+            matches!(pending, ReadRequest::Query { target: queued, .. } if queued.same_slot(&target))
+        });
         let request = ReadRequest::Query {
             target,
             id: request_id,
             query,
         };
-        let mut pending = self.reports.lock().unwrap();
-        pending.retain(|pending| !matches!(pending, ReadRequest::ReleaseCache));
-        if let Some(previous) = pending.iter_mut().find(|pending| {
-            matches!(pending, ReadRequest::Query { target: queued, .. } if *queued == target)
-        }) {
+        if let Some(previous) = previous {
             *previous = request;
         } else {
             pending.push_back(request);
@@ -401,10 +430,21 @@ fn run_reports(
                     .as_ref()
                     .and_then(|reader| reader.coverage(&query).ok()),
             },
+            ReadTarget::UsagePage(position) => {
+                let review_luna = preferences.lock().unwrap().codex_review_luna;
+                Update::UsagePage {
+                    request_id: id,
+                    page: reader
+                        .as_ref()
+                        .and_then(|reader| reader.usage_page(&query, &position, review_luna).ok()),
+                }
+            }
         };
         if matches!(
             &update,
-            Update::ReportError { .. } | Update::Coverage { coverage: None, .. }
+            Update::ReportError { .. }
+                | Update::Coverage { coverage: None, .. }
+                | Update::UsagePage { page: None, .. }
         ) {
             reader = None;
         }

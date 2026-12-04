@@ -5,17 +5,19 @@ use std::{
 
 use chrono::{Datelike, Days, Local, NaiveDate, NaiveTime, Offset, TimeZone};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, ToSql, Transaction, params, params_from_iter,
+    Connection, OpenFlags, OptionalExtension, Row, ToSql, Transaction, params, params_from_iter,
 };
 
 use crate::domain::{
     Breakdown, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Query, Report, Source,
-    SourceCoverage, SourceCoverages, Tokens, Totals, UnpricedCounts, UsageEvent,
+    SourceCoverage, SourceCoverages, Tokens, Totals, UnpricedCounts, UsageEvent, UsagePage,
+    UsagePosition,
 };
 use crate::pricing::{
     CODEX_AUTO_REVIEW_LUNA_MODEL, CODEX_AUTO_REVIEW_MODEL, PriceError, estimate_model,
 };
 
+mod details;
 mod history;
 
 const SCHEMA: &str = "
@@ -102,12 +104,9 @@ ON CONFLICT (cursor_key) DO UPDATE SET
     byte_offset = excluded.byte_offset, state = excluded.state, guard = excluded.guard;
 ";
 
-const SELECT_EVENTS: &str = "
-SELECT timestamp, source, model, input_tokens, output_tokens, total_tokens, cache_read_tokens,
-       cache_write_tokens, cache_write_extended_tokens, recorded_cost_units
-FROM usage_events
-WHERE 1
-";
+const EVENT_COLUMNS: &str = "timestamp, source, model, input_tokens, output_tokens, total_tokens,
+                            cache_read_tokens, cache_write_tokens, cache_write_extended_tokens,
+                            recorded_cost_units";
 
 pub struct Store {
     connection: Connection,
@@ -136,6 +135,15 @@ impl ReportReader {
 
     pub(crate) fn coverage(&self, dates: &Query) -> rusqlite::Result<SourceCoverages> {
         coverage_in_timezone(&self.connection, dates, &Local)
+    }
+
+    pub(crate) fn usage_page(
+        &self,
+        query: &Query,
+        position: &UsagePosition,
+        codex_review_luna: bool,
+    ) -> rusqlite::Result<UsagePage> {
+        details::page(&self.connection, query, &Local, position, codex_review_luna)
     }
 
     pub(crate) fn release_cache(&self) {
@@ -292,36 +300,12 @@ fn read_report(
     } else {
         Vec::new()
     };
-    let mut preferences = BTreeMap::<NaiveDate, BTreeMap<&str, bool>>::new();
-    for day in &history {
-        preferences
-            .entry(day.date)
-            .or_default()
-            .insert(&day.app, day.preferred);
-    }
+    let preferences = day_preferences(&history);
     let mut local_days = BTreeSet::new();
-    let mut sql = String::from(SELECT_EVENTS);
-    let mut arguments: Vec<&dyn ToSql> = Vec::with_capacity(4);
-    let (earliest, latest) = timestamp_bounds(query);
-    if query.start.is_some() || query.end.is_some() {
-        sql.push_str(" AND timestamp BETWEEN ? AND ?");
-        arguments.extend([&earliest as &dyn ToSql, &latest]);
-    }
-    if let Some(source) = &query.source {
-        sql.push_str(" AND source = ?");
-        arguments.push(source);
-    }
+    let mut sql = format!("SELECT {EVENT_COLUMNS} FROM usage_events WHERE 1");
+    let bounds = timestamp_bounds(query);
     // A day's precedence must include all its models even when a single model is visible.
-    if history.is_empty()
-        && let Some(model) = &query.model
-    {
-        if model.is_empty() {
-            sql.push_str(" AND (model IS NULL OR model = '')");
-        } else {
-            sql.push_str(" AND model = ?");
-            arguments.push(model);
-        }
-    }
+    let arguments = filter_events(&mut sql, query, &bounds, history.is_empty());
     let mut events = connection.prepare_cached(&sql)?;
     let mut rows = events.query(arguments.as_slice())?;
     let mut result = ReportBuilder::default();
@@ -348,40 +332,16 @@ fn read_report(
         if !matches_filter(query.model.as_deref(), model.as_deref().unwrap_or("")) {
             continue;
         }
-        let input = decode_count(row.get(3)?);
-        let output = decode_count(row.get(4)?);
-        let reported_total = decode_count(row.get(5)?);
-        let tokens = Tokens {
-            input,
-            output,
-            // Response fragments can independently supply input and output counts.
-            total: reported_total.or_else(|| input?.checked_add(output?)),
-            cache_read: decode_count(row.get(6)?),
-            cache_write: decode_count(row.get(7)?),
-            cache_write_extended: decode_count(row.get(8)?),
-        };
-        let recorded: Option<String> = row.get(9)?;
-        let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
-        let is_review = source_id == Source::Codex.id()
-            && model.as_deref() == Some(CODEX_AUTO_REVIEW_MODEL)
-            && recorded.is_none();
+        let (totals, is_review) =
+            event_usage(row, &source_id, model.as_deref(), codex_review_luna)?;
         if is_review {
             result.note_review_date(date);
         }
-        let price = if let Some(recorded) = recorded {
-            Ok(recorded)
-        } else if is_review && codex_review_luna {
-            estimate_model(Some(CODEX_AUTO_REVIEW_LUNA_MODEL), tokens)
-        } else if is_review {
-            Ok(0)
-        } else {
-            estimate_model(model.as_deref(), tokens)
-        };
         result.add(
             date,
             &source_id,
             model.as_deref().unwrap_or(""),
-            &event_totals(tokens, price, recorded.is_some()),
+            &totals,
             is_review,
         );
     }
@@ -396,6 +356,78 @@ fn read_report(
     let (model_names, source_names) =
         available_names(connection, has_saved_history, query.source.as_deref())?;
     Ok(result.finish(query.group, model_names, source_names))
+}
+
+fn day_preferences(history: &[history::SavedDay]) -> BTreeMap<NaiveDate, BTreeMap<&str, bool>> {
+    let mut preferences = BTreeMap::<NaiveDate, BTreeMap<&str, bool>>::new();
+    for day in history {
+        preferences
+            .entry(day.date)
+            .or_default()
+            .insert(&day.app, day.preferred);
+    }
+    preferences
+}
+
+fn filter_events<'a>(
+    sql: &mut String,
+    query: &'a Query,
+    bounds: &'a (i64, i64),
+    by_model: bool,
+) -> Vec<&'a dyn ToSql> {
+    let mut arguments: Vec<&dyn ToSql> = Vec::with_capacity(7);
+    if query.start.is_some() || query.end.is_some() {
+        sql.push_str(" AND timestamp BETWEEN ? AND ?");
+        arguments.extend([&bounds.0 as &dyn ToSql, &bounds.1]);
+    }
+    if let Some(source) = &query.source {
+        sql.push_str(" AND source = ?");
+        arguments.push(source);
+    }
+    if by_model && let Some(model) = &query.model {
+        if model.is_empty() {
+            sql.push_str(" AND (model IS NULL OR model = '')");
+        } else {
+            sql.push_str(" AND model = ?");
+            arguments.push(model);
+        }
+    }
+    arguments
+}
+
+fn event_usage(
+    row: &Row<'_>,
+    source: &str,
+    model: Option<&str>,
+    codex_review_luna: bool,
+) -> rusqlite::Result<(Totals, bool)> {
+    let input = decode_count(row.get(3)?);
+    let output = decode_count(row.get(4)?);
+    let reported_total = decode_count(row.get(5)?);
+    let tokens = Tokens {
+        input,
+        output,
+        // Response fragments can independently supply input and output counts.
+        total: reported_total.or_else(|| input?.checked_add(output?)),
+        cache_read: decode_count(row.get(6)?),
+        cache_write: decode_count(row.get(7)?),
+        cache_write_extended: decode_count(row.get(8)?),
+    };
+    let recorded: Option<String> = row.get(9)?;
+    let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
+    let is_review = source == Source::Codex.id()
+        && model == Some(CODEX_AUTO_REVIEW_MODEL)
+        && recorded.is_none();
+    let price = if let Some(recorded) = recorded {
+        Ok(recorded)
+    } else if is_review && codex_review_luna {
+        estimate_model(Some(CODEX_AUTO_REVIEW_LUNA_MODEL), tokens)
+    } else if is_review {
+        Ok(0)
+    } else {
+        estimate_model(model, tokens)
+    };
+    Ok((event_totals(tokens, price, recorded.is_some()), is_review))
 }
 
 fn available_names(

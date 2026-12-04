@@ -107,6 +107,35 @@ pub struct Query {
     pub group: GroupBy,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UsageCursor {
+    pub timestamp: i64,
+    pub source: String,
+    pub event_key: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum UsagePosition {
+    #[default]
+    Newest,
+    Older(UsageCursor),
+    Newer(UsageCursor),
+}
+
+#[derive(Debug)]
+pub struct UsageDetail {
+    pub cursor: UsageCursor,
+    pub model: String,
+    pub totals: Totals,
+}
+
+#[derive(Debug, Default)]
+pub struct UsagePage {
+    pub rows: Vec<UsageDetail>,
+    pub has_newer: bool,
+    pub has_older: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SourceCoverage {
     pub dates: Option<(NaiveDate, NaiveDate)>,

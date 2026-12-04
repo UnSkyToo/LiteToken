@@ -31,6 +31,105 @@ fn event(source: Source, key: &str, timestamp: i64, model: Option<&str>, count: 
 }
 
 #[test]
+fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("用量 明细.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let timestamp = time(date(2026, 12, 4), 3, 0, 0);
+    let mut events = Vec::new();
+    for index in 0..details::PAGE_SIZE + 2 {
+        let key = format!("entry-{index:02}");
+        events.push(event(
+            Source::Codex,
+            &key,
+            timestamp,
+            Some("gpt-6.2-sol"),
+            10,
+        ));
+        events.push(event(
+            Source::Claude,
+            &key,
+            timestamp,
+            Some("claude-sonnet-4-6"),
+            20,
+        ));
+    }
+    store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
+    let reader = ReportReader::open(&path).unwrap();
+    let query = Query::default();
+    let page = |position: &UsagePosition| {
+        details::page(&reader.connection, &query, &Utc, position, false).unwrap()
+    };
+    let first = page(&UsagePosition::Newest);
+    assert!(!first.has_newer && first.has_older);
+    assert_eq!(first.rows[0].cursor.source, Source::Codex.id());
+    let boundary = UsagePosition::Older(first.rows.last().unwrap().cursor.clone());
+    let second = page(&boundary);
+    assert!(second.has_newer && second.has_older);
+    let third = page(&UsagePosition::Older(
+        second.rows.last().unwrap().cursor.clone(),
+    ));
+    assert!(third.has_newer && !third.has_older);
+    let all_keys: BTreeSet<_> = [&first, &second, &third]
+        .into_iter()
+        .flat_map(|page| &page.rows)
+        .map(|row| (&row.cursor.source, &row.cursor.event_key))
+        .collect();
+    assert_eq!(all_keys.len(), events.len());
+    let previous = page(&UsagePosition::Newer(third.rows[0].cursor.clone()));
+    assert!(
+        previous
+            .rows
+            .iter()
+            .map(|row| &row.cursor)
+            .eq(second.rows.iter().map(|row| &row.cursor))
+    );
+
+    store
+        .apply_batch(
+            "append",
+            &Cursor::default(),
+            &[event(
+                Source::Codex,
+                "new",
+                timestamp + 1,
+                Some("gpt-6.2-sol"),
+                1,
+            )],
+        )
+        .unwrap();
+    let next_after_append = page(&boundary);
+    assert!(
+        next_after_append
+            .rows
+            .iter()
+            .map(|row| &row.cursor)
+            .eq(second.rows.iter().map(|row| &row.cursor))
+    );
+    let from_codex = details::page(
+        &reader.connection,
+        &Query {
+            source: Some("codex".into()),
+            model: Some("gpt-6.2-sol".into()),
+            ..query.clone()
+        },
+        &Utc,
+        &UsagePosition::Newest,
+        false,
+    )
+    .unwrap();
+    assert_eq!(from_codex.rows[0].cursor.event_key, "new");
+    assert!(
+        from_codex
+            .rows
+            .iter()
+            .all(|row| row.cursor.source == "codex" && row.model == "gpt-6.2-sol")
+    );
+}
+
+#[test]
 fn daily_buckets_sum_tokens_and_known_costs_across_date_boundaries() {
     let day = |date, total, cost| Period {
         date,
@@ -361,6 +460,11 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     assert_eq!(report.totals.historical_records, 12);
     assert_eq!(report.totals.estimated_usd, Some(60_000));
     assert!(report.source_names.contains(&"openclaw".into()));
+    let details = reader
+        .usage_page(&all, &UsagePosition::Newest, false)
+        .unwrap();
+    assert_eq!(details.rows.len(), 1);
+    assert_eq!(details.rows[0].cursor.source, Source::Claude.id());
     let coverage = reader
         .coverage(&Query {
             start: Some(first),
@@ -713,6 +817,40 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
         Some(5 * UNITS_PER_USD + 484_000_000_000)
     );
     assert_eq!(original.totals.total, updated.totals.total);
+
+    let query = Query {
+        start: Some(next),
+        end: Some(next),
+        source: Some(Source::Codex.id().into()),
+        model: Some(CODEX_AUTO_REVIEW_MODEL.into()),
+        ..Query::default()
+    };
+    let page = details::page(
+        &reader.connection,
+        &query,
+        &Utc,
+        &UsagePosition::Newest,
+        true,
+    )
+    .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].cursor.event_key, "next");
+    assert_eq!(page.rows[0].totals.fresh_input, Some(800_000));
+    assert_eq!(page.rows[0].totals, report(&query, true).totals);
+    let page = details::page(&reader.connection, &all, &Utc, &UsagePosition::Newest, true).unwrap();
+    let logged = page
+        .rows
+        .iter()
+        .find(|row| row.cursor.event_key == "logged")
+        .unwrap();
+    assert_eq!(logged.totals.estimated_usd, Some(2 * UNITS_PER_USD));
+    assert_eq!(logged.totals.recorded_cost_records, 1);
+    let unpriced = page
+        .rows
+        .iter()
+        .find(|row| row.cursor.event_key == "other-tool")
+        .unwrap();
+    assert_eq!(unpriced.totals.estimated_usd, None);
 
     let filtered = report(
         &Query {

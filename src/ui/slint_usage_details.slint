@@ -1,0 +1,148 @@
+import { Button } from "std-widgets.slint";
+import { Appearance, Label, Panel } from "slint_controls.slint";
+
+export struct UsageDetailView {
+    date: string, time: string, tool: string, model: string, input: string, output: string,
+    cache-read: string, cache-write: string, cost: string, cost-source: string,
+}
+
+export struct UsageDetailsView {
+    rows: [UsageDetailView], page: string, pending: bool, failed: bool, has-history: bool,
+    can-newer: bool, can-older: bool,
+}
+
+component DetailCell inherits Label {
+    in property <bool> heading;
+    color: root.heading ? Appearance.muted : Appearance.ink;
+    font-size: 12px;
+    font-weight: root.heading ? 600 : 400;
+}
+
+component DetailLine inherits HorizontalLayout {
+    in property <UsageDetailView> record;
+    in property <bool> heading;
+    in property <bool> narrow;
+    height: root.heading ? 30px : 40px;
+    padding-left: 8px;
+    padding-right: 8px;
+    spacing: root.narrow ? 6px : 10px;
+    property <length> count-width: root.narrow ? 50px : 76px;
+
+    VerticalLayout {
+        width: root.narrow ? 86px : 104px;
+        alignment: center;
+        DetailCell { height: 16px; heading: root.heading; text: root.heading ? "时间" : root.record.time; }
+        if !root.heading : Label { height: 16px; font-size: 11px; color: Appearance.muted; text: root.record.date; }
+    }
+    DetailCell {
+        width: root.narrow ? 82px : 108px;
+        heading: root.heading;
+        text: root.heading ? "工具" : root.record.tool;
+    }
+    DetailCell { horizontal-stretch: 1; heading: root.heading; text: root.heading ? "模型" : root.record.model; }
+    DetailCell {
+        width: root.count-width;
+        heading: root.heading;
+        text: root.heading ? "新增输入" : root.record.input;
+        horizontal-alignment: right;
+    }
+    DetailCell {
+        width: root.count-width;
+        heading: root.heading;
+        text: root.heading ? "输出" : root.record.output;
+        horizontal-alignment: right;
+    }
+    DetailCell {
+        width: root.count-width;
+        heading: root.heading;
+        text: root.heading ? "缓存读取" : root.record.cache-read;
+        horizontal-alignment: right;
+    }
+    DetailCell {
+        width: root.count-width;
+        heading: root.heading;
+        text: root.heading ? "缓存写入" : root.record.cache-write;
+        horizontal-alignment: right;
+    }
+    VerticalLayout {
+        width: root.narrow ? 90px : 112px;
+        alignment: center;
+        DetailCell {
+            height: 16px;
+            heading: root.heading;
+            horizontal-alignment: right;
+            text: root.heading ? "费用 · USD" : root.record.cost;
+        }
+        if !root.heading && root.record.cost-source != "" : Label {
+            height: 16px;
+            font-size: 11px;
+            color: Appearance.muted;
+            horizontal-alignment: right;
+            text: root.record.cost-source;
+        }
+    }
+}
+
+export component UsageDetailsPanel inherits Panel {
+    in property <UsageDetailsView> data;
+    in property <bool> report-pending;
+    callback page-step(int);
+    callback retry();
+    height: body.preferred-height;
+    property <bool> loading: root.report-pending || root.data.pending;
+    property <bool> narrow: root.width < 860px;
+
+    body := VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: 28px;
+            spacing: 8px;
+            Label { text: "用量明细"; font-size: 18px; font-weight: 600; horizontal-stretch: 1; }
+            if root.loading && root.data.rows.length > 0 : Label {
+                text: "正在更新…";
+                font-size: 12px;
+                color: Appearance.muted;
+            }
+            if root.data.failed && !root.loading : Button {
+                text: "重新加载明细";
+                clicked => { root.retry(); }
+            }
+        }
+        if root.data.has-history : Label {
+            height: 18px;
+            font-size: 11px;
+            color: Appearance.muted;
+            text: "总览含历史日汇总，下方显示逐条用量。";
+        }
+        VerticalLayout {
+            spacing: 0px;
+            Rectangle {
+                height: 30px;
+                border-radius: 4px;
+                background: Appearance.soft;
+                DetailLine { heading: true; narrow: root.narrow; }
+            }
+            for item in root.data.rows : Rectangle {
+                height: 40px;
+                DetailLine { record: item; narrow: root.narrow; }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Appearance.grid; }
+            }
+        }
+        if root.data.failed || root.data.rows.length == 0 : Label {
+            height: 32px;
+            font-size: 12px;
+            color: root.data.failed ? Appearance.warning : Appearance.muted;
+            text: root.loading ? "正在读取用量明细…" :
+                root.data.failed ? "无法读取用量明细。" : "这个范围内暂无逐条用量。";
+        }
+        if root.data.can-newer || root.data.can-older : HorizontalLayout {
+            height: 30px;
+            spacing: 8px;
+            Rectangle { horizontal-stretch: 1; }
+            Label { text: root.data.page; font-size: 12px; color: Appearance.muted; }
+            Button { text: "上一页"; accessible-label: "明细上一页"; enabled: root.data.can-newer && !root.loading && !root.data.failed; clicked => { root.page-step(-1); } }
+            Button { text: "下一页"; accessible-label: "明细下一页"; enabled: root.data.can-older && !root.loading && !root.data.failed; clicked => { root.page-step(1); } }
+        }
+    }
+}

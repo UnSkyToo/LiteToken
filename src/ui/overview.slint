@@ -3,11 +3,13 @@ import { Appearance, Choice, Label, Panel, SegmentGroup, SystemPalette } from "s
 import { DateCalendar, DateEditor, SettingsEditor, SourceInputs } from "slint_dialogs.slint";
 import { FeeDetailsButton, FeeDetailsPanel, FeeView } from "slint_fees.slint";
 import { SyncDetailsPanel, SyncDetailsView } from "slint_sync_details.slint";
+import { UsageDetailsPanel, UsageDetailsView } from "slint_usage_details.slint";
 export { Appearance, SystemPalette }
 export { DateCalendar, DateChoice, SourceInputs, StartupError } from "slint_dialogs.slint";
 export { FeeGapRow, FeeView } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 export { SyncDetailsView } from "slint_sync_details.slint";
+export { UsageDetailView, UsageDetailsView } from "slint_usage_details.slint";
 
 export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, day: int }
 export struct RankingCapacity { with-pager: int, without-pager: int }
@@ -73,6 +75,7 @@ export component Overview inherits Window {
     background: Appearance.canvas;
     default-font-family: "Microsoft YaHei UI";
     in property <OverviewData> data;
+    in property <UsageDetailsView> usage-details;
     in property <SyncDetailsView> sync-details-view;
     in property <[string]> sync-tools;
     in property <SourceInputs> source-inputs;
@@ -122,6 +125,8 @@ export component Overview inherits Window {
     callback select-ranking(bool);
     callback select-rank-row(int);
     callback page-step(int);
+    callback usage-page-step(int);
+    callback reload-usage-details();
     callback rank-capacity-changed();
     callback set-codex-review-luna(bool);
     changed data => {
@@ -153,6 +158,12 @@ export component Overview inherits Window {
             spacing: 8px;
             Label { text: "用量概览"; font-size: 19px; font-weight: 600; }
             Rectangle { horizontal-stretch: 1; }
+            Button {
+                text: "明细";
+                width: 52px;
+                accessible-label: "查看用量明细";
+                clicked => { scroll.content-y = max(scroll.visible-height - scroll.content-height, -details-table.y + content.padding-top); }
+            }
             Button { text: "设置"; width: 52px; clicked => { root.settings(); } }
             Button {
                 text: root.data.busy ? "正在同步…" : "立即同步";
@@ -516,6 +527,12 @@ export component Overview inherits Window {
                         Button { text: "›"; enabled: root.data.can-forward; width: 30px; clicked => { root.page-step(1); } }
                     }
                 }
+            }
+            details-table := UsageDetailsPanel {
+                data: root.usage-details;
+                report-pending: root.data.pending;
+                page-step(direction) => { root.usage-page-step(direction); }
+                retry => { root.reload-usage-details(); }
             }
         }
     }
