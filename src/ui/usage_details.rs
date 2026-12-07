@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, NaiveDate, TimeZone};
+use chrono::{Local, NaiveDate, TimeZone};
 
 use crate::domain::{Query, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label};
 use crate::pricing::{PriceBasis, PriceError, UNITS_PER_USD, rate_label};
@@ -9,6 +9,7 @@ use super::{Kind, Ui, with_ui};
 
 #[derive(Default)]
 pub(super) struct Details {
+    open: bool,
     period: Option<(NaiveDate, NaiveDate)>,
     options: UsageOptions,
     page: UsagePage,
@@ -18,6 +19,19 @@ pub(super) struct Details {
 }
 
 impl Details {
+    fn open_at(&mut self, period: Option<(NaiveDate, NaiveDate)>) {
+        self.leave();
+        self.open = true;
+        self.period = period;
+    }
+
+    pub(super) fn leave(&mut self) {
+        *self = Self {
+            options: self.options,
+            ..Self::default()
+        };
+    }
+
     pub(super) fn cancel(&mut self) {
         self.pending = None;
     }
@@ -78,7 +92,25 @@ pub(super) fn first_page() {
     request(UsagePosition::First, 1);
 }
 
-pub(super) fn drill(start: i32, end: i32) -> bool {
+pub(super) fn open() {
+    with_ui(|ui| ui.main.usage_details.open_at(None));
+    first_page();
+}
+
+pub(super) fn close() {
+    with_ui(|ui| ui.main.usage_details.leave());
+    slint_main::refresh_usage_details();
+}
+
+pub(super) fn reload() {
+    if with_ui(|ui| ui.main.report.is_none()) == Some(true) {
+        super::request(Kind::Main);
+    } else {
+        first_page();
+    }
+}
+
+pub(super) fn drill(start: i32, end: i32) {
     let selected = with_ui(|ui| {
         let report = ui.main.report.as_ref()?;
         if ui.main.surface.pending {
@@ -95,7 +127,7 @@ pub(super) fn drill(start: i32, end: i32) -> bool {
         if start > end {
             return None;
         }
-        ui.main.usage_details.period = Some((start, end));
+        ui.main.usage_details.open_at(Some((start, end)));
         Some(())
     })
     .flatten()
@@ -103,7 +135,6 @@ pub(super) fn drill(start: i32, end: i32) -> bool {
     if selected {
         first_page();
     }
-    selected
 }
 
 pub(super) fn clear_period() {
@@ -135,44 +166,43 @@ pub(super) fn step(direction: i32) {
 }
 
 fn request(position: UsagePosition, number: usize) {
-    let requested = with_ui(|ui| {
-        if !ui.is_open(Kind::Main) || ui.main.surface.pending {
+    let open = with_ui(|ui| {
+        if !ui.is_open(Kind::Main) || !ui.main.usage_details.open {
             return false;
         }
-        let Some(report) = ui.main.report.as_ref() else {
-            return false;
-        };
-        ui.next_request = ui.next_request.wrapping_add(1);
-        let id = ui.next_request;
-        let details = &mut ui.main.usage_details;
-        details.pending = Some((id, number));
-        details.failed = false;
-        ui.backend.request_usage_page(
-            id,
-            details.query(&report.query),
-            details.options,
-            position,
-        );
+        if let Some(report) = ui.main.report.as_ref()
+            && !ui.main.surface.pending
+        {
+            ui.next_request = ui.next_request.wrapping_add(1);
+            let id = ui.next_request;
+            let details = &mut ui.main.usage_details;
+            details.pending = Some((id, number));
+            details.failed = false;
+            ui.backend.request_usage_page(
+                id,
+                details.query(&report.query),
+                details.options,
+                position,
+            );
+        }
         true
     });
-    if requested == Some(true) {
+    if open == Some(true) {
         slint_main::refresh_usage_details();
     }
 }
 
 pub(super) fn view(ui: &Ui) -> UsageDetailsView {
     let details = &ui.main.usage_details;
-    let (start_day, end_day, scope) = details.period.map_or_else(
-        || (0, 0, String::new()),
-        |(start, end)| {
-            (
-                start.num_days_from_ce(),
-                end.num_days_from_ce(),
-                date_text((Some(start), Some(end))),
-            )
-        },
+    if !details.open {
+        return UsageDetailsView::default();
+    }
+    let dates = details.period.map_or_else(
+        || ui.main.displayed_dates(),
+        |(start, end)| (Some(start), Some(end)),
     );
     UsageDetailsView {
+        open: true,
         rows: list(
             details
                 .page
@@ -209,9 +239,14 @@ pub(super) fn view(ui: &Ui) -> UsageDetailsView {
                 })
                 .collect(),
         ),
-        scope: scope.into(),
-        start_day,
-        end_day,
+        scope: date_text(dates).into(),
+        filters: format!(
+            "{} · {}",
+            ui.main.source.as_deref().map_or("全部工具", app_label),
+            ui.main.model.as_deref().map_or("全部模型", model_name),
+        )
+        .into(),
+        has_period: details.period.is_some(),
         sort: match details.options.sort {
             UsageSort::Time => 0,
             UsageSort::Cost => 1,
@@ -220,7 +255,7 @@ pub(super) fn view(ui: &Ui) -> UsageDetailsView {
         unpriced_only: details.options.unpriced_only,
         page: format!("第 {} 页", details.number.max(1)).into(),
         pending: details.pending.is_some(),
-        failed: details.failed,
+        failed: details.failed || (ui.main.report.is_none() && ui.main.report_error.is_some()),
         has_history: ui
             .main
             .displayed_report()

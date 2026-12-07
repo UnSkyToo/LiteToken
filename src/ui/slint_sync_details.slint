@@ -27,7 +27,7 @@ component DetailLine inherits HorizontalLayout {
 export component SyncDetailsPanel inherits Panel {
     in property <SyncDetailsView> view;
     in property <[string]> tools;
-    callback close();
+    callback close(bool);
     callback select-tool(int);
     border-radius: 12px;
     init => { panel-keys.focus(); }
@@ -37,7 +37,7 @@ export component SyncDetailsPanel inherits Panel {
         height: parent.height;
         key-pressed(event) => {
             if event.text == Key.Escape {
-                root.close();
+                root.close(true);
                 accept
             } else {
                 reject
@@ -68,7 +68,7 @@ export component SyncDetailsPanel inherits Panel {
             y: 13px;
             width: 32px;
             height: 32px;
-            pressed => { root.close(); }
+            pressed(from-keyboard) => { root.close(from-keyboard); }
         }
         Rectangle {
             x: 20px;
@@ -136,7 +136,7 @@ export component SyncDetailsPanel inherits Panel {
                     accessible-label: "检查路径";
                     key-pressed(event) => {
                         if event.text == Key.Escape {
-                            root.close();
+                            root.close(true);
                             accept
                         } else {
                             reject

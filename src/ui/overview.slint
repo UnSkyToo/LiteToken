@@ -19,7 +19,7 @@ export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
     sources: [string], models: [string], total: string, spent: string, records: string, price-note: string,
     input: string, output: string, cache-read: string, cache-write: string,
-    pending: bool, busy: bool, status: string, coverage: string,
+    pending: bool, busy: bool, status: string,
     cost: bool, calendar: bool, group: int, unit: string,
     bars: [PlotBar], axis-peak: string, axis-middle: string, axis-zero: string,
     plot-start: string, plot-end: string, plot-empty: string,
@@ -79,6 +79,7 @@ export component Overview inherits Window {
     in property <SyncDetailsView> sync-details-view;
     in property <[string]> sync-tools;
     in property <SourceInputs> source-inputs;
+    in property <int> settings-theme;
     in property <string> start-date;
     in property <string> end-date;
     in property <string> date-error;
@@ -98,15 +99,20 @@ export component Overview inherits Window {
     property <string> hover-detail;
     property <bool> about-open: false;
     property <bool> fees-open: false;
+    property <bool> sync-opened-with-keyboard;
     property <RecordFeeView> record-fee;
     out property <bool> record-fee-open: false;
     property <bool> edit-settings: false;
+    property <bool> details-open: root.usage-details.open;
+    property <length> overview-position;
     out property <RankingCapacity> rank-capacity: {
         with-pager: floor((ranking.pager-top - 6px - ranking.rows-top) / ranking.rows-step),
         without-pager: floor((ranking.height - 12px - ranking.rows-top) / ranking.rows-step),
     };
     callback settings();
-    callback save-settings(SourceInputs);
+    callback save-settings(SourceInputs, int);
+    callback preview-theme(int);
+    callback end-theme-preview();
     callback apply-date-range(string, string);
     callback open-editor-calendar(string);
     callback editor-calendar-step(int, string);
@@ -122,7 +128,9 @@ export component Overview inherits Window {
     callback select-calendar(bool);
     callback select-group(int);
     callback calendar-step(int);
-    callback drill-usage(int, int) -> bool;
+    callback show-usage();
+    callback drill-usage(int, int);
+    callback close-usage();
     callback select-ranking(bool);
     callback select-rank-row(int);
     callback page-step(int);
@@ -140,9 +148,11 @@ export component Overview inherits Window {
         source-filter.current-index = root.data.source-index;
         model-filter.current-index = root.data.model-index;
     }
-    changed usage-details => {
-        // A narrower result or a one-page filter can shorten the list while it is scrolled.
-        scroll.content-y = clamp(scroll.content-y, min(0px, scroll.visible-height - scroll.content-height), 0px);
+    changed details-open => {
+        root.hover-detail = "";
+        if !root.details-open {
+            scroll.content-y = clamp(root.overview-position, min(0px, scroll.visible-height - scroll.content-height), 0px);
+        }
     }
     changed rank-capacity => { root.rank-capacity-changed(); }
 
@@ -151,7 +161,12 @@ export component Overview inherits Window {
         editor.show();
     }
 
-    public function close-editor() { editor.close(); }
+    public function close-editor() {
+        editor.close();
+        if root.edit-settings {
+            root.end-theme-preview();
+        }
+    }
 
     public function show-record-fee(data: RecordFeeView) {
         root.record-fee = data;
@@ -160,13 +175,22 @@ export component Overview inherits Window {
 
     public function close-record-fee() { root.record-fee-open = false; }
 
-    function jump-to-usage() {
-        scroll.content-y = max(scroll.visible-height - scroll.content-height, -details-table.y + content.padding-top);
+    function open-sync-details(from-keyboard: bool) {
+        root.sync-opened-with-keyboard = from-keyboard;
+        root.sync-details();
+    }
+
+    function dismiss-sync-details(from-keyboard: bool) {
+        root.close-sync-details();
+        if from-keyboard && root.sync-opened-with-keyboard {
+            sync-focus.focus();
+        }
     }
 
     function drill-to-usage(start-day: int, end-day: int) {
-        if !root.data.pending && root.drill-usage(start-day, end-day) {
-            root.jump-to-usage();
+        if !root.data.pending {
+            root.overview-position = scroll.content-y;
+            root.drill-usage(start-day, end-day);
         }
     }
 
@@ -182,21 +206,24 @@ export component Overview inherits Window {
             padding-left: 20px;
             padding-right: 20px;
             spacing: 8px;
-            Label { text: "用量概览"; font-size: 19px; font-weight: 600; }
+            if root.details-open : Button {
+                text: "‹ 返回概览";
+                accessible-label: "返回概览";
+                width: 96px;
+                clicked => { root.close-usage(); }
+            }
+            Label { text: root.details-open ? "用量明细" : "用量概览"; font-size: 19px; font-weight: 600; }
             Rectangle { horizontal-stretch: 1; }
-            Button {
+            if !root.details-open : Button {
                 text: "明细";
                 width: 52px;
                 accessible-label: "查看用量明细";
-                clicked => { root.jump-to-usage(); }
+                clicked => {
+                    root.overview-position = scroll.content-y;
+                    root.show-usage();
+                }
             }
             Button { text: "设置"; width: 52px; clicked => { root.settings(); } }
-            Button {
-                text: root.data.busy ? "正在同步…" : "立即同步";
-                width: 90px;
-                enabled: !root.data.busy;
-                clicked => { root.sync-now(); }
-            }
         }
     }
 
@@ -204,6 +231,7 @@ export component Overview inherits Window {
         y: toolbar.height;
         height: root.height - self.y - footer.height;
         width: root.width;
+        visible: !root.details-open;
         content-width: self.visible-width;
         content := VerticalLayout {
             width: scroll.visible-width;
@@ -391,8 +419,6 @@ export component Overview inherits Window {
                                     for bar[index] in root.data.bars : Rectangle {
                                         x: index * parent.width / max(1, root.data.bars.length);
                                         width: parent.width / max(1, root.data.bars.length);
-                                        property <bool> selected: root.usage-details.scope == "" ? bar.selected :
-                                            bar.start-day == root.usage-details.start-day && bar.end-day == root.usage-details.end-day;
                                         accessible-role: button;
                                         accessible-enabled: bar.present && !root.data.pending;
                                         accessible-label: bar.present ? "查看用量明细 · " + bar.detail : "暂无用量";
@@ -403,7 +429,7 @@ export component Overview inherits Window {
                                             height: bar.present ? max(2px, (parent.height - 1px) * bar.ratio) : 1px;
                                             y: parent.height - self.height;
                                             border-radius: 3px;
-                                            background: !bar.present ? Appearance.grid : parent.selected || hit.has-hover ? Appearance.accent : Appearance.bar;
+                                            background: !bar.present ? Appearance.grid : bar.selected || hit.has-hover ? Appearance.accent : Appearance.bar;
                                             animate height { duration: 180ms; easing: ease-out; enabled: Appearance.motion-enabled; }
                                             animate background { duration: 95ms; enabled: Appearance.motion-enabled; }
                                         }
@@ -457,9 +483,6 @@ export component Overview inherits Window {
                                 width: parent.width / 7 - 5px;
                                 height: parent.row-height - 5px;
                                 border-radius: 5px;
-                                border-width: root.usage-details.scope != "" && root.usage-details.start-day == cell.day
-                                    && root.usage-details.end-day == cell.day ? 2px : 0px;
-                                border-color: Appearance.accent;
                                 background: !cell.inside ? transparent : cell.intensity <= 0 ? Appearance.soft
                                     : cell.intensity < 0.25 ? Appearance.heat-low : cell.intensity < 0.50 ? Appearance.heat-mid
                                     : cell.intensity < 0.75 ? Appearance.heat-high : Appearance.heat-peak;
@@ -567,7 +590,24 @@ export component Overview inherits Window {
                     }
                 }
             }
-            details-table := UsageDetailsPanel {
+        }
+    }
+
+    if root.details-open : details-scroll := ScrollView {
+        y: toolbar.height;
+        width: root.width;
+        height: scroll.height;
+        content-width: self.visible-width;
+        changed content-height => {
+            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+        }
+        VerticalLayout {
+            width: details-scroll.visible-width;
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 12px;
+            padding-bottom: 14px;
+            UsageDetailsPanel {
                 data: root.usage-details;
                 report-pending: root.data.pending;
                 page-step(direction) => { root.usage-page-step(direction); }
@@ -583,58 +623,61 @@ export component Overview inherits Window {
     footer := Rectangle {
         x: 0px;
         y: root.height - self.height;
-        height: 44px;
+        height: 34px;
         background: Appearance.canvas;
         Rectangle { y: 0px; height: 1px; background: Appearance.border; }
-        VerticalLayout {
+        HorizontalLayout {
             x: 20px;
-            y: (parent.height - self.height) / 2;
-            width: parent.width - 102px;
-            height: root.data.coverage == "" ? 20px : 34px;
+            y: 4px;
+            width: parent.width - 40px;
+            height: 26px;
+            spacing: 8px;
             Rectangle {
-                height: 17px;
+                horizontal-stretch: 1;
                 border-radius: 3px;
                 border-width: sync-focus.has-focus ? 1px : 0px;
                 border-color: Appearance.accent;
                 accessible-role: button;
                 accessible-label: "同步详情";
-                accessible-action-default => { root.sync-details(); }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Label {
-                        text: root.data.status;
-                        color: sync-link.has-hover ? Appearance.accent : Appearance.muted;
-                        font-size: 11px;
-                        horizontal-stretch: 1;
-                    }
-                    Label { width: 10px; text: "›"; color: Appearance.accent; font-size: 12px; }
+                accessible-description: root.data.status;
+                accessible-action-default => { root.open-sync-details(true); }
+                Label {
+                    x: 4px;
+                    width: parent.width - 8px;
+                    text: root.data.status + "  ›";
+                    color: sync-link.has-hover ? Appearance.accent : Appearance.muted;
+                    font-size: 11px;
                 }
                 sync-focus := FocusScope {
                     key-pressed(event) => {
                         if event.text == Key.Return || event.text == " " {
-                            root.sync-details();
+                            root.open-sync-details(true);
                             accept
                         } else {
                             reject
                         }
                     }
                 }
-                sync-link := TouchArea { mouse-cursor: pointer; clicked => { root.sync-details(); } }
+                sync-link := TouchArea { mouse-cursor: pointer; clicked => { root.open-sync-details(false); } }
             }
-            if root.data.coverage != "" : Label { height: 17px; text: root.data.coverage; color: Appearance.muted; font-size: 11px; }
-        }
-        Button {
-            x: parent.width - self.width - 20px;
-            y: 8px;
-            width: 52px;
-            height: 28px;
-            text: "关于";
-            clicked => { root.about-open = true; }
+            Button {
+                text: root.data.busy ? "正在同步…" : "立即同步";
+                width: 90px;
+                min-height: 26px;
+                enabled: !root.data.busy;
+                clicked => { root.sync-now(); }
+            }
+            Button {
+                text: "关于";
+                width: 52px;
+                min-height: 26px;
+                clicked => { root.about-open = true; }
+            }
         }
     }
 
     if root.fees-open : Rectangle {
-        background: #10232866;
+        background: Appearance.scrim;
         TouchArea { clicked => { root.fees-open = false; } }
         FeeDetailsPanel {
             width: min(parent.width - 32px, 642px);
@@ -648,7 +691,7 @@ export component Overview inherits Window {
     }
 
     if root.about-open : Rectangle {
-        background: #10232866;
+        background: Appearance.scrim;
         TouchArea { clicked => { root.about-open = false; } }
         Panel {
             x: (parent.width - self.width) / 2;
@@ -666,8 +709,8 @@ export component Overview inherits Window {
     }
 
     if root.sync-details-view.open : Rectangle {
-        background: #10232866;
-        TouchArea { clicked => { root.close-sync-details(); sync-focus.focus(); } }
+        background: Appearance.scrim;
+        TouchArea { clicked => { root.dismiss-sync-details(false); } }
         SyncDetailsPanel {
             width: min(parent.width - 40px, 660px);
             height: min(parent.height - 36px, 420px);
@@ -675,13 +718,13 @@ export component Overview inherits Window {
             y: (parent.height - self.height) / 2;
             view: root.sync-details-view;
             tools: root.sync-tools;
-            close => { root.close-sync-details(); sync-focus.focus(); }
+            close(from-keyboard) => { root.dismiss-sync-details(from-keyboard); }
             select-tool(index) => { root.select-sync-tool(index); }
         }
     }
 
     if root.record-fee-open : Rectangle {
-        background: #10232866;
+        background: Appearance.scrim;
         TouchArea { clicked => { root.close-record-fee(); } }
         RecordFeePanel {
             width: min(parent.width - 32px, 570px);
@@ -700,16 +743,18 @@ export component Overview inherits Window {
         close-policy: PopupClosePolicy.no-auto-close;
 
         Rectangle {
-            background: #10232866;
+            background: Appearance.scrim;
             TouchArea { clicked => { root.close-editor(); } }
             if root.editor-open && root.edit-settings : SettingsEditor {
                 width: min(parent.width - 32px, 524px);
-                height: 444px;
+                height: 482px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 initial-paths: root.source-inputs;
+                initial-theme: root.settings-theme;
                 dismiss => { root.close-editor(); }
-                apply(paths) => { root.save-settings(paths); root.close-editor(); }
+                preview-theme(index) => { root.preview-theme(index); }
+                apply(paths, theme) => { root.save-settings(paths, theme); root.close-editor(); }
             }
             if root.editor-open && !root.edit-settings : DateEditor {
                 width: min(parent.width - 32px, 504px);

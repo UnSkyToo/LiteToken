@@ -1,27 +1,66 @@
 export struct SystemPalette { canvas: color, ink: color, selection: color, selected-ink: color }
 
+struct PaletteColors {
+    canvas: color, panel: color, border: color, grid: color, ink: color, muted: color,
+    accent: color, selection: color, soft: color, bar: color,
+    heat-low: color, heat-mid: color, heat-high: color, heat-peak: color, on-heat-peak: color,
+}
+
 export global Appearance {
     in property <bool> dark;
+    in property <int> palette-index;
     in property <bool> motion-enabled;
     in property <bool> high-contrast;
     in property <SystemPalette> system-palette;
-    out property <color> canvas: high-contrast ? system-palette.canvas : dark ? #151f22 : #f1f5f6;
-    out property <color> panel: high-contrast ? canvas : dark ? #1e2a2e : #ffffff;
-    out property <color> border: high-contrast ? ink : dark ? #3b5156 : #ccd9dc;
-    out property <color> grid: high-contrast ? ink : dark ? #314448 : #dce6e8;
-    out property <color> ink: high-contrast ? system-palette.ink : dark ? #edf5f5 : #202b30;
-    out property <color> muted: high-contrast ? ink : dark ? #b7c9cc : #4a5c63;
-    out property <color> accent: high-contrast ? ink : dark ? #9ae4e8 : #07545e;
-    out property <color> selection: high-contrast ? system-palette.selection : dark ? #2b535b : #c9e8eb;
+    property <PaletteColors> colors: palette-index == 2 ? (dark ? {
+        canvas: #151f22, panel: #1e2a2e, border: #3b5156, grid: #314448,
+        ink: #edf5f5, muted: #b7c9cc, accent: #9ae4e8, selection: #2b535b, soft: #28383c,
+        bar: #4db8c3, heat-low: #29474e, heat-mid: #355a62, heat-high: #42717a,
+        heat-peak: #87d8df, on-heat-peak: #102228,
+    } : {
+        canvas: #f1f5f6, panel: #ffffff, border: #ccd9dc, grid: #dce6e8,
+        ink: #202b30, muted: #4a5c63, accent: #07545e, selection: #c9e8eb, soft: #e9eff0,
+        bar: #14818b, heat-low: #d5eef0, heat-mid: #a6d9de, heat-high: #75bbc4,
+        heat-peak: #0b6b76, on-heat-peak: #ffffff,
+    }) : palette-index == 1 ? (dark ? {
+        canvas: #1c1a1e, panel: #26232a, border: #413a47, grid: #37313b,
+        ink: #f1edf4, muted: #c1b8c4, accent: #e2ceff, selection: #3d3054, soft: #312d35,
+        bar: #aa95e3, heat-low: #372b4f, heat-mid: #483766, heat-high: #614a8f,
+        heat-peak: #b8a3ee, on-heat-peak: #25173e,
+    } : {
+        canvas: #f6f4f1, panel: #fffdfa, border: #e2dbd6, grid: #eae4e0,
+        ink: #2b2725, muted: #5e5653, accent: #55428c, selection: #eee9f7, soft: #f1ede9,
+        bar: #6e5cb8, heat-low: #ece3fa, heat-mid: #c8b6e9, heat-high: #a48dda,
+        heat-peak: #5b48a3, on-heat-peak: #ffffff,
+    }) : (dark ? {
+        canvas: #171a21, panel: #20242d, border: #393f4e, grid: #303643,
+        ink: #e8ecf3, muted: #afb8cb, accent: #b5caff, selection: #293a64, soft: #2a303b,
+        bar: #789bed, heat-low: #2a385c, heat-mid: #37508a, heat-high: #4566a7,
+        heat-peak: #83a9f4, on-heat-peak: #15203a,
+    } : {
+        canvas: #f5f6f8, panel: #ffffff, border: #d9dee7, grid: #e6eaf1,
+        ink: #202936, muted: #536074, accent: #2b53ab, selection: #e6edfc, soft: #eef1f5,
+        bar: #3f6dc8, heat-low: #dde8fc, heat-mid: #a8c1f3, heat-high: #7197dd,
+        heat-peak: #2d56ac, on-heat-peak: #ffffff,
+    });
+    out property <color> canvas: high-contrast ? system-palette.canvas : colors.canvas;
+    out property <color> panel: high-contrast ? canvas : colors.panel;
+    out property <color> border: high-contrast ? ink : colors.border;
+    out property <color> grid: high-contrast ? ink : colors.grid;
+    out property <color> ink: high-contrast ? system-palette.ink : colors.ink;
+    out property <color> muted: high-contrast ? ink : colors.muted;
+    out property <color> accent: high-contrast ? ink : colors.accent;
+    out property <color> selection: high-contrast ? system-palette.selection : colors.selection;
     out property <color> selected-ink: high-contrast ? system-palette.selected-ink : accent;
-    out property <color> soft: high-contrast ? canvas : dark ? #28383c : #e9eff0;
+    out property <color> soft: high-contrast ? canvas : colors.soft;
     out property <color> warning: high-contrast ? ink : dark ? #ffbea7 : #923d29;
-    out property <color> bar: high-contrast ? selection : dark ? #4db8c3 : #14818b;
-    out property <color> heat-low: high-contrast ? ink.with-alpha(0.20) : dark ? #29474e : #d5eef0;
-    out property <color> heat-mid: high-contrast ? ink.with-alpha(0.38) : dark ? #355a62 : #a6d9de;
-    out property <color> heat-high: high-contrast ? ink.with-alpha(0.55) : dark ? #42717a : #75bbc4;
-    out property <color> heat-peak: high-contrast ? selection : dark ? #87d8df : #0b6b76;
-    out property <color> on-heat-peak: high-contrast ? selected-ink : dark ? #102228 : #ffffff;
+    out property <color> bar: high-contrast ? selection : colors.bar;
+    out property <color> heat-low: high-contrast ? ink.with-alpha(0.20) : colors.heat-low;
+    out property <color> heat-mid: high-contrast ? ink.with-alpha(0.38) : colors.heat-mid;
+    out property <color> heat-high: high-contrast ? ink.with-alpha(0.55) : colors.heat-high;
+    out property <color> heat-peak: high-contrast ? selection : colors.heat-peak;
+    out property <color> on-heat-peak: high-contrast ? selected-ink : colors.on-heat-peak;
+    out property <color> scrim: palette-index == 2 ? #10232866 : #12151c66;
 }
 
 export component Label inherits Text {
@@ -79,7 +118,7 @@ export component Choice inherits Rectangle {
 }
 
 export component CloseIcon inherits Rectangle {
-    callback pressed();
+    callback pressed(bool);
     border-radius: 7px;
     border-width: keys.has-focus ? 1px : 0px;
     border-color: Appearance.accent;
@@ -87,7 +126,7 @@ export component CloseIcon inherits Rectangle {
     animate background { duration: 100ms; enabled: Appearance.motion-enabled; }
     accessible-role: button;
     accessible-label: "关闭";
-    accessible-action-default => { root.pressed(); }
+    accessible-action-default => { root.pressed(true); }
 
     Path {
         x: (parent.width - self.width) / 2;
@@ -106,7 +145,7 @@ export component CloseIcon inherits Rectangle {
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Return || event.text == " " {
-                root.pressed();
+                root.pressed(true);
                 accept
             } else {
                 reject
@@ -115,6 +154,6 @@ export component CloseIcon inherits Rectangle {
     }
     pointer := TouchArea {
         mouse-cursor: MouseCursor.pointer;
-        clicked => { root.pressed(); }
+        clicked => { root.pressed(false); }
     }
 }

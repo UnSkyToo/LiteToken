@@ -7,7 +7,7 @@ export struct UsageDetailView {
 }
 
 export struct UsageDetailsView {
-    rows: [UsageDetailView], page: string, scope: string, start-day: int, end-day: int,
+    open: bool, rows: [UsageDetailView], page: string, scope: string, filters: string, has-period: bool,
     sort: int, unpriced-only: bool, pending: bool, failed: bool, has-history: bool,
     can-previous: bool, can-next: bool,
 }
@@ -107,14 +107,27 @@ export component UsageDetailsPanel inherits Panel {
         padding: 14px;
         spacing: 8px;
         HorizontalLayout {
-            height: 28px;
+            height: 26px;
             spacing: 8px;
-            Label { text: "用量明细"; font-size: 18px; font-weight: 600; horizontal-stretch: 1; }
+            Label { text: "明细时段 · " + root.data.scope; color: Appearance.ink; font-size: 13px; font-weight: 600; }
+            if root.data.has-period : Button {
+                text: "清除时段";
+                width: 74px;
+                min-height: 26px;
+                enabled: !root.report-pending;
+                clicked => { root.clear-period(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
             if root.loading && root.data.rows.length > 0 : Label {
                 text: "正在更新…";
                 font-size: 12px;
                 color: Appearance.muted;
             }
+        }
+        HorizontalLayout {
+            height: 28px;
+            spacing: 8px;
+            Label { text: root.data.filters; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
             SegmentGroup {
                 width: 166px;
                 opacity: root.report-pending ? 0.65 : 1;
@@ -132,18 +145,6 @@ export component UsageDetailsPanel inherits Panel {
                 enabled: !root.report-pending;
                 toggled => { root.filter-unpriced(self.checked); }
             }
-        }
-        if root.data.scope != "" : HorizontalLayout {
-            height: 26px;
-            spacing: 8px;
-            Label { text: "明细时段 · " + root.data.scope; color: Appearance.accent; font-size: 12px; }
-            Button {
-                text: "清除时段";
-                width: 74px;
-                enabled: !root.report-pending;
-                clicked => { root.clear-period(); }
-            }
-            Rectangle { horizontal-stretch: 1; }
         }
         if root.data.failed && !root.loading : HorizontalLayout {
             height: 28px;

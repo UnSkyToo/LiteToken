@@ -32,8 +32,8 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::app::{Backend, ReportTarget, Update};
-use crate::domain::{Breakdown, GroupBy, Query, Report};
+use crate::app::{Backend, ReportTarget, Theme, Update};
+use crate::domain::{Breakdown, GroupBy, Query, Report, SourcePaths};
 
 use icon::{AppIcons, WindowIcons};
 
@@ -324,8 +324,16 @@ enum Kind {
     Quick,
 }
 
+struct PendingSettings {
+    request_id: u64,
+    paths: SourcePaths,
+    theme: Theme,
+}
+
 struct Ui {
     backend: Backend,
+    preview_theme: Option<Theme>,
+    pending_settings: Option<PendingSettings>,
     owner: HWND,
     icons: AppIcons,
     taskbar_created: u32,
@@ -347,6 +355,12 @@ struct Ui {
 }
 
 impl Ui {
+    fn appearance_theme(&self) -> Theme {
+        self.preview_theme
+            .or_else(|| self.pending_settings.as_ref().map(|settings| settings.theme))
+            .unwrap_or_else(|| self.backend.theme())
+    }
+
     fn is_open(&self, kind: Kind) -> bool {
         match kind {
             Kind::Main => self.dashboard.is_some(),
@@ -442,6 +456,8 @@ pub fn run() -> Result<(), String> {
         UI.with(|cell| {
             *cell.borrow_mut() = Some(Ui {
                 backend,
+                preview_theme: None,
+                pending_settings: None,
                 owner: null_mut(),
                 icons,
                 taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -773,7 +789,7 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
             ui.main.metric = metric;
             ui.main.group = GroupBy::Day;
             ui.main.calendar_month = None;
-            ui.main.usage_details.clear_period();
+            ui.main.usage_details.leave();
         }
         (ui.is_open(Kind::Main), ui.main.surface.hwnd)
     })
@@ -974,6 +990,17 @@ fn drain_updates() {
                 }
                 Update::CodexReviewPricingChanged => {
                     refresh = true;
+                }
+                Update::SettingsFinished { request_id, saved } => {
+                    if ui.pending_settings.as_ref().is_some_and(|settings| settings.request_id == request_id) {
+                        ui.pending_settings = None;
+                        if !saved {
+                            ui.status = "无法保存设置。".into();
+                            ui.error = true;
+                            main_changed = true;
+                            quick_changed = true;
+                        }
+                    }
                 }
                 Update::Error(error) => {
                     ui.status = error;

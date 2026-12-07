@@ -4,24 +4,48 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 
+use crate::app::Theme;
 use crate::domain::SourcePaths;
 
 use super::slint_main::{
     DateCalendar, DateChoice, Overview, SourceInputs, list, main_window, native_handle,
+    refresh_palette,
 };
-use super::{Action, Kind, Range, handle_action, today, with_ui};
+use super::{Action, Kind, PendingSettings, Range, handle_action, today, with_ui};
 
 pub(super) fn hook_controls(window: &Overview) {
-    window.on_save_settings(|paths| {
+    window.on_preview_theme(|index| {
+        with_ui(|ui| ui.preview_theme = Some(Theme::from_index(index)));
+        refresh_palette();
+    });
+    window.on_end_theme_preview(|| {
+        if with_ui(|ui| ui.preview_theme.take().is_some()) == Some(true) {
+            refresh_palette();
+        }
+    });
+    window.on_save_settings(|paths, index| {
         with_ui(|ui| {
-            ui.backend.set_paths(SourcePaths {
-                claude: paths.claude.to_string(),
-                codex: paths.codex.to_string(),
-                opencode: paths.opencode.to_string(),
-                gemini: paths.gemini.to_string(),
-                antigravity: paths.antigravity.to_string(),
-            });
+            ui.next_request = ui.next_request.wrapping_add(1);
+            let settings = PendingSettings {
+                request_id: ui.next_request,
+                paths: SourcePaths {
+                    claude: paths.claude.to_string(),
+                    codex: paths.codex.to_string(),
+                    opencode: paths.opencode.to_string(),
+                    gemini: paths.gemini.to_string(),
+                    antigravity: paths.antigravity.to_string(),
+                },
+                theme: Theme::from_index(index),
+            };
+            ui.backend.set_settings(
+                settings.paths.clone(),
+                settings.theme,
+                settings.request_id,
+            );
+            ui.pending_settings = Some(settings);
+            ui.preview_theme = None;
         });
+        refresh_palette();
     });
     let weak = window.as_weak();
     window.on_apply_date_range(move |start, end| {
@@ -97,7 +121,14 @@ pub(super) fn show_settings() {
     let Some(window) = main_window().filter(|window| !window.get_editor_open()) else {
         return;
     };
-    let Some(paths) = with_ui(|ui| ui.backend.paths()) else {
+    let Some((paths, theme)) = with_ui(|ui| {
+        let (paths, theme) = ui.pending_settings.as_ref().map_or_else(
+            || ui.backend.settings(),
+            |pending| (pending.paths.clone(), pending.theme),
+        );
+        ui.preview_theme = Some(theme);
+        (paths, theme)
+    }) else {
         return;
     };
     window.set_source_inputs(SourceInputs {
@@ -107,6 +138,7 @@ pub(super) fn show_settings() {
         gemini: paths.gemini.into(),
         antigravity: paths.antigravity.into(),
     });
+    window.set_settings_theme(theme.index());
     window.invoke_open_editor(true);
 }
 

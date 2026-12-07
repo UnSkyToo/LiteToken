@@ -42,6 +42,34 @@ pub enum ReportTarget {
     Quick,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    WarmIndigo,
+    ClassicTeal,
+    #[default]
+    #[serde(other)]
+    NeutralBlue,
+}
+
+impl Theme {
+    pub const fn index(self) -> i32 {
+        match self {
+            Self::NeutralBlue => 0,
+            Self::WarmIndigo => 1,
+            Self::ClassicTeal => 2,
+        }
+    }
+
+    pub const fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::WarmIndigo,
+            2 => Self::ClassicTeal,
+            _ => Self::NeutralBlue,
+        }
+    }
+}
+
 pub enum Update {
     Report {
         request_id: u64,
@@ -65,12 +93,16 @@ pub enum Update {
         busy: bool,
     },
     CodexReviewPricingChanged,
+    SettingsFinished {
+        request_id: u64,
+        saved: bool,
+    },
     Error(String),
 }
 
 enum Request {
     Sync(bool),
-    SourcePaths(SourcePaths),
+    Settings(SourcePaths, Option<(u64, Theme)>),
     CodexReviewPricing(bool),
 }
 
@@ -115,6 +147,7 @@ pub struct SourceSync {
 #[serde(default)]
 struct Preferences {
     paths: SourcePaths,
+    theme: Theme,
     status: Option<String>,
     codex_review_luna: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -268,6 +301,11 @@ impl Backend {
         self.preferences.lock().unwrap().paths.clone()
     }
 
+    pub fn settings(&self) -> (SourcePaths, Theme) {
+        let preferences = self.preferences.lock().unwrap();
+        (preferences.paths.clone(), preferences.theme)
+    }
+
     pub fn source_sync(&self, source: Source) -> (String, Option<SourceSync>) {
         let preferences = self.preferences.lock().unwrap();
         (
@@ -277,7 +315,15 @@ impl Backend {
     }
 
     pub fn set_paths(&self, paths: SourcePaths) {
-        let _ = self.requests.send(Request::SourcePaths(paths));
+        let _ = self.requests.send(Request::Settings(paths, None));
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.preferences.lock().unwrap().theme
+    }
+
+    pub fn set_settings(&self, paths: SourcePaths, theme: Theme, request_id: u64) {
+        let _ = self.requests.send(Request::Settings(paths, Some((request_id, theme))));
     }
 
     pub fn codex_review_luna(&self) -> bool {
@@ -466,23 +512,7 @@ impl SyncWorker {
                 self.sync(force);
                 self.sync_pending.store(false, Ordering::Release);
             }
-            Request::SourcePaths(paths) => {
-                let mut preferences = self.preferences.lock().unwrap().clone();
-                preferences.apply_paths(SourcePaths {
-                    claude: paths.claude.trim().to_owned(),
-                    codex: paths.codex.trim().to_owned(),
-                    opencode: paths.opencode.trim().to_owned(),
-                    gemini: paths.gemini.trim().to_owned(),
-                    antigravity: paths.antigravity.trim().to_owned(),
-                });
-                if save_preferences(&self.directory, &preferences).is_err() {
-                    self.updates
-                        .publish(Update::Error("无法保存日志路径。".into()));
-                    return;
-                }
-                *self.preferences.lock().unwrap() = preferences;
-                self.sync(true);
-            }
+            Request::Settings(paths, selection) => self.apply_settings(paths, selection),
             Request::CodexReviewPricing(enabled) => {
                 let mut preferences = self.preferences.lock().unwrap().clone();
                 preferences.codex_review_luna = enabled;
@@ -494,6 +524,37 @@ impl SyncWorker {
                 *self.preferences.lock().unwrap() = preferences;
                 self.updates.publish(Update::CodexReviewPricingChanged);
             }
+        }
+    }
+
+    fn apply_settings(&mut self, paths: SourcePaths, selection: Option<(u64, Theme)>) {
+        let paths = SourcePaths {
+            claude: paths.claude.trim().to_owned(),
+            codex: paths.codex.trim().to_owned(),
+            opencode: paths.opencode.trim().to_owned(),
+            gemini: paths.gemini.trim().to_owned(),
+            antigravity: paths.antigravity.trim().to_owned(),
+        };
+        let mut preferences = self.preferences.lock().unwrap().clone();
+        let resync = selection.is_none() || preferences.paths != paths;
+        let theme = selection.map_or(preferences.theme, |(_, theme)| theme);
+        let mut saved = true;
+        if resync || theme != preferences.theme {
+            preferences.apply_paths(paths);
+            preferences.theme = theme;
+            saved = save_preferences(&self.directory, &preferences).is_ok();
+            if saved {
+                *self.preferences.lock().unwrap() = preferences;
+            }
+        }
+        if let Some((request_id, _)) = selection {
+            self.updates.publish(Update::SettingsFinished { request_id, saved });
+        } else if !saved {
+            self.updates
+                .publish(Update::Error("无法保存设置。".into()));
+        }
+        if saved && resync {
+            self.sync(true);
         }
     }
 

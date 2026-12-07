@@ -67,6 +67,7 @@ pub(super) fn main_window() -> Option<Overview> {
 
 pub(super) fn apply_appearance(appearance: Appearance<'_>) {
     let contrast = high_contrast();
+    let theme = with_ui(|ui| ui.appearance_theme()).unwrap_or_default();
     let dark = if contrast {
         let canvas = system_color(COLOR_WINDOW);
         let luminance = 299 * u32::from(canvas.red())
@@ -83,8 +84,27 @@ pub(super) fn apply_appearance(appearance: Appearance<'_>) {
         super::dark()
     };
     appearance.set_dark(dark);
+    appearance.set_palette_index(theme.index());
     appearance.set_high_contrast(contrast);
     appearance.set_motion_enabled(!contrast && animations_enabled());
+}
+
+pub(super) fn refresh_palette() {
+    let Some((palette, main, quick)) = with_ui(|ui| {
+        (
+            ui.appearance_theme().index(),
+            ui.dashboard.as_ref().map(|dashboard| dashboard.window.clone_strong()),
+            ui.quick_panel.as_ref().map(ComponentHandle::clone_strong),
+        )
+    }) else {
+        return;
+    };
+    if let Some(main) = main {
+        main.global::<Appearance>().set_palette_index(palette);
+    }
+    if let Some(quick) = quick {
+        quick.global::<Appearance>().set_palette_index(palette);
+    }
 }
 
 fn system_color(index: SYS_COLOR_INDEX) -> Color {
@@ -180,7 +200,9 @@ fn hook_controls(window: &Overview) {
             dispatch(Action::CalendarMonth(month));
         }
     });
+    window.on_show_usage(usage_details::open);
     window.on_drill_usage(usage_details::drill);
+    window.on_close_usage(usage_details::close);
     window.on_select_ranking(|models| {
         dispatch(Action::Rank(if models {
             Rank::Models
@@ -219,7 +241,7 @@ fn hook_controls(window: &Overview) {
         let _ = slint::invoke_from_event_loop(refresh);
     });
     window.on_usage_page_step(usage_details::step);
-    window.on_reload_usage_details(usage_details::first_page);
+    window.on_reload_usage_details(usage_details::reload);
     window.on_clear_usage_period(usage_details::clear_period);
     window.on_sort_usage(usage_details::set_sort);
     window.on_filter_unpriced(usage_details::set_unpriced_only);
@@ -327,11 +349,14 @@ pub(super) fn close() {
         ui.main.report = None;
         ui.main.usage_details = usage_details::Details::default();
         ui.sync_details = None;
-        Some(dashboard)
+        Some((dashboard, ui.preview_theme.take().is_some()))
     })
     .flatten();
-    if let Some(previous) = previous {
+    if let Some((previous, ended_preview)) = previous {
         let _ = previous.window.hide();
+        if ended_preview {
+            refresh_palette();
+        }
     }
 }
 
@@ -481,7 +506,7 @@ fn snapshot(
                 .map(|item| item.as_deref().map_or("全部模型", model_name).into())
                 .collect(),
         ),
-        status: SharedString::from(main.report_error.as_deref().unwrap_or(&ui.status)),
+        status: footer_status(ui).into(),
         busy: ui.busy,
         pending: main.surface.pending,
         cost: main.metric == Metric::Cost,
@@ -522,41 +547,6 @@ fn snapshot(
             SharedString::default()
         };
     }
-    if let Some(report) = report
-        && let Some(coverage) = report.daily.first().zip(report.daily.last())
-    {
-        let mut notes = vec![format!(
-            "数据覆盖 {} 至 {}",
-            coverage.0.date, coverage.1.date
-        )];
-        let totals = &report.totals;
-        if totals.historical_records > 0 {
-            notes.push(format!(
-                "{} 条历史记录",
-                format_count(Some(totals.historical_records))
-            ));
-        }
-        if totals.recorded_cost_records > 0 {
-            notes.push(format!(
-                "{} 条采用日志费用",
-                format_count(Some(totals.recorded_cost_records))
-            ));
-        }
-        if totals.incomplete {
-            notes.push("部分计数缺失".into());
-        }
-        for (label, count) in [
-            ("模型无价", totals.unpriced.unknown_model),
-            ("缺少计数", totals.unpriced.missing_counts),
-            ("计数冲突", totals.unpriced.invalid_counts),
-            ("缺少费率", totals.unpriced.missing_rate),
-        ] {
-            if count != 0 {
-                notes.push(format!("{label} {}", format_count(Some(count))));
-            }
-        }
-        state.coverage = notes.join(" · ").into();
-    }
     if state.calendar {
         fill_calendar(&mut state, main);
     } else {
@@ -565,6 +555,33 @@ fn snapshot(
     fill_ranking(&mut state, main, rank_capacity);
     state.fees = fee_view(ui);
     (state, sources, models)
+}
+
+fn footer_status(ui: &Ui) -> String {
+    if let Some(error) = &ui.main.report_error {
+        return error.clone();
+    }
+    if ui.busy || ui.error {
+        return ui.status.clone();
+    }
+    // The saved sync summary starts with the check time, followed by source diagnostics.
+    let Some((checked, diagnostics)) = ui.status.split_once(" · ") else {
+        return ui.status.clone();
+    };
+    let mut status = format!("最近检查 {checked}");
+    if let Some(report) = ui.main.displayed_report()
+        && let Some((first, last)) = report.daily.first().zip(report.daily.last())
+    {
+        let range = date_text((Some(first.date), Some(last.date)));
+        status.push_str(&format!(" · 数据覆盖 {range}"));
+        if report.totals.incomplete {
+            status.push_str(" · 部分计数缺失");
+        }
+    } else if let Some(summary) = diagnostics.split(" · ").next() {
+        status.push_str(" · ");
+        status.push_str(summary);
+    }
+    status
 }
 
 fn fee_view(ui: &Ui) -> FeeView {
@@ -915,4 +932,207 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
             })
             .collect(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent, set_platform};
+    use slint::{LogicalPosition, PhysicalSize, PlatformError};
+
+    use crate::app::Theme;
+
+    use super::*;
+
+    struct OffscreenPlatform;
+
+    impl Platform for OffscreenPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn sync_details_only_restores_footer_focus_for_keyboard_navigation() {
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let overview = Overview::new().unwrap();
+        let window = overview.window();
+        window.set_size(PhysicalSize::new(950, 610));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let weak = overview.as_weak();
+        overview.on_sync_details(move || {
+            weak.upgrade().unwrap().set_sync_details_view(SyncDetailsView {
+                open: true,
+                ..SyncDetailsView::default()
+            });
+        });
+        let weak = overview.as_weak();
+        overview.on_close_sync_details(move || {
+            weak.upgrade().unwrap().set_sync_details_view(SyncDetailsView::default());
+        });
+
+        let click = |x, y| {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        let press = |key: Key| {
+            let text: SharedString = key.into();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        let has_focus_ring = || {
+            let pixels = window.take_snapshot().unwrap();
+            // Sample the straight section of the status link's top border.
+            let pixel = pixels.as_slice()[((pixels.height() - 30) * pixels.width() + 60) as usize];
+            let accent = overview.global::<Appearance>().get_accent();
+            (pixel.r, pixel.g, pixel.b) == (accent.red(), accent.green(), accent.blue())
+        };
+        let assert_closed = |focused| {
+            assert!(!overview.get_sync_details_view().open);
+            assert_eq!(has_focus_ring(), focused);
+        };
+
+        for (x, y) in [(776., 124.), (12., 80.)] {
+            click(50., 590.);
+            assert!(overview.get_sync_details_view().open);
+            window.take_snapshot().unwrap();
+            click(x, y);
+            assert_closed(false);
+        }
+        click(50., 590.);
+        window.take_snapshot().unwrap();
+        press(Key::Escape);
+        assert_closed(false);
+
+        for _ in 0..64 {
+            if has_focus_ring() {
+                break;
+            }
+            press(Key::Tab);
+        }
+        assert!(has_focus_ring());
+        press(Key::Return);
+        assert!(overview.get_sync_details_view().open);
+        window.take_snapshot().unwrap();
+        press(Key::Escape);
+        assert_closed(true);
+
+        press(Key::Return);
+        window.take_snapshot().unwrap();
+        click(776., 124.);
+        assert_closed(false);
+    }
+
+    #[test]
+    fn overview_and_tray_use_the_same_palette_in_light_dark_and_high_contrast() {
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let overview = Overview::new().unwrap();
+        overview.window().set_size(PhysicalSize::new(950, 610));
+        overview.set_data(OverviewData {
+            bars: list(vec![PlotBar {
+                ratio: 0.7,
+                present: true,
+                ..PlotBar::default()
+            }]),
+            ..OverviewData::default()
+        });
+        let tray = QuickPanel::new().unwrap();
+        tray.window().set_size(PhysicalSize::new(344, 414));
+        tray.set_data(QuickData {
+            bars: list(vec![QuickBar {
+                ratio: 0.7,
+                present: true,
+                ..QuickBar::default()
+            }]),
+            ..QuickData::default()
+        });
+        for (dark, theme, canvas, bar) in [
+            (false, Theme::NeutralBlue, (245, 246, 248), (63, 109, 200)),
+            (true, Theme::NeutralBlue, (23, 26, 33), (120, 155, 237)),
+            (false, Theme::WarmIndigo, (246, 244, 241), (110, 92, 184)),
+            (true, Theme::WarmIndigo, (28, 26, 30), (170, 149, 227)),
+            (false, Theme::ClassicTeal, (241, 245, 246), (20, 129, 139)),
+            (true, Theme::ClassicTeal, (21, 31, 34), (77, 184, 195)),
+        ] {
+            for appearance in [overview.global::<Appearance>(), tray.global::<Appearance>()] {
+                appearance.set_dark(dark);
+                appearance.set_palette_index(theme.index());
+            }
+            for window in [overview.window(), tray.window()] {
+                let pixels = window.take_snapshot().unwrap();
+                for (r, g, b) in [canvas, bar] {
+                    assert!(pixels
+                        .as_slice()
+                        .iter()
+                        .any(|pixel| (pixel.r, pixel.g, pixel.b, pixel.a) == (r, g, b, 255)));
+                }
+            }
+        }
+        for appearance in [overview.global::<Appearance>(), tray.global::<Appearance>()] {
+            let canvas = Color::from_rgb_u8(0, 0, 0);
+            let ink = Color::from_rgb_u8(255, 255, 255);
+            let selection = Color::from_rgb_u8(255, 255, 0);
+            appearance.set_system_palette(SystemPalette {
+                canvas,
+                ink,
+                selection,
+                selected_ink: canvas,
+            });
+            appearance.set_high_contrast(true);
+            assert_eq!(appearance.get_canvas(), canvas);
+            assert_eq!(appearance.get_bar(), selection);
+        }
+    }
+
+    #[test]
+    fn theme_choice_previews_before_save_and_dismiss_ends_preview() {
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let overview = Overview::new().unwrap();
+        let window = overview.window();
+        window.set_size(PhysicalSize::new(950, 610));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let weak = overview.as_weak();
+        overview.on_preview_theme(move |index| {
+            weak.upgrade().unwrap().global::<Appearance>().set_palette_index(index);
+        });
+        let weak = overview.as_weak();
+        overview.on_end_theme_preview(move || {
+            weak.upgrade()
+                .unwrap()
+                .global::<Appearance>()
+                .set_palette_index(Theme::NeutralBlue.index());
+        });
+        let saved = Rc::new(Cell::new(false));
+        let saved_on_submit = Rc::clone(&saved);
+        overview.on_save_settings(move |_, _| saved_on_submit.set(true));
+
+        let click = |x, y| {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        overview.invoke_open_editor(true);
+        window.take_snapshot().unwrap();
+        click(505., 134.);
+        assert!(overview.get_editor_open());
+        assert_eq!(
+            overview.global::<Appearance>().get_canvas(),
+            Color::from_rgb_u8(241, 245, 246)
+        );
+        assert!(!saved.get());
+
+        click(12., 14.);
+        assert!(!overview.get_editor_open());
+        assert_eq!(
+            overview.global::<Appearance>().get_canvas(),
+            Color::from_rgb_u8(245, 246, 248)
+        );
+        assert!(!saved.get());
+    }
 }

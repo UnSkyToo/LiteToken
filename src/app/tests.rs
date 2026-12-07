@@ -1,4 +1,41 @@
 use super::*;
+
+#[test]
+fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = SourcePaths {
+        claude: "日志 样本".into(),
+        ..SourcePaths::default()
+    };
+    let settings = directory.path().join("settings.json");
+    let mut previous = serde_json::json!({ "paths": &paths, "codex_review_luna": true });
+    fs::write(&settings, previous.to_string()).unwrap();
+    let (loaded, error) = load_preferences(directory.path());
+    assert!(!error);
+    assert_eq!(loaded.theme, Theme::NeutralBlue);
+
+    previous["theme"] = "future-theme".into();
+    fs::write(&settings, previous.to_string()).unwrap();
+    let backend = Backend::open_in(directory.path().to_owned()).unwrap();
+    assert_eq!(backend.settings(), (paths.clone(), Theme::NeutralBlue));
+    for (index, theme) in [Theme::WarmIndigo, Theme::ClassicTeal, Theme::NeutralBlue, Theme::NeutralBlue]
+        .into_iter()
+        .enumerate()
+    {
+        let id = index as u64 + 1;
+        backend.set_settings(paths.clone(), theme, id);
+        assert!(matches!(
+            backend.updates.recv_timeout(Duration::from_secs(3)),
+            Ok(Update::SettingsFinished { request_id, saved: true }) if request_id == id
+        ));
+        assert_eq!(backend.settings(), (paths.clone(), theme));
+        let (saved, error) = load_preferences(directory.path());
+        assert!(!error);
+        assert_eq!(saved.theme, theme);
+        assert_eq!(saved.paths, paths);
+        assert!(saved.codex_review_luna);
+    }
+}
 use crate::domain::{Cursor, Tokens, UsageEvent};
 
 fn event(source: Source, key: &str, total: u64) -> UsageEvent {
