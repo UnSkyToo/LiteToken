@@ -1,6 +1,8 @@
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
+use crate::pricing::UsagePrice;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Source {
     Claude,
@@ -107,8 +109,23 @@ pub struct Query {
     pub group: GroupBy,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UsageSort {
+    #[default]
+    Time,
+    Cost,
+    Tokens,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UsageOptions {
+    pub sort: UsageSort,
+    pub unpriced_only: bool,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct UsageCursor {
+    pub value: Option<u128>,
     pub timestamp: i64,
     pub source: String,
     pub event_key: String,
@@ -117,9 +134,9 @@ pub struct UsageCursor {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum UsagePosition {
     #[default]
-    Newest,
-    Older(UsageCursor),
-    Newer(UsageCursor),
+    First,
+    Next(UsageCursor),
+    Previous(UsageCursor),
 }
 
 #[derive(Debug)]
@@ -127,13 +144,15 @@ pub struct UsageDetail {
     pub cursor: UsageCursor,
     pub model: String,
     pub totals: Totals,
+    pub tokens: Tokens,
+    pub price: UsagePrice,
 }
 
 #[derive(Debug, Default)]
 pub struct UsagePage {
     pub rows: Vec<UsageDetail>,
-    pub has_newer: bool,
-    pub has_older: bool,
+    pub has_previous: bool,
+    pub has_next: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

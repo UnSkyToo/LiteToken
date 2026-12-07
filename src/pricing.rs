@@ -1,4 +1,4 @@
-use crate::domain::Tokens;
+use crate::domain::{Source, Tokens};
 
 // Rates are microdollars per million tokens. Multiplication by the token
 // count produces units of 10^-12 USD, so reports only round when displayed.
@@ -25,12 +25,80 @@ pub enum PriceError {
     MissingRate,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PriceBasis {
+    Recorded,
+    Reference,
+    ReviewZero,
+    ReviewLuna,
+}
+
+impl PriceBasis {
+    pub(crate) fn is_review(self) -> bool {
+        matches!(self, Self::ReviewZero | Self::ReviewLuna)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsagePrice {
+    pub basis: PriceBasis,
+    pub amount: Result<u128, PriceError>,
+    pub rates: Option<Rates>,
+}
+
+pub(crate) fn usage_price(
+    source: &str,
+    model: Option<&str>,
+    tokens: Tokens,
+    recorded: Option<u128>,
+    codex_review_luna: bool,
+) -> UsagePrice {
+    if let Some(recorded) = recorded {
+        return UsagePrice {
+            basis: PriceBasis::Recorded,
+            amount: Ok(recorded),
+            rates: None,
+        };
+    }
+    let is_review = source == Source::Codex.id() && model == Some(CODEX_AUTO_REVIEW_MODEL);
+    if is_review && !codex_review_luna {
+        return UsagePrice {
+            basis: PriceBasis::ReviewZero,
+            amount: Ok(0),
+            rates: None,
+        };
+    }
+    let (basis, model) = if is_review {
+        (PriceBasis::ReviewLuna, Some(CODEX_AUTO_REVIEW_LUNA_MODEL))
+    } else {
+        (PriceBasis::Reference, model)
+    };
+    let rates = model.and_then(model_rates);
+    let amount = rates
+        .ok_or(PriceError::UnknownModel)
+        .and_then(|rates| rates.estimate_checked(tokens));
+    UsagePrice {
+        basis,
+        amount,
+        rates,
+    }
+}
+
 impl Rates {
     pub fn estimate(self, tokens: Tokens) -> Option<u128> {
         self.estimate_checked(tokens).ok()
     }
 
     pub fn estimate_checked(self, tokens: Tokens) -> Result<u128, PriceError> {
+        self.components(tokens)?
+            .into_iter()
+            .map(|(count, rate)| u128::from(count) * u128::from(rate))
+            .try_fold(0u128, u128::checked_add)
+            .ok_or(PriceError::InvalidCounts)
+    }
+
+    /// (Token count, rate) for input, output, cache read, standard write, and extended write.
+    pub fn components(self, tokens: Tokens) -> Result<[(u64, u64); 5], PriceError> {
         let input = tokens.input.ok_or(PriceError::MissingCounts)?;
         let output = tokens.output.ok_or(PriceError::MissingCounts)?;
         let read = match tokens.cache_read {
@@ -67,11 +135,7 @@ impl Rates {
         {
             return Err(PriceError::MissingRate);
         }
-        components
-            .into_iter()
-            .map(|(count, rate)| u128::from(count) * u128::from(rate))
-            .try_fold(0u128, u128::checked_add)
-            .ok_or(PriceError::InvalidCounts)
+        Ok(components)
     }
 }
 
@@ -270,6 +334,16 @@ mod tests {
         assert_eq!(
             estimate_model(Some("claude-fable-5-2"), usage),
             Ok(10_880_000_000_000)
+        );
+        assert_eq!(
+            model_rates("claude-fable-5-2").unwrap().components(usage),
+            Ok([
+                (700_000, 8_000_000),
+                (100_000, 40_000_000),
+                (200_000, 200_000),
+                (60_000, 10_000_000),
+                (40_000, 16_000_000),
+            ])
         );
         assert_eq!(
             estimate_model(

@@ -21,8 +21,8 @@ use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
-    date_text, empty_trend, format_count, model_name, period_index, period_label, period_start,
-    review_price_note, token_count,
+    TrendBar, date_text, empty_trend, format_count, model_name, period_index, period_label,
+    period_span, period_start, review_price_note, token_count,
 };
 use super::{
     Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
@@ -180,16 +180,7 @@ fn hook_controls(window: &Overview) {
             dispatch(Action::CalendarMonth(month));
         }
     });
-    window.on_choose_day(|day| {
-        if let Some(date) = NaiveDate::from_num_days_from_ce_opt(day) {
-            dispatch(Action::Day(date));
-        }
-    });
-    window.on_choose_period(|day| {
-        if let Some(date) = NaiveDate::from_num_days_from_ce_opt(day) {
-            dispatch(Action::Period(date));
-        }
-    });
+    window.on_drill_usage(usage_details::drill);
     window.on_select_ranking(|models| {
         dispatch(Action::Rank(if models {
             Rank::Models
@@ -229,16 +220,24 @@ fn hook_controls(window: &Overview) {
     });
     window.on_usage_page_step(usage_details::step);
     window.on_reload_usage_details(usage_details::first_page);
+    window.on_clear_usage_period(usage_details::clear_period);
+    window.on_sort_usage(usage_details::set_sort);
+    window.on_filter_unpriced(usage_details::set_unpriced_only);
+    window.on_open_record_fee(usage_details::show_record_fee);
     window.on_set_codex_review_luna(|enabled| {
         with_ui(|ui| ui.backend.set_codex_review_luna(enabled));
     });
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
-        if let Some(window) = weak.upgrade()
-            && window.get_editor_open()
-        {
-            window.invoke_close_editor();
-            return CloseRequestResponse::KeepWindowShown;
+        if let Some(window) = weak.upgrade() {
+            if window.get_editor_open() {
+                window.invoke_close_editor();
+                return CloseRequestResponse::KeepWindowShown;
+            }
+            if window.get_record_fee_open() {
+                window.invoke_close_record_fee();
+                return CloseRequestResponse::KeepWindowShown;
+            }
         }
         if let Some(owner) = with_ui(|ui| ui.owner) {
             unsafe { PostMessageW(owner, WM_CLOSE_OVERVIEW, 0, 0) };
@@ -700,7 +699,8 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         return;
     }
     let group = main.displayed_group();
-    let (start, end) = main.displayed_dates();
+    let bounds = main.displayed_dates();
+    let (start, end) = bounds;
     let start = period_start(start.unwrap_or(points[0].date), group);
     let end = period_start(end.unwrap_or(points[points.len() - 1].date), group);
     let first = period_index(start, group);
@@ -721,14 +721,12 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         .map(|(_, sum)| *sum)
         .max()
         .unwrap_or(0);
-    let selected = main.selected_period.or_else(|| {
-        columns
-            .iter()
-            .rev()
-            .flatten()
-            .find(|(_, value)| *value > 0)
-            .map(|(point, _)| point.date)
-    });
+    let selected = columns
+        .iter()
+        .rev()
+        .flatten()
+        .find(|(_, value)| *value > 0)
+        .map(|(point, _)| point.date);
     state.axis_peak = main.metric.tick(peak).into();
     state.axis_middle = main.metric.tick(peak / 2).into();
     state.axis_zero = main.metric.tick(0).into();
@@ -744,13 +742,21 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
             .enumerate()
             .map(|(offset, slot)| {
                 if let Some((point, value)) = slot {
+                    let (start, end) = period_span(point.date, group, bounds);
+                    let (date, detail) = TrendBar {
+                        start,
+                        end,
+                        value: main.metric.value(&point.totals),
+                    }
+                    .tooltip(main.metric);
                     return PlotBar {
                         ratio: (value as f64 / peak.max(1) as f64) as f32,
                         present: true,
                         label: period_label(point.date, group).into(),
-                        detail: main.metric.detail(&point.totals).into(),
+                        detail: format!("{date} · {detail}").into(),
                         selected: Some(point.date) == selected,
-                        day: point.date.num_days_from_ce(),
+                        start_day: start.num_days_from_ce(),
+                        end_day: end.num_days_from_ce(),
                     };
                 }
                 if span > 7 {

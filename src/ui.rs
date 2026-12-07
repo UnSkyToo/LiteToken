@@ -110,8 +110,6 @@ enum Action {
     Rank(Rank),
     RankPage(usize),
     CalendarMonth(NaiveDate),
-    Day(NaiveDate),
-    Period(NaiveDate),
     MainFromQuick,
     Exit,
 }
@@ -139,7 +137,6 @@ struct Main {
     rank: Rank,
     rank_page: usize,
     calendar_month: Option<NaiveDate>,
-    selected_period: Option<NaiveDate>,
     report: Option<DisplayedReport>,
     report_error: Option<String>,
     usage_details: usage_details::Details,
@@ -158,7 +155,6 @@ impl Main {
             rank: Rank::Models,
             rank_page: 0,
             calendar_month: None,
-            selected_period: None,
             report: None,
             report_error: None,
             usage_details: usage_details::Details::default(),
@@ -227,11 +223,11 @@ impl Main {
             .as_ref()
             .is_none_or(|shown| shown.query != query)
         {
-            self.selected_period = None;
             self.rank_page = 0;
         }
         if dates_changed {
             self.calendar_month = None;
+            self.usage_details.clear_period();
         }
         self.report = Some(DisplayedReport { query, data });
         self.report_error = None;
@@ -776,8 +772,8 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
             ui.main.chart = Chart::Trend;
             ui.main.metric = metric;
             ui.main.group = GroupBy::Day;
-            ui.main.selected_period = None;
             ui.main.calendar_month = None;
+            ui.main.usage_details.clear_period();
         }
         (ui.is_open(Kind::Main), ui.main.surface.hwnd)
     })
@@ -1163,17 +1159,6 @@ fn handle_action(kind: Kind, action: Action) {
             with_ui(|ui| {
                 ui.main.calendar_month = Some(month);
             });
-            refresh(kind);
-        }
-        Action::Day(date) => {
-            with_ui(|ui| {
-                ui.main.chart = Chart::Trend;
-                ui.main.group = GroupBy::Day;
-            });
-            handle_action(kind, Action::Range(Range::Dates(date, date)));
-        }
-        Action::Period(date) => {
-            with_ui(|ui| ui.main.selected_period = Some(date));
             refresh(kind);
         }
     }

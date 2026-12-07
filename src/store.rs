@@ -10,12 +10,10 @@ use rusqlite::{
 
 use crate::domain::{
     Breakdown, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Query, Report, Source,
-    SourceCoverage, SourceCoverages, Tokens, Totals, UnpricedCounts, UsageEvent, UsagePage,
-    UsagePosition,
+    SourceCoverage, SourceCoverages, Tokens, Totals, UnpricedCounts, UsageEvent, UsageOptions,
+    UsagePage, UsagePosition,
 };
-use crate::pricing::{
-    CODEX_AUTO_REVIEW_LUNA_MODEL, CODEX_AUTO_REVIEW_MODEL, PriceError, estimate_model,
-};
+use crate::pricing::{PriceBasis, PriceError, UsagePrice, usage_price};
 
 mod details;
 mod history;
@@ -140,10 +138,18 @@ impl ReportReader {
     pub(crate) fn usage_page(
         &self,
         query: &Query,
+        options: UsageOptions,
         position: &UsagePosition,
         codex_review_luna: bool,
     ) -> rusqlite::Result<UsagePage> {
-        details::page(&self.connection, query, &Local, position, codex_review_luna)
+        details::page(
+            &self.connection,
+            query,
+            &Local,
+            options,
+            position,
+            codex_review_luna,
+        )
     }
 
     pub(crate) fn release_cache(&self) {
@@ -332,8 +338,9 @@ fn read_report(
         if !matches_filter(query.model.as_deref(), model.as_deref().unwrap_or("")) {
             continue;
         }
-        let (totals, is_review) =
+        let (totals, _, price) =
             event_usage(row, &source_id, model.as_deref(), codex_review_luna)?;
+        let is_review = price.basis.is_review();
         if is_review {
             result.note_review_date(date);
         }
@@ -400,7 +407,7 @@ fn event_usage(
     source: &str,
     model: Option<&str>,
     codex_review_luna: bool,
-) -> rusqlite::Result<(Totals, bool)> {
+) -> rusqlite::Result<(Totals, Tokens, UsagePrice)> {
     let input = decode_count(row.get(3)?);
     let output = decode_count(row.get(4)?);
     let reported_total = decode_count(row.get(5)?);
@@ -415,19 +422,9 @@ fn event_usage(
     };
     let recorded: Option<String> = row.get(9)?;
     let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
-    let is_review = source == Source::Codex.id()
-        && model == Some(CODEX_AUTO_REVIEW_MODEL)
-        && recorded.is_none();
-    let price = if let Some(recorded) = recorded {
-        Ok(recorded)
-    } else if is_review && codex_review_luna {
-        estimate_model(Some(CODEX_AUTO_REVIEW_LUNA_MODEL), tokens)
-    } else if is_review {
-        Ok(0)
-    } else {
-        estimate_model(model, tokens)
-    };
-    Ok((event_totals(tokens, price, recorded.is_some()), is_review))
+    let price = usage_price(source, model, tokens, recorded, codex_review_luna);
+    let totals = event_totals(tokens, price.amount, price.basis == PriceBasis::Recorded);
+    Ok((totals, tokens, price))
 }
 
 fn available_names(

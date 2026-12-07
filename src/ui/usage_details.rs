@@ -1,14 +1,16 @@
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 
-use crate::domain::{UsagePage, UsagePosition, app_label};
-use crate::pricing::UNITS_PER_USD;
+use crate::domain::{Query, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label};
+use crate::pricing::{PriceBasis, PriceError, UNITS_PER_USD, rate_label};
 
-use super::slint_main::{self, UsageDetailView, UsageDetailsView, list};
-use super::view::{format_count, model_name};
+use super::slint_main::{self, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView, list};
+use super::view::{date_text, format_count, model_name, token_count};
 use super::{Kind, Ui, with_ui};
 
 #[derive(Default)]
 pub(super) struct Details {
+    period: Option<(NaiveDate, NaiveDate)>,
+    options: UsageOptions,
     page: UsagePage,
     number: usize,
     pending: Option<(u64, usize)>,
@@ -18,6 +20,19 @@ pub(super) struct Details {
 impl Details {
     pub(super) fn cancel(&mut self) {
         self.pending = None;
+    }
+
+    pub(super) fn clear_period(&mut self) {
+        self.period = None;
+    }
+
+    fn query(&self, report: &Query) -> Query {
+        let mut query = report.clone();
+        if let Some((start, end)) = self.period {
+            query.start = Some(start);
+            query.end = Some(end);
+        }
+        query
     }
 
     pub(super) fn apply(&mut self, id: u64, page: Option<UsagePage>) -> bool {
@@ -33,6 +48,9 @@ impl Details {
             self.page = page;
             self.number = number;
             self.failed = false;
+        } else if number == 1 {
+            self.page = UsagePage::default();
+            self.number = 1;
         }
         true
     }
@@ -41,23 +59,72 @@ impl Details {
         if self.pending.is_some() || self.failed {
             return None;
         }
-        if direction < 0 && self.page.has_newer {
+        if direction < 0 && self.page.has_previous {
             let cursor = self.page.rows.first()?.cursor.clone();
             return Some((
-                UsagePosition::Newer(cursor),
+                UsagePosition::Previous(cursor),
                 self.number.saturating_sub(1).max(1),
             ));
         }
-        if direction > 0 && self.page.has_older {
+        if direction > 0 && self.page.has_next {
             let cursor = self.page.rows.last()?.cursor.clone();
-            return Some((UsagePosition::Older(cursor), self.number.saturating_add(1)));
+            return Some((UsagePosition::Next(cursor), self.number.saturating_add(1)));
         }
         None
     }
 }
 
 pub(super) fn first_page() {
-    request(UsagePosition::Newest, 1);
+    request(UsagePosition::First, 1);
+}
+
+pub(super) fn drill(start: i32, end: i32) -> bool {
+    let selected = with_ui(|ui| {
+        let report = ui.main.report.as_ref()?;
+        if ui.main.surface.pending {
+            return None;
+        }
+        let mut start = NaiveDate::from_num_days_from_ce_opt(start)?;
+        let mut end = NaiveDate::from_num_days_from_ce_opt(end)?;
+        if let Some(lower) = report.query.start {
+            start = start.max(lower);
+        }
+        if let Some(upper) = report.query.end {
+            end = end.min(upper);
+        }
+        if start > end {
+            return None;
+        }
+        ui.main.usage_details.period = Some((start, end));
+        Some(())
+    })
+    .flatten()
+    .is_some();
+    if selected {
+        first_page();
+    }
+    selected
+}
+
+pub(super) fn clear_period() {
+    with_ui(|ui| ui.main.usage_details.clear_period());
+    first_page();
+}
+
+pub(super) fn set_sort(index: i32) {
+    let Some(&sort) = [UsageSort::Time, UsageSort::Cost, UsageSort::Tokens].get(index as usize) else {
+        return;
+    };
+    if with_ui(|ui| std::mem::replace(&mut ui.main.usage_details.options.sort, sort) != sort)
+        == Some(true)
+    {
+        first_page();
+    }
+}
+
+pub(super) fn set_unpriced_only(enabled: bool) {
+    with_ui(|ui| ui.main.usage_details.options.unpriced_only = enabled);
+    first_page();
 }
 
 pub(super) fn step(direction: i32) {
@@ -77,10 +144,15 @@ fn request(position: UsagePosition, number: usize) {
         };
         ui.next_request = ui.next_request.wrapping_add(1);
         let id = ui.next_request;
-        ui.main.usage_details.pending = Some((id, number));
-        ui.main.usage_details.failed = false;
-        ui.backend
-            .request_usage_page(id, report.query.clone(), position);
+        let details = &mut ui.main.usage_details;
+        details.pending = Some((id, number));
+        details.failed = false;
+        ui.backend.request_usage_page(
+            id,
+            details.query(&report.query),
+            details.options,
+            position,
+        );
         true
     });
     if requested == Some(true) {
@@ -90,6 +162,16 @@ fn request(position: UsagePosition, number: usize) {
 
 pub(super) fn view(ui: &Ui) -> UsageDetailsView {
     let details = &ui.main.usage_details;
+    let (start_day, end_day, scope) = details.period.map_or_else(
+        || (0, 0, String::new()),
+        |(start, end)| {
+            (
+                start.num_days_from_ce(),
+                end.num_days_from_ce(),
+                date_text((Some(start), Some(end))),
+            )
+        },
+    );
     UsageDetailsView {
         rows: list(
             details
@@ -110,31 +192,121 @@ pub(super) fn view(ui: &Ui) -> UsageDetailsView {
                             .into(),
                         tool: app_label(&record.cursor.source).into(),
                         model: model_name(&record.model).into(),
-                        input: format_count(totals.fresh_input).into(),
-                        output: format_count(totals.output).into(),
-                        cache_read: format_count(totals.cache_read).into(),
-                        cache_write: format_count(totals.cache_write).into(),
+                        total: token_count(totals.total).into(),
+                        input: token_count(totals.fresh_input).into(),
+                        output: token_count(totals.output).into(),
+                        cache_read: token_count(totals.cache_read).into(),
+                        cache_write: token_count(totals.cache_write).into(),
                         cost: detail_cost(totals.estimated_usd).into(),
-                        cost_source: match totals.estimated_usd {
-                            Some(_) if totals.recorded_cost_records > 0 => "日志金额",
-                            Some(_) => "估算",
-                            None => "",
+                        cost_source: match (record.price.amount, record.price.basis) {
+                            (Err(_), _) => "",
+                            (Ok(_), PriceBasis::Recorded) => "日志金额",
+                            (Ok(_), PriceBasis::ReviewZero) => "零价估算",
+                            (Ok(_), _) => "估算",
                         }
                         .into(),
                     }
                 })
                 .collect(),
         ),
+        scope: scope.into(),
+        start_day,
+        end_day,
+        sort: match details.options.sort {
+            UsageSort::Time => 0,
+            UsageSort::Cost => 1,
+            UsageSort::Tokens => 2,
+        },
+        unpriced_only: details.options.unpriced_only,
         page: format!("第 {} 页", details.number.max(1)).into(),
         pending: details.pending.is_some(),
         failed: details.failed,
         has_history: ui
             .main
             .displayed_report()
-            .is_some_and(|report| report.totals.historical_records > 0),
-        can_newer: details.page.has_newer,
-        can_older: details.page.has_older,
+            .is_some_and(|report| {
+                report.totals.historical_records > 0
+                    && details.period.is_none_or(|(start, end)| {
+                        report.daily.iter().any(|day| {
+                            day.date >= start && day.date <= end && day.totals.historical_records > 0
+                        })
+                    })
+            }),
+        can_previous: details.page.has_previous,
+        can_next: details.page.has_next,
     }
+}
+
+pub(super) fn show_record_fee(index: i32) {
+    let view = with_ui(|ui| {
+        let details = &ui.main.usage_details;
+        if details.pending.is_some() || details.failed || ui.main.surface.pending {
+            return None;
+        }
+        details.page.rows.get(index as usize).map(record_fee)
+    })
+    .flatten();
+    if let Some(view) = view
+        && let Some(window) = slint_main::main_window()
+    {
+        window.invoke_show_record_fee(view);
+    }
+}
+
+fn record_fee(record: &UsageDetail) -> RecordFeeView {
+    let date_time = Local
+        .timestamp_opt(record.cursor.timestamp, 0)
+        .single()
+        .map_or_else(String::new, |time| time.format("%Y-%m-%d %H:%M:%S").to_string());
+    let price = record.price;
+    let note = match price.amount {
+        Err(PriceError::UnknownModel) => "当前费率表里没有这个模型的单价。",
+        Err(PriceError::MissingCounts) => "日志缺少计价所需的 Token 计数。",
+        Err(PriceError::InvalidCounts) => "输入与缓存计数冲突，或超出可计算范围。",
+        Err(PriceError::MissingRate) => "有用量的分项缺少对应费率。",
+        Ok(_) => match price.basis {
+            PriceBasis::Recorded => "金额来自工具日志。",
+            PriceBasis::ReviewZero => "Codex 自动审查按当前设置估算为 $0。",
+            PriceBasis::ReviewLuna => "Codex 自动审查按 GPT-5.6 Luna 费率估算。",
+            PriceBasis::Reference => "按内置 API 参考单价估算。",
+        },
+    };
+    let mut parts = Vec::new();
+    if price.amount.is_ok()
+        && let Some(rates) = price.rates
+        && let Ok(components) = rates.components(record.tokens)
+    {
+        for (label, (count, rate)) in [
+            "新增输入", "输出", "缓存读取", "常规缓存写入", "延长缓存写入",
+        ]
+        .into_iter()
+        .zip(components)
+        {
+            if label == "延长缓存写入" && count == 0 {
+                continue;
+            }
+            parts.push(RecordFeePart {
+                label: label.into(),
+                count: format_count(Some(count)).into(),
+                rate: if rate == 0 { "—".to_owned() } else { rate_label(rate) }.into(),
+                subtotal: exact_cost(u128::from(count) * u128::from(rate)).into(),
+            });
+        }
+    }
+    RecordFeeView {
+        model: model_name(&record.model).into(),
+        context: format!("{} · {date_time}", app_label(&record.cursor.source)).into(),
+        total: price.amount.map_or_else(|_| "未计价".to_owned(), exact_cost).into(),
+        note: note.into(),
+        parts: list(parts),
+    }
+}
+
+fn exact_cost(amount: u128) -> String {
+    let whole = amount / UNITS_PER_USD;
+    let fraction = format!("{:012}", amount % UNITS_PER_USD);
+    let digits = fraction.trim_end_matches('0').len().max(2);
+    format!("${whole}.{}", &fraction[..digits])
 }
 
 fn detail_cost(amount: Option<u128>) -> String {

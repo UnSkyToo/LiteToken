@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::collect::{self, SourceStats, SyncStats};
 use crate::domain::{
-    Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths, UsagePage, UsagePosition,
+    Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths, UsageOptions,
+    UsagePage, UsagePosition,
 };
 use crate::store::{ReportReader, Store};
 
@@ -76,14 +77,14 @@ enum Request {
 enum ReadTarget {
     Report(ReportTarget),
     Coverage,
-    UsagePage(UsagePosition),
+    UsagePage(UsageOptions, UsagePosition),
 }
 
 impl ReadTarget {
     fn same_slot(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Report(a), Self::Report(b)) => a == b,
-            (Self::Coverage, Self::Coverage) | (Self::UsagePage(_), Self::UsagePage(_)) => true,
+            (Self::Coverage, Self::Coverage) | (Self::UsagePage(..), Self::UsagePage(..)) => true,
             _ => false,
         }
     }
@@ -297,8 +298,14 @@ impl Backend {
         self.request_read(ReadTarget::Report(target), request_id, query);
     }
 
-    pub fn request_usage_page(&self, request_id: u64, query: Query, position: UsagePosition) {
-        self.request_read(ReadTarget::UsagePage(position), request_id, query);
+    pub fn request_usage_page(
+        &self,
+        request_id: u64,
+        query: Query,
+        options: UsageOptions,
+        position: UsagePosition,
+    ) {
+        self.request_read(ReadTarget::UsagePage(options, position), request_id, query);
     }
 
     pub fn request_coverage(
@@ -324,7 +331,7 @@ impl Backend {
         pending.retain(|pending| match pending {
             ReadRequest::ReleaseCache => false,
             ReadRequest::Query {
-                target: ReadTarget::UsagePage(_),
+                target: ReadTarget::UsagePage(..),
                 ..
             } => !refresh_main,
             _ => true,
@@ -430,13 +437,13 @@ fn run_reports(
                     .as_ref()
                     .and_then(|reader| reader.coverage(&query).ok()),
             },
-            ReadTarget::UsagePage(position) => {
+            ReadTarget::UsagePage(options, position) => {
                 let review_luna = preferences.lock().unwrap().codex_review_luna;
                 Update::UsagePage {
                     request_id: id,
                     page: reader
                         .as_ref()
-                        .and_then(|reader| reader.usage_page(&query, &position, review_luna).ok()),
+                        .and_then(|reader| reader.usage_page(&query, options, &position, review_luna).ok()),
                 }
             }
         };

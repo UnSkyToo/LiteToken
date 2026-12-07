@@ -1,14 +1,15 @@
-import { Button } from "std-widgets.slint";
-import { Appearance, Label, Panel } from "slint_controls.slint";
+import { Button, CheckBox } from "std-widgets.slint";
+import { Appearance, Choice, CloseIcon, Label, Panel, SegmentGroup } from "slint_controls.slint";
 
 export struct UsageDetailView {
-    date: string, time: string, tool: string, model: string, input: string, output: string,
+    date: string, time: string, tool: string, model: string, total: string, input: string, output: string,
     cache-read: string, cache-write: string, cost: string, cost-source: string,
 }
 
 export struct UsageDetailsView {
-    rows: [UsageDetailView], page: string, pending: bool, failed: bool, has-history: bool,
-    can-newer: bool, can-older: bool,
+    rows: [UsageDetailView], page: string, scope: string, start-day: int, end-day: int,
+    sort: int, unpriced-only: bool, pending: bool, failed: bool, has-history: bool,
+    can-previous: bool, can-next: bool,
 }
 
 component DetailCell inherits Label {
@@ -25,21 +26,27 @@ component DetailLine inherits HorizontalLayout {
     height: root.heading ? 30px : 40px;
     padding-left: 8px;
     padding-right: 8px;
-    spacing: root.narrow ? 6px : 10px;
-    property <length> count-width: root.narrow ? 50px : 76px;
+    spacing: root.narrow ? 5px : 8px;
+    property <length> count-width: root.narrow ? 49px : 66px;
 
     VerticalLayout {
-        width: root.narrow ? 86px : 104px;
+        width: root.narrow ? 81px : 96px;
         alignment: center;
         DetailCell { height: 16px; heading: root.heading; text: root.heading ? "时间" : root.record.time; }
         if !root.heading : Label { height: 16px; font-size: 11px; color: Appearance.muted; text: root.record.date; }
     }
     DetailCell {
-        width: root.narrow ? 82px : 108px;
+        width: root.narrow ? 76px : 96px;
         heading: root.heading;
         text: root.heading ? "工具" : root.record.tool;
     }
     DetailCell { horizontal-stretch: 1; heading: root.heading; text: root.heading ? "模型" : root.record.model; }
+    DetailCell {
+        width: root.count-width;
+        heading: root.heading;
+        text: root.heading ? "总 Token" : root.record.total;
+        horizontal-alignment: right;
+    }
     DetailCell {
         width: root.count-width;
         heading: root.heading;
@@ -65,7 +72,7 @@ component DetailLine inherits HorizontalLayout {
         horizontal-alignment: right;
     }
     VerticalLayout {
-        width: root.narrow ? 90px : 112px;
+        width: root.narrow ? 80px : 106px;
         alignment: center;
         DetailCell {
             height: 16px;
@@ -88,6 +95,10 @@ export component UsageDetailsPanel inherits Panel {
     in property <bool> report-pending;
     callback page-step(int);
     callback retry();
+    callback clear-period();
+    callback select-sort(int);
+    callback filter-unpriced(bool);
+    callback open-record(int);
     height: body.preferred-height;
     property <bool> loading: root.report-pending || root.data.pending;
     property <bool> narrow: root.width < 860px;
@@ -104,10 +115,44 @@ export component UsageDetailsPanel inherits Panel {
                 font-size: 12px;
                 color: Appearance.muted;
             }
-            if root.data.failed && !root.loading : Button {
+            SegmentGroup {
+                width: 166px;
+                opacity: root.report-pending ? 0.65 : 1;
+                for name[index] in ["时间", "费用", "Token"] : Choice {
+                    text: name;
+                    selected: root.data.sort == index;
+                    accessible-label: index == 0 ? "按时间从新到旧" :
+                        index == 1 ? "按费用从高到低" : "按 Token 从多到少";
+                    chosen => { if !root.report-pending { root.select-sort(index); } }
+                }
+            }
+            CheckBox {
+                text: "只看未计价";
+                checked: root.data.unpriced-only;
+                enabled: !root.report-pending;
+                toggled => { root.filter-unpriced(self.checked); }
+            }
+        }
+        if root.data.scope != "" : HorizontalLayout {
+            height: 26px;
+            spacing: 8px;
+            Label { text: "明细时段 · " + root.data.scope; color: Appearance.accent; font-size: 12px; }
+            Button {
+                text: "清除时段";
+                width: 74px;
+                enabled: !root.report-pending;
+                clicked => { root.clear-period(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.data.failed && !root.loading : HorizontalLayout {
+            height: 28px;
+            Button {
                 text: "重新加载明细";
+                width: 108px;
                 clicked => { root.retry(); }
             }
+            Rectangle { horizontal-stretch: 1; }
         }
         if root.data.has-history : Label {
             height: 18px;
@@ -123,10 +168,33 @@ export component UsageDetailsPanel inherits Panel {
                 background: Appearance.soft;
                 DetailLine { heading: true; narrow: root.narrow; }
             }
-            for item in root.data.rows : Rectangle {
+            for item[index] in root.data.rows : Rectangle {
                 height: 40px;
+                background: pointer.has-hover && !root.loading ? Appearance.soft : transparent;
+                border-width: row-keys.has-focus ? 1px : 0px;
+                border-color: Appearance.accent;
+                accessible-role: button;
+                accessible-enabled: !root.loading && !root.data.failed;
+                accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
+                accessible-action-default => { if !root.loading { root.open-record(index); } }
                 DetailLine { record: item; narrow: root.narrow; }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Appearance.grid; }
+                row-keys := FocusScope {
+                    enabled: !root.loading && !root.data.failed;
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " {
+                            root.open-record(index);
+                            accept
+                        } else {
+                            reject
+                        }
+                    }
+                }
+                pointer := TouchArea {
+                    enabled: !root.loading && !root.data.failed;
+                    mouse-cursor: MouseCursor.pointer;
+                    clicked => { root.open-record(index); }
+                }
             }
         }
         if root.data.failed || root.data.rows.length == 0 : Label {
@@ -134,15 +202,76 @@ export component UsageDetailsPanel inherits Panel {
             font-size: 12px;
             color: root.data.failed ? Appearance.warning : Appearance.muted;
             text: root.loading ? "正在读取用量明细…" :
-                root.data.failed ? "无法读取用量明细。" : "这个范围内暂无逐条用量。";
+                root.data.failed ? "无法读取用量明细。" :
+                root.data.unpriced-only ? "这个范围内没有未计价的逐条记录。" : "这个范围内暂无逐条用量。";
         }
-        if root.data.can-newer || root.data.can-older : HorizontalLayout {
+        if root.data.can-previous || root.data.can-next : HorizontalLayout {
             height: 30px;
             spacing: 8px;
             Rectangle { horizontal-stretch: 1; }
             Label { text: root.data.page; font-size: 12px; color: Appearance.muted; }
-            Button { text: "上一页"; accessible-label: "明细上一页"; enabled: root.data.can-newer && !root.loading && !root.data.failed; clicked => { root.page-step(-1); } }
-            Button { text: "下一页"; accessible-label: "明细下一页"; enabled: root.data.can-older && !root.loading && !root.data.failed; clicked => { root.page-step(1); } }
+            Button { text: "上一页"; accessible-label: "明细上一页"; enabled: root.data.can-previous && !root.loading && !root.data.failed; clicked => { root.page-step(-1); } }
+            Button { text: "下一页"; accessible-label: "明细下一页"; enabled: root.data.can-next && !root.loading && !root.data.failed; clicked => { root.page-step(1); } }
+        }
+    }
+}
+
+export struct RecordFeePart {
+    label: string, count: string, rate: string, subtotal: string,
+}
+
+export struct RecordFeeView {
+    model: string, context: string, total: string, note: string, parts: [RecordFeePart],
+}
+
+component RecordFeeLine inherits HorizontalLayout {
+    in property <RecordFeePart> part;
+    in property <bool> heading;
+    height: 26px;
+    spacing: 10px;
+    DetailCell { text: root.part.label; heading: root.heading; horizontal-stretch: 1; }
+    DetailCell { text: root.part.count; heading: root.heading; width: 104px; horizontal-alignment: right; }
+    DetailCell { text: root.part.rate; heading: root.heading; width: 122px; horizontal-alignment: right; }
+    DetailCell { text: root.part.subtotal; heading: root.heading; width: 118px; horizontal-alignment: right; }
+}
+
+export component RecordFeePanel inherits Panel {
+    in property <RecordFeeView> data;
+    callback close();
+    height: 152px + (root.data.parts.length > 0 ? 33px + root.data.parts.length * 26px : 0px);
+    border-radius: 12px;
+    init => { keys.focus(); }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); accept } else { reject }
+        }
+        TouchArea { }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 6px;
+            alignment: start;
+            HorizontalLayout {
+                height: 29px;
+                Label { text: "单条费用"; font-size: 18px; font-weight: 600; horizontal-stretch: 1; }
+                CloseIcon { accessible-label: "关闭单条费用"; width: 30px; pressed => { root.close(); } }
+            }
+            Label { height: 22px; text: root.data.model; font-size: 15px; font-weight: 600; }
+            Label { height: 20px; text: root.data.context; color: Appearance.muted; font-size: 12px; }
+            HorizontalLayout {
+                height: 31px;
+                spacing: 12px;
+                Label { text: root.data.total; font-size: 22px; font-weight: 600; color: Appearance.accent; }
+                Label { text: root.data.note; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
+            }
+            if root.data.parts.length > 0 : VerticalLayout {
+                Rectangle { height: 1px; background: Appearance.border; }
+                RecordFeeLine {
+                    heading: true;
+                    part: { label: "计费分项", count: "Token", rate: "USD / 百万 Token", subtotal: "小计 · USD" };
+                }
+                for line in root.data.parts : RecordFeeLine { part: line; }
+            }
         }
     }
 }

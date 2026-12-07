@@ -1,7 +1,9 @@
 use chrono::TimeZone;
 use rusqlite::{Connection, ToSql};
 
-use crate::domain::{Query, UsageCursor, UsageDetail, UsagePage, UsagePosition};
+use crate::domain::{
+    Query, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort,
+};
 
 use super::{
     EVENT_COLUMNS, day_preferences, event_usage, filter_events, history, in_range, local_date,
@@ -14,11 +16,12 @@ pub(super) fn page(
     connection: &Connection,
     query: &Query,
     timezone: &impl TimeZone,
+    options: UsageOptions,
     position: &UsagePosition,
     codex_review_luna: bool,
 ) -> rusqlite::Result<UsagePage> {
     let snapshot = connection.unchecked_transaction()?;
-    let page = read_page(&snapshot, query, timezone, position, codex_review_luna)?;
+    let page = read_page(&snapshot, query, timezone, options, position, codex_review_luna)?;
     snapshot.commit()?;
     Ok(page)
 }
@@ -27,6 +30,7 @@ fn read_page(
     connection: &Connection,
     query: &Query,
     timezone: &impl TimeZone,
+    options: UsageOptions,
     position: &UsagePosition,
     codex_review_luna: bool,
 ) -> rusqlite::Result<UsagePage> {
@@ -37,18 +41,22 @@ fn read_page(
     };
     let preferences = day_preferences(&saved);
     let bounds = timestamp_bounds(query);
-    // Stream chronologically from the existing index and stop once the page is full.
-    let mut sql = format!(
-        "SELECT {EVENT_COLUMNS}, event_key FROM usage_events INDEXED BY usage_by_timestamp WHERE 1"
-    );
+    let chronological = options.sort == UsageSort::Time
+        || (options.sort == UsageSort::Cost && options.unpriced_only);
+    let reverse = matches!(position, UsagePosition::Previous(_));
+    let mut sql = format!("SELECT {EVENT_COLUMNS}, event_key FROM usage_events");
+    if chronological {
+        // The index includes the primary key as a tiebreaker.
+        sql.push_str(" INDEXED BY usage_by_timestamp");
+    }
+    sql.push_str(" WHERE 1");
     let mut args = filter_events(&mut sql, query, &bounds, true);
-    match position {
-        UsagePosition::Newest => {}
-        UsagePosition::Older(cursor) | UsagePosition::Newer(cursor) => {
-            sql.push_str(if matches!(position, UsagePosition::Older(_)) {
-                " AND (timestamp, source, event_key) < (?, ?, ?)"
-            } else {
+    if chronological {
+        if let UsagePosition::Next(cursor) | UsagePosition::Previous(cursor) = position {
+            sql.push_str(if reverse {
                 " AND (timestamp, source, event_key) > (?, ?, ?)"
+            } else {
+                " AND (timestamp, source, event_key) < (?, ?, ?)"
             });
             args.extend([
                 &cursor.timestamp as &dyn ToSql,
@@ -56,18 +64,16 @@ fn read_page(
                 &cursor.event_key,
             ]);
         }
+        let order = if reverse { "ASC" } else { "DESC" };
+        sql.push_str(&format!(" ORDER BY timestamp {order}"));
+        if query.source.is_none() {
+            sql.push_str(&format!(", source {order}"));
+        }
+        sql.push_str(&format!(", event_key {order}"));
     }
-    let ascending = matches!(position, UsagePosition::Newer(_));
-    let order = if ascending { "ASC" } else { "DESC" };
-    sql.push_str(&format!(" ORDER BY timestamp {order}"));
-    if query.source.is_none() {
-        sql.push_str(&format!(", source {order}"));
-    }
-    sql.push_str(&format!(", event_key {order}"));
     let mut statement = connection.prepare_cached(&sql)?;
     let mut candidates = statement.query(args.as_slice())?;
-    let mut rows = Vec::with_capacity(PAGE_SIZE);
-    let mut more = false;
+    let mut rows = Vec::with_capacity(PAGE_SIZE + 1);
     while let Some(row) = candidates.next()? {
         let timestamp = row.get(0)?;
         let Some(date) = local_date(timezone, timestamp) else {
@@ -84,33 +90,80 @@ fn read_page(
         {
             continue;
         }
-        if rows.len() == PAGE_SIZE {
-            more = true;
-            break;
-        }
         let model: Option<String> = row.get(2)?;
-        let (totals, _) = event_usage(row, &source, model.as_deref(), codex_review_luna)?;
-        rows.push(UsageDetail {
+        let (totals, tokens, price) =
+            event_usage(row, &source, model.as_deref(), codex_review_luna)?;
+        if options.unpriced_only && price.amount.is_ok() {
+            continue;
+        }
+        let value = match options.sort {
+            UsageSort::Time => None,
+            UsageSort::Cost => price.amount.ok(),
+            UsageSort::Tokens => totals.total.map(u128::from),
+        };
+        let record = UsageDetail {
             cursor: UsageCursor {
+                value,
                 timestamp,
                 source,
                 event_key: row.get(10)?,
             },
             model: model.unwrap_or_default(),
             totals,
-        });
+            tokens,
+            price,
+        };
+        if chronological {
+            rows.push(record);
+            if rows.len() > PAGE_SIZE {
+                break;
+            }
+        } else {
+            keep_ranked(&mut rows, record, position, reverse);
+        }
     }
-    if ascending {
+    let more = rows.len() > PAGE_SIZE;
+    rows.truncate(PAGE_SIZE);
+    if reverse {
         rows.reverse();
     }
     let nonempty = !rows.is_empty();
     Ok(UsagePage {
         rows,
-        has_newer: if ascending {
+        has_previous: if reverse {
             more
         } else {
-            nonempty && matches!(position, UsagePosition::Older(_))
+            nonempty && matches!(position, UsagePosition::Next(_))
         },
-        has_older: if ascending { nonempty } else { more },
+        has_next: if reverse { nonempty } else { more },
     })
+}
+
+fn keep_ranked(
+    rows: &mut Vec<UsageDetail>,
+    record: UsageDetail,
+    position: &UsagePosition,
+    reverse: bool,
+) {
+    let in_page = match position {
+        UsagePosition::First => true,
+        UsagePosition::Next(cursor) => &record.cursor < cursor,
+        UsagePosition::Previous(cursor) => &record.cursor > cursor,
+    };
+    if !in_page {
+        return;
+    }
+    // Keep only the closest page and one lookahead. Exact USD values may exceed
+    // SQLite's integer range, and must use the same pricing rules as the report.
+    let insert_at = rows.partition_point(|item| {
+        if reverse {
+            item.cursor < record.cursor
+        } else {
+            item.cursor > record.cursor
+        }
+    });
+    if insert_at <= PAGE_SIZE {
+        rows.truncate(PAGE_SIZE);
+        rows.insert(insert_at, record);
+    }
 }

@@ -1,4 +1,4 @@
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate};
 
 use crate::domain::{Breakdown, GroupBy, Period, Totals};
 use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD, usd};
@@ -185,6 +185,23 @@ pub(super) fn period_start(date: NaiveDate, group: GroupBy) -> NaiveDate {
     }
 }
 
+pub(super) fn period_span(
+    start: NaiveDate,
+    group: GroupBy,
+    (lower, upper): DateBounds,
+) -> (NaiveDate, NaiveDate) {
+    let end = match group {
+        GroupBy::Day => Some(start),
+        GroupBy::Week => start.checked_add_days(Days::new(6)),
+        GroupBy::Month => start.checked_add_months(Months::new(1)).and_then(|next| next.pred_opt()),
+    }
+    .unwrap_or(NaiveDate::MAX);
+    (
+        lower.map_or(start, |date| date.max(start)),
+        upper.map_or(end, |date| date.min(end)),
+    )
+}
+
 pub(super) fn period_index(date: NaiveDate, group: GroupBy) -> i64 {
     let days = i64::from(date.num_days_from_ce());
     match group {
@@ -205,6 +222,26 @@ pub(super) fn model_name(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::token_count;
+    use super::{GroupBy, NaiveDate, period_span};
+
+    #[test]
+    fn chart_periods_clip_partial_weeks_and_include_full_months() {
+        let date = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let lower = date(2026, 12, 30);
+        let upper = date(2027, 1, 2);
+        assert_eq!(
+            period_span(date(2026, 12, 28), GroupBy::Week, (Some(lower), Some(upper))),
+            (lower, upper)
+        );
+        assert_eq!(
+            period_span(date(2028, 2, 1), GroupBy::Month, (None, None)),
+            (date(2028, 2, 1), date(2028, 2, 29))
+        );
+        assert_eq!(
+            period_span(date(2026, 12, 31), GroupBy::Day, (Some(lower), Some(upper))),
+            (date(2026, 12, 31), date(2026, 12, 31))
+        );
+    }
 
     #[test]
     fn token_counts_use_one_decimal_when_scaled() {

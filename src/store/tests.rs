@@ -1,6 +1,8 @@
 use chrono::{FixedOffset, Utc};
 
 use super::*;
+use crate::domain::UsageSort;
+use crate::pricing::CODEX_AUTO_REVIEW_MODEL;
 
 fn date(year: i32, month: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month, day).unwrap()
@@ -60,25 +62,28 @@ fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
     let reader = ReportReader::open(&path).unwrap();
     let query = Query::default();
     let page = |position: &UsagePosition| {
-        details::page(&reader.connection, &query, &Utc, position, false).unwrap()
+        details::page(
+            &reader.connection, &query, &Utc, UsageOptions::default(), position, false,
+        )
+        .unwrap()
     };
-    let first = page(&UsagePosition::Newest);
-    assert!(!first.has_newer && first.has_older);
+    let first = page(&UsagePosition::First);
+    assert!(!first.has_previous && first.has_next);
     assert_eq!(first.rows[0].cursor.source, Source::Codex.id());
-    let boundary = UsagePosition::Older(first.rows.last().unwrap().cursor.clone());
+    let boundary = UsagePosition::Next(first.rows.last().unwrap().cursor.clone());
     let second = page(&boundary);
-    assert!(second.has_newer && second.has_older);
-    let third = page(&UsagePosition::Older(
+    assert!(second.has_previous && second.has_next);
+    let third = page(&UsagePosition::Next(
         second.rows.last().unwrap().cursor.clone(),
     ));
-    assert!(third.has_newer && !third.has_older);
+    assert!(third.has_previous && !third.has_next);
     let all_keys: BTreeSet<_> = [&first, &second, &third]
         .into_iter()
         .flat_map(|page| &page.rows)
         .map(|row| (&row.cursor.source, &row.cursor.event_key))
         .collect();
     assert_eq!(all_keys.len(), events.len());
-    let previous = page(&UsagePosition::Newer(third.rows[0].cursor.clone()));
+    let previous = page(&UsagePosition::Previous(third.rows[0].cursor.clone()));
     assert!(
         previous
             .rows
@@ -116,7 +121,8 @@ fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
             ..query.clone()
         },
         &Utc,
-        &UsagePosition::Newest,
+        UsageOptions::default(),
+        &UsagePosition::First,
         false,
     )
     .unwrap();
@@ -127,6 +133,103 @@ fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
             .iter()
             .all(|row| row.cursor.source == "codex" && row.model == "gpt-6.2-sol")
     );
+}
+
+#[test]
+fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let timestamp = time(date(2026, 12, 1), 16, 0, 0);
+    let mut events = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..38 {
+        let source = if index % 2 == 0 { Source::OpenCode } else { Source::Codex };
+        let key = format!("event-{index:02}");
+        let (model, log_cost, cost) = match index % 5 {
+            0 => ("unknown", None, None),
+            1 => ("unknown", Some(0), Some(0)),
+            2 => ("gpt-6.2-sol", None, Some(2_000_000 * (index % 3 + 1) as u128)),
+            3 => ("unknown", Some(1 << 75), Some(1 << 75)),
+            _ => ("gpt-6.2-sol", None, None),
+        };
+        let count = (index % 3 + 1) as u64;
+        let mut row = event(source, &key, timestamp, Some(model), count);
+        row.tokens.cache_read = (index % 5 != 4).then_some(0);
+        row.recorded_cost = log_cost;
+        row.revision = Some(timestamp);
+        events.push(row);
+        expected.push((source.id(), key, cost, u128::from(count)));
+    }
+    events.push(event(
+        Source::OpenCode, "outside-day", timestamp - 1, None, u64::MAX,
+    ));
+    let mut missing = event(Source::OpenCode, "missing-total", timestamp, None, 1);
+    missing.tokens = Tokens::default();
+    events.push(missing);
+    expected.push((Source::OpenCode.id(), "missing-total".to_owned(), None, 0));
+    store.apply_batch("fixture", &Cursor::default(), &events).unwrap();
+
+    let date = date(2026, 12, 2);
+    let zone = FixedOffset::east_opt(8 * 3600).unwrap();
+    let query = Query { start: Some(date), end: Some(date), ..Query::default() };
+    for sort in [UsageSort::Cost, UsageSort::Tokens] {
+        for unpriced_only in [false, true] {
+            let options = UsageOptions { sort, unpriced_only };
+            let read = |position: &UsagePosition| {
+                details::page(&store.connection, &query, &zone, options, position, false).unwrap()
+            };
+            let mut want: Vec<_> = expected
+                .iter()
+                .filter(|(_, _, cost, _)| !unpriced_only || cost.is_none())
+                .map(|(source, key, cost, count)| {
+                    let value = if sort == UsageSort::Cost {
+                        *cost
+                    } else {
+                        (*count != 0).then_some(*count)
+                    };
+                    (value, *source, key.as_str())
+                })
+                .collect();
+            want.sort_unstable_by(|a, b| b.cmp(a));
+            let mut page = read(&UsagePosition::First);
+            assert!(!page.has_previous);
+            let mut seen = 0;
+            loop {
+                let got: Vec<_> = page.rows.iter().map(|row| {
+                    (
+                        row.cursor.value,
+                        row.cursor.source.as_str(),
+                        row.cursor.event_key.as_str(),
+                    )
+                }).collect();
+                assert_eq!(got, want[seen..seen + got.len()]);
+                seen += got.len();
+                if !page.has_next {
+                    break;
+                }
+                let next = read(&UsagePosition::Next(page.rows.last().unwrap().cursor.clone()));
+                assert!(next.has_previous);
+                let previous = read(&UsagePosition::Previous(next.rows[0].cursor.clone()));
+                assert!(previous.rows.iter().map(|row| &row.cursor).eq(page.rows.iter().map(|row| &row.cursor)));
+                page = next;
+            }
+            assert_eq!(seen, want.len());
+        }
+    }
+
+    let only_open_code = details::page(
+        &store.connection,
+        &Query { source: Some(Source::OpenCode.id().into()), model: Some("unknown".into()), ..query },
+        &zone,
+        UsageOptions { sort: UsageSort::Time, unpriced_only: true },
+        &UsagePosition::First,
+        false,
+    ).unwrap();
+    assert!(!only_open_code.has_next);
+    assert_eq!(only_open_code.rows.len(), 4);
+    assert!(only_open_code.rows.iter().all(|row| {
+        row.cursor.source == Source::OpenCode.id() && row.model == "unknown"
+            && row.price.amount == Err(PriceError::UnknownModel)
+    }));
 }
 
 #[test]
@@ -461,7 +564,7 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     assert_eq!(report.totals.estimated_usd, Some(60_000));
     assert!(report.source_names.contains(&"openclaw".into()));
     let details = reader
-        .usage_page(&all, &UsagePosition::Newest, false)
+        .usage_page(&all, UsageOptions::default(), &UsagePosition::First, false)
         .unwrap();
     assert_eq!(details.rows.len(), 1);
     assert_eq!(details.rows[0].cursor.source, Source::Claude.id());
@@ -829,7 +932,8 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
         &reader.connection,
         &query,
         &Utc,
-        &UsagePosition::Newest,
+        UsageOptions::default(),
+        &UsagePosition::First,
         true,
     )
     .unwrap();
@@ -837,7 +941,10 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     assert_eq!(page.rows[0].cursor.event_key, "next");
     assert_eq!(page.rows[0].totals.fresh_input, Some(800_000));
     assert_eq!(page.rows[0].totals, report(&query, true).totals);
-    let page = details::page(&reader.connection, &all, &Utc, &UsagePosition::Newest, true).unwrap();
+    let page = details::page(
+        &reader.connection, &all, &Utc, UsageOptions::default(), &UsagePosition::First, true,
+    )
+    .unwrap();
     let logged = page
         .rows
         .iter()
