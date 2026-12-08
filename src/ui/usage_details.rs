@@ -98,7 +98,10 @@ pub(super) fn open() {
 }
 
 pub(super) fn close() {
-    with_ui(|ui| ui.main.usage_details.leave());
+    with_ui(|ui| {
+        ui.main.usage_details.leave();
+        ui.backend.cancel_usage_page();
+    });
     slint_main::refresh_usage_details();
 }
 

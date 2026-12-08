@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{
@@ -32,22 +32,29 @@ struct Step<'a> {
     session_id: String,
     created_at: String,
     model: String,
-    input_tokens: u64,
-    output_tokens: u64,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
     cache_read_tokens: u64,
     cache_write_tokens: u64,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
 }
 
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct ModelContext {
+    switches: BTreeMap<u64, String>,
+    last_response: Option<u64>,
+}
+
 pub(super) fn transcript(
     reader: &mut impl BufRead,
     length: u64,
+    offset: u64,
     revision: i64,
     path: &Path,
+    models: &mut ModelContext,
     batch: &mut Batch<'_>,
-) -> Result<bool, ScanError> {
-    let models = model_switches(path, length)?;
+) -> Result<u64, ScanError> {
     let folder_session = path
         .ancestors()
         .nth(3)
@@ -61,7 +68,7 @@ pub(super) fn transcript(
         .and_then(|name| name.to_str())
         .or_else(|| path.file_stem()?.to_str())
         .unwrap_or("");
-    lines(reader, length, batch, |line, batch| {
+    lines(reader, length, offset, batch, |line, batch| {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }
@@ -72,8 +79,8 @@ pub(super) fn transcript(
         if row.kind != "PLANNER_RESPONSE" || row.status != "DONE" {
             return Ok(());
         }
-        if row.input_tokens == 0
-            && row.output_tokens == 0
+        if row.input_tokens.unwrap_or_default() == 0
+            && row.output_tokens.unwrap_or_default() == 0
             && row.cache_read_tokens == 0
             && row.cache_write_tokens == 0
         {
@@ -101,10 +108,12 @@ pub(super) fn transcript(
         }
         let model = usable_model(&row.model).map(model_id).or_else(|| {
             models
+                .switches
                 .range(..=step)
                 .next_back()
                 .map(|(_, model)| model.clone())
         });
+        models.last_response = Some(models.last_response.map_or(step, |last| last.max(step)));
         batch.push(UsageEvent {
             source: Source::Antigravity,
             key: format!("step:{}:{session}:{step}", session.len()),
@@ -117,32 +126,41 @@ pub(super) fn transcript(
     })
 }
 
-fn model_switches(path: &Path, length: u64) -> Result<BTreeMap<u64, String>, ScanError> {
-    // Switches can precede a response by index even when a step is rewritten
-    // later in the log. Keep just the switch metadata in memory.
-    let mut reader = BufReader::with_capacity(READ_BUFFER, File::open(path)?.take(length));
-    let mut switches = BTreeMap::new();
-    let mut line = Vec::with_capacity(4096);
-    let mut offset = 0;
-    while let Some((bytes, oversized)) = read_line(&mut reader, &mut line, length - offset)? {
-        if !oversized {
-            let line = if offset == 0 {
-                line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&line)
-            } else {
-                &line
-            };
-            if let Ok(row) = serde_json::from_slice::<Step<'_>>(line)
-                && row.kind == "USER_INPUT"
-                && let (Some(step), Some(raw)) = (row.step_index, row.content)
-                && let Ok(content) = serde_json::from_str::<String>(raw.get())
-                && let Some(model) = settings_model(&content)
-            {
-                switches.insert(step, model_id(model));
+impl ModelContext {
+    pub(super) fn read_changes(
+        &mut self,
+        file: &mut File,
+        length: u64,
+        mut offset: u64,
+    ) -> Result<bool, ScanError> {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut reader = BufReader::with_capacity(READ_BUFFER, file.take(length - offset));
+        let mut line = Vec::with_capacity(4096);
+        let mut revised_history = false;
+        while let Some((bytes, oversized)) = read_line(&mut reader, &mut line, length - offset)? {
+            if !oversized {
+                let line = if offset == 0 {
+                    line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&line)
+                } else {
+                    &line
+                };
+                if let Ok(row) = serde_json::from_slice::<Step<'_>>(line)
+                    && row.kind == "USER_INPUT"
+                    && let (Some(step), Some(raw)) = (row.step_index, row.content)
+                    && let Ok(content) = serde_json::from_str::<String>(raw.get())
+                    && let Some(model) = settings_model(&content)
+                {
+                    let model = model_id(model);
+                    // A late switch can precede a committed response by step number.
+                    revised_history |= self.last_response.is_some_and(|last| step <= last)
+                        && self.switches.get(&step) != Some(&model);
+                    self.switches.insert(step, model);
+                }
             }
+            offset += bytes;
         }
-        offset += bytes;
+        Ok(revised_history)
     }
-    Ok(switches)
 }
 
 fn settings_model(content: &str) -> Option<&str> {

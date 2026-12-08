@@ -4,6 +4,133 @@ use super::*;
 use crate::domain::UsageSort;
 use crate::pricing::CODEX_AUTO_REVIEW_MODEL;
 
+#[test]
+fn upgrading_trial_replay_evidence_releases_independent_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("试版用量.sqlite3");
+    let at = 1_767_225_600;
+    let mut store = Store::open(&database).unwrap();
+    let events = [
+        event(Source::Codex, "offset:old", at, Some("gpt-5.4"), 10),
+        event(Source::Codex, "recovered", at, Some("gpt-5.4"), 10),
+        event(Source::Codex, "independent", at + 1, Some("gpt-5.4"), 20),
+    ];
+    store
+        .apply_batch("legacy", &Cursor::default(), &events)
+        .unwrap();
+    store
+        .connection
+        .execute_batch(
+            "INSERT INTO codex_replay_evidence
+         SELECT 'offset:old', event_key, timestamp, model, input_tokens, output_tokens,
+             total_tokens, cache_read_tokens, cache_write_tokens, cache_write_extended_tokens
+         FROM usage_events WHERE event_key IN ('independent', 'recovered');
+         DELETE FROM usage_events WHERE event_key IN ('independent', 'recovered');
+         PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let store = Store::open(&database).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+        let pending: i64 = store
+            .connection
+            .query_row("SELECT count(*) FROM rollout_replay_evidence", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+}
+
+#[test]
+fn upgrading_repairs_proven_ordinal_aliases_without_the_source_files() {
+    use crate::adapters::scoped_key;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("usage.sqlite3");
+    let mut store = Store::open(&database).unwrap();
+    let at = 1_767_225_600;
+    for (origin, ordinal, id, inferred, tokens) in [
+        ("A", 4, None, false, 10), ("A", 4, Some("known"), true, 10),
+        ("B", 8, None, true, 15), ("B", 8, Some("one"), true, 20),
+        ("B", 8, Some("two"), true, 25),
+    ] {
+        let key = match id {
+            Some(id) => scoped_key("response", origin, id),
+            None => scoped_key("ordinal", origin, &ordinal.to_string()),
+        };
+        store.apply_batch("trial", &Cursor::default(), &[
+            event(Source::Codex, &key, at, Some("gpt-5.4"), tokens)
+        ]).unwrap();
+        store.connection.execute(
+            "INSERT INTO codex_response_origins VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![key, origin, ordinal, id, inferred],
+        ).unwrap();
+    }
+    store.connection.pragma_update(None, "user_version", 2).unwrap();
+    drop(store);
+
+    for _ in 0..2 {
+        let store = Store::open(&database).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (4, Some(70)));
+        let explicit: bool = store.connection.query_row(
+            "SELECT max(explicit_thread) FROM codex_response_observations
+             WHERE origin = 'A' AND event_key = 'response:1:A:known'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(explicit);
+    }
+}
+
+#[test]
+fn sorted_page_yields_after_scanning_and_can_be_retried() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("usage.sqlite3");
+    let mut store = Store::open(&database).unwrap();
+    let records: Vec<_> = (1..=260)
+        .map(|value| {
+            event(
+                Source::Codex,
+                &value.to_string(),
+                1_767_225_600,
+                Some("gpt-5.4"),
+                value,
+            )
+        })
+        .collect();
+    store
+        .apply_batch("fixture", &Cursor::default(), &records)
+        .unwrap();
+    let reader = ReportReader::open(&database).unwrap();
+    let options = UsageOptions {
+        sort: UsageSort::Tokens,
+        ..UsageOptions::default()
+    };
+    let mut calls = 0;
+    let yielded = reader
+        .usage_page_interruptible(
+            &Query::default(),
+            options,
+            &UsagePosition::First,
+            false,
+            || {
+                calls += 1;
+                calls > 1
+            },
+        )
+        .unwrap();
+    assert!(yielded.is_none());
+    assert_eq!(calls, 2);
+    let page = reader
+        .usage_page(&Query::default(), options, &UsagePosition::First, false)
+        .unwrap();
+    assert_eq!(page.rows[0].totals.total, Some(260));
+    assert!(page.has_next);
+}
 fn date(year: i32, month: u32, day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(year, month, day).unwrap()
 }
@@ -276,6 +403,124 @@ fn daily_buckets_sum_tokens_and_known_costs_across_date_boundaries() {
     assert_eq!(all.totals.estimated_usd, Some(54));
     assert_eq!(daily_buckets(&daily[..1], 60).len(), 1);
     assert!(daily_buckets(&[], 60).is_empty());
+}
+
+#[test]
+fn short_trends_keep_natural_periods_inside_the_date_filter() {
+    let lower = date(2026, 12, 30);
+    let upper = date(2027, 1, 5);
+    let points = [date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 4)].map(|date| Period {
+        date,
+        totals: Totals {
+            total: Some(1),
+            ..Totals::default()
+        },
+    });
+    let bounds = (Some(lower), Some(upper));
+    let days = period_buckets(&points, GroupBy::Day, bounds, 58);
+    assert_eq!(days.len(), 7);
+    assert!(days[0].is_none());
+    assert_eq!(days[1].as_ref().unwrap().start, date(2026, 12, 31));
+    assert_eq!(days[1].as_ref().unwrap().end, date(2026, 12, 31));
+    for (group, expected) in [
+        (
+            GroupBy::Week,
+            [(lower, date(2027, 1, 3), 2), (date(2027, 1, 4), upper, 1)],
+        ),
+        (
+            GroupBy::Month,
+            [(lower, date(2026, 12, 31), 1), (date(2027, 1, 1), upper, 2)],
+        ),
+    ] {
+        let buckets = period_buckets(&points, group, bounds, 58);
+        let ranges: Vec<_> = buckets
+            .iter()
+            .flatten()
+            .map(|bucket| (bucket.start, bucket.end, bucket.totals.total.unwrap()))
+            .collect();
+        assert_eq!(ranges, expected, "{group:?}");
+    }
+}
+
+#[test]
+fn long_trends_match_overview_totals_and_each_buckets_detail_range() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&directory.path().join("usage.sqlite3")).unwrap();
+    let lower = date(2020, 1, 15);
+    let upper = date(2025, 1, 20);
+    let fixture = [
+        (lower.pred_opt().unwrap(), 500, None),
+        (lower, 7, Some(125)),
+        (lower.succ_opt().unwrap(), 13, None),
+        (date(2020, 2, 29), 11, Some(75)),
+        (date(2021, 1, 1), 5, Some(50)),
+        (date(2024, 12, 31), 17, None),
+        (upper, 19, Some(25)),
+        (upper.succ_opt().unwrap(), 200, None),
+    ];
+    let events = fixture
+        .into_iter()
+        .enumerate()
+        .map(|(index, (day, count, cost))| UsageEvent {
+            recorded_cost: cost,
+            ..event(
+                Source::OpenCode,
+                &index.to_string(),
+                time(day, 0, 0, 0),
+                None,
+                count,
+            )
+        })
+        .collect::<Vec<_>>();
+    store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
+
+    for ((start, end), expected_tokens, first_month_tokens) in [
+        ((Some(lower), Some(upper)), 72, 31),
+        ((None, None), 772, 531),
+    ] {
+        for group in [GroupBy::Day, GroupBy::Week, GroupBy::Month] {
+            let query = Query {
+                start,
+                end,
+                group,
+                source: Some(Source::OpenCode.id().into()),
+                ..Query::default()
+            };
+            let report = store.report_in_timezone(&query, &Utc).unwrap();
+            assert_eq!(
+                (report.totals.total, report.totals.estimated_usd),
+                (Some(expected_tokens), Some(275))
+            );
+            let buckets = period_buckets(&report.series, group, (start, end), 58);
+            assert_eq!(buckets.len(), 58);
+            let mut total = Totals::default();
+            let mut previous = None;
+            for bucket in buckets.iter().flatten() {
+                assert!(previous.is_none_or(|date| date < bucket.start));
+                previous = Some(bucket.end);
+                let drill = Query {
+                    start: Some(bucket.start),
+                    end: Some(bucket.end),
+                    ..query.clone()
+                };
+                let detail = store.report_in_timezone(&drill, &Utc).unwrap();
+                assert_eq!(bucket.totals, detail.totals, "{group:?}, {drill:?}");
+                merge_totals(&mut total, &bucket.totals);
+            }
+            assert_eq!(total, report.totals, "{group:?}");
+            if let (Some(start), Some(end)) = (start, end) {
+                assert_eq!(buckets[0].as_ref().unwrap().start, start);
+                assert_eq!(buckets[57].as_ref().unwrap().end, end);
+            }
+            if group == GroupBy::Month {
+                let first = buckets[0].as_ref().unwrap();
+                assert_eq!(first.end, date(2020, 2, 29));
+                assert_eq!(first.totals.total, Some(first_month_tokens));
+            }
+        }
+    }
 }
 
 #[test]

@@ -3,20 +3,30 @@ use std::{
     path::Path,
 };
 
-use chrono::{Datelike, Days, Local, NaiveDate, NaiveTime, Offset, TimeZone};
+use chrono::{Local, NaiveDate, NaiveTime, Offset, TimeZone};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, ToSql, Transaction, params, params_from_iter,
+    Connection, OpenFlags, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 
+use crate::adapters::{has_usage, monotonic_merge, normalize_claude_usage};
 use crate::domain::{
-    Breakdown, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Query, Report, Source,
-    SourceCoverage, SourceCoverages, Tokens, Totals, UnpricedCounts, UsageEvent, UsageOptions,
-    UsagePage, UsagePosition,
+    Breakdown, CodexResponse, Cursor, DateBucket, FeeDetails, FeeGap, GroupBy, IngestRecord,
+    Period, PriorEvent, Query, Report, Source, SourceCoverage, SourceCoverages, Tokens, Totals,
+    UnpricedCounts, UsageEvent, UsageOptions, UsagePage, UsagePosition,
 };
 use crate::pricing::{PriceBasis, PriceError, UsagePrice, usage_price};
 
+mod codex;
 mod details;
 mod history;
+mod rollouts;
+
+pub(crate) use rollouts::{LegacyCodexCursor, RolloutIdentity, SavedRollout};
+
+const USAGE_SCHEMA_VERSION: u32 = 5;
+// Preserve the format tier ahead of the observation time in the stored revision.
+pub(crate) const GEMINI_JSONL_PRIORITY: i64 = 1 << 62;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -36,11 +46,123 @@ CREATE TABLE IF NOT EXISTS usage_events (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS usage_by_timestamp ON usage_events (timestamp);
 CREATE INDEX IF NOT EXISTS usage_by_source_model ON usage_events (source, model);
+CREATE TABLE IF NOT EXISTS claude_fragments (
+    event_key TEXT PRIMARY KEY,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    reported_total INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cache_write_extended_tokens INTEGER,
+    model TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rollout_files (
+    cursor_key TEXT PRIMARY KEY,
+    name_key TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    compressed INTEGER NOT NULL,
+    content_length INTEGER NOT NULL,
+    content_hash INTEGER NOT NULL,
+    physical_id TEXT,
+    prior_scope TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rollout_by_name ON rollout_files (name_key, compressed);
+CREATE INDEX IF NOT EXISTS rollout_by_namespace ON rollout_files (namespace, compressed);
+CREATE TABLE IF NOT EXISTS retired_rollout_files (
+    physical_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    content_length INTEGER NOT NULL,
+    content_hash INTEGER NOT NULL,
+    prior_scope TEXT,
+    name_key TEXT,
+    PRIMARY KEY (physical_id, namespace)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rollout_archive_prefixes (
+    namespace TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    content_hash INTEGER NOT NULL,
+    PRIMARY KEY (namespace, byte_offset, content_hash)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rollout_audits (
+    namespace TEXT PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS codex_forks (
+    thread TEXT PRIMARY KEY,
+    parent TEXT NOT NULL,
+    cutoff INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS codex_response_origins (
+    event_key TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    response_id TEXT,
+    inferred INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS codex_responses_by_ordinal ON codex_response_origins (origin, ordinal);
+CREATE TABLE IF NOT EXISTS codex_response_observations (
+    observation_key TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    response_id TEXT NOT NULL,
+    explicit_thread INTEGER NOT NULL,
+    legacy INTEGER NOT NULL,
+    event_key TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cache_write_extended_tokens INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS codex_observation_slot ON codex_response_observations (origin, ordinal);
+CREATE INDEX IF NOT EXISTS codex_observation_event ON codex_response_observations (event_key);
+CREATE TABLE IF NOT EXISTS codex_replay_evidence (
+    legacy_key TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cache_write_extended_tokens INTEGER,
+    PRIMARY KEY (legacy_key, event_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS rollout_replay_evidence (
+    source TEXT NOT NULL,
+    legacy_key TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cache_write_extended_tokens INTEGER,
+    PRIMARY KEY (source, legacy_key, event_key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS gemini_observations (
+    cursor_key TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    projection INTEGER NOT NULL,
+    PRIMARY KEY (cursor_key, event_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sync_cursors (
     cursor_key TEXT PRIMARY KEY,
     byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
     state TEXT NOT NULL,
     guard TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS codex_legacy_guard ON sync_cursors (guard)
+    WHERE cursor_key GLOB 'codex:*' AND byte_offset > 0
+      AND (state NOT GLOB 'rollout-*' OR state = 'rollout-review:');
+CREATE TABLE IF NOT EXISTS legacy_rollout_bindings (
+    cursor_key TEXT PRIMARY KEY,
+    scope TEXT NOT NULL
 ) WITHOUT ROWID;
 ";
 
@@ -135,6 +257,7 @@ impl ReportReader {
         coverage_in_timezone(&self.connection, dates, &Local)
     }
 
+    #[cfg(test)]
     pub(crate) fn usage_page(
         &self,
         query: &Query,
@@ -152,6 +275,25 @@ impl ReportReader {
         )
     }
 
+    pub(crate) fn usage_page_interruptible(
+        &self,
+        query: &Query,
+        options: UsageOptions,
+        position: &UsagePosition,
+        codex_review_luna: bool,
+        should_yield: impl FnMut() -> bool,
+    ) -> rusqlite::Result<Option<UsagePage>> {
+        details::page_interruptible(
+            &self.connection,
+            query,
+            &Local,
+            options,
+            position,
+            codex_review_luna,
+            should_yield,
+        )
+    }
+
     pub(crate) fn release_cache(&self) {
         let _ = self.connection.release_memory();
     }
@@ -165,7 +307,8 @@ impl Store {
         let has_extended = usage_column_exists(&connection, "cache_write_extended_tokens")?;
         let has_cost = usage_column_exists(&connection, "recorded_cost_units")?;
         let has_revision = usage_column_exists(&connection, "source_revision")?;
-        if !has_extended || !has_cost || !has_revision {
+        let schema: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !has_extended || !has_cost || !has_revision || schema < USAGE_SCHEMA_VERSION {
             let transaction = connection.transaction()?;
             if !has_extended {
                 transaction.execute_batch(
@@ -184,7 +327,126 @@ impl Store {
                     "ALTER TABLE usage_events ADD COLUMN source_revision INTEGER;",
                 )?;
             }
-            transaction.commit()?;
+            if schema == 0 {
+                // Old Gemini revisions encoded the format only in their low bit.
+                // Keep the stored provenance even if the original JSONL is gone.
+                transaction.execute(
+                    "UPDATE usage_events SET source_revision = MIN(source_revision / 2, ?1 - 1)
+                        + CASE WHEN source_revision % 2 = 1 THEN ?1 ELSE 0 END
+                     WHERE source = 'gemini' AND source_revision IS NOT NULL",
+                    [GEMINI_JSONL_PRIORITY],
+                )?;
+                transaction.execute_batch(
+                    "UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
+                     WHERE cursor_key GLOB 'claude:*' OR cursor_key GLOB 'opencode:*'
+                        OR cursor_key GLOB 'gemini:*' OR cursor_key GLOB 'agy:*';",
+                )?;
+            }
+            if schema < 2 {
+                let has_model: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claude_fragments') WHERE name = 'model')",
+                    [], |row| row.get(0),
+                )?;
+                if !has_model {
+                    transaction
+                        .execute_batch("ALTER TABLE claude_fragments ADD COLUMN model TEXT;")?;
+                }
+                let has_file_id: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rollout_files') WHERE name = 'physical_id')",
+                    [], |row| row.get(0),
+                )?;
+                if !has_file_id {
+                    transaction.execute_batch(
+                        "ALTER TABLE rollout_files ADD COLUMN physical_id TEXT;
+                         ALTER TABLE rollout_files ADD COLUMN prior_scope TEXT;
+                         UPDATE rollout_files AS file SET prior_scope = namespace
+                         WHERE EXISTS(SELECT 1 FROM rollout_files AS peer
+                            WHERE peer.namespace = file.namespace
+                            AND peer.content_length = file.content_length
+                            AND peer.content_hash <> file.content_hash);",
+                    )?;
+                }
+                transaction.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS rollout_by_physical_id ON rollout_files (physical_id)
+                     WHERE physical_id IS NOT NULL;",
+                )?;
+                transaction.execute_batch(
+                    "INSERT OR IGNORE INTO rollout_replay_evidence SELECT 'codex', * FROM codex_replay_evidence;
+                     DELETE FROM codex_replay_evidence;
+                     UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
+                     WHERE cursor_key GLOB 'claude:*' OR cursor_key GLOB 'opencode:*';",
+                )?;
+            }
+            if schema < 3 {
+                transaction.execute_batch(
+                    "INSERT OR IGNORE INTO rollout_audits
+                     SELECT file.namespace FROM rollout_files AS file
+                     WHERE file.cursor_key GLOB 'codex:*' AND file.prior_scope IS NOT file.namespace
+                     AND EXISTS (SELECT 1 FROM rollout_files AS peer
+                         WHERE peer.namespace = file.namespace
+                         AND (peer.content_length <> file.content_length
+                              OR peer.content_hash <> file.content_hash));",
+                )?;
+            }
+            if schema < 4 {
+                let has_retired_name: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('retired_rollout_files') WHERE name = 'name_key')",
+                    [], |row| row.get(0),
+                )?;
+                if !has_retired_name {
+                    transaction.execute_batch(
+                        "ALTER TABLE retired_rollout_files ADD COLUMN name_key TEXT;",
+                    )?;
+                }
+                // The origin is recoverable when the old namespace explicitly
+                // contains a still-known path key. Other names remain unknown.
+                transaction.execute_batch(
+                    "UPDATE retired_rollout_files AS old SET name_key = (
+                         SELECT file.name_key FROM rollout_files AS file
+                         WHERE file.cursor_key = substr(old.namespace, 6, 22) AND file.compressed = 0
+                           AND (old.namespace = 'file-' || file.cursor_key
+                                OR substr(old.namespace, 1, 28) = 'file-' || file.cursor_key || '-')
+                     ) WHERE old.name_key IS NULL AND old.namespace GLOB 'file-codex:*';
+                     CREATE INDEX IF NOT EXISTS retired_rollout_by_name
+                     ON retired_rollout_files(name_key) WHERE name_key IS NOT NULL;",
+                )?;
+            }
+            if schema < 5 {
+                transaction.execute_batch(
+                    "DROP INDEX IF EXISTS codex_legacy_guard;
+                     CREATE INDEX codex_legacy_guard ON sync_cursors(guard)
+                         WHERE cursor_key GLOB 'codex:*' AND byte_offset > 0
+                         AND (state NOT GLOB 'rollout-*' OR state = 'rollout-review:');
+                     UPDATE sync_cursors AS old SET state = 'rollout-review:'
+                         WHERE old.cursor_key GLOB 'codex:*' AND old.state = 'rollout-retired:'
+                           AND NOT EXISTS(SELECT 1 FROM legacy_rollout_bindings AS bound
+                                          WHERE bound.cursor_key = old.cursor_key)
+                           AND EXISTS(SELECT 1 FROM usage_events WHERE source = 'codex'
+                                   AND (event_key GLOB 'offset:16:*' OR event_key GLOB 'event:16:*'
+                                     OR event_key GLOB 'snapshot:16:*' OR event_key GLOB 'response:16:*'));
+                     INSERT OR IGNORE INTO rollout_audits
+                        SELECT archive.namespace FROM rollout_files AS archive
+                        JOIN rollout_files AS plain USING (namespace)
+                        WHERE archive.cursor_key GLOB 'codex:*'
+                          AND archive.compressed = 1 AND plain.compressed = 0
+                          AND archive.prior_scope IS NOT archive.namespace
+                          AND plain.prior_scope IS NOT plain.namespace
+                          AND (archive.content_length <> plain.content_length
+                            OR archive.content_hash <> plain.content_hash);",
+                )?;
+            }
+            if schema < USAGE_SCHEMA_VERSION {
+                transaction.pragma_update(None, "user_version", USAGE_SCHEMA_VERSION)?;
+                let batch = UsageBatch(transaction);
+                batch.repair_replay_evidence()?;
+                batch.repair_retired_archive_copies()?;
+                batch.load_codex_observations()?;
+                batch.load_codex_forks()?;
+                batch.repair_codex_ordinals()?;
+                batch.0.commit()?;
+            } else {
+                transaction.commit()?;
+            }
         }
         Ok(Self { connection })
     }
@@ -219,7 +481,11 @@ impl Store {
     }
 
     pub(crate) fn begin_batch(&mut self) -> rusqlite::Result<UsageBatch<'_>> {
-        Ok(UsageBatch(self.connection.transaction()?))
+        // Fragment and migration batches inspect existing rows before updating
+        // them. Acquire the writer role before taking a WAL read snapshot.
+        Ok(UsageBatch(self.connection.transaction_with_behavior(
+            TransactionBehavior::Immediate,
+        )?))
     }
 
     pub fn report(&self, query: &Query) -> rusqlite::Result<Report> {
@@ -338,8 +604,7 @@ fn read_report(
         if !matches_filter(query.model.as_deref(), model.as_deref().unwrap_or("")) {
             continue;
         }
-        let (totals, _, price) =
-            event_usage(row, &source_id, model.as_deref(), codex_review_luna)?;
+        let (totals, _, price) = event_usage(row, &source_id, model.as_deref(), codex_review_luna)?;
         let is_review = price.basis.is_review();
         if is_review {
             result.note_review_date(date);
@@ -474,11 +739,103 @@ impl UsageBatch<'_> {
         if events.is_empty() {
             return Ok(0);
         }
+        self.write_records(events.iter().map(|event| (event, None, None, None)))
+    }
+
+    pub(crate) fn write_gemini(
+        &self,
+        cursor_key: &str,
+        events: &[UsageEvent],
+        fingerprint: impl Fn(&UsageEvent) -> u64,
+    ) -> rusqlite::Result<usize> {
+        let mut observe = self.0.prepare_cached(
+            "INSERT INTO gemini_observations VALUES (?1, ?2, ?3)
+             ON CONFLICT(cursor_key, event_key) DO UPDATE SET projection = excluded.projection
+             WHERE gemini_observations.projection <> excluded.projection",
+        )?;
+        let mut changed = Vec::new();
+        for event in events {
+            // A newer file stamp alone does not make an unchanged message newer.
+            if observe.execute(params![cursor_key, event.key, fingerprint(event) as i64])? != 0 {
+                changed.push((event, None, None, None));
+            }
+        }
+        self.write_records(changed.into_iter())
+    }
+
+    pub(crate) fn write_ingested(&self, events: &[IngestRecord]) -> rusqlite::Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut changed = 0;
+        for group in events.split_inclusive(|record| matches!(record, IngestRecord::Fork(_))) {
+            changed += self.write_records(group.iter().filter_map(|record| match record {
+                IngestRecord::Usage(ingest) => Some((
+                    &ingest.event,
+                    ingest.claude_usage,
+                    ingest.prior_event.as_ref(),
+                    ingest.codex_response.as_ref(),
+                )),
+                IngestRecord::Fork(_) => None,
+            }))?;
+            if let Some(IngestRecord::Fork(fork)) = group.last() {
+                changed += self.record_codex_fork(fork)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    fn write_records<'a>(
+        &self,
+        records: impl Iterator<
+            Item = (
+                &'a UsageEvent,
+                Option<Tokens>,
+                Option<&'a PriorEvent>,
+                Option<&'a CodexResponse>,
+            ),
+        >,
+    ) -> rusqlite::Result<usize> {
         let mut upsert = self.0.prepare_cached(UPSERT_EVENT)?;
         let mut upsert_native = self.0.prepare_cached(UPSERT_NATIVE_EVENT)?;
         let mut changed = 0;
-        for event in events {
-            let model = event.model.as_deref().filter(|model| !model.is_empty());
+        for (event, claude_usage, prior, codex_response) in records {
+            if matches!(prior, Some(PriorEvent::DeferredLegacy)) {
+                continue;
+            }
+            if let Some(response) = codex_response {
+                changed += self.write_codex_response(event, response, prior)?;
+                continue;
+            }
+            let merged_model;
+            let tokens = match claude_usage {
+                Some(usage) => {
+                    let Some((tokens, model)) =
+                        self.merge_claude_fragments(&event.key, usage, event.model.as_deref())?
+                    else {
+                        continue;
+                    };
+                    merged_model = model;
+                    tokens
+                }
+                None => {
+                    merged_model = None;
+                    event.tokens
+                }
+            };
+            let model = merged_model
+                .as_deref()
+                .or(event.model.as_deref())
+                .filter(|model| !model.is_empty());
+            if let Some(PriorEvent::File(key)) = prior {
+                let mut projected = event.clone();
+                projected.tokens = tokens;
+                projected.model = model.map(str::to_owned);
+                if let Some(repaired) = self.replay_legacy_offset(&projected, key)? {
+                    changed += repaired;
+                    continue;
+                }
+            }
             let statement = if event.revision.is_some() {
                 &mut upsert_native
             } else {
@@ -489,17 +846,87 @@ impl UsageBatch<'_> {
                 event.key,
                 event.timestamp,
                 model,
-                encode_count(event.tokens.input),
-                encode_count(event.tokens.output),
-                encode_count(event.tokens.total),
-                encode_count(event.tokens.cache_read),
-                encode_count(event.tokens.cache_write),
-                encode_count(event.tokens.cache_write_extended),
+                encode_count(tokens.input),
+                encode_count(tokens.output),
+                encode_count(tokens.total),
+                encode_count(tokens.cache_read),
+                encode_count(tokens.cache_write),
+                encode_count(tokens.cache_write_extended),
                 event.recorded_cost.map(|amount| amount.to_string()),
                 event.revision,
             ])?;
+            if let Some(PriorEvent::Inherited(key)) = prior
+                && key != &event.key
+            {
+                changed += self.replay_inherited_response(key, &event.key)?;
+            }
         }
         Ok(changed)
+    }
+
+    fn merge_claude_fragments(
+        &self,
+        key: &str,
+        usage: Tokens,
+        model: Option<&str>,
+    ) -> rusqlite::Result<Option<(Tokens, Option<String>)>> {
+        let saved = self
+            .0
+            .prepare_cached(
+                "SELECT input_tokens, output_tokens, reported_total, cache_read_tokens,
+                    cache_write_tokens, cache_write_extended_tokens, model
+             FROM claude_fragments WHERE event_key = ?1",
+            )?
+            .query_row([key], |row| {
+                Ok((
+                    Tokens {
+                        input: decode_count(row.get(0)?),
+                        output: decode_count(row.get(1)?),
+                        total: decode_count(row.get(2)?),
+                        cache_read: decode_count(row.get(3)?),
+                        cache_write: decode_count(row.get(4)?),
+                        cache_write_extended: decode_count(row.get(5)?),
+                    },
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .optional()?;
+        let merged = saved
+            .as_ref()
+            .map_or(usage, |(saved, _)| monotonic_merge(*saved, usage));
+        let saved_model = saved.as_ref().and_then(|(_, model)| model.as_deref());
+        let model = saved_model.or(model);
+        if !saved.as_ref().is_some_and(|(usage, _)| *usage == merged) || saved_model != model {
+            self.0
+                .prepare_cached(
+                    "INSERT INTO claude_fragments VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(event_key) DO UPDATE SET input_tokens = excluded.input_tokens,
+                  output_tokens = excluded.output_tokens, reported_total = excluded.reported_total,
+                  cache_read_tokens = excluded.cache_read_tokens,
+                  cache_write_tokens = excluded.cache_write_tokens,
+                  cache_write_extended_tokens = excluded.cache_write_extended_tokens,
+                  model = excluded.model",
+                )?
+                .execute(params![
+                    key,
+                    encode_count(merged.input),
+                    encode_count(merged.output),
+                    encode_count(merged.total),
+                    encode_count(merged.cache_read),
+                    encode_count(merged.cache_write),
+                    encode_count(merged.cache_write_extended),
+                    model
+                ])?;
+        }
+        Ok(has_usage(merged).then(|| {
+            (
+                normalize_claude_usage(merged).unwrap_or(Tokens {
+                    input: None,
+                    ..merged
+                }),
+                model.map(str::to_owned),
+            )
+        }))
     }
 
     pub(crate) fn commit(self, key: &str, cursor: &Cursor) -> rusqlite::Result<()> {
@@ -563,18 +990,6 @@ fn local_date(timezone: &impl TimeZone, timestamp: i64) -> Option<NaiveDate> {
             .checked_add_offset(instant.offset().fix())?
             .date(),
     )
-}
-
-fn period_start(date: NaiveDate, group: &GroupBy) -> NaiveDate {
-    match group {
-        GroupBy::Day => date,
-        GroupBy::Week => {
-            let days_since_monday = u64::from(date.weekday().num_days_from_monday());
-            date.checked_sub_days(Days::new(days_since_monday))
-                .unwrap_or(NaiveDate::MIN)
-        }
-        GroupBy::Month => date.with_day(1).unwrap_or(date),
-    }
 }
 
 fn event_totals(tokens: Tokens, price: Result<u128, PriceError>, recorded: bool) -> Totals {
@@ -671,7 +1086,7 @@ impl ReportBuilder {
             let mut grouped = BTreeMap::new();
             for day in &daily {
                 merge_totals(
-                    grouped.entry(period_start(day.date, &group)).or_default(),
+                    grouped.entry(group.period_start(day.date)).or_default(),
                     &day.totals,
                 );
             }
@@ -737,22 +1152,53 @@ fn add_count(sum: &mut Option<u64>, count: Option<u64>) -> bool {
 
 /// Group daily totals into consecutive date ranges, including slots without usage.
 pub fn daily_buckets(daily: &[Period], max_buckets: usize) -> Vec<Option<DateBucket>> {
-    let Some(start) = daily.iter().map(|day| day.date).min() else {
+    period_buckets(daily, GroupBy::Day, (None, None), max_buckets)
+}
+
+/// Combine a filtered series into consecutive slots of whole groups.
+/// The plotted dates are clipped to the bounds used to query the series.
+pub fn period_buckets(
+    series: &[Period],
+    group: GroupBy,
+    (lower, upper): (Option<NaiveDate>, Option<NaiveDate>),
+    max_buckets: usize,
+) -> Vec<Option<DateBucket>> {
+    let Some(start) = lower.or_else(|| series.iter().map(|period| period.date).min()) else {
         return Vec::new();
     };
-    let end = daily.iter().map(|day| day.date).max().unwrap_or(start);
-    let span = (end - start).num_days() as u64 + 1;
-    let count = span.min(max_buckets.max(1) as u64);
+    let end = upper
+        .or_else(|| series.iter().map(|period| period.date).max())
+        .unwrap_or(start);
+    let first = group.index(start);
+    let span = group.index(end) - first + 1;
+    if series.is_empty() || span <= 0 || lower.zip(upper).is_some_and(|(start, end)| start > end) {
+        return Vec::new();
+    }
+
+    let count = span.min(i64::try_from(max_buckets).unwrap_or(i64::MAX).max(1));
     let mut buckets = vec![None; count as usize];
-    for day in daily {
-        let offset = (day.date - start).num_days() as u64;
+    for period in series {
+        let offset = group.index(period.date) - first;
+        if !(0..span).contains(&offset) {
+            continue;
+        }
         let index = offset * count / span;
-        let bucket = buckets[index as usize].get_or_insert_with(|| DateBucket {
-            start: start + Days::new((index * span).div_ceil(count)),
-            end: start + Days::new(((index + 1) * span).div_ceil(count) - 1),
-            totals: Totals::default(),
+        let bucket = buckets[index as usize].get_or_insert_with(|| {
+            // Invert the slot assignment to recover its full inclusive date range.
+            let group_start = first + (index * span + count - 1) / count;
+            let next_group = first + ((index + 1) * span + count - 1) / count;
+            let start = group.start_at(group_start).unwrap_or(NaiveDate::MIN);
+            let end = group
+                .start_at(next_group)
+                .and_then(|date| date.pred_opt())
+                .unwrap_or(NaiveDate::MAX);
+            DateBucket {
+                start: lower.map_or(start, |bound| start.max(bound)),
+                end: upper.map_or(end, |bound| end.min(bound)),
+                totals: Totals::default(),
+            }
         });
-        merge_totals(&mut bucket.totals, &day.totals);
+        merge_totals(&mut bucket.totals, &period.totals);
     }
     buckets
 }

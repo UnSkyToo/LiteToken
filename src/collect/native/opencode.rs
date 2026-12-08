@@ -10,7 +10,7 @@ use super::{
     Batch, Format, ScanError, SourceStats, archive_stamp, complete_file_result, disjoint_tokens,
     file_key, home, import, metadata, nonempty_env, usable_model, visit_directory,
 };
-use crate::domain::{Cursor, Source, UsageEvent};
+use crate::domain::{Cursor, Source, Tokens, UsageEvent};
 use crate::store::Store;
 
 const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
@@ -253,8 +253,8 @@ struct Cache {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Usage {
-    input: u64,
-    output: u64,
+    input: Option<u64>,
+    output: Option<u64>,
     reasoning: u64,
     cache: Cache,
 }
@@ -301,9 +301,16 @@ impl Message<'_> {
         if !complete || session.is_empty() || id.is_empty() {
             return None;
         }
-        let usage = value.tokens.as_ref()?;
-        let output = usage.output.checked_add(usage.reasoning)?;
-        let tokens = disjoint_tokens(usage.input, output, usage.cache.read, usage.cache.write)?;
+        let usage = value.tokens.as_ref();
+        let tokens = if let Some(usage) = usage {
+            let output = match usage.output {
+                Some(output) => Some(output.checked_add(usage.reasoning)?),
+                None => None,
+            };
+            disjoint_tokens(usage.input, output, usage.cache.read, usage.cache.write)?
+        } else {
+            Tokens::default()
+        };
         let millis = value
             .time
             .created
@@ -328,16 +335,27 @@ impl Message<'_> {
         // Zero is often a placeholder. These exact OpenCode Zen routes advertised free usage.
         let free_route = value.provider_id.as_deref() == Some("opencode")
             && matches!(model.as_deref(), Some("big-pickle" | "mimo-v2-pro-free"));
+        let recorded_cost = value
+            .cost
+            .and_then(|value| cost_units(value.get()))
+            .filter(|amount| *amount != 0 || free_route);
+        if usage.is_none_or(|usage| {
+            usage.input.unwrap_or_default() == 0
+                && usage.output.unwrap_or_default() == 0
+                && usage.reasoning == 0
+                && usage.cache.read == 0
+                && usage.cache.write == 0
+        }) && !recorded_cost.is_some_and(|amount| amount > 0)
+        {
+            return None;
+        }
         Some(UsageEvent {
             source: Source::OpenCode,
             key: format!("message:{}:{session}:{id}", session.len()),
             timestamp: millis / 1_000,
             model,
             tokens,
-            recorded_cost: value
-                .cost
-                .and_then(|value| cost_units(value.get()))
-                .filter(|amount| *amount != 0 || free_route),
+            recorded_cost,
             revision: Some(revision),
         })
     }

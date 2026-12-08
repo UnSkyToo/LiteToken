@@ -89,7 +89,7 @@ export component Overview inherits Window {
     in property <bool> animate-plot: false;
     in property <int> plot-generation;
     property <bool> narrow: root.width < 870px;
-    property <bool> inline-range: root.width >= 940px;
+    property <bool> inline-range: root.width >= 1000px;
     property <length> report-height: clamp(
         scroll.height - filters.height - metrics.height
             - content.padding-top - content.padding-bottom - 2 * content.spacing,
@@ -246,8 +246,14 @@ export component Overview inherits Window {
                     x: 0px;
                     y: 0px;
                     height: 32px;
-                    width: root.narrow ? 558px : 628px;
+                    width: root.narrow ? 618px : 688px;
                     spacing: 8px;
+                    Label {
+                        text: "日期范围";
+                        width: 52px;
+                        font-size: 12px;
+                        color: Appearance.muted;
+                    }
                     SegmentGroup {
                         width: 296px;
                         for label[index] in ["今天", "近7天", "近30天", "全部"] : Choice {
@@ -361,7 +367,7 @@ export component Overview inherits Window {
                         spacing: 8px;
                         if !root.data.calendar : SegmentGroup {
                             width: 118px;
-                            for title[index] in ["日", "周", "月"] : Choice {
+                            for title[index] in ["按日", "按周", "按月"] : Choice {
                                 text: title;
                                 selected: root.data.group == index;
                                 chosen => { root.hover-detail = ""; root.select-group(index); }

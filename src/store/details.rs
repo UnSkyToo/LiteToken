@@ -12,6 +12,7 @@ use super::{
 
 pub(super) const PAGE_SIZE: usize = 12;
 
+#[cfg(test)]
 pub(super) fn page(
     connection: &Connection,
     query: &Query,
@@ -20,8 +21,37 @@ pub(super) fn page(
     position: &UsagePosition,
     codex_review_luna: bool,
 ) -> rusqlite::Result<UsagePage> {
+    page_interruptible(
+        connection,
+        query,
+        timezone,
+        options,
+        position,
+        codex_review_luna,
+        || false,
+    )
+    .map(|page| page.expect("uninterrupted page"))
+}
+
+pub(super) fn page_interruptible(
+    connection: &Connection,
+    query: &Query,
+    timezone: &impl TimeZone,
+    options: UsageOptions,
+    position: &UsagePosition,
+    codex_review_luna: bool,
+    should_yield: impl FnMut() -> bool,
+) -> rusqlite::Result<Option<UsagePage>> {
     let snapshot = connection.unchecked_transaction()?;
-    let page = read_page(&snapshot, query, timezone, options, position, codex_review_luna)?;
+    let page = read_page(
+        &snapshot,
+        query,
+        timezone,
+        options,
+        position,
+        codex_review_luna,
+        should_yield,
+    )?;
     snapshot.commit()?;
     Ok(page)
 }
@@ -33,7 +63,11 @@ fn read_page(
     options: UsageOptions,
     position: &UsagePosition,
     codex_review_luna: bool,
-) -> rusqlite::Result<UsagePage> {
+    mut should_yield: impl FnMut() -> bool,
+) -> rusqlite::Result<Option<UsagePage>> {
+    if should_yield() {
+        return Ok(None);
+    }
     let saved = if history::has_saved_history(connection)? {
         history::saved_history(connection, query)?
     } else {
@@ -74,7 +108,12 @@ fn read_page(
     let mut statement = connection.prepare_cached(&sql)?;
     let mut candidates = statement.query(args.as_slice())?;
     let mut rows = Vec::with_capacity(PAGE_SIZE + 1);
+    let mut scanned = 0;
     while let Some(row) = candidates.next()? {
+        scanned += 1;
+        if scanned % 128 == 0 && should_yield() {
+            return Ok(None);
+        }
         let timestamp = row.get(0)?;
         let Some(date) = local_date(timezone, timestamp) else {
             continue;
@@ -128,7 +167,7 @@ fn read_page(
         rows.reverse();
     }
     let nonempty = !rows.is_empty();
-    Ok(UsagePage {
+    Ok(Some(UsagePage {
         rows,
         has_previous: if reverse {
             more
@@ -136,7 +175,7 @@ fn read_page(
             nonempty && matches!(position, UsagePosition::Next(_))
         },
         has_next: if reverse { nonempty } else { more },
-    })
+    }))
 }
 
 fn keep_ranked(

@@ -5,7 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::domain::{Source, Tokens, UsageEvent};
+use crate::domain::{
+    CodexFork, CodexResponse, IngestEvent, IngestRecord, PriorEvent, Source, Tokens, UsageEvent,
+};
 
 const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
 const SNAPSHOT_SOURCE_LIMIT: usize = 8;
@@ -37,6 +39,7 @@ impl std::error::Error for ParseError {}
 struct State {
     claude: Option<ClaudeFragment>,
     codex: CodexState,
+    used_file_namespace: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +59,7 @@ struct CodexState {
     snapshot: Option<SnapshotCounters>,
     snapshots_by_source: BTreeMap<String, SnapshotCounters>,
     inherited_before: Option<u64>,
+    inherited_thread: Option<String>,
     needs_baseline: bool,
 }
 
@@ -105,6 +109,7 @@ struct LogPayload<'a> {
     session_id: Option<String>,
     response_id: Option<String>,
     event_id: Option<String>,
+    forked_from_id: Option<String>,
     forked_from_ordinal_exclusive: Option<u64>,
     #[serde(borrow)]
     info: Option<&'a RawValue>,
@@ -137,6 +142,7 @@ struct ModelSettings {
 
 #[derive(Deserialize)]
 struct HistoryBase {
+    thread_id: Option<String>,
     end_ordinal_exclusive: Option<u64>,
 }
 
@@ -165,6 +171,8 @@ struct CacheCreation {
 pub struct Parser {
     source: Source,
     namespace: String,
+    legacy_namespace: Option<(String, String)>,
+    legacy_prefix: Option<(u64, Option<String>)>,
     state: State,
 }
 
@@ -173,10 +181,31 @@ impl Parser {
         Self {
             source,
             namespace: file_namespace.to_owned(),
+            legacy_namespace: None,
+            legacy_prefix: None,
             state: checkpoint
                 .and_then(|saved| serde_json::from_str(saved).ok())
                 .unwrap_or_default(),
         }
+    }
+
+    pub(crate) fn with_legacy_namespace(mut self, namespace: String) -> Self {
+        let prefix = format!("{}:{}:", self.namespace.len(), self.namespace);
+        self.legacy_namespace = Some((prefix, namespace));
+        self
+    }
+
+    pub(crate) fn uses_file_namespace(&self) -> bool {
+        self.state.used_file_namespace
+    }
+
+    pub(crate) fn with_verified_legacy_prefix(
+        mut self,
+        length: u64,
+        scope: Option<String>,
+    ) -> Self {
+        self.legacy_prefix = Some((length, scope));
+        self
     }
 
     pub fn checkpoint(&self) -> String {
@@ -189,6 +218,20 @@ impl Parser {
         offset: u64,
         line: &[u8],
     ) -> Result<Option<UsageEvent>, ParseError> {
+        self.parse_ingest_line(offset, line)
+            .map(|record| match record {
+                Some(IngestRecord::Usage(record)) if record.claude_usage.is_none_or(has_usage) => {
+                    Some(record.event)
+                }
+                _ => None,
+            })
+    }
+
+    pub(crate) fn parse_ingest_line(
+        &mut self,
+        offset: u64,
+        line: &[u8],
+    ) -> Result<Option<IngestRecord>, ParseError> {
         let line = if offset == 0 {
             line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
         } else {
@@ -199,15 +242,33 @@ impl Parser {
         }
         let line = std::str::from_utf8(line).map_err(|_| ParseError::Json)?;
         let row: LogLine = serde_json::from_str(line).map_err(json_error)?;
-        match self.source {
-            Source::Claude if row.kind == "assistant" => self.claude(offset, &row),
-            Source::Claude => Ok(None),
-            Source::Codex => self.codex(offset, &row),
-            _ => Ok(None),
+        let mut record = match self.source {
+            Source::Claude if row.kind == "assistant" => {
+                self.claude(offset, &row)?.map(IngestRecord::Usage)
+            }
+            Source::Codex => self.codex(offset, &row)?,
+            _ => None,
+        };
+        if let Some(IngestRecord::Usage(record)) = &mut record
+            && let Some((prefix, legacy)) = &self.legacy_namespace
+            && let Some((kind, scoped)) = record.event.key.split_once(':')
+            && let Some(key) = scoped.strip_prefix(prefix)
+        {
+            self.state.used_file_namespace = true;
+            record.prior_event = Some(match &self.legacy_prefix {
+                Some((length, scope)) if offset.saturating_add(line.len() as u64) <= *length => {
+                    match scope {
+                        Some(scope) => PriorEvent::File(scoped_key(kind, scope, key)),
+                        None => PriorEvent::DeferredLegacy,
+                    }
+                }
+                _ => PriorEvent::File(scoped_key(kind, legacy, key)),
+            });
         }
+        Ok(record)
     }
 
-    fn claude(&mut self, offset: u64, row: &LogLine) -> Result<Option<UsageEvent>, ParseError> {
+    fn claude(&mut self, offset: u64, row: &LogLine) -> Result<Option<IngestEvent>, ParseError> {
         let message: LogPayload = decode(row.message)?.ok_or(ParseError::Record)?;
         let Some(raw) = message.usage else {
             return Ok(None);
@@ -248,30 +309,30 @@ impl Parser {
         let model = model
             .map(str::to_owned)
             .or_else(|| prior.and_then(|prior| prior.model.clone()));
-        let input = sum_known(&[usage.input, usage.cache_read, usage.cache_write])?;
-        let normalized = Tokens {
-            input,
-            total: usage.total.or(sum_known(&[input, usage.output])?),
-            ..usage
-        };
+        let normalized = normalize_claude_usage(usage)?;
         let timestamp = event_time(&row.timestamp, &message.timestamp)?.timestamp();
         self.state.claude = Some(ClaudeFragment {
             key: key.clone(),
             model: model.clone(),
             usage,
         });
-        Ok(has_usage(usage).then_some(UsageEvent {
-            source: Source::Claude,
-            key,
-            timestamp,
-            model,
-            tokens: normalized,
-            recorded_cost: None,
-            revision: None,
+        Ok(Some(IngestEvent {
+            event: UsageEvent {
+                source: Source::Claude,
+                key,
+                timestamp,
+                model,
+                tokens: normalized,
+                recorded_cost: None,
+                revision: None,
+            },
+            claude_usage: Some(usage),
+            prior_event: None,
+            codex_response: None,
         }))
     }
 
-    fn codex(&mut self, offset: u64, row: &LogLine) -> Result<Option<UsageEvent>, ParseError> {
+    fn codex(&mut self, offset: u64, row: &LogLine) -> Result<Option<IngestRecord>, ParseError> {
         let kind = row.kind.as_str();
         match kind {
             "session_meta" | "turn_context" | "token_usage_record" | "event_msg" => {}
@@ -291,22 +352,54 @@ impl Parser {
                     state.thread = Some(thread.to_owned());
                 }
                 state.modern = None;
-                state.inherited_before = payload.forked_from_ordinal_exclusive;
-                state.needs_baseline = state.cumulative.is_none()
-                    && payload
-                        .history_base
-                        .as_ref()
-                        .and_then(|base| base.end_ordinal_exclusive)
-                        .is_some_and(|end| end > 0);
+                let parent = text(&payload.forked_from_id);
+                let history_thread = payload
+                    .history_base
+                    .as_ref()
+                    .and_then(|base| text(&base.thread_id));
+                let declared_parent = match (parent, history_thread) {
+                    (Some(parent), Some(history)) if parent != history => None,
+                    _ => parent.or(history_thread),
+                };
+                state.inherited_thread = declared_parent
+                    .filter(|parent| {
+                        state
+                            .thread
+                            .as_deref()
+                            .is_some_and(|thread| thread != *parent)
+                    })
+                    .map(str::to_owned);
+                let history_end = payload
+                    .history_base
+                    .as_ref()
+                    .and_then(|base| base.end_ordinal_exclusive);
+                state.inherited_before = state.inherited_thread.as_ref().and_then(|_| {
+                    match (payload.forked_from_ordinal_exclusive, history_end) {
+                        (Some(declared), Some(stored)) => Some(declared.min(stored)),
+                        (declared, stored) => declared.or(stored),
+                    }
+                });
+                state.needs_baseline =
+                    state.cumulative.is_none() && history_end.is_some_and(|end| end > 0);
                 state.update_model(text(&payload.model));
-                Ok(None)
+                Ok(state.fork().map(IngestRecord::Fork))
             }
             "turn_context" => {
                 state.modern = None;
                 state.update_model(text(&payload.model));
                 Ok(None)
             }
-            "token_usage_record" => state.response(&self.namespace, offset, row, &payload),
+            "token_usage_record" => state
+                .response(
+                    &self.namespace,
+                    self.legacy_namespace
+                        .as_ref()
+                        .map_or(self.namespace.as_str(), |(_, legacy)| legacy),
+                    offset,
+                    row,
+                    &payload,
+                )
+                .map(|event| event.map(IngestRecord::Usage)),
             "event_msg" => match text(&payload.kind) {
                 Some("thread_settings_applied") => {
                     let settings: Option<ModelSettings> = decode(payload.thread_settings)?;
@@ -314,7 +407,9 @@ impl Parser {
                         .update_model(settings.as_ref().and_then(|settings| text(&settings.model)));
                     Ok(None)
                 }
-                Some("token_count") => state.snapshot(&self.namespace, row, &payload),
+                Some("token_count") => state
+                    .snapshot(&self.namespace, row, &payload)
+                    .map(|event| event.map(|event| IngestRecord::Usage(event.into()))),
                 Some("task_started" | "turn_started" | "turn_aborted" | "user_message") => {
                     state.modern = None;
                     Ok(None)
@@ -327,6 +422,20 @@ impl Parser {
 }
 
 impl CodexState {
+    fn fork(&self) -> Option<CodexFork> {
+        Some(CodexFork {
+            thread: self.thread.as_ref()?.clone(),
+            parent: self.inherited_thread.as_ref()?.clone(),
+            cutoff: self.inherited_before?,
+        })
+    }
+
+    fn is_inherited(&self, row: &LogLine) -> bool {
+        row.ordinal
+            .zip(self.inherited_before)
+            .is_some_and(|(ordinal, cutoff)| ordinal < cutoff)
+    }
+
     fn update_model(&mut self, model: Option<&str>) {
         if let Some(model) = model {
             self.model = Some(model.to_owned());
@@ -336,10 +445,11 @@ impl CodexState {
     fn response(
         &mut self,
         namespace: &str,
+        legacy_namespace: &str,
         offset: u64,
         row: &LogLine,
         payload: &LogPayload,
-    ) -> Result<Option<UsageEvent>, ParseError> {
+    ) -> Result<Option<IngestEvent>, ParseError> {
         let raw = payload.usage.ok_or(ParseError::Record)?;
         let usage = tokens(raw, Source::Codex)?;
         if !has_usage(usage) {
@@ -347,11 +457,17 @@ impl CodexState {
         }
         let time = event_time(&row.timestamp, &payload.timestamp)?;
         // Replayed or archived responses retain the thread that issued the request.
-        let thread = text(&payload.thread_id)
+        let former_thread = text(&payload.thread_id)
             .or(self.thread.as_deref())
             .or_else(|| text(&payload.session_id))
             .unwrap_or(namespace);
         let id = text(&payload.response_id);
+        let thread = if id.is_some() && text(&payload.thread_id).is_none() && self.is_inherited(row)
+        {
+            self.inherited_thread.as_deref().unwrap_or(former_thread)
+        } else {
+            former_thread
+        };
         let key = id.map_or_else(
             || scoped_key("offset", thread, &offset.to_string()),
             |id| scoped_key("response", thread, id),
@@ -364,17 +480,37 @@ impl CodexState {
                 .thread_token_usage
                 .and_then(|raw| tokens(raw, Source::Codex).ok()),
         });
-        Ok(Some(UsageEvent {
-            source: Source::Codex,
-            key,
-            timestamp: time.timestamp(),
-            model: text(&payload.model)
-                .or_else(|| text(&row.model))
-                .map(str::to_owned)
-                .or_else(|| self.model.clone()),
-            tokens: usage,
-            recorded_cost: None,
-            revision: None,
+        Ok(Some(IngestEvent {
+            event: UsageEvent {
+                source: Source::Codex,
+                key,
+                timestamp: time.timestamp(),
+                model: text(&payload.model)
+                    .or_else(|| text(&row.model))
+                    .map(str::to_owned)
+                    .or_else(|| self.model.clone()),
+                tokens: usage,
+                recorded_cost: None,
+                revision: None,
+            },
+            claude_usage: None,
+            prior_event: id.filter(|_| thread != former_thread).map(|id| {
+                let old_scope = if former_thread == namespace {
+                    legacy_namespace
+                } else {
+                    former_thread
+                };
+                PriorEvent::Inherited(scoped_key("response", old_scope, id))
+            }),
+            codex_response: row
+                .ordinal
+                .filter(|ordinal| *ordinal <= i64::MAX as u64 && former_thread != namespace)
+                .map(|ordinal| CodexResponse {
+                    thread: former_thread.to_owned(),
+                    ordinal,
+                    id: id.map(str::to_owned),
+                    explicit_thread: text(&payload.thread_id).is_some(),
+                }),
         }))
     }
 
@@ -437,10 +573,7 @@ impl CodexState {
         }
         let establishing_baseline = self.needs_baseline && cumulative.is_some();
         self.needs_baseline &= cumulative.is_none();
-        let inherited = row
-            .ordinal
-            .zip(self.inherited_before)
-            .is_some_and(|(ordinal, cutoff)| ordinal < cutoff);
+        let inherited = self.is_inherited(row);
         let Some(usage) = last.or(delta) else {
             return Ok(None);
         };
@@ -489,6 +622,11 @@ impl CodexState {
             revision: None,
         }))
     }
+}
+
+pub(crate) fn fork_from_checkpoint(checkpoint: &str) -> Option<CodexFork> {
+    let checkpoint = checkpoint.strip_prefix("rollout-v2:")?;
+    serde_json::from_str::<State>(checkpoint).ok()?.codex.fork()
 }
 
 impl RecentResponse {
@@ -606,7 +744,7 @@ fn counter_values(tokens: Tokens) -> [Option<u64>; 5] {
     ]
 }
 
-fn has_usage(tokens: Tokens) -> bool {
+pub(crate) fn has_usage(tokens: Tokens) -> bool {
     counter_values(tokens)
         .into_iter()
         .chain([tokens.cache_write_extended])
@@ -614,7 +752,16 @@ fn has_usage(tokens: Tokens) -> bool {
         .any(|value| value > 0)
 }
 
-fn monotonic_merge(prior: Tokens, next: Tokens) -> Tokens {
+pub(crate) fn normalize_claude_usage(usage: Tokens) -> Result<Tokens, ParseError> {
+    let input = sum_known(&[usage.input, usage.cache_read, usage.cache_write])?;
+    Ok(Tokens {
+        input,
+        total: usage.total.or(sum_known(&[input, usage.output])?),
+        ..usage
+    })
+}
+
+pub(crate) fn monotonic_merge(prior: Tokens, next: Tokens) -> Tokens {
     Tokens {
         input: prior.input.max(next.input),
         output: prior.output.max(next.output),
@@ -677,7 +824,7 @@ fn event_time(row: &Option<String>, payload: &Option<String>) -> Result<DateTime
         .ok_or(ParseError::Timestamp)
 }
 
-fn scoped_key(kind: &str, scope: &str, suffix: &str) -> String {
+pub(crate) fn scoped_key(kind: &str, scope: &str, suffix: &str) -> String {
     format!("{kind}:{}:{scope}:{suffix}", scope.len())
 }
 

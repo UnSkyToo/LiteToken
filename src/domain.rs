@@ -85,6 +85,48 @@ pub struct UsageEvent {
     pub revision: Option<i64>,
 }
 
+pub(crate) struct IngestEvent {
+    pub event: UsageEvent,
+    pub claude_usage: Option<Tokens>,
+    pub prior_event: Option<PriorEvent>,
+    pub codex_response: Option<CodexResponse>,
+}
+
+pub(crate) enum IngestRecord {
+    Usage(IngestEvent),
+    Fork(CodexFork),
+}
+
+pub(crate) struct CodexFork {
+    pub thread: String,
+    pub parent: String,
+    pub cutoff: u64,
+}
+
+pub(crate) struct CodexResponse {
+    pub thread: String,
+    pub ordinal: u64,
+    pub id: Option<String>,
+    pub explicit_thread: bool,
+}
+
+pub(crate) enum PriorEvent {
+    Inherited(String),
+    File(String),
+    DeferredLegacy,
+}
+
+impl From<UsageEvent> for IngestEvent {
+    fn from(event: UsageEvent) -> Self {
+        Self {
+            event,
+            claude_usage: None,
+            prior_event: None,
+            codex_response: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Cursor {
     pub offset: u64,
@@ -98,6 +140,34 @@ pub enum GroupBy {
     Day,
     Week,
     Month,
+}
+
+impl GroupBy {
+    pub fn period_start(self, date: NaiveDate) -> NaiveDate {
+        self.start_at(self.index(date)).unwrap_or(NaiveDate::MIN)
+    }
+
+    pub(crate) fn index(self, date: NaiveDate) -> i64 {
+        let days = i64::from(date.num_days_from_ce());
+        match self {
+            Self::Day => days,
+            Self::Week => (days - 1).div_euclid(7),
+            Self::Month => i64::from(date.year()) * 12 + i64::from(date.month0()),
+        }
+    }
+
+    pub(crate) fn start_at(self, index: i64) -> Option<NaiveDate> {
+        let day = |days: i64| NaiveDate::from_num_days_from_ce_opt(i32::try_from(days).ok()?);
+        match self {
+            Self::Day => day(index),
+            Self::Week => day(index * 7 + 1),
+            Self::Month => NaiveDate::from_ymd_opt(
+                i32::try_from(index.div_euclid(12)).ok()?,
+                index.rem_euclid(12) as u32 + 1,
+                1,
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::{Datelike, Days, Months};
+use litetoken::store::period_buckets;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::{
     event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
@@ -21,8 +22,8 @@ use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
-    TrendBar, date_text, empty_trend, format_count, model_name, period_index, period_label,
-    period_span, period_start, review_price_note, token_count,
+    TrendBar, date_text, empty_trend, format_count, model_name, period_label, review_price_note,
+    token_count,
 };
 use super::{
     Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
@@ -348,6 +349,7 @@ pub(super) fn close() {
         ui.main.surface = Surface::default();
         ui.main.report = None;
         ui.main.usage_details = usage_details::Details::default();
+        ui.backend.cancel_usage_page();
         ui.sync_details = None;
         Some((dashboard, ui.preview_theme.take().is_some()))
     })
@@ -718,32 +720,21 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
     let group = main.displayed_group();
     let bounds = main.displayed_dates();
     let (start, end) = bounds;
-    let start = period_start(start.unwrap_or(points[0].date), group);
-    let end = period_start(end.unwrap_or(points[points.len() - 1].date), group);
-    let first = period_index(start, group);
-    let span = (period_index(end, group) - first + 1).max(1);
-    let count = span.min(58);
-    let mut columns = vec![None; count as usize];
-    for point in points {
-        let index = ((period_index(point.date, group) - first) * count / span).clamp(0, count - 1);
-        let value = main.metric.value(&point.totals).unwrap_or(0);
-        let slot = &mut columns[index as usize];
-        if slot.is_none_or(|(_, largest)| value >= largest) {
-            *slot = Some((point, value));
-        }
-    }
+    let start = group.period_start(start.unwrap_or(points[0].date));
+    let end = group.period_start(end.unwrap_or(points[points.len() - 1].date));
+    let columns = period_buckets(points, group, bounds, 58);
+    let label_each = columns.len() <= 7;
     let peak = columns
         .iter()
         .flatten()
-        .map(|(_, sum)| *sum)
+        .filter_map(|bucket| main.metric.value(&bucket.totals))
         .max()
         .unwrap_or(0);
-    let selected = columns
-        .iter()
-        .rev()
-        .flatten()
-        .find(|(_, value)| *value > 0)
-        .map(|(point, _)| point.date);
+    let selected = columns.iter().rposition(|bucket| {
+        bucket.as_ref()
+            .and_then(|bucket| main.metric.value(&bucket.totals))
+            .is_some_and(|value| value > 0)
+    });
     state.axis_peak = main.metric.tick(peak).into();
     state.axis_middle = main.metric.tick(peak / 2).into();
     state.axis_zero = main.metric.tick(0).into();
@@ -758,25 +749,25 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
             .into_iter()
             .enumerate()
             .map(|(offset, slot)| {
-                if let Some((point, value)) = slot {
-                    let (start, end) = period_span(point.date, group, bounds);
+                if let Some(bucket) = slot {
+                    let value = main.metric.value(&bucket.totals);
                     let (date, detail) = TrendBar {
-                        start,
-                        end,
-                        value: main.metric.value(&point.totals),
+                        start: bucket.start,
+                        end: bucket.end,
+                        value,
                     }
                     .tooltip(main.metric);
                     return PlotBar {
-                        ratio: (value as f64 / peak.max(1) as f64) as f32,
+                        ratio: (value.unwrap_or(0) as f64 / peak.max(1) as f64) as f32,
                         present: true,
-                        label: period_label(point.date, group).into(),
+                        label: period_label(bucket.start, group).into(),
                         detail: format!("{date} · {detail}").into(),
-                        selected: Some(point.date) == selected,
-                        start_day: start.num_days_from_ce(),
-                        end_day: end.num_days_from_ce(),
+                        selected: Some(offset) == selected,
+                        start_day: bucket.start.num_days_from_ce(),
+                        end_day: bucket.end.num_days_from_ce(),
                     };
                 }
-                if span > 7 {
+                if !label_each {
                     return PlotBar::default();
                 }
                 let date = match group {
@@ -952,6 +943,62 @@ mod tests {
     impl Platform for OffscreenPlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn long_trend_bar_uses_the_summed_value_and_full_drill_down_range() {
+        use slint::Model;
+
+        use crate::domain::{Period, Report, Totals};
+        use crate::pricing::UNITS_PER_USD;
+
+        let start = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
+        let next = start.succ_opt().unwrap();
+        let end = start + Days::new(59);
+        let mut main = Main::new();
+        main.apply_report(
+            Query {
+                start: Some(start),
+                end: Some(end),
+                ..Query::default()
+            },
+            Box::new(Report {
+                series: [(start, 3), (next, 5), (end, 7)]
+                    .into_iter()
+                    .map(|(date, count)| Period {
+                        date,
+                        totals: Totals {
+                            total: Some(count),
+                            estimated_usd: Some(u128::from(count) * UNITS_PER_USD),
+                            ..Totals::default()
+                        },
+                    })
+                    .collect(),
+                ..Report::default()
+            }),
+        );
+
+        for (metric, value, peak) in [
+            (Metric::Tokens, "8 Token", "8"),
+            (Metric::Cost, "$8.00", "$8.00"),
+        ] {
+            main.metric = metric;
+            let mut state = OverviewData::default();
+            fill_plot(&mut state, &main);
+            assert_eq!(state.bars.row_count(), 58);
+            assert_eq!(state.axis_peak.as_str(), peak);
+            let first = state.bars.row_data(0).unwrap();
+            assert_eq!(
+                (first.start_day, first.end_day),
+                (start.num_days_from_ce(), next.num_days_from_ce())
+            );
+            assert_eq!(
+                first.detail.as_str(),
+                format!("2026-10-10 至 2026-10-11 · {value}")
+            );
+            assert_eq!(first.ratio, 1.0);
+            assert!(state.bars.row_data(57).unwrap().selected);
         }
     }
 

@@ -10,13 +10,14 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::DateTime;
+use serde::{Deserialize, Serialize};
 
 use super::{
-    BATCH_EVENTS, READ_BUFFER, ScanError, SourceStats, archive_stamp, file_key, metadata,
-    read_line, time_stamp, visit_directory,
+    BATCH_EVENTS, READ_BUFFER, ScanError, SourceStats, archive_stamp, extend_hash, file_key,
+    hash_bytes, metadata, read_line, rollouts::Fingerprint, time_stamp, visit_directory,
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
-use crate::store::Store;
+use crate::store::{GEMINI_JSONL_PRIORITY, Store};
 
 pub(super) fn sync(
     source: Source,
@@ -145,6 +146,9 @@ fn scan_file(
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
     let mut file = File::open(path)?;
+    if matches!(format, Format::GeminiJsonl | Format::AntigravityJsonl) {
+        return scan_jsonl(&mut file, source, path, store, stats, progress);
+    }
     let length = file.metadata()?.len();
     let stamp = archive_stamp(&file)?;
     let prefix = match format {
@@ -161,8 +165,7 @@ fn scan_file(
     }
     let revision = revision_for_file(&file)?;
     let revision = match format {
-        Format::GeminiJson => revision.saturating_mul(2),
-        Format::GeminiJsonl => revision.saturating_mul(2).saturating_add(1),
+        Format::GeminiJson => revision.min(GEMINI_JSONL_PRIORITY - 1),
         _ => revision,
     };
     file.seek(SeekFrom::Start(0))?;
@@ -171,10 +174,7 @@ fn scan_file(
     let complete = match format {
         Format::OpenCodeJson => opencode::legacy(&mut reader, path, &mut batch),
         Format::GeminiJson => gemini::document(&mut reader, revision, &mut batch),
-        Format::GeminiJsonl => gemini::append_log(&mut reader, length, revision, &mut batch),
-        Format::AntigravityJsonl => {
-            antigravity::transcript(&mut reader, length, revision, path, &mut batch)
-        }
+        Format::GeminiJsonl | Format::AntigravityJsonl => unreachable!(),
     }?;
     let stamp = if complete {
         let current = File::open(path)?;
@@ -189,6 +189,132 @@ fn scan_file(
     }))
 }
 
+const JSONL_STATE: &str = "jsonl-v1:";
+
+#[derive(Default, Deserialize, Serialize)]
+struct LogState {
+    prefix: Fingerprint,
+    antigravity: antigravity::ModelContext,
+}
+
+fn scan_jsonl(
+    file: &mut File,
+    source: Source,
+    path: &Path,
+    store: &mut Store,
+    stats: &mut SourceStats,
+    progress: &mut impl FnMut(&SourceStats),
+) -> Result<(), ScanError> {
+    let length = file.metadata()?.len();
+    let stamp = format!("snapshot:{}", archive_stamp(file)?);
+    let key = file_key(source, path);
+    let saved = store.cursor(&key)?.unwrap_or_default();
+    let mut state = saved
+        .state
+        .strip_prefix(JSONL_STATE)
+        .and_then(|state| serde_json::from_str::<LogState>(state).ok());
+    if state.is_some() && saved.guard == stamp {
+        return Ok(());
+    }
+    if let Some(prior) = &state
+        && (prior.prefix.length() != saved.offset
+            || saved.offset > length
+            || Fingerprint::default().through(file, saved.offset)? != prior.prefix)
+    {
+        state = None;
+    }
+    let resumed = state.is_some();
+    let mut state = state.unwrap_or_default();
+    let offset = state.prefix.length();
+    let is_gemini = source == Source::Gemini;
+    let mut revision = revision_for_file(file)?;
+    if is_gemini {
+        // The previous importer kept a physical stamp but no complete prefix
+        // digest. When that stamp still matches, retain its observation time.
+        if !resumed
+            && saved.state.is_empty()
+            && let Some(previous) = prior_snapshot_revision(&saved.guard, &stamp)
+        {
+            revision = previous;
+        }
+        revision = GEMINI_JSONL_PRIORITY + revision.min(GEMINI_JSONL_PRIORITY - 1);
+    }
+    let start = if !is_gemini && state.antigravity.read_changes(file, length, offset)? {
+        0
+    } else {
+        offset
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::with_capacity(READ_BUFFER, (&mut *file).take(length - start));
+    let mut batch = Batch::new(store, stats, progress, key);
+    batch.observe_gemini = is_gemini;
+    if resumed {
+        batch.resume = saved;
+    }
+    let end = if is_gemini {
+        gemini::append_log(&mut reader, length, start, revision, &mut batch)?
+    } else {
+        antigravity::transcript(
+            &mut reader,
+            length,
+            start,
+            revision,
+            path,
+            &mut state.antigravity,
+            &mut batch,
+        )?
+    };
+    let current = File::open(path)?;
+    if format!("snapshot:{}", archive_stamp(&current)?) != stamp {
+        return batch.finish(None);
+    }
+    state.prefix = state.prefix.through(file, end)?;
+    let json = serde_json::to_string(&state)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    batch.finish(Some(Cursor {
+        offset: end,
+        state: format!("{JSONL_STATE}{json}"),
+        guard: stamp,
+    }))
+}
+
+fn prior_snapshot_revision(previous: &str, current: &str) -> Option<i64> {
+    fn parts(stamp: &str) -> Option<(&str, &str, &str)> {
+        let (size, rest) = stamp.strip_prefix("snapshot:")?.split_once(':')?;
+        let (modified, guard) = rest.split_once(':')?;
+        Some((size, modified, guard))
+    }
+    let (size, modified, guard) = parts(previous)?;
+    let (current_size, _, current_guard) = parts(current)?;
+    if size == current_size && guard == current_guard {
+        i64::try_from(u128::from_str_radix(modified, 16).ok()? / 1_000).ok()
+    } else {
+        None
+    }
+}
+
+fn gemini_projection(event: &UsageEvent) -> u64 {
+    let mut hash = hash_bytes(&event.timestamp.to_le_bytes());
+    let tokens = event.tokens;
+    for count in [
+        tokens.input,
+        tokens.output,
+        tokens.total,
+        tokens.cache_read,
+        tokens.cache_write,
+        tokens.cache_write_extended,
+    ] {
+        hash = extend_hash(hash, &[u8::from(count.is_some())]);
+        if let Some(count) = count {
+            hash = extend_hash(hash, &count.to_le_bytes());
+        }
+    }
+    event
+        .model
+        .as_deref()
+        .map_or(hash, |model| extend_hash(hash, model.as_bytes()))
+}
+
 fn revision_for_file(file: &File) -> io::Result<i64> {
     let nanos = time_stamp(file.metadata()?.modified().ok());
     // A microsecond stamp preserves write order for append-only transcripts.
@@ -201,6 +327,8 @@ struct Batch<'a> {
     progress: &'a mut dyn FnMut(&SourceStats),
     key: String,
     events: Vec<UsageEvent>,
+    resume: Cursor,
+    observe_gemini: bool,
 }
 
 impl<'a> Batch<'a> {
@@ -216,13 +344,15 @@ impl<'a> Batch<'a> {
             progress,
             key,
             events: Vec::with_capacity(BATCH_EVENTS),
+            resume: Cursor::default(),
+            observe_gemini: false,
         }
     }
 
     fn push(&mut self, event: UsageEvent) -> Result<(), ScanError> {
         self.events.push(event);
         if self.events.len() >= BATCH_EVENTS {
-            self.commit(&Cursor::default())?;
+            self.commit(None)?;
         }
         Ok(())
     }
@@ -231,8 +361,16 @@ impl<'a> Batch<'a> {
         self.stats.skipped += 1;
     }
 
-    fn commit(&mut self, cursor: &Cursor) -> Result<(), ScanError> {
-        self.stats.changes += self.store.apply_batch(&self.key, cursor, &self.events)?;
+    fn commit(&mut self, cursor: Option<&Cursor>) -> Result<(), ScanError> {
+        let cursor = cursor.unwrap_or(&self.resume);
+        let transaction = self.store.begin_batch()?;
+        let changes = if self.observe_gemini {
+            transaction.write_gemini(&self.key, &self.events, gemini_projection)?
+        } else {
+            transaction.write(&self.events)?
+        };
+        transaction.commit(&self.key, cursor)?;
+        self.stats.changes += changes;
         self.events.clear();
         (self.progress)(self.stats);
         Ok(())
@@ -240,7 +378,7 @@ impl<'a> Batch<'a> {
 
     fn finish(mut self, cursor: Option<Cursor>) -> Result<(), ScanError> {
         if cursor.is_some() || !self.events.is_empty() {
-            self.commit(&cursor.unwrap_or_default())?;
+            self.commit(cursor.as_ref())?;
         }
         Ok(())
     }
@@ -249,11 +387,11 @@ impl<'a> Batch<'a> {
 fn lines(
     reader: &mut impl BufRead,
     length: u64,
+    mut offset: u64,
     batch: &mut Batch<'_>,
     mut parse: impl FnMut(&[u8], &mut Batch<'_>) -> Result<(), ScanError>,
-) -> Result<bool, ScanError> {
+) -> Result<u64, ScanError> {
     let mut line = Vec::with_capacity(4096);
-    let mut offset = 0;
     while let Some((bytes, oversized)) = read_line(reader, &mut line, length - offset)? {
         if oversized {
             batch.skip();
@@ -266,7 +404,7 @@ fn lines(
         }
         offset += bytes;
     }
-    Ok(offset == length)
+    Ok(offset)
 }
 
 fn date_time(ts: &str) -> Option<i64> {
@@ -280,13 +418,24 @@ fn usable_model(model: &str) -> Option<&str> {
     (!model.is_empty() && !model.eq_ignore_ascii_case("unknown")).then_some(model)
 }
 
-fn disjoint_tokens(fresh: u64, output: u64, read: u64, write: u64) -> Option<Tokens> {
-    let input = fresh.checked_add(read)?.checked_add(write)?;
-    let total = input.checked_add(output)?;
-    (total > 0).then_some(Tokens {
-        input: Some(input),
-        output: Some(output),
-        total: Some(total),
+fn disjoint_tokens(
+    fresh: Option<u64>,
+    output: Option<u64>,
+    read: u64,
+    write: u64,
+) -> Option<Tokens> {
+    let input = match fresh {
+        Some(fresh) => Some(fresh.checked_add(read)?.checked_add(write)?),
+        None => None,
+    };
+    let total = match (input, output) {
+        (Some(input), Some(output)) => Some(input.checked_add(output)?),
+        _ => None,
+    };
+    Some(Tokens {
+        input,
+        output,
+        total,
         cache_read: Some(read),
         cache_write: Some(write),
         ..Tokens::default()

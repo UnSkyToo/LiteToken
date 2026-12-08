@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::collect::{self, SourceStats, SyncStats};
 use crate::domain::{
-    Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths, UsageOptions,
-    UsagePage, UsagePosition,
+    Query, Report, ReviewExemption, Source, SourceCoverages, SourcePaths, UsageOptions, UsagePage,
+    UsagePosition,
 };
 use crate::store::{ReportReader, Store};
 
@@ -24,14 +24,16 @@ mod tests;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
 const DATABASE_NAME: &str = "usage.sqlite3";
+const PREFERENCES_NAME: &str = "settings.json";
+const SYNC_STATE_NAME: &str = "sync-state.json";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Backend {
     requests: Sender<Request>,
-    reports: Arc<Mutex<VecDeque<ReadRequest>>>,
+    reports: Arc<Mutex<ReadQueue>>,
     report_ready: SyncSender<()>,
     updates: Receiver<Update>,
-    preferences: Arc<Mutex<Preferences>>,
+    settings: Arc<Mutex<SettingsState>>,
     wake: Arc<Mutex<Option<Wake>>>,
     sync_pending: Arc<AtomicBool>,
 }
@@ -131,6 +133,54 @@ enum ReadRequest {
     ReleaseCache,
 }
 
+impl ReadRequest {
+    fn is_usage_page(&self) -> bool {
+        matches!(
+            self,
+            Self::Query {
+                target: ReadTarget::UsagePage(..),
+                ..
+            }
+        )
+    }
+
+    fn is_quick_report(&self) -> bool {
+        matches!(
+            self,
+            Self::Query {
+                target: ReadTarget::Report(ReportTarget::Quick),
+                ..
+            }
+        )
+    }
+}
+
+#[derive(Default)]
+struct ReadQueue {
+    pending: VecDeque<ReadRequest>,
+    usage_generation: u64,
+}
+
+impl ReadQueue {
+    fn cancel_usage_page(&mut self) {
+        self.usage_generation = self.usage_generation.wrapping_add(1);
+        self.pending.retain(|request| !request.is_usage_page());
+    }
+
+    fn next(&mut self) -> Option<ReadRequest> {
+        if self.pending.front().is_some_and(ReadRequest::is_usage_page)
+            && let Some(quick) = self.pending.iter().position(ReadRequest::is_quick_report)
+        {
+            return self.pending.remove(quick);
+        }
+        self.pending.pop_front()
+    }
+
+    fn should_yield_usage_page(&self, generation: u64) -> bool {
+        self.usage_generation != generation || self.pending.iter().any(ReadRequest::is_quick_report)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SourceSync {
     pub paths: Vec<String>,
@@ -148,23 +198,35 @@ pub struct SourceSync {
 struct Preferences {
     paths: SourcePaths,
     theme: Theme,
-    status: Option<String>,
     codex_review_luna: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    source_sync: BTreeMap<String, SourceSync>,
     // Preserve date confirmations saved by older versions.
     #[serde(skip_serializing_if = "Option::is_none")]
     review_exemption: Option<ReviewExemption>,
 }
 
-impl Preferences {
-    fn apply_paths(&mut self, paths: SourcePaths) {
+struct SettingsState {
+    preferences: Preferences,
+    sync: SyncState,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct SyncState {
+    status: Option<String>,
+    configured_paths: SourcePaths,
+    source_sync: BTreeMap<String, SourceSync>,
+}
+
+impl SyncState {
+    fn apply_paths(&mut self, paths: &SourcePaths) {
+        if self.configured_paths != *paths {
+            self.status = None;
+        }
         for source in Source::ALL {
-            if self.paths.get(source) != paths.get(source) {
+            if self.configured_paths.get(source) != paths.get(source) {
                 self.source_sync.remove(source.id());
             }
         }
-        self.paths = paths;
+        self.configured_paths = paths.clone();
     }
 
     fn record_sync(&mut self, checked: i64, stats: SyncStats) {
@@ -202,7 +264,8 @@ struct UpdateSender {
 
 struct SyncWorker {
     directory: PathBuf,
-    preferences: Arc<Mutex<Preferences>>,
+    settings: Arc<Mutex<SettingsState>>,
+    config_error: bool,
     store: Option<Store>,
     updates: UpdateSender,
     sync_pending: Arc<AtomicBool>,
@@ -222,14 +285,15 @@ impl Backend {
     fn open_in(directory: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
         let (preferences, config_error) = load_preferences(&directory);
+        let sync = load_sync_state(&directory, &preferences.paths);
         let (request_tx, request_rx) = mpsc::channel();
         let (report_ready, report_wakeups) = mpsc::sync_channel(1);
         let (initialized_tx, initialized_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        let preferences = Arc::new(Mutex::new(preferences));
+        let settings = Arc::new(Mutex::new(SettingsState { preferences, sync }));
         let wake = Arc::new(Mutex::new(None));
         let sync_pending = Arc::new(AtomicBool::new(false));
-        let reports = Arc::new(Mutex::new(VecDeque::new()));
+        let reports = Arc::new(Mutex::new(ReadQueue::default()));
         let updates = UpdateSender {
             updates: update_tx,
             wake: Arc::clone(&wake),
@@ -237,7 +301,7 @@ impl Backend {
 
         let database = directory.join(DATABASE_NAME);
         let pending_reports = Arc::clone(&reports);
-        let report_preferences = Arc::clone(&preferences);
+        let report_settings = Arc::clone(&settings);
         let report_updates = updates.clone();
         thread::Builder::new()
             .name("litetoken-report".into())
@@ -248,7 +312,7 @@ impl Backend {
                         &database,
                         &pending_reports,
                         report_wakeups,
-                        &report_preferences,
+                        &report_settings,
                         &report_updates,
                     );
                 }
@@ -257,7 +321,8 @@ impl Backend {
 
         let mut worker = SyncWorker {
             directory,
-            preferences: Arc::clone(&preferences),
+            settings: Arc::clone(&settings),
+            config_error,
             updates,
             sync_pending: Arc::clone(&sync_pending),
             last_sync: None,
@@ -271,7 +336,7 @@ impl Backend {
                         "配置读取失败，可在设置中重新保存日志路径。".into(),
                     ));
                 } else {
-                    let status = worker.preferences.lock().unwrap().status.clone();
+                    let status = worker.settings.lock().unwrap().sync.status.clone();
                     if let Some(status) = status {
                         worker.updates.publish(Update::Sync {
                             status,
@@ -291,26 +356,27 @@ impl Backend {
             reports,
             report_ready,
             updates: update_rx,
-            preferences,
+            settings,
             wake,
             sync_pending,
         })
     }
 
     pub fn paths(&self) -> SourcePaths {
-        self.preferences.lock().unwrap().paths.clone()
+        self.settings.lock().unwrap().preferences.paths.clone()
     }
 
     pub fn settings(&self) -> (SourcePaths, Theme) {
-        let preferences = self.preferences.lock().unwrap();
+        let settings = self.settings.lock().unwrap();
+        let preferences = &settings.preferences;
         (preferences.paths.clone(), preferences.theme)
     }
 
     pub fn source_sync(&self, source: Source) -> (String, Option<SourceSync>) {
-        let preferences = self.preferences.lock().unwrap();
+        let settings = self.settings.lock().unwrap();
         (
-            preferences.paths.get(source).to_owned(),
-            preferences.source_sync.get(source.id()).cloned(),
+            settings.preferences.paths.get(source).to_owned(),
+            settings.sync.source_sync.get(source.id()).cloned(),
         )
     }
 
@@ -319,15 +385,17 @@ impl Backend {
     }
 
     pub fn theme(&self) -> Theme {
-        self.preferences.lock().unwrap().theme
+        self.settings.lock().unwrap().preferences.theme
     }
 
     pub fn set_settings(&self, paths: SourcePaths, theme: Theme, request_id: u64) {
-        let _ = self.requests.send(Request::Settings(paths, Some((request_id, theme))));
+        let _ = self
+            .requests
+            .send(Request::Settings(paths, Some((request_id, theme))));
     }
 
     pub fn codex_review_luna(&self) -> bool {
-        self.preferences.lock().unwrap().codex_review_luna
+        self.settings.lock().unwrap().preferences.codex_review_luna
     }
 
     pub fn set_codex_review_luna(&self, enabled: bool) {
@@ -373,16 +441,16 @@ impl Backend {
 
     fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
         let mut pending = self.reports.lock().unwrap();
-        let refresh_main = matches!(&target, ReadTarget::Report(ReportTarget::Main));
-        pending.retain(|pending| match pending {
-            ReadRequest::ReleaseCache => false,
-            ReadRequest::Query {
-                target: ReadTarget::UsagePage(..),
-                ..
-            } => !refresh_main,
-            _ => true,
-        });
-        let previous = pending.iter_mut().find(|pending| {
+        if matches!(
+            target,
+            ReadTarget::Report(ReportTarget::Main) | ReadTarget::UsagePage(..)
+        ) {
+            pending.cancel_usage_page();
+        }
+        pending
+            .pending
+            .retain(|request| !matches!(request, ReadRequest::ReleaseCache));
+        let previous = pending.pending.iter_mut().find(|pending| {
             matches!(pending, ReadRequest::Query { target: queued, .. } if queued.same_slot(&target))
         });
         let request = ReadRequest::Query {
@@ -393,17 +461,21 @@ impl Backend {
         if let Some(previous) = previous {
             *previous = request;
         } else {
-            pending.push_back(request);
+            pending.pending.push_back(request);
         }
         drop(pending);
         // A queued wakeup is enough for all pending reads.
         let _ = self.report_ready.try_send(());
     }
 
+    pub fn cancel_usage_page(&self) {
+        self.reports.lock().unwrap().cancel_usage_page();
+    }
+
     pub fn release_report_cache(&self) {
         let mut pending = self.reports.lock().unwrap();
-        if !matches!(pending.back(), Some(ReadRequest::ReleaseCache)) {
-            pending.push_back(ReadRequest::ReleaseCache);
+        if !matches!(pending.pending.back(), Some(ReadRequest::ReleaseCache)) {
+            pending.pending.push_back(ReadRequest::ReleaseCache);
         }
         drop(pending);
         let _ = self.report_ready.try_send(());
@@ -436,14 +508,17 @@ impl UpdateSender {
 
 fn run_reports(
     database: &Path,
-    reports: &Mutex<VecDeque<ReadRequest>>,
+    reports: &Mutex<ReadQueue>,
     wakeups: Receiver<()>,
-    preferences: &Mutex<Preferences>,
+    settings: &Mutex<SettingsState>,
     updates: &UpdateSender,
 ) {
     let mut reader: Option<ReportReader> = None;
     loop {
-        let next = reports.lock().unwrap().pop_front();
+        let (next, usage_generation) = {
+            let mut reports = reports.lock().unwrap();
+            (reports.next(), reports.usage_generation)
+        };
         let Some(request) = next else {
             if wakeups.recv().is_err() {
                 return;
@@ -461,7 +536,7 @@ fn run_reports(
         }
         let update = match target {
             ReadTarget::Report(_) => {
-                let review_luna = preferences.lock().unwrap().codex_review_luna;
+                let review_luna = settings.lock().unwrap().preferences.codex_review_luna;
                 match reader
                     .as_ref()
                     .and_then(|reader| reader.report(&query, review_luna).ok())
@@ -484,12 +559,32 @@ fn run_reports(
                     .and_then(|reader| reader.coverage(&query).ok()),
             },
             ReadTarget::UsagePage(options, position) => {
-                let review_luna = preferences.lock().unwrap().codex_review_luna;
+                let review_luna = settings.lock().unwrap().preferences.codex_review_luna;
+                let page = reader.as_ref().map(|reader| {
+                    reader.usage_page_interruptible(&query, options, &position, review_luna, || {
+                        reports
+                            .lock()
+                            .unwrap()
+                            .should_yield_usage_page(usage_generation)
+                    })
+                });
+                let mut reports = reports.lock().unwrap();
+                if reports.usage_generation != usage_generation {
+                    continue;
+                }
+                if let Some(Ok(None)) = page {
+                    // The tray requested a report mid-scan. Resume this request
+                    // after the quick report if the details view still wants it.
+                    reports.pending.push_back(ReadRequest::Query {
+                        target: ReadTarget::UsagePage(options, position),
+                        id,
+                        query,
+                    });
+                    continue;
+                }
                 Update::UsagePage {
                     request_id: id,
-                    page: reader
-                        .as_ref()
-                        .and_then(|reader| reader.usage_page(&query, options, &position, review_luna).ok()),
+                    page: page.and_then(Result::ok).flatten(),
                 }
             }
         };
@@ -514,14 +609,19 @@ impl SyncWorker {
             }
             Request::Settings(paths, selection) => self.apply_settings(paths, selection),
             Request::CodexReviewPricing(enabled) => {
-                let mut preferences = self.preferences.lock().unwrap().clone();
+                if self.config_error {
+                    self.updates
+                        .publish(Update::Error("请先在设置中恢复日志路径。".into()));
+                    return;
+                }
+                let mut preferences = self.settings.lock().unwrap().preferences.clone();
                 preferences.codex_review_luna = enabled;
-                if save_preferences(&self.directory, &preferences).is_err() {
+                if self.save_settings(&preferences).is_err() {
                     self.updates
                         .publish(Update::Error("无法保存自动审查估算选项。".into()));
                     return;
                 }
-                *self.preferences.lock().unwrap() = preferences;
+                self.settings.lock().unwrap().preferences = preferences;
                 self.updates.publish(Update::CodexReviewPricingChanged);
             }
         }
@@ -535,27 +635,49 @@ impl SyncWorker {
             gemini: paths.gemini.trim().to_owned(),
             antigravity: paths.antigravity.trim().to_owned(),
         };
-        let mut preferences = self.preferences.lock().unwrap().clone();
-        let resync = selection.is_none() || preferences.paths != paths;
+        let mut preferences = self.settings.lock().unwrap().preferences.clone();
+        let resync = self.config_error || selection.is_none() || preferences.paths != paths;
         let theme = selection.map_or(preferences.theme, |(_, theme)| theme);
         let mut saved = true;
         if resync || theme != preferences.theme {
-            preferences.apply_paths(paths);
+            preferences.paths = paths;
             preferences.theme = theme;
-            saved = save_preferences(&self.directory, &preferences).is_ok();
+            saved = self.save_settings(&preferences).is_ok();
             if saved {
-                *self.preferences.lock().unwrap() = preferences;
+                let mut settings = self.settings.lock().unwrap();
+                settings.sync.apply_paths(&preferences.paths);
+                settings.preferences = preferences;
             }
         }
         if let Some((request_id, _)) = selection {
-            self.updates.publish(Update::SettingsFinished { request_id, saved });
-        } else if !saved {
             self.updates
-                .publish(Update::Error("无法保存设置。".into()));
+                .publish(Update::SettingsFinished { request_id, saved });
+        } else if !saved {
+            self.updates.publish(Update::Error("无法保存设置。".into()));
         }
         if saved && resync {
             self.sync(true);
         }
+    }
+
+    fn save_settings(&mut self, preferences: &Preferences) -> io::Result<()> {
+        if self.config_error {
+            let source = self.directory.join(PREFERENCES_NAME);
+            match fs::read(source) {
+                Ok(bytes) => {
+                    let stamp = Local::now().timestamp_nanos_opt().unwrap_or_default();
+                    let backup = self
+                        .directory
+                        .join(format!("settings.unreadable-{stamp}.json"));
+                    fs::File::create_new(backup)?.write_all(&bytes)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        save_preferences(&self.directory, preferences)?;
+        self.config_error = false;
+        Ok(())
     }
 
     fn open_store(&mut self) {
@@ -565,6 +687,11 @@ impl SyncWorker {
     }
 
     fn sync(&mut self, force: bool) {
+        if self.config_error {
+            self.updates
+                .publish(Update::Error("配置读取失败，重新保存设置后可同步。".into()));
+            return;
+        }
         if !force
             && self
                 .last_sync
@@ -576,7 +703,7 @@ impl SyncWorker {
             status: "正在查找本地会话日志…".into(),
             busy: true,
         });
-        let paths = self.preferences.lock().unwrap().paths.clone();
+        let paths = self.settings.lock().unwrap().preferences.paths.clone();
         self.open_store();
         let result = self.store.as_mut().and_then(|store| {
             collect::synchronize(store, &paths, |source, stats| {
@@ -596,11 +723,13 @@ impl SyncWorker {
         match result {
             Some(stats) => {
                 let status = sync_status(&stats);
-                let mut preferences = self.preferences.lock().unwrap().clone();
-                preferences.status = Some(status.clone());
-                preferences.record_sync(Local::now().timestamp(), stats);
-                let _ = save_preferences(&self.directory, &preferences);
-                *self.preferences.lock().unwrap() = preferences;
+                let state = {
+                    let mut settings = self.settings.lock().unwrap();
+                    settings.sync.status = Some(status.clone());
+                    settings.sync.record_sync(Local::now().timestamp(), stats);
+                    settings.sync.clone()
+                };
+                let _ = save_json(&self.directory, SYNC_STATE_NAME, &state);
                 self.updates.publish(Update::Sync {
                     status,
                     busy: false,
@@ -653,7 +782,7 @@ fn sync_status(stats: &SyncStats) -> String {
 }
 
 fn load_preferences(directory: &Path) -> (Preferences, bool) {
-    match fs::read(directory.join("settings.json")) {
+    match fs::read(directory.join(PREFERENCES_NAME)) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(preferences) => (preferences, false),
             Err(_) => (Preferences::default(), true),
@@ -664,7 +793,42 @@ fn load_preferences(directory: &Path) -> (Preferences, bool) {
 }
 
 fn save_preferences(directory: &Path, preferences: &Preferences) -> io::Result<()> {
-    let pending = directory.join("settings.json.tmp");
-    fs::write(&pending, serde_json::to_vec(preferences)?)?;
-    fs::rename(pending, directory.join("settings.json"))
+    save_json(directory, PREFERENCES_NAME, preferences)
+}
+
+fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncState {
+    let bytes = match fs::read(directory.join(SYNC_STATE_NAME)) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::read(directory.join(PREFERENCES_NAME))
+        }
+        Err(error) => Err(error),
+    };
+    let value: serde_json::Value = bytes
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let mut state = SyncState {
+        status: value["status"].as_str().map(str::to_owned),
+        configured_paths: serde_json::from_value(value["configured_paths"].clone())
+            .unwrap_or_else(|_| paths.clone()),
+        source_sync: value["source_sync"]
+            .as_object()
+            .into_iter()
+            .flat_map(|sources| sources.iter())
+            .filter_map(|(source, state)| {
+                serde_json::from_value(state.clone())
+                    .ok()
+                    .map(|state| (source.clone(), state))
+            })
+            .collect(),
+    };
+    state.apply_paths(paths);
+    state
+}
+
+fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    let pending = directory.join(format!("{name}.tmp"));
+    fs::write(&pending, serde_json::to_vec(value)?)?;
+    fs::rename(pending, directory.join(name))
 }

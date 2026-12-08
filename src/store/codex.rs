@@ -1,0 +1,397 @@
+use std::collections::{BTreeSet, HashSet};
+
+use rusqlite::{OptionalExtension, params};
+
+use super::{UsageBatch, encode_count, rollouts::read_rollout_event};
+use crate::adapters::{fork_from_checkpoint, monotonic_merge, scoped_key};
+use crate::domain::{CodexFork, CodexResponse, PriorEvent, Source, UsageEvent};
+
+const OBSERVED: &str = "event_key, timestamp, model, input_tokens, output_tokens, total_tokens,
+                        cache_read_tokens, cache_write_tokens, cache_write_extended_tokens";
+
+struct Observation {
+    key: String,
+    response: String,
+    legacy: bool,
+    event: UsageEvent,
+}
+
+impl UsageBatch<'_> {
+    pub(super) fn load_codex_observations(&self) -> rusqlite::Result<()> {
+        self.0.execute_batch(
+            "INSERT OR IGNORE INTO codex_response_observations
+             SELECT 'legacy:' || origin.event_key, origin.origin, origin.ordinal,
+                    coalesce(origin.response_id, ''), NOT origin.inferred, 1, origin.event_key,
+                    event.timestamp, event.model, event.input_tokens, event.output_tokens,
+                    event.total_tokens, event.cache_read_tokens, event.cache_write_tokens,
+                    event.cache_write_extended_tokens
+             FROM codex_response_origins AS origin
+             JOIN usage_events AS event ON event.source = 'codex' AND event.event_key = origin.event_key;
+             DELETE FROM codex_response_origins;",
+        )
+    }
+
+    pub(super) fn load_codex_forks(&self) -> rusqlite::Result<()> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT state FROM sync_cursors WHERE cursor_key GLOB 'codex:*' AND state LIKE 'rollout-v2:%'",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(fork) = fork_from_checkpoint(row.get_ref(0)?.as_str().unwrap_or_default()) {
+                self.record_codex_fork(&fork)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_codex_fork(&self, fork: &CodexFork) -> rusqlite::Result<usize> {
+        let Ok(cutoff) = i64::try_from(fork.cutoff) else {
+            return Ok(0);
+        };
+        let cycle: bool = self
+            .0
+            .prepare_cached(
+                "WITH RECURSIVE ancestors(thread) AS (
+                SELECT ?1 UNION
+                SELECT f.parent FROM codex_forks AS f JOIN ancestors AS a USING(thread)
+             ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE thread = ?2)",
+            )?
+            .query_row(params![fork.parent, fork.thread], |row| row.get(0))?;
+        if cycle
+            || self
+                .0
+                .prepare_cached("INSERT OR IGNORE INTO codex_forks VALUES (?1, ?2, ?3)")?
+                .execute(params![fork.thread, fork.parent, cutoff])?
+                == 0
+        {
+            return Ok(0);
+        }
+
+        let mut changes = 0;
+        loop {
+            let ordinals = self
+                .0
+                .prepare_cached(
+                    "SELECT DISTINCT ordinal FROM codex_response_observations
+                 WHERE origin = ?1 AND ordinal < ?2 AND explicit_thread = 0 LIMIT 256",
+                )?
+                .query_map(params![fork.thread, cutoff], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if ordinals.is_empty() {
+                return Ok(changes);
+            }
+            for ordinal in ordinals {
+                let origin = self.original_thread(&fork.thread, ordinal)?;
+                let mut keys: BTreeSet<String> = self
+                    .0
+                    .prepare_cached(
+                        "SELECT DISTINCT event_key FROM codex_response_observations
+                     WHERE origin = ?1 AND ordinal = ?2 AND explicit_thread = 0",
+                    )?
+                    .query_map(params![fork.thread, ordinal], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                self.0
+                    .prepare_cached(
+                        "UPDATE codex_response_observations SET origin = ?3
+                     WHERE origin = ?1 AND ordinal = ?2 AND explicit_thread = 0",
+                    )?
+                    .execute(params![fork.thread, ordinal, origin])?;
+                self.assign_codex_slot(&fork.thread, ordinal, &mut keys)?;
+                self.assign_codex_slot(&origin, ordinal, &mut keys)?;
+                changes += self.rebuild_codex_projections(keys)?;
+            }
+        }
+    }
+
+    pub(super) fn write_codex_response(
+        &self,
+        event: &UsageEvent,
+        response: &CodexResponse,
+        prior: Option<&PriorEvent>,
+    ) -> rusqlite::Result<usize> {
+        let ordinal = response.ordinal as i64;
+        let origin = if response.explicit_thread {
+            response.thread.clone()
+        } else {
+            self.original_thread(&response.thread, ordinal)?
+        };
+        let id = response.id.as_deref().unwrap_or_default();
+        let natural_key = codex_event_key(&origin, ordinal, id);
+        self.remember_untracked_alias(&event.key, &origin, response)?;
+        if let Some(PriorEvent::Inherited(alias)) = prior
+            && alias != &event.key
+        {
+            self.remember_untracked_alias(alias, &origin, response)?;
+        }
+        if natural_key != event.key {
+            self.remember_untracked_alias(&natural_key, &origin, response)?;
+        }
+
+        let observation = scoped_key(
+            if response.explicit_thread {
+                "explicit"
+            } else {
+                "observed"
+            },
+            &response.thread,
+            &format!("{ordinal}:{id}"),
+        );
+        let previous = self
+            .0
+            .prepare_cached(&format!(
+                "SELECT {OBSERVED} FROM codex_response_observations WHERE observation_key = ?1",
+            ))?
+            .query_row([&observation], |row| read_rollout_event(Source::Codex, row))
+            .optional()?;
+        let mut normalized = event.clone();
+        normalized.key = natural_key;
+        if let Some(previous) = &previous {
+            normalized.key.clone_from(&previous.key);
+            merge_observation(&mut normalized, previous);
+        }
+        if previous.as_ref() != Some(&normalized) {
+            self.record_observation(&observation, &origin, response, false, &normalized)?;
+        }
+        let mut keys = BTreeSet::new();
+        self.assign_codex_slot(&origin, ordinal, &mut keys)?;
+        self.rebuild_codex_projections(keys)
+    }
+
+    pub(super) fn repair_codex_ordinals(&self) -> rusqlite::Result<()> {
+        let mut after = (String::new(), -1);
+        loop {
+            let slots = self
+                .0
+                .prepare_cached(
+                    "SELECT origin, ordinal FROM codex_response_observations
+                 WHERE (origin, ordinal) > (?1, ?2) GROUP BY origin, ordinal
+                 HAVING min(response_id) = '' AND max(response_id) <> ''
+                 ORDER BY origin, ordinal LIMIT 256",
+                )?
+                .query_map(params![after.0, after.1], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let Some(last) = slots.last() else {
+                return Ok(());
+            };
+            after.clone_from(last);
+            for (origin, ordinal) in slots {
+                let mut keys = BTreeSet::new();
+                self.assign_codex_slot(&origin, ordinal, &mut keys)?;
+                self.rebuild_codex_projections(keys)?;
+            }
+        }
+    }
+
+    fn remember_untracked_alias(
+        &self,
+        alias: &str,
+        origin: &str,
+        response: &CodexResponse,
+    ) -> rusqlite::Result<()> {
+        let event = self
+            .0
+            .prepare_cached(&format!(
+                "SELECT {OBSERVED} FROM usage_events WHERE source = 'codex' AND event_key = ?1
+             AND NOT EXISTS(SELECT 1 FROM codex_response_observations WHERE event_key = ?1)",
+            ))?
+            .query_row([alias], |row| read_rollout_event(Source::Codex, row))
+            .optional()?;
+        if let Some(event) = event {
+            self.record_observation(&format!("legacy:{alias}"), origin, response, true, &event)?;
+        }
+        Ok(())
+    }
+
+    fn record_observation(
+        &self,
+        observation: &str,
+        origin: &str,
+        response: &CodexResponse,
+        legacy: bool,
+        event: &UsageEvent,
+    ) -> rusqlite::Result<()> {
+        self.0.prepare_cached(
+            "INSERT INTO codex_response_observations VALUES
+                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(observation_key) DO UPDATE SET
+                origin = excluded.origin, timestamp = excluded.timestamp, model = excluded.model,
+                input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+                total_tokens = excluded.total_tokens, cache_read_tokens = excluded.cache_read_tokens,
+                cache_write_tokens = excluded.cache_write_tokens,
+                cache_write_extended_tokens = excluded.cache_write_extended_tokens",
+        )?.execute(params![
+            observation, origin, response.ordinal as i64, response.id.as_deref().unwrap_or_default(),
+            response.explicit_thread, legacy, event.key, event.timestamp, event.model,
+            encode_count(event.tokens.input), encode_count(event.tokens.output),
+            encode_count(event.tokens.total), encode_count(event.tokens.cache_read),
+            encode_count(event.tokens.cache_write), encode_count(event.tokens.cache_write_extended),
+        ])?;
+        Ok(())
+    }
+
+    fn assign_codex_slot(
+        &self,
+        origin: &str,
+        ordinal: i64,
+        keys: &mut BTreeSet<String>,
+    ) -> rusqlite::Result<()> {
+        let observations = self
+            .0
+            .prepare_cached(&format!(
+                "SELECT {OBSERVED}, observation_key, response_id, legacy
+             FROM codex_response_observations WHERE origin = ?1 AND ordinal = ?2",
+            ))?
+            .query_map(params![origin, ordinal], |row| {
+                Ok(Observation {
+                    event: read_rollout_event(Source::Codex, row)?,
+                    key: row.get(9)?,
+                    response: row.get(10)?,
+                    legacy: row.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids: BTreeSet<_> = observations
+            .iter()
+            .map(|item| item.response.as_str())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let single_id = (ids.len() == 1).then(|| *ids.first().unwrap());
+        for item in &observations {
+            keys.insert(item.event.key.clone());
+            if item.legacy && reconstructed(item, &observations) {
+                self.0
+                    .prepare_cached(
+                        "DELETE FROM codex_response_observations WHERE observation_key = ?1",
+                    )?
+                    .execute([&item.key])?;
+                continue;
+            }
+            let id = if item.response.is_empty() {
+                single_id.unwrap_or_default()
+            } else {
+                &item.response
+            };
+            let expected = codex_event_key(origin, ordinal, id);
+            if expected != item.event.key {
+                self.0.prepare_cached(
+                    "UPDATE codex_response_observations SET event_key = ?2 WHERE observation_key = ?1",
+                )?.execute(params![item.key, expected])?;
+                keys.insert(expected);
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_codex_projections(&self, keys: BTreeSet<String>) -> rusqlite::Result<usize> {
+        let mut changes = 0;
+        for key in keys {
+            let mut statement = self.0.prepare_cached(&format!(
+                "SELECT {OBSERVED} FROM codex_response_observations WHERE event_key = ?1",
+            ))?;
+            let mut rows = statement.query([&key])?;
+            let mut next = rows
+                .next()?
+                .map(|row| read_rollout_event(Source::Codex, row))
+                .transpose()?;
+            if let Some(event) = &mut next {
+                while let Some(row) = rows.next()? {
+                    merge_observation(event, &read_rollout_event(Source::Codex, row)?);
+                }
+            }
+            let previous = self
+                .0
+                .prepare_cached(&format!(
+                    "SELECT {OBSERVED} FROM usage_events WHERE source = 'codex' AND event_key = ?1",
+                ))?
+                .query_row([&key], |row| read_rollout_event(Source::Codex, row))
+                .optional()?;
+            if next != previous {
+                changes += self
+                    .0
+                    .prepare_cached(
+                        "DELETE FROM usage_events WHERE source = 'codex' AND event_key = ?1",
+                    )?
+                    .execute([&key])?;
+                if let Some(event) = next {
+                    changes += self.write(&[event])?;
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    fn original_thread(&self, thread: &str, ordinal: i64) -> rusqlite::Result<String> {
+        let mut origin = thread.to_owned();
+        let mut seen = HashSet::new();
+        let mut parents = self
+            .0
+            .prepare_cached("SELECT parent FROM codex_forks WHERE thread = ?1 AND ?2 < cutoff")?;
+        while let Some(parent) = parents
+            .query_row(params![origin, ordinal], |row| row.get::<_, String>(0))
+            .optional()?
+        {
+            if !seen.insert(origin) {
+                return Ok(thread.to_owned());
+            }
+            origin = parent;
+        }
+        Ok(origin)
+    }
+}
+
+fn codex_event_key(origin: &str, ordinal: i64, response: &str) -> String {
+    if response.is_empty() {
+        scoped_key("ordinal", origin, &ordinal.to_string())
+    } else {
+        scoped_key("response", origin, response)
+    }
+}
+
+fn merge_observation(left: &mut UsageEvent, right: &UsageEvent) {
+    left.timestamp = left.timestamp.min(right.timestamp);
+    left.tokens = monotonic_merge(left.tokens, right.tokens);
+    if let Some(model) = &right.model
+        && left.model.as_ref().is_none_or(|current| model < current)
+    {
+        left.model = Some(model.clone());
+    }
+}
+
+fn reconstructed(legacy: &Observation, observations: &[Observation]) -> bool {
+    let mut raw = observations
+        .iter()
+        .filter(|item| !item.legacy && item.response == legacy.response);
+    let Some(first) = raw.next() else {
+        return false;
+    };
+    let mut combined = first.event.clone();
+    let mut matching_model = combined.model == legacy.event.model;
+    for item in raw {
+        matching_model |= item.event.model == legacy.event.model;
+        merge_observation(&mut combined, &item.event);
+    }
+    let explains = |event: &UsageEvent, model_seen: bool| {
+        event.timestamp == legacy.event.timestamp
+            && event.tokens == legacy.event.tokens
+            && if legacy.event.model.is_some() {
+                model_seen
+            } else {
+                event.model.is_none()
+            }
+    };
+    if explains(&combined, matching_model) {
+        return true;
+    }
+    // Older ID projections retained the first known model, and may also
+    // contain contributions from a nameless observation.
+    for item in observations
+        .iter()
+        .filter(|item| !item.legacy && item.response.is_empty())
+    {
+        matching_model |= item.event.model == legacy.event.model;
+        merge_observation(&mut combined, &item.event);
+    }
+    explains(&combined, matching_model)
+}

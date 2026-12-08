@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -6,10 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adapters::Parser;
-use crate::domain::{Cursor, Source, SourcePaths, UsageEvent};
-use crate::store::Store;
+use crate::domain::{Cursor, IngestRecord, PriorEvent, Source, SourcePaths};
+use crate::store::{LegacyCodexCursor, Store, UsageBatch};
 
 mod native;
+#[cfg(test)]
+mod reconciliation_tests;
+mod rollouts;
+
+use rollouts::{
+    Fingerprint, PlainGrowth, RolloutCatalog, RolloutFile, RolloutPath, audit_rollouts,
+};
 
 const MAX_LINE: usize = 2 * 1024 * 1024;
 const BATCH_EVENTS: usize = 512;
@@ -17,6 +24,7 @@ const BATCH_BYTES: u64 = 4 * 1024 * 1024;
 const GUARD_BYTES: u64 = 1024;
 const READ_BUFFER: usize = 64 * 1024;
 const ZSTD_WINDOW_LOG: u32 = 23;
+const HASH_OFFSET: u64 = 0xcbf29ce484222325;
 
 #[derive(Default)]
 pub(crate) struct SourceStats {
@@ -49,8 +57,7 @@ pub(crate) fn synchronize(
     let mut last_progress = Instant::now();
     for (source, stats) in Source::ALL.into_iter().zip(result.iter_mut()) {
         progress(source, stats);
-        let mut plain_names = HashSet::new();
-        let mut archives = Vec::new();
+        let mut files = Vec::new();
         let mut report = |stats: &SourceStats| {
             notify(source, stats, &mut last_progress, &mut progress);
         };
@@ -58,17 +65,9 @@ pub(crate) fn synchronize(
             native::sync(source, paths.get(source), store, stats, &mut report)?;
             continue;
         }
-        let mut discover = |path: PathBuf, stats: &mut SourceStats| {
-            match rollout_kind(source, &path) {
-                Some(RolloutKind::Plain) => {
-                    if visit_file(source, &path, RolloutKind::Plain, store, stats, &mut report)?
-                        && source == Source::Codex
-                    {
-                        plain_names.insert(rollout_name(&path, RolloutKind::Plain));
-                    }
-                }
-                Some(RolloutKind::Compressed) => archives.push(path),
-                None => {}
+        let mut discover = |path: PathBuf, _: &mut SourceStats| {
+            if let Some(kind) = rollout_kind(source, &path) {
+                files.push(RolloutPath::new(source, path, kind));
             }
             Ok(())
         };
@@ -85,16 +84,15 @@ pub(crate) fn synchronize(
                 visit_directory(&root, stats, &mut discover)?;
             }
         }
-        for archive in archives {
-            if !plain_names.contains(&rollout_name(&archive, RolloutKind::Compressed)) {
-                visit_file(
-                    source,
-                    &archive,
-                    RolloutKind::Compressed,
-                    store,
-                    stats,
-                    &mut report,
-                )?;
+        let mut catalog = RolloutCatalog::new();
+        if source == Source::Codex {
+            catalog.extend(files.iter().map(|file| (file.key.as_str(), file)));
+            recognize_unrenamed_legacy_scopes(store, &files)?;
+            audit_rollouts(store, &catalog)?;
+        }
+        for kind in [RolloutKind::Plain, RolloutKind::Compressed] {
+            for file in files.iter().filter(|file| file.kind == kind) {
+                visit_file(source, file, &catalog, store, stats, &mut report)?;
             }
         }
     }
@@ -253,25 +251,25 @@ fn rollout_name(path: &Path, kind: RolloutKind) -> std::ffi::OsString {
 
 fn visit_file(
     source: Source,
-    path: &Path,
-    kind: RolloutKind,
+    file: &RolloutPath,
+    catalog: &RolloutCatalog<'_>,
     store: &mut Store,
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<()> {
     stats.files += 1;
-    let result = match kind {
-        RolloutKind::Plain => scan_file(source, path, store, stats, progress),
+    let result = match file.kind {
+        RolloutKind::Plain => scan_file(source, file, catalog, store, stats, progress),
         RolloutKind::Compressed => {
             stats.compressed_files += 1;
-            scan_archive(path, store, stats, progress)
+            scan_archive(file, catalog, store, stats, progress)
         }
     };
     match result {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(()),
         Err(ScanError::File) => {
             stats.io_errors += 1;
-            Ok(false)
+            Ok(())
         }
         Err(ScanError::Database(error)) => Err(error),
     }
@@ -296,44 +294,134 @@ impl From<rusqlite::Error> for ScanError {
 
 fn scan_file(
     source: Source,
-    path: &Path,
+    entry: &RolloutPath,
+    catalog: &RolloutCatalog<'_>,
     store: &mut Store,
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
+    let path = &entry.path;
+    let file_key = entry.key.as_str();
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     let size = metadata.len();
     let created = metadata.created().ok();
-    let file_key = file_key(source, path);
-    let namespace = namespace(path);
+    let legacy_namespace = namespace(path);
+    let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Plain)?;
     let mut reader = BufReader::with_capacity(READ_BUFFER, file);
-    let mut cursor = store.cursor(&file_key)?.unwrap_or_default();
-    if cursor.offset > size
+    let mut cursor = store.cursor(file_key)?.unwrap_or_default();
+    let current_format = cursor.state.starts_with(rollout_cursor_prefix(source));
+    let legacy = if source == Source::Codex {
+        verified_legacy_cursor(store, &mut reader, size, created)?
+    } else {
+        None
+    };
+    if legacy.is_some()
+        || !current_format
+        || !rollout.cursor_matches_handle()
+        || cursor.offset > size
         || (cursor.offset != 0 && guard(&mut reader, cursor.offset, created)? != cursor.guard)
     {
         cursor = Cursor::default();
     }
-    if cursor.offset == size {
+    let complete_size = complete_line_end(&mut reader, cursor.offset, size)?;
+    if cursor.offset == complete_size {
         return Ok(());
     }
+    rollout.resolve(
+        store,
+        entry,
+        catalog,
+        cursor.offset != 0,
+        source == Source::Codex && !current_format,
+        |requested| {
+            let length = requested.unwrap_or(complete_size);
+            if length > complete_size {
+                return Ok(None);
+            }
+            Ok(Some(Fingerprint::default().through(&mut reader, length)?))
+        },
+    )?;
+    if source == Source::Codex {
+        if store.rollout_audit_pending(&rollout.namespace)? {
+            return Ok(());
+        }
+        let verified_prefix = rollout.verified_prefix(cursor.offset);
+        match rollout.verify_plain_growth(
+            store,
+            entry,
+            catalog,
+            complete_size,
+            cursor.offset,
+            |length| verified_prefix.through(&mut reader, length),
+        )? {
+            PlainGrowth::Compatible => {}
+            PlainGrowth::Separate => cursor = Cursor::default(),
+            PlainGrowth::Unverified => return Ok(()),
+        }
+    }
+    let legacy_scope = match &legacy {
+        Some(old) if old.scope.is_some() => old.scope.clone(),
+        Some(old)
+            if old.cursor_key == path_key(source, path)
+                || (!old.review && rollout.namespace != format!("file-{file_key}")) =>
+        {
+            Some(legacy_namespace.clone())
+        }
+        Some(old) => {
+            reader.seek(SeekFrom::Start(0))?;
+            infer_legacy_scope(
+                store,
+                &mut reader,
+                old,
+                rollout.has_known_generation(),
+                &rollout.namespace,
+                &legacy_namespace,
+            )?
+        }
+        None => None,
+    };
+    let mut fingerprint = rollout.verified_prefix(cursor.offset);
     reader.seek(SeekFrom::Start(cursor.offset))?;
-    let parser = Parser::new(
+    let mut parser = Parser::new(
         source,
-        &namespace,
-        (cursor.offset != 0).then_some(cursor.state.as_str()),
-    );
+        &rollout.namespace,
+        (cursor.offset != 0).then_some(parser_state(source, &cursor)),
+    )
+    .with_legacy_namespace(rollout.replay_scope(legacy_namespace));
+    if let Some(old) = &legacy {
+        parser = parser.with_verified_legacy_prefix(old.length, legacy_scope.clone());
+    }
     let mut saved_offset = cursor.offset;
     scan_lines(
         &mut reader,
-        size,
+        complete_size,
         parser,
         cursor.offset,
         |reader, offset, parser, events, skipped| {
             if offset != saved_offset {
-                let mut cursor = checkpoint(parser, offset);
+                let mut cursor = versioned_checkpoint(source, parser, offset);
+                let identity = if parser.uses_file_namespace() {
+                    fingerprint = fingerprint.through(reader, offset)?;
+                    Some(rollout.identity(fingerprint))
+                } else {
+                    None
+                };
                 cursor.guard = guard(reader, offset, created)?;
-                stats.changes += store.apply_batch(&file_key, &cursor, events)?;
+                let batch = store.begin_batch()?;
+                let changes = batch.write_ingested(events)?;
+                if let Some(identity) = identity.as_ref() {
+                    batch.record_rollout(file_key, &rollout.name, false, identity)?;
+                }
+                finish_legacy_prefix(
+                    &batch,
+                    legacy.as_ref(),
+                    legacy_scope.as_deref(),
+                    saved_offset,
+                    offset,
+                )?;
+                batch.commit(file_key, &cursor)?;
+                stats.changes += changes;
                 saved_offset = offset;
             }
             stats.skipped += skipped;
@@ -344,28 +432,234 @@ fn scan_file(
     Ok(())
 }
 
+fn complete_line_end(
+    reader: &mut (impl Read + Seek),
+    committed: u64,
+    size: u64,
+) -> io::Result<u64> {
+    let mut buffer = [0; 4096];
+    let mut end = size;
+    while end > committed {
+        let length = (end - committed).min(buffer.len() as u64) as usize;
+        let start = end - length as u64;
+        reader.seek(SeekFrom::Start(start))?;
+        reader.read_exact(&mut buffer[..length])?;
+        if let Some(newline) = memchr::memrchr(b'\n', &buffer[..length]) {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(committed)
+}
+
+fn infer_legacy_scope(
+    store: &Store,
+    reader: &mut impl BufRead,
+    old: &LegacyCodexCursor,
+    generation_known: bool,
+    namespace: &str,
+    stem: &str,
+) -> Result<Option<String>, ScanError> {
+    let mut excluded = BTreeSet::new();
+    if old.review {
+        // The earlier importer already copied at least part of this file.
+        // A residual row could belong to another file whose own rows were
+        // removed. Account for those original scopes before repairing it.
+        if !generation_known {
+            return Ok(None);
+        }
+        for cursor in store.legacy_repair_cursors()? {
+            if cursor.cursor_key != old.cursor_key {
+                let Some(scope) = cursor.scope else {
+                    return Ok(None);
+                };
+                excluded.insert(scope);
+            }
+        }
+    }
+    let parser = Parser::new(Source::Codex, namespace, None).with_legacy_namespace(stem.to_owned());
+    let mut candidates: Option<BTreeSet<String>> = None;
+    let mut file_scoped = false;
+    let (read, _) = scan_lines(reader, old.length, parser, 0, |_, _, _, records, _| {
+        for record in records {
+            if let IngestRecord::Usage(record) = record
+                && let Some(PriorEvent::File(key)) = &record.prior_event
+            {
+                file_scoped = true;
+                let scopes: BTreeSet<_> = store
+                    .legacy_event_scopes(&record.event, key)?
+                    .into_iter()
+                    .filter(|scope| !excluded.contains(scope))
+                    .collect();
+                if !scopes.is_empty() {
+                    if let Some(candidates) = &mut candidates {
+                        candidates.retain(|scope| scopes.contains(scope));
+                    } else {
+                        candidates = Some(scopes);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if read != old.length {
+        return Err(ScanError::File);
+    }
+    if !file_scoped {
+        return Ok(Some(stem.to_owned()));
+    }
+    Ok(candidates
+        .filter(|scopes| scopes.len() == 1)
+        .and_then(|mut scopes| scopes.pop_first()))
+}
+
+fn recognize_unrenamed_legacy_scopes(
+    store: &mut Store,
+    files: &[RolloutPath],
+) -> rusqlite::Result<()> {
+    let old = store.legacy_repair_cursors()?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let by_old_path: std::collections::HashMap<_, _> = files
+        .iter()
+        .map(|entry| (path_key(Source::Codex, &entry.path), entry))
+        .collect();
+    let proofs: Vec<_> = old
+        .into_iter()
+        .filter_map(|cursor| {
+            if cursor.scope.is_some() {
+                return None;
+            }
+            let entry = by_old_path.get(&cursor.cursor_key)?;
+            let mut file = File::open(&entry.path).ok()?;
+            let scope = match entry.kind {
+                RolloutKind::Plain => {
+                    let metadata = file.metadata().ok()?;
+                    if cursor.length > metadata.len()
+                        || guard(&mut file, cursor.length, metadata.created().ok()).ok()?
+                            != cursor.guard
+                    {
+                        return None;
+                    }
+                    namespace(&entry.path)
+                }
+                RolloutKind::Compressed => {
+                    if format!("zstd:complete:{}", archive_stamp(&file).ok()?) != cursor.guard {
+                        return None;
+                    }
+                    namespace(Path::new(entry.path.file_stem()?))
+                }
+            };
+            Some((cursor.cursor_key, scope))
+        })
+        .collect();
+    store.remember_legacy_scopes(&proofs)
+}
+
+fn finish_legacy_prefix(
+    batch: &UsageBatch<'_>,
+    old: Option<&LegacyCodexCursor>,
+    scope: Option<&str>,
+    before: u64,
+    after: u64,
+) -> rusqlite::Result<()> {
+    if let (Some(old), Some(scope)) = (old, scope) {
+        if before == 0 && old.scope.is_none() {
+            batch.bind_legacy_scope(&old.cursor_key, scope)?;
+        }
+        if after >= old.length {
+            batch.retire_legacy_cursor(&old.cursor_key)?;
+        }
+    }
+    Ok(())
+}
+
+fn verified_legacy_cursor(
+    store: &Store,
+    reader: &mut (impl Read + Seek),
+    size: u64,
+    created: Option<SystemTime>,
+) -> Result<Option<LegacyCodexCursor>, ScanError> {
+    let creation_stamp = time_stamp(created);
+    if creation_stamp == 0 {
+        return Ok(None);
+    }
+    let mut matched = None;
+    for candidate in store.legacy_codex_cursors(creation_stamp, size)? {
+        if guard(reader, candidate.length, created)? == candidate.guard
+            && matched.replace(candidate).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(matched)
+}
+
 fn scan_archive(
-    path: &Path,
+    entry: &RolloutPath,
+    catalog: &RolloutCatalog<'_>,
     store: &mut Store,
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
+    let path = &entry.path;
+    let file_key = entry.key.as_str();
     let file = File::open(path)?;
     let stamp = archive_stamp(&file)?;
     let complete_guard = format!("zstd:complete:{stamp}");
     let pending_guard = format!("zstd:pending:{stamp}");
-    let file_key = file_key(Source::Codex, path);
-    let cursor = store.cursor(&file_key)?.unwrap_or_default();
-    if cursor.guard == complete_guard {
+    let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
+    let cursor = store.cursor(file_key)?.unwrap_or_default();
+    let current_format = cursor
+        .state
+        .starts_with(rollout_cursor_prefix(Source::Codex))
+        && rollout.cursor_matches_handle();
+    let legacy = store.legacy_archive_cursor(&complete_guard)?;
+    let unchanged = current_format && cursor.guard == complete_guard && legacy.is_none();
+    let size = file.metadata()?.len();
+    let plain = rollout.matching_plain_copy(store, path, catalog, unchanged, |requested| {
+        archive_digest(&file, size, requested)
+    })?;
+    if unchanged && plain.is_none() {
         return Ok(());
     }
 
-    let mut offset = if cursor.guard == pending_guard {
-        cursor.offset
-    } else {
-        0
+    let mut offset =
+        if current_format && cursor.guard == pending_guard && plain.is_none() && legacy.is_none() {
+            cursor.offset
+        } else {
+            0
+        };
+    rollout.resolve(store, entry, catalog, unchanged, false, |requested| {
+        archive_digest(&file, size, requested)
+    })?;
+    if store.rollout_audit_pending(&rollout.namespace)? {
+        return Ok(());
+    }
+    if let Some(plain) = &plain {
+        rollout.use_verified_copy(plain);
+    }
+    let legacy_namespace = namespace(Path::new(path.file_stem().unwrap_or_default()));
+    let legacy_scope = match &legacy {
+        Some(old) if old.scope.is_some() => old.scope.clone(),
+        Some(old) if old.cursor_key == path_key(Source::Codex, path) => {
+            Some(legacy_namespace.clone())
+        }
+        Some(old) => {
+            let decoder = archive_decoder(&file, size)?;
+            let mut preview = BufReader::with_capacity(READ_BUFFER, decoder);
+            infer_legacy_scope(
+                store,
+                &mut preview,
+                old,
+                rollout.has_known_generation(),
+                &rollout.namespace,
+                &legacy_namespace,
+            )?
+        }
+        None => None,
     };
-    let size = file.metadata()?.len();
     let mut decoder = archive_decoder(&file, size)?;
     if offset != 0 && io::copy(&mut (&mut decoder).take(offset), &mut io::sink())? != offset {
         drop(decoder);
@@ -373,12 +667,15 @@ fn scan_archive(
         offset = 0;
     }
 
-    let namespace = namespace(Path::new(path.file_stem().unwrap_or_default()));
-    let parser = Parser::new(
+    let mut parser = Parser::new(
         Source::Codex,
-        &namespace,
-        (offset != 0).then_some(cursor.state.as_str()),
-    );
+        &rollout.namespace,
+        (offset != 0).then_some(parser_state(Source::Codex, &cursor)),
+    )
+    .with_legacy_namespace(rollout.replay_scope(legacy_namespace));
+    if let Some(old) = &legacy {
+        parser = parser.with_verified_legacy_prefix(old.length, legacy_scope.clone());
+    }
 
     // Keep the archive's batches in one transaction until its final frame is verified.
     let batch = store.begin_batch()?;
@@ -391,22 +688,44 @@ fn scan_archive(
         parser,
         offset,
         |_, _, _, events, batch_skipped| {
-            changes += batch.write(events)?;
+            changes += batch.write_ingested(events)?;
             skipped += batch_skipped;
             progress(stats);
             Ok(())
         },
     )?;
     drop(reader);
+    if parser.uses_file_namespace() {
+        let fingerprint = rollout.record_archive(&batch, archive_decoder(&file, size)?, offset)?;
+        batch.record_rollout(
+            file_key,
+            &rollout.name,
+            true,
+            &rollout.identity(fingerprint),
+        )?;
+    }
     if archive_stamp(&file)? != stamp {
         return Err(ScanError::File);
     }
-    let mut cursor = checkpoint(&parser, offset);
+    let mut cursor = versioned_checkpoint(Source::Codex, &parser, offset);
     cursor.guard = complete_guard;
-    batch.commit(&file_key, &cursor)?;
+    finish_legacy_prefix(&batch, legacy.as_ref(), legacy_scope.as_deref(), 0, offset)?;
+    batch.commit(file_key, &cursor)?;
     stats.changes += changes;
     stats.skipped += skipped;
     Ok(())
+}
+
+fn archive_digest(
+    file: &File,
+    size: u64,
+    requested: Option<u64>,
+) -> Result<Option<Fingerprint>, ScanError> {
+    let decoder = archive_decoder(file, size)?;
+    let fingerprint = Fingerprint::default().read(decoder.take(requested.unwrap_or(u64::MAX)))?;
+    Ok(requested
+        .is_none_or(|length| length == fingerprint.length())
+        .then_some(fingerprint))
 }
 
 fn archive_decoder(mut file: &File, size: u64) -> Result<impl Read + '_, ScanError> {
@@ -432,7 +751,7 @@ fn scan_lines<R: BufRead>(
     size: u64,
     mut parser: Parser,
     mut offset: u64,
-    mut batch: impl FnMut(&mut R, u64, &Parser, &[UsageEvent], u64) -> Result<(), ScanError>,
+    mut batch: impl FnMut(&mut R, u64, &Parser, &[IngestRecord], u64) -> Result<(), ScanError>,
 ) -> Result<(u64, Parser), ScanError> {
     let mut batch_start = offset;
     let mut line = Vec::with_capacity(4096);
@@ -442,7 +761,7 @@ fn scan_lines<R: BufRead>(
         if oversized {
             skipped += 1;
         } else {
-            match parser.parse_line(offset, &line) {
+            match parser.parse_ingest_line(offset, &line) {
                 Ok(Some(event)) => events.push(event),
                 Ok(None) => {}
                 Err(_) => skipped += 1,
@@ -468,7 +787,37 @@ fn checkpoint(parser: &Parser, offset: u64) -> Cursor {
     }
 }
 
+fn rollout_cursor_prefix(source: Source) -> &'static str {
+    if source == Source::Codex {
+        "rollout-v5:"
+    } else {
+        "rollout-v3:"
+    }
+}
+
+fn versioned_checkpoint(source: Source, parser: &Parser, offset: u64) -> Cursor {
+    let mut cursor = checkpoint(parser, offset);
+    cursor.state.insert_str(0, rollout_cursor_prefix(source));
+    cursor
+}
+
+fn parser_state(source: Source, cursor: &Cursor) -> &str {
+    cursor
+        .state
+        .strip_prefix(rollout_cursor_prefix(source))
+        .unwrap_or(&cursor.state)
+}
+
 fn file_key(source: Source, path: &Path) -> String {
+    let canonical = if matches!(source, Source::Claude | Source::Codex) {
+        fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    path_key(source, canonical.as_deref().unwrap_or(path))
+}
+
+fn path_key(source: Source, path: &Path) -> String {
     format!(
         "{}:{:016x}",
         source.id(),
@@ -540,7 +889,11 @@ fn time_stamp(time: Option<SystemTime>) -> u128 {
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+    extend_hash(HASH_OFFSET, bytes)
+}
+
+fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
 }
@@ -562,6 +915,10 @@ mod tests {
         format!(
             r#"{{"type":"token_usage_record","timestamp":"2026-12-02T03:00:{at:02}Z","payload":{{"model":"gpt-5.4","usage":{{"input_tokens":{input},"output_tokens":7}}}}}}"#
         )
+    }
+
+    fn codex_input(at: u64, input: u64) -> String {
+        codex(at, input).replace(r#""output_tokens":7"#, r#""output_tokens":0"#)
     }
 
     fn archive(data: &[u8]) -> Vec<u8> {
@@ -589,19 +946,18 @@ mod tests {
         let compressed = archives.join("rollout-中文.jsonl.zst");
         let complete = format!("{}\n{{bad}}\n", codex(1, 10));
         fs::write(&plain, &complete).unwrap();
-        fs::write(
-            &compressed,
-            archive(format!("{}\n", codex(3, 99)).as_bytes()),
-        )
-        .unwrap();
+        fs::write(&compressed, archive(complete.as_bytes())).unwrap();
         fs::write(archives.join("history.jsonl.zst"), archive(b"{bad}\n")).unwrap();
 
         let first = synchronize(&mut store, &paths, |_, _| {}).unwrap();
         assert_eq!(first[1].changes, 1);
-        assert_eq!(first[1].files, 1);
-        assert_eq!(first[1].compressed_files, 0);
+        assert_eq!(first[1].files, 2);
+        assert_eq!(first[1].compressed_files, 1);
         fs::remove_file(&plain).unwrap();
-        fs::write(&compressed, archive(complete.as_bytes())).unwrap();
+        let moved_dir = archives.join("移动 后");
+        fs::create_dir(&moved_dir).unwrap();
+        let moved_archive = moved_dir.join("rollout-中文.jsonl.zst");
+        fs::rename(&compressed, &moved_archive).unwrap();
 
         let moved = synchronize(&mut store, &paths, |_, _| {}).unwrap();
         assert_eq!(moved[1].changes, 0);
@@ -613,7 +969,7 @@ mod tests {
         assert_eq!(unchanged[1].io_errors, 0);
 
         let updated = format!("{complete}{}\n", codex(2, 20));
-        fs::remove_file(&compressed).unwrap();
+        fs::remove_file(&moved_archive).unwrap();
         fs::write(&plain, updated).unwrap();
         let materialized = synchronize(&mut store, &paths, |_, _| {}).unwrap();
         assert_eq!(materialized[1].changes, 1);
@@ -667,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_archive_resumes_a_pending_checkpoint_from_the_previous_importer() {
+    fn codex_archive_replays_a_pending_checkpoint_from_the_previous_importer() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("rollout 合成.jsonl.zst");
         let paths = SourcePaths {
@@ -697,7 +1053,7 @@ mod tests {
         store.apply_batch(&key, &saved, &[event]).unwrap();
 
         let synced = synchronize(&mut store, &paths, |_, _| {}).unwrap();
-        assert_eq!(synced[1].changes, 1);
+        assert_eq!(synced[1].changes, 3);
         assert_eq!(synced[1].io_errors, 0);
         let query = Query {
             model: Some("gpt-5.4".into()),
@@ -709,6 +1065,756 @@ mod tests {
         let completed = store.cursor(&key).unwrap().unwrap();
         assert!(completed.guard.starts_with("zstd:complete:"));
         assert_eq!(completed.offset, contents.len() as u64);
+    }
+
+    #[test]
+    fn claude_merges_interleaved_fragments_across_sync_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("Claude 合成.jsonl");
+        let database = temp.path().join("usage.sqlite3");
+        let first = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"A","model":"claude-sonnet-4-6","usage":{"input_tokens":12,"cache_read_input_tokens":30,"output_tokens":1}}}"#;
+        let other = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:01Z","message":{"id":"B","model":"claude-sonnet-4-6","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
+        let last = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:02Z","message":{"id":"A","usage":{"cache_creation_input_tokens":8,"output_tokens":5}}}"#;
+        fs::write(&log, format!("{first}\n{other}\n")).unwrap();
+        let paths = SourcePaths {
+            claude: log.display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        {
+            let mut store = Store::open(&database).unwrap();
+            synchronize(&mut store, &paths, |_, _| {}).unwrap();
+            assert_eq!(
+                store.report(&Query::default()).unwrap().totals.total,
+                Some(2)
+            );
+        }
+        {
+            let mut append = fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(append, "{last}").unwrap();
+        }
+        let mut store = Store::open(&database).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!(totals.records, 2);
+        assert_eq!(totals.total, Some(57));
+        assert!(!totals.incomplete);
+        assert_eq!(
+            synchronize(&mut store, &paths, |_, _| {}).unwrap()[0].changes,
+            0
+        );
+    }
+
+    #[test]
+    fn claude_zero_only_fragments_complete_counts_without_empty_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("usage.jsonl");
+        let partial = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"A","usage":{"input_tokens":12,"cache_read_input_tokens":30,"output_tokens":1}}}"#;
+        let other_zero = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:01Z","message":{"id":"B","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}"#;
+        let completes_a = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:02Z","message":{"id":"A","usage":{"cache_creation_input_tokens":0}}}"#;
+        fs::write(&log, format!("{partial}\n{other_zero}\n{completes_a}\n")).unwrap();
+        let paths = SourcePaths {
+            claude: log.display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (1, Some(43)));
+        assert!(!totals.incomplete);
+    }
+
+    #[test]
+    fn claude_zero_fragment_keeps_its_model_across_interleaving_and_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("usage.jsonl");
+        let database = temp.path().join("usage.sqlite3");
+        let first = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"A","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}"#;
+        let last = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:02Z","message":{"id":"A","usage":{"output_tokens":5}}}"#;
+        fs::write(&log, format!("{first}\n{}\n", claude("B", 1))).unwrap();
+        let paths = SourcePaths {
+            claude: log.display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        {
+            let mut store = Store::open(&database).unwrap();
+            synchronize(&mut store, &paths, |_, _| {}).unwrap();
+            assert_eq!(store.report(&Query::default()).unwrap().totals.records, 1);
+        }
+        writeln!(
+            fs::OpenOptions::new().append(true).open(&log).unwrap(),
+            "{last}"
+        )
+        .unwrap();
+        let mut store = Store::open(&database).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store
+            .report(&Query {
+                model: Some("claude-sonnet-4-6".into()),
+                ..Query::default()
+            })
+            .unwrap()
+            .totals;
+        assert_eq!((totals.records, totals.total), (1, Some(5)));
+        assert_eq!(totals.estimated_usd, Some(75_000_000));
+    }
+
+    #[test]
+    fn claude_same_named_anonymous_logs_keep_separate_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("usage.sqlite3");
+        let mut store = Store::open(&database).unwrap();
+        for (folder, input) in [("甲", 10), ("乙", 20)] {
+            let path = temp.path().join(folder).join("usage.jsonl");
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            let line = format!(
+                r#"{{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{{"usage":{{"input_tokens":{input},"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}"#
+            );
+            fs::write(&path, format!("{line}\n")).unwrap();
+            let old = Parser::new(Source::Claude, &namespace(&path), None)
+                .parse_line(0, line.as_bytes())
+                .unwrap()
+                .unwrap();
+            store
+                .apply_batch(&file_key(Source::Claude, &path), &Cursor::default(), &[old])
+                .unwrap();
+        }
+        assert_eq!(
+            store.report(&Query::default()).unwrap().totals.total,
+            Some(20)
+        );
+        let paths = SourcePaths {
+            claude: temp.path().display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+        assert_eq!(
+            synchronize(&mut store, &paths, |_, _| {}).unwrap()[0].changes,
+            0
+        );
+    }
+
+    #[test]
+    fn codex_fork_origins_are_stable_across_orders_and_missing_response_ids() {
+        use serde_json::json;
+
+        let orders = [
+            ["A", "B", "C", "D"],
+            ["A", "C", "B", "D"],
+            ["B", "A", "C", "D"],
+            ["B", "C", "A", "D"],
+            ["C", "A", "B", "D"],
+            ["C", "B", "A", "D"],
+        ];
+        for (order, mask) in orders
+            .into_iter()
+            .flat_map(|order| (0..8).map(move |mask| (order, mask)))
+        {
+            let with_id = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, true];
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("usage.sqlite3");
+            for thread in order {
+                let index = (thread.as_bytes()[0] - b'A') as usize;
+                let mut meta = json!({"type":"session_meta","payload":{"id":thread}});
+                if let Some((parent, cutoff)) = match thread {
+                    "B" => Some(("A", 5)),
+                    "C" => Some(("B", 8)),
+                    _ => None,
+                } {
+                    meta["payload"]["history_base"] = json!({
+                        "thread_id":parent,"end_ordinal_exclusive":cutoff
+                    });
+                    if with_id[index] || thread == "C" {
+                        meta["payload"]["forked_from_id"] = json!(parent);
+                        meta["payload"]["forked_from_ordinal_exclusive"] = json!(cutoff);
+                    }
+                }
+                let usage = |ordinal, input, id| {
+                    let mut row = json!({
+                        "type":"token_usage_record","ordinal":ordinal,
+                        "timestamp":"2026-12-02T03:00:01Z",
+                        "payload":{"model":"gpt-5.4","usage":{"input_tokens":input,"output_tokens":0}}
+                    });
+                    if with_id[index] {
+                        row["payload"]["response_id"] = json!(id);
+                    }
+                    row
+                };
+                let log = temp.path().join(format!("{thread}.jsonl"));
+                let mut contents = format!("{meta}\n{}\n", usage(4, 10, "shared"));
+                if thread == "B" || thread == "C" {
+                    contents.push_str(&format!("{}\n", usage(7, 15, "second")));
+                }
+                fs::write(&log, contents).unwrap();
+                let paths = SourcePaths {
+                    codex: log.display().to_string(),
+                    ..absent_sources(temp.path())
+                };
+                synchronize(&mut Store::open(&database).unwrap(), &paths, |_, _| {}).unwrap();
+            }
+            let mut store = Store::open(&database).unwrap();
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!(
+                (totals.records, totals.total),
+                (3, Some(35)),
+                "{order:?} {with_id:?}"
+            );
+            let paths = SourcePaths {
+                codex: temp.path().display().to_string(),
+                ..absent_sources(temp.path())
+            };
+            assert_eq!(
+                synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn codex_inherited_response_repairs_a_duplicate_even_without_the_parent_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child.jsonl");
+        let response = r#"{"type":"token_usage_record","ordinal":4,"timestamp":"2026-12-02T03:00:00Z","payload":{"model":"gpt-5.4","response_id":"same","usage":{"input_tokens":7,"output_tokens":3,"cached_input_tokens":0}}}"#;
+        let metadata = r#"{"type":"session_meta","ordinal":5,"payload":{"id":"child","forked_from_id":"parent","forked_from_ordinal_exclusive":5,"history_base":{"thread_id":"parent","end_ordinal_exclusive":5}}}"#;
+        fs::write(&child, format!("{metadata}\n{response}\n")).unwrap();
+        let paths = SourcePaths {
+            codex: child.display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+        for thread in ["parent", "child"] {
+            let mut parser = Parser::new(Source::Codex, "former", None);
+            let metadata = format!(r#"{{"type":"session_meta","payload":{{"id":"{thread}"}}}}"#);
+            parser.parse_line(0, metadata.as_bytes()).unwrap();
+            let event = parser.parse_line(0, response.as_bytes()).unwrap().unwrap();
+            store
+                .apply_batch(
+                    &file_key(Source::Codex, &child),
+                    &Cursor::default(),
+                    &[event],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.report(&Query::default()).unwrap().totals.total,
+            Some(20)
+        );
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (1, Some(10)));
+
+        let mut fresh = Store::open(&temp.path().join("child-only.sqlite3")).unwrap();
+        synchronize(&mut fresh, &paths, |_, _| {}).unwrap();
+        assert_eq!(
+            fresh.report(&Query::default()).unwrap().totals.total,
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn codex_same_named_files_repair_an_old_collision_when_both_can_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("项目 A/usage.jsonl");
+        let second = temp.path().join("项目 B/usage.jsonl");
+        for (path, at, input) in [(&first, 1, 10), (&second, 2, 20)] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let content = codex(at, input).replace(r#""output_tokens":7"#, r#""output_tokens":0"#);
+            fs::write(path, format!("{content}\n")).unwrap();
+        }
+        let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+        for file in [&first, &second] {
+            let mut parser = Parser::new(Source::Codex, &namespace(file), None);
+            let event = parser
+                .parse_line(0, &fs::read(file).unwrap())
+                .unwrap()
+                .unwrap();
+            store
+                .apply_batch(&file_key(Source::Codex, file), &Cursor::default(), &[event])
+                .unwrap();
+        }
+        let old = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((old.records, old.total), (1, Some(20)));
+
+        let mut paths = SourcePaths {
+            codex: first.display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let partial = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((partial.records, partial.total), (1, Some(20)));
+        paths.codex = temp.path().display().to_string();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let corrected = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((corrected.records, corrected.total), (2, Some(30)));
+        assert_eq!(
+            synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+            0
+        );
+
+        let mut fresh = Store::open(&temp.path().join("new.sqlite3")).unwrap();
+        synchronize(&mut fresh, &paths, |_, _| {}).unwrap();
+        let totals = fresh.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+    }
+
+    #[test]
+    fn codex_old_projection_does_not_block_a_new_same_named_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("项目 A/usage.jsonl");
+        let new = temp.path().join("项目 B/usage.jsonl");
+        for (path, input) in [(&original, 10), (&new, 20)] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{}\n", codex_input(1, input))).unwrap();
+        }
+        let old = Parser::new(Source::Codex, &namespace(&original), None)
+            .parse_line(0, &fs::read(&original).unwrap())
+            .unwrap()
+            .unwrap();
+        for (index, order) in [[&original, &new], [&new, &original]]
+            .into_iter()
+            .enumerate()
+        {
+            let database = temp.path().join(format!("usage-{index}.sqlite3"));
+            Store::open(&database)
+                .unwrap()
+                .apply_batch("legacy", &Cursor::default(), std::slice::from_ref(&old))
+                .unwrap();
+            for log in order {
+                let paths = SourcePaths {
+                    codex: log.display().to_string(),
+                    ..absent_sources(temp.path())
+                };
+                synchronize(&mut Store::open(&database).unwrap(), &paths, |_, _| {}).unwrap();
+            }
+            let mut store = Store::open(&database).unwrap();
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!((totals.records, totals.total), (2, Some(30)));
+            let paths = SourcePaths {
+                codex: temp.path().display().to_string(),
+                ..absent_sources(temp.path())
+            };
+            assert_eq!(
+                synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn codex_archive_and_appended_plain_copy_count_the_prefix_once_in_every_order() {
+        for first_source in ["archive", "plain", "both"] {
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("usage.sqlite3");
+            let compressed = temp.path().join("archived/usage.jsonl.zst");
+            let plain = temp.path().join("sessions/usage.jsonl");
+            fs::create_dir(compressed.parent().unwrap()).unwrap();
+            fs::create_dir(plain.parent().unwrap()).unwrap();
+            let first = format!("{}\n", codex_input(1, 10));
+            fs::write(&compressed, archive(first.as_bytes())).unwrap();
+            fs::write(&plain, format!("{first}{}\n", codex_input(2, 20))).unwrap();
+            let mut store = Store::open(&database).unwrap();
+            let mut paths = absent_sources(temp.path());
+            if let Some(first) = match first_source {
+                "archive" => Some(&compressed),
+                "plain" => Some(&plain),
+                _ => None,
+            } {
+                paths.codex = first.display().to_string();
+                synchronize(&mut store, &paths, |_, _| {}).unwrap();
+            }
+            paths.codex = temp.path().display().to_string();
+            synchronize(&mut store, &paths, |_, _| {}).unwrap();
+            drop(store);
+            // An older database can correctly group snapshots of unequal lengths.
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .pragma_update(None, "user_version", 2)
+                .unwrap();
+            let mut store = Store::open(&database).unwrap();
+            assert_eq!(
+                synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+                0
+            );
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!(
+                (totals.records, totals.total),
+                (2, Some(30)),
+                "{first_source}"
+            );
+            assert_eq!(
+                synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn codex_repairs_an_already_counted_archive_when_its_plain_prefix_is_proven() {
+        use rusqlite::Connection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("usage.sqlite3");
+        let compressed = temp.path().join("usage.jsonl.zst");
+        let plain = temp.path().join("usage.jsonl");
+        let first = format!("{}\n", codex_input(1, 10));
+        fs::write(&compressed, archive(first.as_bytes())).unwrap();
+        fs::write(&plain, format!("{first}{}\n", codex_input(2, 20))).unwrap();
+        let mut paths = SourcePaths {
+            codex: plain.display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        let mut store = Store::open(&database).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+
+        let fixture = Connection::open(&database).unwrap();
+        let name = format!(
+            "{:016x}",
+            hash_bytes(rollout_name(&plain, RolloutKind::Plain).as_encoded_bytes())
+        );
+        fixture
+            .execute(
+                "UPDATE rollout_files SET name_key = 'hidden-from-the-old-importer'",
+                [],
+            )
+            .unwrap();
+        paths.codex = compressed.display().to_string();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        fixture
+            .execute("UPDATE rollout_files SET name_key = ?1", [&name])
+            .unwrap();
+        fixture.pragma_update(None, "user_version", 2).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (3, Some(40)));
+        drop(fixture);
+        drop(store);
+
+        paths.codex = temp.path().display().to_string();
+        let mut store = Store::open(&database).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+        assert_eq!(
+            synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+            0
+        );
+    }
+
+    #[test]
+    fn codex_legacy_rename_is_reconciled_with_a_verified_cursor() {
+        use rusqlite::Connection;
+
+        for already_duplicated in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("旧版用量.sqlite3");
+            let original = temp.path().join("原 名.jsonl");
+            let renamed = temp.path().join("新 名.jsonl");
+            let contents = format!("{}\n", codex_input(1, 10));
+            fs::write(&original, &contents).unwrap();
+            let mut store = Store::open(&database).unwrap();
+            let file = File::open(&original).unwrap();
+            let created = file.metadata().unwrap().created().ok();
+            let mut parser = Parser::new(Source::Codex, &namespace(&original), None);
+            let event = parser.parse_line(0, contents.as_bytes()).unwrap().unwrap();
+            let original_key = path_key(Source::Codex, &original);
+            let mut old = checkpoint(&parser, contents.len() as u64);
+            old.guard = guard(&mut BufReader::new(file), old.offset, created).unwrap();
+            store.apply_batch(&original_key, &old, &[event]).unwrap();
+            fs::rename(&original, &renamed).unwrap();
+            let paths = SourcePaths {
+                codex: renamed.display().to_string(),
+                ..absent_sources(temp.path())
+            };
+            if already_duplicated {
+                let fixture = Connection::open(&database).unwrap();
+                fixture
+                    .execute(
+                        "UPDATE sync_cursors SET state='rollout-retired:' WHERE cursor_key=?1",
+                        [&original_key],
+                    )
+                    .unwrap();
+                synchronize(&mut store, &paths, |_, _| {}).unwrap();
+                assert_eq!(
+                    store.report(&Query::default()).unwrap().totals.total,
+                    Some(20)
+                );
+                store.apply_batch(&original_key, &old, &[]).unwrap();
+            }
+            drop(store);
+            Connection::open(&database)
+                .unwrap()
+                .pragma_update(None, "user_version", if already_duplicated { 2 } else { 0 })
+                .unwrap();
+            for _ in 0..2 {
+                let mut store = Store::open(&database).unwrap();
+                synchronize(&mut store, &paths, |_, _| {}).unwrap();
+                let totals = store.report(&Query::default()).unwrap().totals;
+                assert_eq!(
+                    (totals.records, totals.total),
+                    (1, Some(10)),
+                    "{already_duplicated:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_physical_move_and_replaced_filename_keep_their_own_usage() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("usage.jsonl");
+        let moved = temp.path().join("移动 后/renamed.jsonl");
+        let archived = temp.path().join("usage.jsonl.zst");
+        let first = format!("{}\n", codex_input(1, 10));
+        fs::write(&original, &first).unwrap();
+        let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+        let paths = SourcePaths {
+            codex: temp.path().display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        fs::write(&archived, archive(first.as_bytes())).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        fs::create_dir(moved.parent().unwrap()).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        assert_eq!(
+            store.report(&Query::default()).unwrap().totals.total,
+            Some(10)
+        );
+        fs::write(&original, format!("{}\n", codex_input(2, 20))).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+        fs::write(&original, format!("{}\n", codex_input(3, 30))).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (3, Some(60)));
+    }
+
+    #[test]
+    fn codex_rename_and_replace_together_keep_the_same_total_in_both_orders() {
+        for moved_first in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("usage.sqlite3");
+            let active = temp.path().join("usage.jsonl");
+            let moved = temp.path().join("轮换 后.jsonl");
+            fs::write(&active, format!("{}\n", codex_input(1, 10))).unwrap();
+            let mut store = Store::open(&database).unwrap();
+            let paths = SourcePaths {
+                codex: temp.path().display().to_string(),
+                ..absent_sources(temp.path())
+            };
+            synchronize(&mut store, &paths, |_, _| {}).unwrap();
+            fs::rename(&active, &moved).unwrap();
+            fs::write(&active, format!("{}\n", codex_input(2, 20))).unwrap();
+            let order = if moved_first {
+                [&moved, &active]
+            } else {
+                [&active, &moved]
+            };
+            for path in order {
+                let file = RolloutPath::new(Source::Codex, path.clone(), RolloutKind::Plain);
+                visit_file(
+                    Source::Codex,
+                    &file,
+                    &RolloutCatalog::new(),
+                    &mut store,
+                    &mut SourceStats::default(),
+                    &mut |_| {},
+                )
+                .unwrap();
+            }
+            drop(store);
+            let mut store = Store::open(&database).unwrap();
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!(
+                (totals.records, totals.total),
+                (2, Some(30)),
+                "{moved_first:?}"
+            );
+            assert_eq!(
+                synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn codex_replays_a_split_alias_written_by_the_trial_version() {
+        use rusqlite::{Connection, params};
+
+        for (version, replacement, archive_first) in [
+            (1, 20, false),
+            (1, 200, false),
+            (1, 200, true),
+            (2, 200, false),
+            (2, 200, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("usage.sqlite3");
+            let plain = temp.path().join("usage.jsonl");
+            let compressed = temp.path().join("usage.jsonl.zst");
+            let scope = "file-shared-by-trial";
+            let first = format!("{}\n", codex_input(1, 10));
+            let second = format!("{}\n", codex_input(2, replacement));
+            fs::write(&plain, &second).unwrap();
+            fs::write(&compressed, archive(first.as_bytes())).unwrap();
+            {
+                let mut store = Store::open(&database).unwrap();
+                for contents in [&first, &second] {
+                    let event = Parser::new(Source::Codex, scope, None)
+                        .parse_line(0, contents.as_bytes())
+                        .unwrap()
+                        .unwrap();
+                    store
+                        .apply_batch("trial", &Cursor::default(), &[event])
+                        .unwrap();
+                }
+                assert_eq!(
+                    store.report(&Query::default()).unwrap().totals.total,
+                    Some(replacement)
+                );
+            }
+            let old = Connection::open(&database).unwrap();
+            if version == 1 {
+                old.execute_batch(
+                    "DROP INDEX rollout_by_physical_id;
+                 ALTER TABLE rollout_files DROP COLUMN physical_id;
+                 ALTER TABLE rollout_files DROP COLUMN prior_scope;",
+                )
+                .unwrap();
+            }
+            old.pragma_update(None, "user_version", version).unwrap();
+            for (path, kind, contents) in [
+                (&plain, RolloutKind::Plain, second),
+                (&compressed, RolloutKind::Compressed, first),
+            ] {
+                let key = file_key(Source::Codex, path);
+                let name = format!(
+                    "{:016x}",
+                    hash_bytes(rollout_name(path, kind).as_encoded_bytes())
+                );
+                old.execute(
+                "INSERT INTO rollout_files (cursor_key, name_key, namespace, compressed, content_length, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    key,
+                    name,
+                    scope,
+                    matches!(kind, RolloutKind::Compressed),
+                    contents.len() as i64,
+                    hash_bytes(contents.as_bytes()) as i64
+                ],
+            )
+            .unwrap();
+            }
+            drop(old);
+            let mut store = Store::open(&database).unwrap();
+            let paths = SourcePaths {
+                codex: temp.path().display().to_string(),
+                ..absent_sources(temp.path())
+            };
+            if version == 2 && archive_first {
+                let archive_only = SourcePaths {
+                    codex: compressed.display().to_string(),
+                    ..paths.clone()
+                };
+                synchronize(&mut store, &archive_only, |_, _| {}).unwrap();
+                let totals = store.report(&Query::default()).unwrap().totals;
+                assert_eq!((totals.records, totals.total), (1, Some(replacement)));
+            }
+            let order = if archive_first {
+                [
+                    (&compressed, RolloutKind::Compressed),
+                    (&plain, RolloutKind::Plain),
+                ]
+            } else {
+                [
+                    (&plain, RolloutKind::Plain),
+                    (&compressed, RolloutKind::Compressed),
+                ]
+            };
+            let files =
+                order.map(|(path, kind)| RolloutPath::new(Source::Codex, path.clone(), kind));
+            let catalog = files.iter().map(|file| (file.key.as_str(), file)).collect();
+            audit_rollouts(&mut store, &catalog).unwrap();
+            for file in &files {
+                visit_file(
+                    Source::Codex,
+                    file,
+                    &catalog,
+                    &mut store,
+                    &mut SourceStats::default(),
+                    &mut |_| {},
+                )
+                .unwrap();
+            }
+            drop(store);
+            let mut store = Store::open(&database).unwrap();
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!(
+                (totals.records, totals.total),
+                (2, Some(10 + replacement)),
+                "{version} {replacement} {archive_first}"
+            );
+            assert_eq!(
+                synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].changes,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn codex_only_reuses_one_plain_identity_per_verified_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("usage.jsonl.zst");
+        let contents = format!("{}\n", codex(1, 10));
+        fs::write(&archive_path, archive(contents.as_bytes())).unwrap();
+        let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+        let paths = SourcePaths {
+            codex: temp.path().display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        for dir in ["first", "second"] {
+            let dir = temp.path().join(dir);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("usage.jsonl"), &contents).unwrap();
+        }
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (2, Some(34)));
+    }
+
+    #[test]
+    fn codex_verifies_sibling_copies_without_hiding_other_same_named_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        for dir in ["first", "second", "third"] {
+            fs::create_dir(temp.path().join(dir)).unwrap();
+        }
+        let shared = format!("{}\n", codex(1, 10));
+        let other = format!("{}\n", codex(2, 20));
+        for dir in ["first", "second"] {
+            fs::write(temp.path().join(dir).join("usage.jsonl"), &shared).unwrap();
+        }
+        fs::write(
+            temp.path().join("first/usage.jsonl.zst"),
+            archive(shared.as_bytes()),
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("third/usage.jsonl.zst"),
+            archive(other.as_bytes()),
+        )
+        .unwrap();
+        let paths = SourcePaths {
+            codex: temp.path().display().to_string(),
+            ..absent_sources(temp.path())
+        };
+        let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (3, Some(61)));
     }
 
     #[test]

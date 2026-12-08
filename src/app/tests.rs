@@ -9,6 +9,7 @@ fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
     };
     let settings = directory.path().join("settings.json");
     let mut previous = serde_json::json!({ "paths": &paths, "codex_review_luna": true });
+    previous["source_sync"] = serde_json::json!({ "codex": { "checked_at": "损坏" } });
     fs::write(&settings, previous.to_string()).unwrap();
     let (loaded, error) = load_preferences(directory.path());
     assert!(!error);
@@ -18,9 +19,14 @@ fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
     fs::write(&settings, previous.to_string()).unwrap();
     let backend = Backend::open_in(directory.path().to_owned()).unwrap();
     assert_eq!(backend.settings(), (paths.clone(), Theme::NeutralBlue));
-    for (index, theme) in [Theme::WarmIndigo, Theme::ClassicTeal, Theme::NeutralBlue, Theme::NeutralBlue]
-        .into_iter()
-        .enumerate()
+    for (index, theme) in [
+        Theme::WarmIndigo,
+        Theme::ClassicTeal,
+        Theme::NeutralBlue,
+        Theme::NeutralBlue,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let id = index as u64 + 1;
         backend.set_settings(paths.clone(), theme, id);
@@ -51,6 +57,99 @@ fn event(source: Source, key: &str, total: u64) -> UsageEvent {
         recorded_cost: None,
         revision: None,
     }
+}
+
+#[test]
+fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join(PREFERENCES_NAME);
+    let malformed = br#"{"paths":{"codex":"unterminated"#;
+    fs::write(&settings, malformed).unwrap();
+    let backend = Backend::open_in(directory.path().to_owned()).unwrap();
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_secs(3)),
+        Ok(Update::Error(_))
+    ));
+    backend.sync(false);
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_secs(3)),
+        Ok(Update::Error(_))
+    ));
+    assert_eq!(fs::read(&settings).unwrap(), malformed);
+
+    let absent = directory
+        .path()
+        .join("absent")
+        .to_string_lossy()
+        .into_owned();
+    let paths = SourcePaths {
+        claude: absent.clone(),
+        codex: absent.clone(),
+        opencode: absent.clone(),
+        gemini: absent.clone(),
+        antigravity: absent,
+    };
+    backend.set_settings(paths.clone(), Theme::ClassicTeal, 42);
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_secs(3)),
+        Ok(Update::SettingsFinished {
+            request_id: 42,
+            saved: true
+        })
+    ));
+    assert_eq!(load_preferences(directory.path()).0.paths, paths);
+    let backup = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("settings.unreadable-")
+        })
+        .unwrap();
+    assert_eq!(fs::read(backup).unwrap(), malformed);
+}
+
+#[test]
+fn broken_legacy_diagnostics_do_not_reset_preferences_on_sync() {
+    let directory = tempfile::tempdir().unwrap();
+    let absent = directory
+        .path()
+        .join("absent")
+        .to_string_lossy()
+        .into_owned();
+    let paths = SourcePaths {
+        claude: absent.clone(),
+        codex: absent.clone(),
+        opencode: absent.clone(),
+        gemini: absent.clone(),
+        antigravity: absent,
+    };
+    let contents = serde_json::json!({
+        "paths": &paths, "theme": "classic-teal", "codex_review_luna": true,
+        "source_sync": { "codex": { "checked_at": "invalid" } }
+    })
+    .to_string();
+    let settings = directory.path().join(PREFERENCES_NAME);
+    fs::write(&settings, &contents).unwrap();
+    let backend = Backend::open_in(directory.path().to_owned()).unwrap();
+    assert_eq!(backend.settings(), (paths, Theme::ClassicTeal));
+    assert!(backend.codex_review_luna());
+    backend.sync(true);
+    loop {
+        match backend
+            .updates
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+        {
+            Update::Sync { busy: false, .. } => break,
+            Update::Error(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(fs::read_to_string(settings).unwrap(), contents);
+    assert!(directory.path().join(SYNC_STATE_NAME).is_file());
 }
 
 fn await_report(backend: &Backend, expected_id: u64, expected_query: &Query) -> Box<Report> {
@@ -197,6 +296,71 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
 }
 
 #[test]
+fn quick_report_overtakes_a_queued_sorted_page_on_one_hundred_thousand_records() {
+    use crate::domain::UsageSort;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join(DATABASE_NAME);
+    let mut store = Store::open(&database).unwrap();
+    let records = (1..=100_000)
+        .map(|value| event(Source::Codex, &value.to_string(), value))
+        .collect::<Vec<_>>();
+    store
+        .apply_batch("fixture", &Cursor::default(), &records)
+        .unwrap();
+    drop(records);
+    drop(store);
+
+    let mut queue = ReadQueue::default();
+    queue.pending.push_back(ReadRequest::Query {
+        target: ReadTarget::UsagePage(
+            UsageOptions {
+                sort: UsageSort::Tokens,
+                ..UsageOptions::default()
+            },
+            UsagePosition::First,
+        ),
+        id: 1,
+        query: Query::default(),
+    });
+    queue.pending.push_back(ReadRequest::Query {
+        target: ReadTarget::Report(ReportTarget::Quick),
+        id: 2,
+        query: Query {
+            source: Some("empty".into()),
+            ..Query::default()
+        },
+    });
+    assert!(queue.should_yield_usage_page(queue.usage_generation));
+    let queue = Mutex::new(queue);
+    let settings = Mutex::new(SettingsState {
+        preferences: Preferences::default(),
+        sync: SyncState::default(),
+    });
+    let (ready, wakeups) = mpsc::channel();
+    let (updates, received) = mpsc::channel();
+    let sender = UpdateSender {
+        updates,
+        wake: Arc::new(Mutex::new(None)),
+    };
+
+    thread::scope(|scope| {
+        scope.spawn(|| run_reports(&database, &queue, wakeups, &settings, &sender));
+        drop(ready);
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(
+            received.recv_timeout(timeout).unwrap(),
+            Update::Report { request_id: 2, report, .. } if report.totals.records == 0
+        ));
+        assert!(matches!(
+            received.recv_timeout(timeout).unwrap(),
+            Update::UsagePage { request_id: 1, page: Some(page) }
+                if page.rows.len() == 12 && page.rows[0].totals.total == Some(100_000)
+        ));
+    });
+}
+
+#[test]
 fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_change() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(
@@ -204,9 +368,10 @@ fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_cha
         r#"{"paths":{"codex":"合成 归档"},"status":null}"#,
     )
     .unwrap();
-    let (mut preferences, error) = load_preferences(directory.path());
+    let (preferences, error) = load_preferences(directory.path());
     assert!(!error);
-    assert!(preferences.source_sync.is_empty());
+    let mut state = load_sync_state(directory.path(), &preferences.paths);
+    assert!(state.source_sync.is_empty());
     let run = |io_errors| {
         let mut stats: SyncStats = std::array::from_fn(|_| SourceStats::default());
         stats[1] = SourceStats {
@@ -219,16 +384,15 @@ fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_cha
         };
         stats
     };
-    preferences.record_sync(100, run(0));
-    preferences.record_sync(200, run(1));
-    save_preferences(directory.path(), &preferences).unwrap();
-    let (mut refreshed, error) = load_preferences(directory.path());
-    assert!(!error);
+    state.record_sync(100, run(0));
+    state.record_sync(200, run(1));
+    save_json(directory.path(), SYNC_STATE_NAME, &state).unwrap();
+    let mut refreshed = load_sync_state(directory.path(), &preferences.paths);
     let codex = &refreshed.source_sync["codex"];
     assert_eq!(codex.checked_at, 200);
     assert_eq!(codex.last_success_at, Some(100));
     assert_eq!(codex.io_errors, 1);
-    refreshed.apply_paths(SourcePaths {
+    refreshed.apply_paths(&SourcePaths {
         codex: "另一目录".into(),
         ..SourcePaths::default()
     });

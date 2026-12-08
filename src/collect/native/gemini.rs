@@ -24,11 +24,27 @@ pub(super) fn roots() -> Vec<PathBuf> {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Usage {
-    input: u64,
-    output: u64,
+    input: Option<u64>,
+    output: Option<u64>,
     cached: u64,
     thoughts: u64,
     tool: u64,
+}
+
+impl Usage {
+    fn tokens(&self) -> Option<crate::domain::Tokens> {
+        // The prompt count includes cache hits. Tool-use prompts and thinking
+        // are separate fields in GenerateContent usage metadata.
+        let fresh = match self.input {
+            Some(input) => Some(input.checked_sub(self.cached)?.checked_add(self.tool)?),
+            None => None,
+        };
+        let output = match self.output {
+            Some(output) => Some(output.checked_add(self.thoughts)?),
+            None => None,
+        };
+        disjoint_tokens(fresh, output, self.cached, 0)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -52,8 +68,8 @@ impl Message {
         if self.kind != "gemini" {
             return Ok(());
         }
-        if usage.input == 0
-            && usage.output == 0
+        if usage.input.unwrap_or_default() == 0
+            && usage.output.unwrap_or_default() == 0
             && usage.cached == 0
             && usage.thoughts == 0
             && usage.tool == 0
@@ -68,21 +84,7 @@ impl Message {
             batch.skip();
             return Ok(());
         }
-        // The effective prompt already includes cache hits. Tool-use prompts
-        // and thinking are separate fields in GenerateContent usage metadata.
-        let tokens = usage
-            .input
-            .checked_sub(usage.cached)
-            .and_then(|fresh| fresh.checked_add(usage.tool))
-            .and_then(|fresh| {
-                disjoint_tokens(
-                    fresh,
-                    usage.output.checked_add(usage.thoughts)?,
-                    usage.cached,
-                    0,
-                )
-            });
-        let Some(tokens) = tokens else {
+        let Some(tokens) = usage.tokens() else {
             batch.skip();
             return Ok(());
         };
@@ -103,10 +105,11 @@ impl Message {
 pub(super) fn append_log(
     reader: &mut impl BufRead,
     length: u64,
+    offset: u64,
     revision: i64,
     batch: &mut Batch<'_>,
-) -> Result<bool, ScanError> {
-    lines(reader, length, batch, |line, batch| {
+) -> Result<u64, ScanError> {
+    lines(reader, length, offset, batch, |line, batch| {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }

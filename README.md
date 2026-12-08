@@ -15,6 +15,8 @@ LiteToken 是一个带系统托盘的原生 Windows 桌面应用。它从本机 
 
 用量浮窗在托盘图标旁打开，点击别处或按 Esc 即可收起。浮窗收起时释放窗口资源。
 
+主窗口顶部的「日期范围」同时作用于总用量、用量分布和排行。趋势可切换「按日／按周／按月」。超过 58 组时，相邻分组合并为连续时段并按段合计。鼠标悬停可查看该段的起止日期和合计。
+
 主窗口可在用量排行标题旁切换「模型／工具」。点击排行中的模型或工具会同步选中顶部对应筛选项。再次点击已选中的模型，或在顶部选择「全部模型」，即可恢复当前范围内的全部模型。排行按面板高度自动分页，有多页时在底部显示页码和翻页按钮。
 
 主窗口点「明细」会在同一个窗口打开用量明细。点趋势柱或日历日期可查看相应时段，沿用概览的工具和模型筛选。「清除时段」将明细扩展到概览日期范围。点左上角「返回概览」可回到原筛选、图表和滚动位置。
@@ -31,11 +33,21 @@ LiteToken 是一个带系统托盘的原生 Windows 桌面应用。它从本机 
 | Gemini CLI | `%USERPROFILE%\.gemini\tmp` 下各项目的 `chats` |
 | Antigravity | `%USERPROFILE%\.gemini` 下 `antigravity-cli`、`antigravity`、`antigravity-acp` 的 `brain` 会话日志 |
 
-应用识别 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME` 以及 OpenCode 的 `XDG_DATA_HOME` 和 `OPENCODE_DB`。主窗口的「设置」可指定会话目录或文件，留空即自动发现。Codex 支持普通 `.jsonl` 和压缩 `.jsonl.zst`，两种形态同时存在时优先读普通文件。OpenCode 同时读取 SQLite 的 V1 和 V2 消息表，同一会话的同一条消息计一次。Gemini CLI 支持旧 JSON 和 JSONL 会话。Antigravity 读取包含 Token 字段的已完成响应。超过 2 MiB 的单条记录计入跳过数。
+应用识别 `CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME` 以及 OpenCode 的 `XDG_DATA_HOME` 和 `OPENCODE_DB`。主窗口的「设置」可指定会话目录或文件，留空即自动发现。
+
+- Claude Code 和 Codex 缺少可用会话标识时，使用各自的文件身份区分记录。日志轮换时保留旧文件的身份，移动后的同一文件沿用身份。Codex 支持 `.jsonl` 和 `.jsonl.zst`，普通日志与归档通过内容前缀核验后共用记录，解压后追加的新记录单独计入。能够核实的多层分叉响应追溯到原会话。
+- Codex 的归档可以通过已保存的文件名标识和内容指纹认回轮换前的日志。归档和普通日志均可用较短一方的前缀核对。旧版匿名文件改名时会先核验旧游标，再依据整个已导入前缀匹配旧记录。
+- 普通日志只对已完整写入的行计算匹配前缀。已与归档共享前缀的日志继续追加时，会再次核对重叠的记录。确认内容分开后，两份日志的真实明细单独保留。
+- Codex 会保留分叉响应的原会话、序号、标识和统计字段。同一序号出现不同的响应标识时，会重新计算之前的合并结果并保留各条可核查的记录。
+- OpenCode 同时读取 SQLite 的 V1 和 V2 消息表，同一会话的同一条消息计一次。日志内有明确的正金额时，即使缺少 Token 字段也保留金额。
+- Gemini CLI 支持旧 JSON 和 JSONL 会话，同一消息优先采用 JSONL。已经观察过的 JSONL 消息仅在内容有变化时重新参与更新，修改文件时间不会使原有消息覆盖已知的新记录。
+- Antigravity 读取含用量的已完成响应。Gemini 和 Antigravity 的 JSONL 在前缀经过校验后从上次提交的行位置继续同步。超过 2 MiB 的单条记录计入跳过数。
 
 ## 本地数据与费用
 
-首次同步读取已有日志，之后按保存的位置增量同步。标准化用量和同步游标保存在 `%LOCALAPPDATA%\LiteToken\usage.sqlite3`，数据源设置和最近同步状态保存在同目录的 `settings.json`。同步期间 SQLite 可能在该目录生成 `usage.sqlite3-wal` 和 `usage.sqlite3-shm`。Codex 压缩归档按文件提交，校验通过后用量和游标同时入库。升级沿用原有用量库，包括旧版已保存的日汇总和日期优先策略。
+首次同步读取已有日志，之后按保存的游标和文件状态检查更新。标准化用量和同步游标保存在 `%LOCALAPPDATA%\LiteToken\usage.sqlite3`。同一目录中的 `settings.json` 保存用户设置，`sync-state.json` 保存最近同步状态。同步期间 SQLite 可能在该目录生成 `usage.sqlite3-wal` 和 `usage.sqlite3-shm`。Codex 压缩归档按文件提交，校验通过后用量和游标同时入库。
+
+从旧版本升级后，首次同步会重新核对仍可读取的日志。已有日汇总和缺少重建证据的历史记录继续保留。用户设置文件损坏时可以继续查看已入库用量。重新保存设置时，程序会另存损坏的原文件，随后恢复同步。
 
 后台同步期间可用日期、工具和模型筛选已入库的记录。同步结束后，打开的用量界面会刷新统计。
 
@@ -58,7 +70,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-可执行文件位于 `target\release\LiteToken.exe`。[并行开发方案与资源预算](docs/PLAN.md)
+Release 构建输出到 `target\release\LiteToken.exe`，新构建覆盖同名文件。Release 目录只保留这一份 EXE，发布包内也使用文件名 `LiteToken.exe`。[并行开发方案与资源预算](docs/PLAN.md)
 
 Slint 界面和图标都编译进同一个 EXE，字体由 Windows 提供。主窗口底部的「关于」可查看 Slint 授权信息。
 

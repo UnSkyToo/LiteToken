@@ -5,6 +5,7 @@
 - 以首版目标、里程碑和验收条件组织开发任务。[开发计划](docs/PLAN.md)
 - 变更数据源、桌面交互、发布方式或 Token 口径时，同步更新对应文档。
 - 提交信息遵循仓库的提交规范。[Git 提交规范](docs/git-commit-convention.md)
+- 本地 Release 交付固定为 `target/release/LiteToken.exe`。每次交付前核对该目录仅保留当前构建的这一份 EXE。发布包内的可执行文件也统一命名为 `LiteToken.exe`。
 
 ## 数据处理
 
