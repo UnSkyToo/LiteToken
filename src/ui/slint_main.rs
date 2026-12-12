@@ -276,6 +276,7 @@ pub(super) fn show() -> Result<(), String> {
         .ok_or_else(|| "无法加载 LiteToken 主窗口。".to_owned())?;
     hook_controls(&window);
     apply_appearance(window.global::<Appearance>());
+    window.set_app_version(env!("CARGO_PKG_VERSION").into());
     window.set_data(data);
     window.set_sync_tools(list(
         Source::ALL.iter().map(|tool| tool.label().into()).collect(),

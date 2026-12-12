@@ -17,7 +17,7 @@ fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
 
     previous["theme"] = "future-theme".into();
     fs::write(&settings, previous.to_string()).unwrap();
-    let backend = Backend::open_in(directory.path().to_owned()).unwrap();
+    let backend = Backend::open_in(directory.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
     assert_eq!(backend.settings(), (paths.clone(), Theme::NeutralBlue));
     for (index, theme) in [
         Theme::WarmIndigo,
@@ -65,7 +65,8 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
     let settings = directory.path().join(PREFERENCES_NAME);
     let malformed = br#"{"paths":{"codex":"unterminated"#;
     fs::write(&settings, malformed).unwrap();
-    let backend = Backend::open_in(directory.path().to_owned()).unwrap();
+    let interval = Duration::from_millis(80);
+    let backend = Backend::open_in(directory.path().to_owned(), interval).unwrap();
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
         Ok(Update::Error(_))
@@ -74,6 +75,10 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
         Ok(Update::Error(_))
+    ));
+    assert!(matches!(
+        backend.updates.recv_timeout(interval * 3),
+        Err(RecvTimeoutError::Timeout)
     ));
     assert_eq!(fs::read(&settings).unwrap(), malformed);
 
@@ -133,7 +138,7 @@ fn broken_legacy_diagnostics_do_not_reset_preferences_on_sync() {
     .to_string();
     let settings = directory.path().join(PREFERENCES_NAME);
     fs::write(&settings, &contents).unwrap();
-    let backend = Backend::open_in(directory.path().to_owned()).unwrap();
+    let backend = Backend::open_in(directory.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
     assert_eq!(backend.settings(), (paths, Theme::ClassicTeal));
     assert!(backend.codex_review_luna());
     backend.sync(true);
@@ -177,6 +182,103 @@ fn await_report(backend: &Backend, expected_id: u64, expected_query: &Query) -> 
 }
 
 #[test]
+fn periodic_sync_imports_complete_appends_without_a_window() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let log = root.join("后台 用量.jsonl");
+    let missing = root.join("missing").to_string_lossy().into_owned();
+    let initial = concat!(
+        r#"{"type":"assistant","timestamp":"2026-12-08T03:00:00Z","message":{"id":"first","model":"synthetic","usage":{"input_tokens":40,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        "\n",
+    );
+    let appended = concat!(
+        r#"{"type":"assistant","timestamp":"2026-12-09T03:00:00Z","message":{"id":"second","model":"synthetic","usage":{"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        "\n",
+    );
+    fs::write(&log, initial).unwrap();
+    save_preferences(
+        root,
+        &Preferences {
+            paths: SourcePaths {
+                claude: log.to_string_lossy().into_owned(),
+                codex: missing.clone(),
+                opencode: missing.clone(),
+                gemini: missing.clone(),
+                antigravity: missing,
+            },
+            ..Preferences::default()
+        },
+    )
+    .unwrap();
+    let backend = Backend::open_in(root.to_owned(), Duration::from_millis(120)).unwrap();
+    let wait_for_sync = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match backend
+                .updates
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("periodic sync should complete with no UI request")
+            {
+                Update::Sync {
+                    status,
+                    busy: false,
+                } => {
+                    assert!(status.contains("Claude Code 1 个文件"), "{status}");
+                    return;
+                }
+                Update::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+    };
+
+    wait_for_sync();
+    let reader = ReportReader::open(&root.join(DATABASE_NAME)).unwrap();
+    let totals = || reader.report(&Query::default(), false).unwrap().totals;
+    let initial = totals();
+    assert_eq!((initial.records, initial.total), (1, Some(42)));
+
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let line = appended.as_bytes();
+    file.write_all(&line[..line.len() - 1]).unwrap();
+    wait_for_sync();
+    let partial = totals();
+    assert_eq!((partial.records, partial.total), (1, Some(42)));
+    file.write_all(b"\n").unwrap();
+    drop(file);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        wait_for_sync();
+        let imported = totals();
+        if imported.records == 2 {
+            assert_eq!(imported.total, Some(50));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the appended line should be imported"
+        );
+    }
+
+    let Backend {
+        requests,
+        report_ready,
+        updates,
+        ..
+    } = backend;
+    drop(requests);
+    drop(report_ready);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match updates.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => panic!("background threads should exit"),
+            Ok(_) => {}
+        }
+    }
+}
+
+#[test]
 fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("测试 用量");
@@ -207,7 +309,7 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     .unwrap();
 
     let database = directory.join(DATABASE_NAME);
-    let backend = Backend::open_in(directory).unwrap();
+    let backend = Backend::open_in(directory, BACKGROUND_SYNC_INTERVAL).unwrap();
     let all = Query::default();
     backend.request_report(ReportTarget::Quick, 1, all.clone());
     assert_eq!(await_report(&backend, 1, &all).totals.records, 0);

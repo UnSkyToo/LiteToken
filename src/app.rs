@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ use crate::store::{ReportReader, Store};
 mod tests;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
+const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DATABASE_NAME: &str = "usage.sqlite3";
 const PREFERENCES_NAME: &str = "settings.json";
 const SYNC_STATE_NAME: &str = "sync-state.json";
@@ -279,10 +280,10 @@ impl Backend {
             .map(PathBuf::from)
             .ok_or_else(|| "无法定位 Windows 本地应用数据目录。".to_owned())?
             .join("LiteToken");
-        Self::open_in(directory)
+        Self::open_in(directory, BACKGROUND_SYNC_INTERVAL)
     }
 
-    fn open_in(directory: PathBuf) -> Result<Self, String> {
+    fn open_in(directory: PathBuf, background_interval: Duration) -> Result<Self, String> {
         fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
         let (preferences, config_error) = load_preferences(&directory);
         let sync = load_sync_state(&directory, &preferences.paths);
@@ -346,9 +347,7 @@ impl Backend {
                 }
                 worker.open_store();
                 let _ = initialized_tx.send(());
-                while let Ok(request) = request_rx.recv() {
-                    worker.handle(request);
-                }
+                worker.run(request_rx, background_interval);
             })
             .map_err(|_| "无法启动 LiteToken 后台线程。".to_owned())?;
         Ok(Self {
@@ -601,6 +600,33 @@ fn run_reports(
 }
 
 impl SyncWorker {
+    fn run(&mut self, requests: Receiver<Request>, background_interval: Duration) {
+        let mut next_background = Instant::now() + background_interval;
+        loop {
+            let received = if self.config_error {
+                requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                requests.recv_timeout(next_background.saturating_duration_since(Instant::now()))
+            };
+            let request = match received {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    next_background = Instant::now() + background_interval;
+                    // An explicit request may have claimed the slot as the wait expired.
+                    if self.sync_pending.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    Request::Sync(true)
+                }
+            };
+            self.handle(request);
+            if let Some(completed) = self.last_sync {
+                next_background = next_background.max(completed + background_interval);
+            }
+        }
+    }
+
     fn handle(&mut self, request: Request) {
         match request {
             Request::Sync(force) => {
@@ -719,7 +745,6 @@ impl SyncWorker {
             })
             .ok()
         });
-        self.last_sync = Some(Instant::now());
         match result {
             Some(stats) => {
                 let status = sync_status(&stats);
@@ -743,6 +768,7 @@ impl SyncWorker {
                 });
             }
         }
+        self.last_sync = Some(Instant::now());
     }
 }
 

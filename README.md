@@ -6,7 +6,7 @@ LiteToken 是一个带系统托盘的原生 Windows 桌面应用。它从本机 
 
 - Windows 11 x64 首发，提供可双击运行的 `LiteToken.exe` 和便携 ZIP。
 - 托盘右键浮窗可查看近期用量和预估费用，并提供打开主界面、立即同步及退出。主窗口提供热力图、日周月趋势、模型单价和筛选。
-- 读取 Claude Code、Codex CLI、OpenCode、Gemini CLI 和 Antigravity 的本地用量，支持历史导入和按需同步。
+- 读取 Claude Code、Codex CLI、OpenCode、Gemini CLI 和 Antigravity 的本地用量，支持历史导入、按需同步和低频后台同步。
 - 采用 Rust、Slint 和 SQLite，按发布体积、托盘空闲内存、主窗口内存和导入峰值验收。
 
 ## 运行
@@ -49,13 +49,13 @@ LiteToken 是一个带系统托盘的原生 Windows 桌面应用。它从本机 
 
 从旧版本升级后，首次同步会重新核对仍可读取的日志。已有日汇总和缺少重建证据的历史记录继续保留。用户设置文件损坏时可以继续查看已入库用量。重新保存设置时，程序会另存损坏的原文件，随后恢复同步。
 
-后台同步期间可用日期、工具和模型筛选已入库的记录。同步结束后，打开的用量界面会刷新统计。
+LiteToken 驻留托盘时，每次同步完成 15 分钟后会再次增量检查。打开用量界面或点「立即同步」可以提前检查。后台同步期间可继续查看和筛选已入库的记录，完成后刷新已打开的用量界面。
 
 主窗口底部提供「立即同步」和「关于」，单行状态显示最近检查与当前数据覆盖。点击状态可打开「同步详情」，按工具查看检查路径、最近成功同步时间、已入库日期，以及最近一次检查中跳过的记录和读取异常。点击面板右上角的关闭图标或按 Esc 返回主窗口。
 
 在「设置」中点选「中性灰蓝」「暖灰靛紫」或「经典青灰」，主窗口和托盘浮窗会立即预览。点「保存」记住选择，点「取消」恢复上次保存的配色。默认使用中性灰蓝，三套主题都跟随 Windows 的亮色、深色及高对比度设置。
 
-本地用量以新增输入、输出、缓存读取和缓存写入展示。预估费用以 USD 显示。OpenCode 记录的正值费用和已知免费渠道记录的零金额按日志保留。其余已知模型按公开 API 参考价估算，DeepSeek V4 Pro 采用公开高峰费率。实际扣费以使用渠道的账单为准。[OpenAI API 定价](https://developers.openai.com/api/docs/pricing?context-length=short) · [Claude API 定价](https://platform.claude.com/docs/en/about-claude/pricing) · [Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing) · [Kimi API 单价](https://platform.kimi.ai/zh-hans) · [DeepSeek API 单价](https://api-docs.deepseek.com/quick_start/pricing/)
+本地用量以新增输入、输出、缓存读取和缓存写入展示。预估费用以 USD 显示。OpenCode 记录的正值费用和已知免费渠道记录的零金额按日志保留。其余已知模型按公开短上下文 API 参考价估算，DeepSeek 采用公开高峰费率。实际扣费以使用渠道的账单为准。[OpenAI API 定价](https://developers.openai.com/api/docs/pricing?context-length=short) · [Claude API 定价](https://platform.claude.com/docs/en/about-claude/pricing) · [Gemini API 定价](https://ai.google.dev/gemini-api/docs/pricing) · [Kimi API 定价](https://platform.kimi.ai/docs/pricing/chat) · [DeepSeek API 定价](https://api-docs.deepseek.com/quick_start/pricing/) · [Z.AI API 定价](https://docs.z.ai/guides/overview/pricing) · [MiniMax API 定价](https://platform.minimax.io/docs/pricing/overview)
 
 在 Slint 主窗口点预估费用旁的图标可打开「费用详情」，查看当前筛选的计价覆盖率、数据日期、金额来源和按工具、模型整理的未计价原因。历史日汇总的金额单独展示，覆盖率按逐条记录计算。
 
@@ -72,6 +72,6 @@ cargo build --release --locked
 
 Release 构建输出到 `target\release\LiteToken.exe`，新构建覆盖同名文件。Release 目录只保留这一份 EXE，发布包内也使用文件名 `LiteToken.exe`。[并行开发方案与资源预算](docs/PLAN.md)
 
-Slint 界面和图标都编译进同一个 EXE，字体由 Windows 提供。主窗口底部的「关于」可查看 Slint 授权信息。
+Slint 界面和图标都编译进同一个 EXE，字体由 Windows 提供。主窗口底部的「关于」显示当前 LiteToken 应用版本和 Slint 授权信息。
 
 界面使用简体中文，工具名、模型名和路径可显示英文。Slint 使用基础 Unicode 断词与换行规则，以减小单个 EXE 的体积。

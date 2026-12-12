@@ -4,7 +4,7 @@ use crate::domain::{Source, Tokens};
 // count produces units of 10^-12 USD, so reports only round when displayed.
 pub const UNITS_PER_USD: u128 = 1_000_000_000_000;
 const UNITS_PER_CENT: u128 = UNITS_PER_USD / 100;
-pub const PRICE_TABLE_DATE: &str = "2026-12-03";
+pub const PRICE_TABLE_DATE: &str = "2026-12-12";
 pub const CODEX_AUTO_REVIEW_MODEL: &str = "codex-auto-review";
 pub const CODEX_AUTO_REVIEW_LUNA_MODEL: &str = "gpt-5.6-luna";
 
@@ -152,8 +152,10 @@ pub fn model_rates(model: &str) -> Option<Rates> {
         Some(("openai", id)) if id.starts_with("gpt-") => id,
         Some(("anthropic", id)) if id.starts_with("claude-") => id,
         Some(("google" | "models", id)) if id.starts_with("gemini-") => id,
-        Some(("moonshotai" | "moonshot", "kimi-k3")) => "kimi-k3",
-        Some(("deepseek", "deepseek-v4-pro")) => "deepseek-v4-pro",
+        Some(("moonshotai" | "moonshot", id)) if id.starts_with("kimi-") => id,
+        Some(("deepseek", id)) if id.starts_with("deepseek-") => id,
+        Some(("zai" | "zhipuai", id)) if id.starts_with("glm-") => id,
+        Some(("minimax", id)) if id.starts_with("MiniMax-") || id.starts_with("minimax-") => id,
         Some(_) => return None,
         None => model,
     };
@@ -164,10 +166,12 @@ pub fn model_rates(model: &str) -> Option<Rates> {
 }
 
 // Published standard short-context text API rates. The two write columns
-// correspond to 30 min / 12 h for GPT and 5 min / 1 h for Claude.
+// correspond to 30 min / 12 h for GPT and 5 min / 1 h for Claude and Kimi.
 fn published_rates(model: &str) -> Option<Rates> {
     let (input, output, cache_read, cache_write, cache_write_extended) = match model {
-        "gpt-6.2-astra" => (8_000_000, 40_000_000, 400_000, 10_000_000, 20_000_000),
+        "gpt-6.3-astra" | "gpt-6.2-astra" => {
+            (8_000_000, 40_000_000, 400_000, 10_000_000, 20_000_000)
+        }
         "gpt-6.2-sol" | "gpt-6.1-sol" => (2_000_000, 10_000_000, 100_000, 2_500_000, 5_000_000),
         "gpt-6-astra" => (10_000_000, 50_000_000, 1_000_000, 12_500_000, 25_000_000),
         "gpt-6.1-terra" => (1_000_000, 5_000_000, 50_000, 1_250_000, 2_500_000),
@@ -193,11 +197,25 @@ fn published_rates(model: &str) -> Option<Rates> {
         "gemini-4-neon" => (3_000_000, 15_000_000, 150_000, 0, 0),
         "gemini-4-hydrogen" => (1_500_000, 7_500_000, 75_000, 0, 0),
         "gemini-3.8-flash" => (750_000, 3_750_000, 75_000, 0, 0),
+        "gemini-3.5-flash-lite" => (300_000, 2_500_000, 30_000, 0, 0),
         "gemini-3.1-pro-preview" => (2_000_000, 12_000_000, 200_000, 0, 0),
         "gemini-2.5-flash-lite" => (100_000, 400_000, 10_000, 0, 0),
+        "kimi-k3.1-pro" => (2_000_000, 10_000_000, 200_000, 2_000_000, 4_000_000),
+        "kimi-k3.1-pro-highspeed" => (4_000_000, 20_000_000, 200_000, 4_000_000, 0),
         "kimi-k3" => (3_000_000, 15_000_000, 300_000, 3_000_000, 0),
-        // Use the published peak API reference rate for V4 Pro.
+        // DeepSeek reference rates use the published peak tier.
+        "deepseek-flash"
+        | "deepseek-v4.1-flash"
+        | "deepseek-v4.1-flash-1017"
+        | "deepseek-v4-flash"
+        | "deepseek-v4-flash-vision-exp" => (300_000, 1_200_000, 6_000, 0, 0),
         "deepseek-v4-pro" => (1_320_000, 3_960_000, 44_000, 0, 0),
+        "glm-5.4" | "glm-5.3" | "glm-5.2" | "glm-5.1" => (1_400_000, 4_400_000, 260_000, 0, 0),
+        "glm-5.3-flash" => (150_000, 500_000, 30_000, 0, 0),
+        "glm-5.3-flashx" => (370_000, 1_250_000, 75_000, 0, 0),
+        "MiniMax-M4" | "minimax-m4" => (800_000, 3_100_000, 50_000, 0, 0),
+        "MiniMax-M3.1-Flash" | "minimax-m3.1-flash" => (150_000, 600_000, 15_000, 0, 0),
+        "MiniMax-M3" | "minimax-m3" => (300_000, 1_200_000, 60_000, 0, 0),
         "claude-fable-5-2" | "claude-mythos-5-2" => {
             (8_000_000, 40_000_000, 200_000, 10_000_000, 16_000_000)
         }
@@ -300,6 +318,70 @@ pub fn rate_label(rate: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpt_63_astra_uses_standard_rates_for_each_cache_component() {
+        let usage = Tokens {
+            input: Some(1_000_000),
+            output: Some(100_000),
+            cache_read: Some(200_000),
+            cache_write: Some(100_000),
+            cache_write_extended: Some(40_000),
+            ..Tokens::default()
+        };
+        for model in ["gpt-6.3-astra", "openai/gpt-6.3-astra-xhigh"] {
+            assert_eq!(
+                model_rates(model).unwrap().components(usage),
+                Ok([
+                    (700_000, 8_000_000),
+                    (100_000, 40_000_000),
+                    (200_000, 400_000),
+                    (60_000, 10_000_000),
+                    (40_000, 20_000_000),
+                ])
+            );
+            assert_eq!(estimate_model(Some(model), usage), Ok(11_080_000_000_000));
+        }
+        assert!(model_rates("gpt-6.3-astra-fast").is_none());
+        assert!(model_rates("gpt-6.3-sol").is_none());
+    }
+
+    #[test]
+    fn prices_recent_text_models_with_published_standard_rates() {
+        let usage = Tokens {
+            input: Some(1_000_000),
+            output: Some(1_000_000),
+            cache_read: Some(500_000),
+            ..Tokens::default()
+        };
+        for (model, amount) in [
+            ("moonshotai/kimi-k3.1-pro", 11_100_000_000_000),
+            ("moonshot/kimi-k3.1-pro-highspeed", 22_100_000_000_000),
+            ("deepseek/deepseek-flash", 1_353_000_000_000),
+            ("deepseek/deepseek-v4-flash-vision-exp", 1_353_000_000_000),
+            ("google/gemini-3.5-flash-lite", 2_665_000_000_000),
+            ("zai/glm-5.4", 5_230_000_000_000),
+            ("zhipuai/glm-5.3-flash", 590_000_000_000),
+            ("glm-5.3-flashx", 1_472_500_000_000),
+            ("minimax/MiniMax-M4", 3_525_000_000_000),
+            ("minimax-m3.1-flash", 682_500_000_000),
+            ("MiniMax-M3", 1_380_000_000_000),
+        ] {
+            assert_eq!(estimate_model(Some(model), usage), Ok(amount), "{model}");
+        }
+        assert_eq!(
+            estimate_model(
+                Some("kimi-k3.1-pro"),
+                Tokens {
+                    cache_write: Some(200_000),
+                    cache_write_extended: Some(100_000),
+                    ..usage
+                }
+            ),
+            Ok(11_300_000_000_000)
+        );
+        assert!(model_rates("custom/kimi-k3.1-pro").is_none());
+    }
 
     #[test]
     fn cache_tokens_use_their_own_rates_without_counting_as_uncached_input() {

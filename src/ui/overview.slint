@@ -74,6 +74,7 @@ export component Overview inherits Window {
     min-height: 520px;
     background: Appearance.canvas;
     default-font-family: "Microsoft YaHei UI";
+    in property <string> app-version;
     in property <OverviewData> data;
     in property <UsageDetailsView> usage-details;
     in property <SyncDetailsView> sync-details-view;
@@ -703,11 +704,12 @@ export component Overview inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 420px;
-            height: 226px;
+            height: 258px;
             VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
                 Label { text: "关于 LiteToken"; font-size: 21px; font-weight: 600; height: 30px; }
+                Label { text: "应用版本 v" + root.app-version; font-size: 14px; height: 20px; }
                 AboutSlint { }
                 Button { text: "关闭"; clicked => { root.about-open = false; } }
             }

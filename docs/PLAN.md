@@ -15,7 +15,7 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 - 「设置」和「自选日期」在主窗口内打开 Slint 对话框。数据源路径可粘贴或清空后恢复自动查找。日期可输入或从日历选择，统计包含起止两天。按 Esc 关闭对话框。
 - 切换筛选时继续显示上次报表和日期，并标明更新中。新报表和对应日期一起显示。主窗口切换日期、Token／费用或趋势／日历时，图表和对应坐标轴、单位一起更新，再以约 180 毫秒渐显。连续点击以最后一次选择为准，动画遵循 Windows 的动画偏好。
 - 预估费用旁的图标打开「费用详情」，依据当前报表显示计价覆盖率、日志金额、公开 API 估算、历史日汇总和自动审查估算。未计价记录按工具与模型列出原因。自动审查默认按 $0，勾选后按 GPT-5.6 Luna 估算。
-- 浮窗先展示已有用量，再按需在后台同步。主窗口底部以单行显示同步状态和数据覆盖，右侧并排放置「立即同步」和「关于」。点击状态可查看各来源的同步详情。首次导入时显示进度，数据源未找到或筛选结果为空时显示相应提示。
+- 浮窗先展示已有用量，再按需在后台同步。主窗口底部以单行显示同步状态和数据覆盖，右侧并排放置「立即同步」和「关于」。「关于」显示当前应用的构建版本和 Slint 授权信息。点击状态可查看各来源的同步详情。首次导入时显示进度，数据源未找到或筛选结果为空时显示相应提示。
 - 主窗口在同一个 Slint 窗口中切换用量概览和用量明细。点击趋势柱或日历日期查看对应时段，并沿用概览的工具和模型筛选。清除时段可恢复到概览日期范围，左上角「返回概览」恢复原筛选、图表模式和滚动位置。明细支持时间、费用和总 Token 降序分页，可单独查看未计价记录。点击一行可查看计价来源、估算分项或未计价原因。明细沿用报表的缓存扣除、计价和历史汇总优先规则。筛选或同步刷新后从首页开始，一页以内收起翻页控件。
 - 主窗口和托盘浮窗共用中性灰蓝、暖灰靛紫和经典青灰三套内置色板，默认中性灰蓝。点选时立即预览，保存时记住选择，取消时恢复上次保存的配色。Windows 高对比度模式使用系统颜色。
 
@@ -25,7 +25,7 @@ LiteToken 首版面向 Windows 11 x64，交付可双击运行的原生桌面应�
 - 通过 `windows-sys` 接入系统托盘、单实例唤起、主题与 DPI。托盘图标由 `Shell_NotifyIconW` 注册，隐藏消息窗口接收 Windows 通知。界面关闭时释放 Slint 窗口资源。[Windows Rust 绑定](https://github.com/microsoft/windows-rs) · [系统托盘](https://learn.microsoft.com/en-us/windows/win32/shell/notification-area)
 - 托盘参考 CC Switch 将系统图标与无边框浮窗分开的做法。CC Switch 用 Tauri 注册托盘图标，在 Windows 用 WebView2 显示 React 面板。LiteToken 通过 `Shell_NotifyIconGetRect` 取图标位置，按当前显示器的工作区和缩放摆放 Slint 浮窗。[CC Switch 托盘注册](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/lib.rs#L1173-L1189) · [浮窗实现](https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/tray_panel.rs#L412-L447) · [Tauri Windows WebView2](https://v2.tauri.app/reference/webview-versions/#webview2-windows)
 - 逐行读取会话日志，用 `serde_json` 解析统计所需字段，使用 `rusqlite` 将 SQLite 静态链接进程序。Release 构建使用 MSVC 目标与 Windows GUI 子系统，静态链接 C 运行库，在干净的 Windows 11 环境核对可执行文件的依赖与离线启动。[SQLite 静态构建](https://github.com/rusqlite/rusqlite#notes-on-building-rusqlite-and-libsqlite3-sys) · [Rust C 运行库链接](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)
-- 单进程运行，同步线程负责分批导入，查询线程通过 SQLite WAL 读取已提交的快照。浮窗与主窗口共用查询逻辑，各自保留最新的待处理筛选请求。启动、打开用量界面或手动同步时按需检查增量，合并重叠的同步请求。关闭界面时释放绘制资源，导入时限制读取缓冲和写入批次。用量数据库与配置存放于 `%LOCALAPPDATA%\LiteToken`。
+- 单进程运行，同步线程负责分批导入，查询线程通过 SQLite WAL 读取已提交的快照。浮窗与主窗口共用查询逻辑，各自保留最新的待处理筛选请求。启动、打开用量界面或手动同步时按需检查增量，合并重叠的同步请求。同步线程阻塞等待请求或下一次后台检查，完成同步后间隔 15 分钟再检查。关闭界面时释放绘制资源，导入时限制读取缓冲和写入批次。用量数据库与配置存放于 `%LOCALAPPDATA%\LiteToken`。
 
 ## 并行任务
 
@@ -93,6 +93,20 @@ Codex 轮换和历史校正调整后，83 项测试通过。覆盖 6 种分叉�
 追加与遗留记录回归完成后，97 项测试通过，原五项及 48 种分叉组合仍通过。用真实 v0.9.1 和两版试用导入器生成的错账库逐条复测，能核实的改名遗留从 5 条、55 Token 恢复为 4 条、45 Token。普通日志和归档的混合尾行从 2 条、40 Token 恢复为 4 条、70 Token，时间、模型和计数与全量导入一致。离线归档的半行和补齐版本分别从 3 条、40 Token 和 4 条、60 Token 恢复为 2 条、30 Token。分次同步、重启及证据暂缺的对照均已覆盖。
 
 Windows Release 从上一版生成的 99,998 条合成旧库恢复到 100,000 条，逐条核对了拆分出的四项用量，设置文件内容未变。单 EXE 为 8.65 MiB。Windows 11 Build 26300、100% 缩放下只启动一次屏幕外实例。主窗口和关窗 32 秒后的托盘各采样 60 秒，工作集峰值分别为 41.68 MiB 和 38.43 MiB，单逻辑核心空闲 CPU 读数均为 0.000%。该样本的托盘工作集高于 30 MiB 目标。
+
+#### 托盘定时同步
+
+同步线程在上次同步完成 15 分钟后发起下一次后台增量检查。等待期间线程阻塞，定时检查和主动请求共用单写线程及请求合并机制。缩短间隔的无界面测试验证了跨天日志追加、半行补齐以及损坏设置的保护。98 项测试通过。
+
+Windows 11 Build 26300、100% 缩放下，用同一份 100,000 条合成数据的副本分别启动旧版和新版一次，在屏幕外各采样 60 秒。旧版与新版主窗口工作集峰值分别为 40.19 MiB 和 40.03 MiB，单逻辑核心空闲 CPU 分别为 0.000% 和 0.128%。关闭主窗口 32 秒后，托盘工作集峰值分别为 34.75 MiB 和 34.66 MiB，单逻辑核心空闲 CPU 均为 0.000%。新版单 EXE 为 8.65 MiB，比旧版增加 12.5 KiB。该样本的托盘工作集仍高于 30 MiB 目标。
+
+#### 2026-12-12 内置参考费率
+
+加入 GPT-6.3 Astra 的短上下文标准费率。每百万 Token 的新增输入、输出、缓存读取、30 分钟缓存写入和 12 小时缓存写入分别为 $8、$40、$0.40、$10 和 $20。[OpenAI API 定价](https://developers.openai.com/api/docs/pricing?context-length=short)
+
+补充 Gemini 3.5 Flash-Lite、Kimi K3.1 Pro 及 Highspeed、DeepSeek V4.1 Flash、GLM-5.4 及 5.3 系列、MiniMax M4 和 M3 系列。Kimi K3.1 Pro 同时收录 5 分钟和 1 小时缓存写入费率。DeepSeek Flash 采用公开的高峰参考费率，并识别官方重定向到该模型的标识。[Gemini 模型定价](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite#pricing) · [Kimi API 定价](https://platform.kimi.ai/docs/pricing/chat) · [Kimi 缓存定价](https://platform.kimi.ai/docs/guide/context-caching) · [DeepSeek API 定价](https://api-docs.deepseek.com/quick_start/pricing/) · [Z.AI API 定价](https://docs.z.ai/guides/overview/pricing) · [MiniMax API 定价](https://platform.minimax.io/docs/pricing/overview)
+
+使用合成用量逐项核对普通输入、输出和适用的缓存费率。100 项测试通过。
 
 ### v0.9.1 主窗口、明细与配色
 

@@ -1,7 +1,5 @@
 # Git Commit Convention
 
-This file is the source of truth for VibeEngine commit-message format. The root [`AGENTS.md`](../AGENTS.md) provides only the entry point and does not duplicate the complete rules.
-
 Commit subjects must use this format:
 
 ```text
