@@ -71,7 +71,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Release 构建输出到 `target\release\LiteToken.exe`，新构建覆盖同名文件。Release 目录只保留这一份 EXE，发布包内也使用文件名 `LiteToken.exe`。[并行开发方案与资源预算](docs/PLAN.md)
+Release 构建输出到 `target\release\LiteToken.exe`，新构建覆盖同名文件。Release 目录只保留这一份 EXE，发布包内也使用文件名 `LiteToken.exe`。[重构目标与资源预算](docs/PLAN.md) · [模块边界与验收步骤](docs/architecture.md)
 
 Slint 界面和图标都编译进同一个 EXE，字体由 Windows 提供。主窗口底部的「关于」显示当前 LiteToken 应用版本和 Slint 授权信息。
 
