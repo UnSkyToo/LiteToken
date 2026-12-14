@@ -523,3 +523,720 @@ fn antigravity_appends_one_row_and_reevaluates_a_late_model_switch() {
         3
     );
 }
+
+fn gemini_message(id: &str, input: u64) -> serde_json::Value {
+    json!({
+        "id":id, "type":"gemini", "timestamp":"2026-07-04T11:00:00Z",
+        "model":"gemini-2.5-flash", "tokens":{"input":input,"output":10}
+    })
+}
+
+#[test]
+fn gemini_replay_compares_only_the_final_message_across_batches_and_checkpoints() {
+    use std::fs::{self, FileTimes, OpenOptions};
+    use std::time::{Duration, SystemTime};
+
+    let work = tempfile::tempdir().unwrap();
+    let old = work.path().join("session-old.jsonl");
+    let current = work.path().join("session-new.jsonl");
+    let database = work.path().join("usage.sqlite3");
+    let write = |path: &Path, data: &str, seconds: u64| {
+        fs::write(path, data).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_781_000_000 + seconds),
+            ))
+            .unwrap();
+    };
+    let initial = gemini_message("shared", 70);
+    let final_value = gemini_message("shared", 100);
+    let history = format!("{initial}\n").repeat(BATCH_EVENTS)
+        + &format!("{}\n", json!({"$set":{"messages":[final_value]}}));
+    write(&old, &history, 1);
+    write(&current, &format!("{}\n", gemini_message("shared", 10)), 2);
+    {
+        let mut store = Store::open(&database).unwrap();
+        assert_eq!(collect(Source::Gemini, &old, &mut store).changes, 1);
+        assert_eq!(report(&store, Source::Gemini).totals.total, Some(110));
+        collect(Source::Gemini, &current, &mut store);
+        assert_eq!(report(&store, Source::Gemini).totals.total, Some(20));
+    }
+
+    let mut store = Store::open(&database).unwrap();
+    write(&old, &format!("\n{history}"), 3);
+    assert_eq!(collect(Source::Gemini, &old, &mut store).changes, 0);
+    assert_eq!(collect(Source::Gemini, &current, &mut store).changes, 0);
+    assert_eq!(report(&store, Source::Gemini).totals.total, Some(20));
+    write(
+        &old,
+        &format!("\n{history}{}\n", gemini_message("shared", 5)),
+        4,
+    );
+    assert_eq!(collect(Source::Gemini, &old, &mut store).changes, 1);
+    assert_eq!(report(&store, Source::Gemini).totals.total, Some(15));
+}
+
+#[test]
+fn gemini_malformed_documents_and_checkpoints_never_publish_partial_messages() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("session-old.json");
+    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let token = gemini_message("partial", 100);
+    let key = file_key(Source::Gemini, &path);
+    let many = vec![token.clone(); BATCH_EVENTS + 1];
+    let document = json!({"messages":many});
+    for broken in [
+        format!("{{\"messages\":[{token},"),
+        format!("{document} trailing"),
+    ] {
+        std::fs::write(&path, broken).unwrap();
+        let stats = collect(Source::Gemini, &path, &mut store);
+        assert_eq!((stats.changes, stats.skipped), (0, 1));
+        assert_eq!(store.cursor(&key).unwrap(), None);
+        assert_eq!(report(&store, Source::Gemini).totals.records, 0);
+    }
+    std::fs::write(&path, r#"{"messages":[]}"#).unwrap();
+    collect(Source::Gemini, &path, &mut store);
+    let saved = store.cursor(&key).unwrap().unwrap();
+    assert_eq!(report(&store, Source::Gemini).totals.records, 0);
+
+    let checkpoint = json!({"$set":{"messages":[token,{"tokens":false}]}});
+    let stream = work.path().join("session-live.jsonl");
+    std::fs::write(
+        &stream,
+        format!("{checkpoint}\n{}\n", gemini_message("valid", 1)),
+    )
+    .unwrap();
+    let stats = collect(Source::Gemini, &stream, &mut store);
+    assert_eq!((stats.changes, stats.skipped), (1, 1));
+    assert_eq!(report(&store, Source::Gemini).totals.total, Some(11));
+
+    std::fs::write(&path, format!("{document} trailing")).unwrap();
+    collect(Source::Gemini, &path, &mut store);
+    assert_eq!(store.cursor(&key).unwrap(), Some(saved));
+    assert_eq!(report(&store, Source::Gemini).totals.total, Some(11));
+    std::fs::write(&path, document.to_string()).unwrap();
+    collect(Source::Gemini, &path, &mut store);
+    assert_eq!(report(&store, Source::Gemini).totals.total, Some(121));
+}
+
+#[test]
+fn gemini_snapshot_changed_during_import_rolls_back_every_batch() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("session-修改 测试.json");
+    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let many = (0..=BATCH_EVENTS)
+        .map(|n| gemini_message(&n.to_string(), 1))
+        .collect::<Vec<_>>();
+    let original = json!({"messages":many}).to_string();
+    std::fs::write(&path, &original).unwrap();
+    let timestamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut rewritten = false;
+    let mut stats = SourceStats::default();
+    sync(
+        Source::Gemini,
+        path.to_str().unwrap(),
+        &mut store,
+        &mut stats,
+        &mut |_| {
+            if !rewritten {
+                // A same-size edit after the message was parsed, outside the head/tail guards.
+                let updated = original.replace("\"id\":\"123\"", "\"id\":\"abc\"");
+                assert_ne!(original, updated);
+                std::fs::write(&path, updated).unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(timestamp)
+                    .unwrap();
+                rewritten = true;
+            }
+        },
+    )
+    .unwrap();
+    assert!(rewritten);
+    assert_eq!((stats.changes, stats.io_errors), (0, 1));
+    assert_eq!(
+        store.cursor(&file_key(Source::Gemini, &path)).unwrap(),
+        None
+    );
+    assert_eq!(report(&store, Source::Gemini).totals.records, 0);
+    assert_eq!(
+        collect(Source::Gemini, &path, &mut store).changes,
+        BATCH_EVENTS + 1
+    );
+}
+
+#[test]
+fn antigravity_anonymous_steps_follow_the_file_and_reconcile_only_matching_history() {
+    use std::fs;
+
+    for upgrade in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let database = work.path().join("usage.sqlite3");
+        let root = work.path().join("合成 报表");
+        let mut store = Store::open(&database).unwrap();
+        let mut files = Vec::new();
+        for i in 1..=2 {
+            let folder = root.join(format!("session-{i}"));
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("transcript_full.jsonl");
+            let step = json!({
+                "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":5,
+                "created_at": format!("2026-07-0{i}T11:00:00Z"),
+                "input_tokens": i * 10 - 2, "output_tokens": 2, "model":format!("test-{i}")
+            });
+            fs::write(&path, format!("{step}\n")).unwrap();
+            if upgrade {
+                // Simulate the previous importer: two valid cursors and a single
+                // stem-based row overwritten by the second file.
+                let mut file = File::open(&path).unwrap();
+                let size = file.metadata().unwrap().len();
+                let state = LogState {
+                    prefix: Fingerprint::default().through(&mut file, size).unwrap(),
+                    ..LogState::default()
+                };
+                store
+                    .apply_batch(
+                        &file_key(Source::Antigravity, &path),
+                        &Cursor {
+                            offset: size,
+                            state: format!("jsonl-v1:{}", serde_json::to_string(&state).unwrap()),
+                            guard: format!("snapshot:{}", archive_stamp(&file).unwrap()),
+                        },
+                        &[UsageEvent {
+                            source: Source::Antigravity,
+                            key: "step:15:transcript_full:5".into(),
+                            timestamp: date_time(step["created_at"].as_str().unwrap()).unwrap(),
+                            model: Some(format!("test-{i}")),
+                            tokens: disjoint_tokens(Some(i * 10 - 2), Some(2), 0, 0).unwrap(),
+                            recorded_cost: None,
+                            revision: Some(revision_for_file(&file).unwrap()),
+                        }],
+                    )
+                    .unwrap();
+            }
+            if upgrade && i == 2 {
+                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap()).unwrap();
+            }
+            files.push(path);
+        }
+        if upgrade {
+            collect(Source::Antigravity, &files[0], &mut store);
+            let totals = report(&store, Source::Antigravity).totals;
+            assert_eq!((totals.records, totals.total), (2, Some(30)));
+            drop(store);
+            store = Store::open(&database).unwrap();
+        }
+        collect(Source::Antigravity, &root, &mut store);
+        assert_eq!(collect(Source::Antigravity, &root, &mut store).changes, 0);
+        let totals = report(&store, Source::Antigravity).totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+
+        if file_id(&File::open(&files[0]).unwrap()).is_some() {
+            fs::rename(&files[0], root.join("transcript_full.jsonl")).unwrap();
+            collect(Source::Antigravity, &root, &mut store);
+            assert_eq!(report(&store, Source::Antigravity).totals.total, Some(30));
+            fs::copy(&files[1], &files[0]).unwrap();
+            collect(Source::Antigravity, &root, &mut store);
+            let totals = report(&store, Source::Antigravity).totals;
+            assert_eq!((totals.records, totals.total), (3, Some(50)));
+        }
+    }
+}
+
+#[test]
+fn gemini_inflight_append_requires_the_previously_read_bytes_to_match() {
+    use std::fs;
+
+    for rewrite in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("追加 usage.jsonl");
+        let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+        let initial = format!("{}\n", gemini_message("first", 1)).repeat(BATCH_EVENTS);
+        fs::write(&path, &initial).unwrap();
+        let mut changed = false;
+        let mut stats = SourceStats::default();
+        sync(
+            Source::Gemini,
+            path.to_str().unwrap(),
+            &mut store,
+            &mut stats,
+            &mut |_| {
+                if !changed {
+                    if rewrite {
+                        fs::write(&path, initial.replace("first", "other")).unwrap();
+                    }
+                    let mut log = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    writeln!(log, "{}", gemini_message("second", 2)).unwrap();
+                    changed = true;
+                }
+            },
+        )
+        .unwrap();
+        assert!(changed);
+        let cursor = store
+            .cursor(&jsonl_key(
+                Source::Gemini,
+                &path,
+                file_id(&File::open(&path).unwrap()).as_deref(),
+            ))
+            .unwrap();
+        if rewrite {
+            assert_eq!((stats.changes, stats.io_errors), (0, 1));
+            assert!(cursor.is_none());
+            assert_eq!(report(&store, Source::Gemini).totals.records, 0);
+        } else {
+            assert_eq!((stats.changes, stats.io_errors), (1, 0));
+            assert_eq!(cursor.unwrap().offset, initial.len() as u64);
+            assert_eq!(report(&store, Source::Gemini).totals.total, Some(11));
+        }
+        collect(Source::Gemini, &path, &mut store);
+        let totals = report(&store, Source::Gemini).totals;
+        assert_eq!((totals.records, totals.total), (2, Some(23)));
+    }
+}
+
+#[test]
+fn antigravity_preserves_a_matching_explicit_session_from_another_revision() {
+    let work = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let source = Source::Antigravity;
+    let path = work.path().join("transcript_full.jsonl");
+    let explicit = work.path().join("explicit.jsonl");
+    let mut step = json!({
+        "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":5,
+        "created_at":"2026-07-04T11:00:00Z", "input_tokens":8, "output_tokens":2
+    });
+    std::fs::write(&path, format!("{step}\n")).unwrap();
+    let file = File::open(&path).unwrap();
+    store
+        .apply_batch(
+            &file_key(source, &path),
+            &Cursor {
+                offset: file.metadata().unwrap().len(),
+                state: String::new(),
+                guard: format!("snapshot:{}", archive_stamp(&file).unwrap()),
+            },
+            &[],
+        )
+        .unwrap();
+    step["session_id"] = json!("transcript_full");
+    std::fs::write(&explicit, format!("{step}\n")).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&explicit)
+        .unwrap()
+        .set_modified(
+            file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    collect(source, &explicit, &mut store);
+    collect(source, &path, &mut store);
+    let totals = report(&store, source).totals;
+    assert_eq!((totals.records, totals.total), (2, Some(20)));
+}
+
+fn write_at(path: &Path, text: &str, seconds: u64) {
+    std::fs::write(path, text).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_781_000_000 + seconds),
+        )
+        .unwrap();
+}
+
+#[test]
+fn gemini_missing_model_has_the_same_price_in_full_incremental_and_checkpoint_imports() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("session-合成 消息.jsonl");
+    let mut first = gemini_message("shared", 1);
+    first["model"] = json!("gemini-2.5-flash-lite");
+    let mut last = gemini_message("shared", 10);
+    last.as_object_mut().unwrap().remove("model");
+    let full = format!("{first}\n{last}\n");
+    let checkpoint = json!({"$set":{"messages":[first,last]}});
+    let mut expected = None;
+    for (index, text) in [full.clone(), full, format!("{checkpoint}\n")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut store = Store::open(&root.path().join(format!("usage-{index}.db"))).unwrap();
+        if index == 0 {
+            write_at(&file, &format!("{first}\n"), 1);
+            collect(Source::Gemini, &file, &mut store);
+        }
+        write_at(&file, &text, 2);
+        collect(Source::Gemini, &file, &mut store);
+        let result = report(&store, Source::Gemini);
+        assert_eq!(result.totals.total, Some(20));
+        assert_eq!(result.models[0].name, "gemini-2.5-flash-lite");
+        assert_eq!(result.totals.priced_records, 1);
+        assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
+        let current = root.path().join("session-current.jsonl");
+        write_at(&current, &format!("{}\n", gemini_message("shared", 40)), 3);
+        collect(Source::Gemini, &current, &mut store);
+        write_at(&file, &format!("\n{text}"), 4);
+        assert_eq!(collect(Source::Gemini, &file, &mut store).changes, 0);
+        assert_eq!(report(&store, Source::Gemini).totals.total, Some(50));
+    }
+}
+
+#[test]
+fn gemini_moved_stale_file_keeps_prior_observations_after_append_and_rewrite() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("session-old.jsonl");
+    let current = root.path().join("session-current.jsonl");
+    let moved = root.path().join("session-已移动 文件.jsonl");
+    let database = root.path().join("usage.sqlite3");
+    let stale = format!(
+        "{}\n{}\n",
+        gemini_message("shared", 70),
+        gemini_message("shared", 100)
+    );
+    write_at(&old, &stale, 1);
+    if file_id(&File::open(&old).unwrap()).is_none() {
+        return;
+    }
+    write_at(&current, &format!("{}\n", gemini_message("shared", 10)), 2);
+    {
+        let mut store = Store::open(&database).unwrap();
+        collect(Source::Gemini, &old, &mut store);
+        collect(Source::Gemini, &current, &mut store);
+        assert_eq!(report(&store, Source::Gemini).totals.total, Some(20));
+    }
+    fs::rename(&old, &moved).unwrap();
+    let appended = format!("{stale}{}\n", gemini_message("distinct", 5));
+    for (n, text) in [appended.clone(), format!("\n{appended}")]
+        .into_iter()
+        .enumerate()
+    {
+        write_at(&moved, &text, 3 + n as u64);
+        let mut store = Store::open(&database).unwrap();
+        collect(Source::Gemini, &moved, &mut store);
+        collect(Source::Gemini, &current, &mut store);
+        let totals = report(&store, Source::Gemini).totals;
+        assert_eq!((totals.records, totals.total), (2, Some(35)));
+    }
+}
+
+fn anonymous_step(n: u64) -> String {
+    format!(
+        "{}\n",
+        json!({
+            "type":"PLANNER_RESPONSE","status":"DONE","step_index":n,
+            "created_at":format!("2026-07-0{n}T11:00:00Z"),"input_tokens":10*n-2,"output_tokens":2,"model":"synthetic"
+        })
+    )
+}
+
+#[test]
+fn antigravity_step_scope_survives_moves_into_and_out_of_the_standard_layout() {
+    for into_standard in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("usage.sqlite3");
+        let folder = root.path().join("合成 会话/.system_generated/logs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let standard = folder.join("transcript_full.jsonl");
+        let flat = root.path().join("transcript_full.jsonl");
+        let (first, second) = if into_standard {
+            (flat, standard)
+        } else {
+            (standard, flat)
+        };
+        write_at(&first, &anonymous_step(1), 1);
+        if file_id(&File::open(&first).unwrap()).is_none() {
+            return;
+        }
+        {
+            let mut store = Store::open(&database).unwrap();
+            collect(Source::Antigravity, &first, &mut store);
+        }
+        std::fs::rename(&first, &second).unwrap();
+        write_at(
+            &second,
+            &format!("{}{}", anonymous_step(1), anonymous_step(2)),
+            2,
+        );
+        let mut store = Store::open(&database).unwrap();
+        collect(Source::Antigravity, &second, &mut store);
+        let totals = report(&store, Source::Antigravity).totals;
+        assert_eq!((totals.records, totals.total), (2, Some(30)));
+        // A prefix rewrite must not cause a session vocabulary change either.
+        write_at(
+            &second,
+            &format!("\n{}{}", anonymous_step(1), anonymous_step(2)),
+            3,
+        );
+        collect(Source::Antigravity, &second, &mut store);
+        assert_eq!(report(&store, Source::Antigravity).totals.total, Some(30));
+    }
+}
+
+#[test]
+fn antigravity_upgrade_matches_earlier_revisions_only_within_the_verified_prefix() {
+    let work = tempfile::tempdir().unwrap();
+    let database = work.path().join("usage.sqlite3");
+    let path = work.path().join("transcript_full.jsonl");
+    let source = Source::Antigravity;
+    let mut store = Store::open(&database).unwrap();
+    let key = file_key(source, &path);
+    let mut log = String::new();
+    for n in 1..=3 {
+        log.push_str(&anonymous_step(n));
+        write_at(&path, &log, n);
+        let mut file = File::open(&path).unwrap();
+        let offset = log.len() as u64;
+        let state = LogState {
+            prefix: Fingerprint::default().through(&mut file, offset).unwrap(),
+            ..LogState::default()
+        };
+        let cursor = Cursor {
+            offset,
+            state: format!("jsonl-v1:{}", serde_json::to_string(&state).unwrap()),
+            guard: format!("snapshot:{}", archive_stamp(&file).unwrap()),
+        };
+        let event = UsageEvent {
+            source,
+            key: format!("step:15:transcript_full:{n}"),
+            timestamp: date_time(&format!("2026-07-0{n}T11:00:00Z")).unwrap(),
+            tokens: disjoint_tokens(Some(10 * n - 2), Some(2), 0, 0).unwrap(),
+            model: Some("synthetic".to_string()),
+            recorded_cost: None,
+            revision: Some(revision_for_file(&file).unwrap()),
+        };
+        // The third row belongs to an unrelated old source and has the same
+        // fields as a step appended only after this file's last old cursor.
+        if n == 3 {
+            let mut other = event;
+            other.revision = Some(1_781_000_002_000_000);
+            store
+                .apply_batch("other", &Cursor::default(), &[other])
+                .unwrap();
+        } else {
+            store.apply_batch(&key, &cursor, &[event]).unwrap();
+        }
+    }
+    drop(store);
+    for _ in 0..2 {
+        let mut store = Store::open(&database).unwrap();
+        collect(source, &path, &mut store);
+        let totals = report(&store, source).totals;
+        assert_eq!((totals.records, totals.total), (4, Some(90)));
+        let keys = Connection::open(&database)
+            .unwrap()
+            .prepare("SELECT event_key FROM usage_events WHERE event_key LIKE 'step:%'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(keys, ["step:15:transcript_full:3"]);
+    }
+}
+
+#[test]
+fn gemini_same_stamp_interior_edits_invalidate_the_saved_projection() {
+    let root = tempfile::tempdir().unwrap();
+    for ext in ["jsonl", "json"] {
+        let mut store = Store::open(&root.path().join(format!("usage-{ext}.db"))).unwrap();
+        let path = root.path().join(format!("session-interior.{ext}"));
+        let a = gemini_message("first", 10);
+        let b = gemini_message("last", 10);
+        let gap = " ".repeat(1400);
+        for input in [10, 20] {
+            let middle = gemini_message("middle", input);
+            let text = if ext == "jsonl" {
+                format!("{a}\n{gap}{middle}\n{gap}{b}\n")
+            } else {
+                format!("{{\"messages\":[{a},{gap}{middle},{gap}{b}]}}")
+            };
+            write_at(&path, &text, 1);
+            collect(Source::Gemini, &path, &mut store);
+            assert_eq!(
+                report(&store, Source::Gemini).totals.total,
+                Some(50 + input)
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_skips_the_whole_checkpoint_when_a_usage_record_is_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("session-broken.jsonl");
+    for (field, value) in [
+        ("id", json!("")),
+        ("timestamp", json!("broken")),
+        ("tokens", json!({"input":2,"cached":10})),
+    ] {
+        let mut store = Store::open(&work.path().join(format!("{field}.db"))).unwrap();
+        let mut bad = gemini_message("broken", 1);
+        bad[field] = value;
+        let checkpoint = json!({"$set":{"messages":[gemini_message("partial",1), bad]}});
+        let next = gemini_message("good", 5);
+        write_at(&path, &format!("{checkpoint}\n{next}\n"), 1);
+        let stats = collect(Source::Gemini, &path, &mut store);
+        let totals = report(&store, Source::Gemini).totals;
+        assert_eq!(
+            (stats.skipped, totals.records, totals.total),
+            (1, 1, Some(15))
+        );
+    }
+}
+
+#[test]
+fn gemini_upgrades_path_observations_before_a_later_move() {
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("usage.sqlite3");
+    let old = work.path().join("session-old.jsonl");
+    let moved = work.path().join("session-moved.jsonl");
+    let current = work.path().join("new.jsonl");
+    let stale = format!("{}\n", gemini_message("shared", 100));
+    write_at(&old, &stale, 1);
+    let Some(id) = file_id(&File::open(&old).unwrap()) else {
+        return;
+    };
+    let source = Source::Gemini;
+    let old_key = file_key(source, &old);
+    let key = jsonl_key(source, &old, Some(&id));
+    let mut store = Store::open(&db).unwrap();
+    collect(source, &old, &mut store);
+    write_at(&current, &format!("{}\n", gemini_message("shared", 10)), 2);
+    collect(source, &current, &mut store);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("DELETE FROM gemini_locations", []).unwrap();
+    conn.execute(
+        "UPDATE gemini_observations SET cursor_key=?1 WHERE cursor_key=?2",
+        params![old_key, key],
+    )
+    .unwrap();
+    conn.execute("UPDATE sync_cursors SET cursor_key=?1,state='jsonl-v1:'||json_remove(substr(state,10),'$.file_identity') WHERE cursor_key=?2",params![old_key,key]).unwrap();
+    drop(conn);
+    assert_eq!(collect(source, &old, &mut store).changes, 0);
+    assert!(store.cursor(&old_key).unwrap().is_none());
+    assert!(store.cursor(&key).unwrap().is_some());
+    std::fs::rename(&old, &moved).unwrap();
+    write_at(&moved, &format!("\n{stale}"), 3);
+    assert_eq!(collect(source, &moved, &mut store).changes, 0);
+    assert_eq!(report(&store, source).totals.total, Some(20));
+}
+
+#[test]
+fn gemini_path_evidence_survives_atomic_replacement_and_v1_rewrite() {
+    for legacy in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let db = work.path().join("usage.sqlite3");
+        let old = work.path().join("session-old.jsonl");
+        let current = work.path().join("session-current.jsonl");
+        let stale = gemini_message("shared", 100);
+        write_at(&old, &format!("{stale}\n"), 1);
+        write_at(&current, &format!("{}\n", gemini_message("shared", 10)), 2);
+        let source = Source::Gemini;
+        {
+            let mut store = Store::open(&db).unwrap();
+            collect(source, &old, &mut store);
+            collect(source, &current, &mut store);
+        }
+        if legacy {
+            let id = file_id(&File::open(&old).unwrap());
+            let key = jsonl_key(source, &old, id.as_deref());
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("DELETE FROM gemini_locations", []).unwrap();
+            conn.execute(
+                "UPDATE gemini_observations SET cursor_key=?1 WHERE cursor_key=?2",
+                params![file_key(source, &old), key],
+            )
+            .unwrap();
+            conn.execute("UPDATE sync_cursors SET cursor_key=?1,state='jsonl-v1:'||json_remove(substr(state,10),'$.file_identity') WHERE cursor_key=?2",params![file_key(source,&old),key]).unwrap();
+            write_at(
+                &old,
+                &format!("\n{stale}\n{}\n", gemini_message("added", 5)),
+                3,
+            );
+        } else {
+            let tmp = work.path().join("replace.tmp");
+            write_at(
+                &tmp,
+                &format!("{stale}\n{}\n", gemini_message("added", 5)),
+                3,
+            );
+            std::fs::rename(tmp, &old).unwrap();
+        }
+        let mut store = Store::open(&db).unwrap();
+        collect(source, &old, &mut store);
+        collect(source, &current, &mut store);
+        let totals = report(&store, source).totals;
+        assert_eq!((totals.records, totals.total), (2, Some(35)));
+    }
+}
+
+#[test]
+fn antigravity_keeps_legacy_folder_case_and_explicit_session_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("sample/.SYSTEM_GENERATED/logs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("transcript_full.jsonl");
+    assert_eq!(antigravity::folder_session(&file), None);
+    assert_eq!(
+        antigravity::folder_session(Path::new(
+            "sample/.system_generated/logs/transcript_full.jsonl"
+        )),
+        Some("sample")
+    );
+    let explicit = anonymous_step(1).replacen('{', "{\"session_id\":\" \",", 1);
+    write_at(&file, &explicit, 1);
+    let db = root.path().join("usage.sqlite3");
+    let mut store = Store::open(&db).unwrap();
+    collect(Source::Antigravity, &file, &mut store);
+    let conn = Connection::open(&db).unwrap();
+    let key: String = conn
+        .query_row("SELECT event_key FROM usage_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(key, "step:1: :1");
+}
+
+#[test]
+fn gemini_moved_copy_does_not_inherit_the_replacement_files_revisions() {
+    for replace_first in [true, false] {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("session-a.jsonl");
+        let moved = work.path().join("session-b.jsonl");
+        let db = work.path().join("usage.sqlite3");
+        let stale = gemini_message("shared", 100);
+        write_at(&path, &format!("{stale}\n"), 1);
+        if file_id(&File::open(&path).unwrap()).is_none() {
+            return;
+        }
+        let source = Source::Gemini;
+        {
+            let mut store = Store::open(&db).unwrap();
+            collect(source, &path, &mut store);
+        }
+        std::fs::rename(&path, &moved).unwrap();
+        write_at(&path, &format!("{}\n", gemini_message("shared", 10)), 2);
+        write_at(&moved, &format!("\n{stale}\n"), 3);
+        let order = if replace_first {
+            [&path, &moved]
+        } else {
+            [&moved, &path]
+        };
+        for file in order {
+            let mut store = Store::open(&db).unwrap();
+            collect(source, file, &mut store);
+        }
+        let mut store = Store::open(&db).unwrap();
+        collect(source, work.path(), &mut store);
+        let totals = report(&store, source).totals;
+        assert_eq!((totals.records, totals.total), (1, Some(20)));
+    }
+}

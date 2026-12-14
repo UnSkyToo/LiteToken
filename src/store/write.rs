@@ -118,28 +118,6 @@ impl UsageBatch<'_> {
         Ok(changed)
     }
 
-    pub(crate) fn write_gemini(
-        &self,
-        cursor_key: &str,
-        events: &[UsageEvent],
-        fingerprint: impl Fn(&UsageEvent) -> u64,
-    ) -> rusqlite::Result<usize> {
-        let mut observe = self.0.prepare_cached(
-            "INSERT INTO gemini_observations VALUES (?1, ?2, ?3)
-             ON CONFLICT(cursor_key, event_key) DO UPDATE SET projection = excluded.projection
-             WHERE gemini_observations.projection <> excluded.projection",
-        )?;
-        let mut writer = EventWriter::new(&self.0)?;
-        let mut changed = 0;
-        for event in events {
-            // A newer file stamp alone does not make an unchanged message newer.
-            if observe.execute(params![cursor_key, event.key, fingerprint(event) as i64])? != 0 {
-                changed += writer.save(event, event.tokens, event.model.as_deref())?;
-            }
-        }
-        Ok(changed)
-    }
-
     pub(crate) fn write_ingested(&self, records: &[IngestRecord]) -> rusqlite::Result<usize> {
         if records.is_empty() {
             return Ok(0);

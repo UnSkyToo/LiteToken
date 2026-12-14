@@ -114,6 +114,10 @@ CREATE TABLE IF NOT EXISTS rollout_replay_evidence (
     cache_write_extended_tokens INTEGER,
     PRIMARY KEY (source, legacy_key, event_key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS gemini_locations (
+    path_key TEXT PRIMARY KEY,
+    file_key TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gemini_observations (
     cursor_key TEXT NOT NULL,
     event_key TEXT NOT NULL,

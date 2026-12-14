@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{
-    Batch, READ_BUFFER, ScanError, date_time, disjoint_tokens, home, lines, read_line, usable_model,
+    Batch, LegacySnapshot, READ_BUFFER, ScanError, date_time, disjoint_tokens, home, lines,
+    read_line, usable_model,
 };
 use crate::domain::{Source, UsageEvent};
+use crate::ingestion::scoped_key;
 
 pub(super) fn roots() -> Vec<PathBuf> {
     home()
@@ -46,29 +48,47 @@ pub(super) struct ModelContext {
     last_response: Option<u64>,
 }
 
+pub(super) struct Session<'a> {
+    folder: Option<&'a str>,
+    file: &'a str,
+    legacy: Option<(&'a str, LegacySnapshot)>,
+}
+
+pub(super) fn folder_session(path: &Path) -> Option<&str> {
+    let system = path.parent()?.parent()?;
+    // The old importer compared the directory name exactly. Treating new
+    // spellings as a session would strand the corresponding legacy keys.
+    if system.file_name()? != ".system_generated" {
+        return None;
+    }
+    system.parent()?.file_name()?.to_str()
+}
+
+impl<'a> Session<'a> {
+    pub(super) fn new(
+        path: &'a Path,
+        file: &'a str,
+        folder: Option<&'a str>,
+        legacy: Option<LegacySnapshot>,
+    ) -> Self {
+        Self {
+            folder,
+            file,
+            legacy: path.file_stem().and_then(|name| name.to_str()).zip(legacy),
+        }
+    }
+}
+
 pub(super) fn transcript(
     reader: &mut impl BufRead,
     length: u64,
     offset: u64,
     revision: i64,
-    path: &Path,
+    session: Session<'_>,
     models: &mut ModelContext,
     batch: &mut Batch<'_>,
 ) -> Result<u64, ScanError> {
-    let folder_session = path
-        .ancestors()
-        .nth(3)
-        .filter(|_| {
-            path.ancestors()
-                .nth(2)
-                .and_then(Path::file_name)
-                .is_some_and(|name| name == ".system_generated")
-        })
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .or_else(|| path.file_stem()?.to_str())
-        .unwrap_or("");
-    lines(reader, length, offset, batch, |line, batch| {
+    lines(reader, length, offset, batch, |line, end, batch| {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }
@@ -97,15 +117,9 @@ pub(super) fn transcript(
             batch.skip();
             return Ok(());
         };
-        let session = if row.session_id.is_empty() {
-            folder_session
-        } else {
-            &row.session_id
-        };
-        if session.is_empty() {
-            batch.skip();
-            return Ok(());
-        }
+        let id = (!row.session_id.is_empty())
+            .then_some(row.session_id.as_str())
+            .or(session.folder);
         let model = usable_model(&row.model).map(model_id).or_else(|| {
             models
                 .switches
@@ -114,15 +128,31 @@ pub(super) fn transcript(
                 .map(|(_, model)| model.clone())
         });
         models.last_response = Some(models.last_response.map_or(step, |last| last.max(step)));
-        batch.push(UsageEvent {
+        let step = step.to_string();
+        let event = UsageEvent {
             source: Source::Antigravity,
-            key: format!("step:{}:{session}:{step}", session.len()),
+            key: match id {
+                Some(id) => scoped_key("step", id, &step),
+                None => scoped_key("file-step", session.file, &step),
+            },
             timestamp,
             model,
             tokens,
             recorded_cost: None,
             revision: Some(revision),
-        })
+        };
+        if id.is_none()
+            && let Some((stem, prior)) = session.legacy
+            && end <= prior.end
+        {
+            batch.transaction.retire_legacy_step(
+                &scoped_key("step", stem, &step),
+                prior.revision,
+                prior.incremental,
+                &event,
+            )?;
+        }
+        batch.push(event)
     })
 }
 

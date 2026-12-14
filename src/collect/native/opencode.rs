@@ -7,10 +7,11 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Batch, Format, ScanError, SourceStats, archive_stamp, complete_file_result, disjoint_tokens,
-    file_key, home, import, metadata, nonempty_env, usable_model, visit_directory,
+    BATCH_EVENTS, Batch, Format, ScanError, SourceStats, archive_stamp, complete_file_result,
+    disjoint_tokens, file_key, home, import, metadata, nonempty_env, usable_model, visit_directory,
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
+use crate::ingestion::scoped_key;
 use crate::store::Store;
 
 const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
@@ -193,7 +194,9 @@ fn scan_database(
         (false, true) => format!("{V2} ORDER BY id"),
         (false, false) => return Err(ScanError::File),
     };
-    let mut batch = Batch::new(store, stats, progress, key);
+    // The source database already supplies a consistent read transaction.
+    // Keep committing independent chunks during a long-running live import.
+    let mut events = Vec::with_capacity(BATCH_EVENTS);
     let mut previous: Option<(String, String)> = None;
     {
         let mut statement = connection.prepare(&query).map_err(source_error)?;
@@ -212,16 +215,21 @@ fn scan_database(
             let kind: Option<String> = row.get(4).map_err(source_error)?;
             let data = row.get_ref(5).map_err(source_error)?.as_str();
             let Ok(data) = data else {
-                batch.skip();
+                stats.skipped += 1;
                 continue;
             };
             let Ok(value) = serde_json::from_str::<Message<'_>>(data) else {
-                batch.skip();
+                stats.skipped += 1;
                 continue;
             };
             if let Some(event) = value.event(kind.as_deref(), &session, &id, created, updated, true)
             {
-                batch.push(event)?;
+                events.push(event);
+                if events.len() >= BATCH_EVENTS {
+                    stats.changes += store.apply_batch(&key, &Cursor::default(), &events)?;
+                    events.clear();
+                    progress(stats);
+                }
                 previous = Some((id, session));
             }
         }
@@ -233,7 +241,11 @@ fn scan_database(
         state: String::new(),
         guard: stamp,
     });
-    batch.finish(cursor)
+    if cursor.is_some() || !events.is_empty() {
+        stats.changes += store.apply_batch(&key, &cursor.unwrap_or_default(), &events)?;
+        progress(stats);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -351,7 +363,7 @@ impl Message<'_> {
         }
         Some(UsageEvent {
             source: Source::OpenCode,
-            key: format!("message:{}:{session}:{id}", session.len()),
+            key: scoped_key("message", session, id),
             timestamp: millis / 1_000,
             model,
             tokens,

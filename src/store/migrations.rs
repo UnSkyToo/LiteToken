@@ -1,160 +1,191 @@
+//! Apply each upgrade exactly once. A failed repair, schema change or index build
+//! rolls back the entire upgrade, including its version marker.
+use rusqlite::{Connection, TransactionBehavior};
+
 use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
-use rusqlite::Connection;
+
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-const USAGE_SCHEMA_VERSION: u32 = 5;
+const VERSION: u32 = 5;
+
+fn schema_version(connection: &Connection) -> rusqlite::Result<u32> {
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > VERSION {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+            Some(format!("Unsupported LiteToken database version {version}")),
+        ));
+    }
+    Ok(version)
+}
+
 pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
+    // Check before changing journal mode, then re-read under the write lock.
+    // Another opener may have completed an upgrade while we waited.
+    schema_version(connection)?;
     connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-    connection.execute_batch(SCHEMA)?;
-    let has_extended = usage_column_exists(connection, "cache_write_extended_tokens")?;
-    let has_cost = usage_column_exists(connection, "recorded_cost_units")?;
-    let has_revision = usage_column_exists(connection, "source_revision")?;
-    let schema: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !has_extended || !has_cost || !has_revision || schema < USAGE_SCHEMA_VERSION {
-        let transaction = connection.transaction()?;
-        if !has_extended {
-            transaction.execute_batch(
-                "ALTER TABLE usage_events ADD COLUMN cache_write_extended_tokens INTEGER;
-                 UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
-                 WHERE cursor_key LIKE 'claude:%';",
-            )?;
-        }
-        if !has_cost {
-            transaction
-                .execute_batch("ALTER TABLE usage_events ADD COLUMN recorded_cost_units TEXT;")?;
-        }
-        if !has_revision {
-            transaction
-                .execute_batch("ALTER TABLE usage_events ADD COLUMN source_revision INTEGER;")?;
-        }
-        if schema == 0 {
-            // Old Gemini revisions encoded the format only in their low bit.
-            // Keep the stored provenance even if the original JSONL is gone.
-            transaction.execute(
-                "UPDATE usage_events SET source_revision = MIN(source_revision / 2, ?1 - 1)
-                    + CASE WHEN source_revision % 2 = 1 THEN ?1 ELSE 0 END
-                 WHERE source = 'gemini' AND source_revision IS NOT NULL",
-                [GEMINI_JSONL_PRIORITY],
-            )?;
-            transaction.execute_batch(
-                "UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
-                 WHERE cursor_key GLOB 'claude:*' OR cursor_key GLOB 'opencode:*'
-                    OR cursor_key GLOB 'gemini:*' OR cursor_key GLOB 'agy:*';",
-            )?;
-        }
-        if schema < 2 {
-            let has_model: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('claude_fragments') WHERE name = 'model')",
-                [], |row| row.get(0),
-            )?;
-            if !has_model {
-                transaction.execute_batch("ALTER TABLE claude_fragments ADD COLUMN model TEXT;")?;
-            }
-            let has_file_id: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('rollout_files') WHERE name = 'physical_id')",
-                [], |row| row.get(0),
-            )?;
-            if !has_file_id {
-                transaction.execute_batch(
-                    "ALTER TABLE rollout_files ADD COLUMN physical_id TEXT;
-                     ALTER TABLE rollout_files ADD COLUMN prior_scope TEXT;
-                     UPDATE rollout_files AS file SET prior_scope = namespace
-                     WHERE EXISTS(SELECT 1 FROM rollout_files AS peer
-                        WHERE peer.namespace = file.namespace
-                        AND peer.content_length = file.content_length
-                        AND peer.content_hash <> file.content_hash);",
-                )?;
-            }
-            transaction.execute_batch(
-                "CREATE INDEX IF NOT EXISTS rollout_by_physical_id ON rollout_files (physical_id)
-                 WHERE physical_id IS NOT NULL;",
-            )?;
-            transaction.execute_batch(
-                "INSERT OR IGNORE INTO rollout_replay_evidence SELECT 'codex', * FROM codex_replay_evidence;
-                 DELETE FROM codex_replay_evidence;
-                 UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
-                 WHERE cursor_key GLOB 'claude:*' OR cursor_key GLOB 'opencode:*';",
-            )?;
-        }
-        if schema < 3 {
-            transaction.execute_batch(
-                "INSERT OR IGNORE INTO rollout_audits
-                 SELECT file.namespace FROM rollout_files AS file
-                 WHERE file.cursor_key GLOB 'codex:*' AND file.prior_scope IS NOT file.namespace
-                 AND EXISTS (SELECT 1 FROM rollout_files AS peer
-                     WHERE peer.namespace = file.namespace
-                     AND (peer.content_length <> file.content_length
-                          OR peer.content_hash <> file.content_hash));",
-            )?;
-        }
-        if schema < 4 {
-            let has_retired_name: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('retired_rollout_files') WHERE name = 'name_key')",
-                [], |row| row.get(0),
-            )?;
-            if !has_retired_name {
-                transaction
-                    .execute_batch("ALTER TABLE retired_rollout_files ADD COLUMN name_key TEXT;")?;
-            }
-            // The origin is recoverable when the old namespace explicitly
-            // contains a still-known path key. Other names remain unknown.
-            transaction.execute_batch(
-                "UPDATE retired_rollout_files AS old SET name_key = (
-                     SELECT file.name_key FROM rollout_files AS file
-                     WHERE file.cursor_key = substr(old.namespace, 6, 22) AND file.compressed = 0
-                       AND (old.namespace = 'file-' || file.cursor_key
-                            OR substr(old.namespace, 1, 28) = 'file-' || file.cursor_key || '-')
-                 ) WHERE old.name_key IS NULL AND old.namespace GLOB 'file-codex:*';
-                 CREATE INDEX IF NOT EXISTS retired_rollout_by_name
-                 ON retired_rollout_files(name_key) WHERE name_key IS NOT NULL;",
-            )?;
-        }
-        if schema < 5 {
-            transaction.execute_batch(
-                "DROP INDEX IF EXISTS codex_legacy_guard;
-                 CREATE INDEX codex_legacy_guard ON sync_cursors(guard)
-                     WHERE cursor_key GLOB 'codex:*' AND byte_offset > 0
-                     AND (state NOT GLOB 'rollout-*' OR state = 'rollout-review:');
-                 UPDATE sync_cursors AS old SET state = 'rollout-review:'
-                     WHERE old.cursor_key GLOB 'codex:*' AND old.state = 'rollout-retired:'
-                       AND NOT EXISTS(SELECT 1 FROM legacy_rollout_bindings AS bound
-                                      WHERE bound.cursor_key = old.cursor_key)
-                       AND EXISTS(SELECT 1 FROM usage_events WHERE source = 'codex'
-                               AND (event_key GLOB 'offset:16:*' OR event_key GLOB 'event:16:*'
-                                 OR event_key GLOB 'snapshot:16:*' OR event_key GLOB 'response:16:*'));
-                 INSERT OR IGNORE INTO rollout_audits
-                    SELECT archive.namespace FROM rollout_files AS archive
-                    JOIN rollout_files AS plain USING (namespace)
-                    WHERE archive.cursor_key GLOB 'codex:*'
-                      AND archive.compressed = 1 AND plain.compressed = 0
-                      AND archive.prior_scope IS NOT archive.namespace
-                      AND plain.prior_scope IS NOT plain.namespace
-                      AND (archive.content_length <> plain.content_length
-                        OR archive.content_hash <> plain.content_hash);",
-            )?;
-        }
-        if schema < USAGE_SCHEMA_VERSION {
-            transaction.pragma_update(None, "user_version", USAGE_SCHEMA_VERSION)?;
-            let batch = UsageBatch(transaction);
-            batch.repair_replay_evidence()?;
-            batch.repair_retired_archive_copies()?;
-            batch.load_codex_observations()?;
-            batch.load_codex_forks()?;
-            batch.repair_codex_ordinals()?;
-            batch.0.commit()?;
-        } else {
-            transaction.commit()?;
-        }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version = schema_version(&transaction)?;
+    transaction.execute_batch(SCHEMA)?;
+    ensure_event_columns(&transaction)?;
+    if version == 0 {
+        upgrade_revisions(&transaction)?;
+    }
+    if version < 2 {
+        upgrade_rollout_identity(&transaction)?;
+    }
+    if version < 3 {
+        schedule_rollout_audits(&transaction)?;
+    }
+    if version < 4 {
+        restore_retired_names(&transaction)?;
+    }
+    let batch = UsageBatch(transaction);
+    if version < 5 {
+        review_legacy_cursors(&batch.0)?;
+        batch.repair_replay_evidence()?;
+        batch.repair_retired_archive_copies()?;
+        batch.load_codex_observations()?;
+        batch.load_codex_forks()?;
+        batch.repair_codex_ordinals()?;
+    }
+    if version < VERSION {
+        batch.0.pragma_update(None, "user_version", VERSION)?;
+    }
+    batch.0.commit()
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    // table_xinfo includes generated columns, unlike table_info.
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = ?2)",
+        [table, column],
+        |row| row.get(0),
+    )
+}
+
+fn ensure_event_columns(transaction: &Connection) -> rusqlite::Result<()> {
+    if !has_column(transaction, "usage_events", "cache_write_extended_tokens")? {
+        transaction.execute_batch(
+            "ALTER TABLE usage_events ADD COLUMN cache_write_extended_tokens INTEGER;
+             UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
+             WHERE cursor_key LIKE 'claude:%';",
+        )?;
+    }
+    if !has_column(transaction, "usage_events", "recorded_cost_units")? {
+        transaction
+            .execute_batch("ALTER TABLE usage_events ADD COLUMN recorded_cost_units TEXT;")?;
+    }
+    if !has_column(transaction, "usage_events", "source_revision")? {
+        transaction
+            .execute_batch("ALTER TABLE usage_events ADD COLUMN source_revision INTEGER;")?;
     }
     Ok(())
 }
 
-fn usage_column_exists(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('usage_events') WHERE name = ?1)",
-        [name],
-        |row| row.get(0),
-    )
+fn upgrade_revisions(transaction: &Connection) -> rusqlite::Result<()> {
+    // Old Gemini revisions encoded the format only in their low bit.
+    // Keep the stored provenance even if the original JSONL is gone.
+    transaction.execute(
+        "UPDATE usage_events SET source_revision = MIN(source_revision / 2, ?1 - 1)
+            + CASE WHEN source_revision % 2 = 1 THEN ?1 ELSE 0 END
+         WHERE source = 'gemini' AND source_revision IS NOT NULL",
+        [GEMINI_JSONL_PRIORITY],
+    )?;
+    // Antigravity v2 forces a rescan on its own. Preserve the previous
+    // cursor so an anonymous step can still be attributed to the old file.
+    transaction.execute_batch(
+        "UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
+         WHERE cursor_key GLOB 'claude:*' OR cursor_key GLOB 'opencode:*'
+            OR cursor_key GLOB 'gemini:*';",
+    )?;
+    Ok(())
+}
+
+fn upgrade_rollout_identity(transaction: &Connection) -> rusqlite::Result<()> {
+    if !has_column(transaction, "claude_fragments", "model")? {
+        transaction.execute_batch("ALTER TABLE claude_fragments ADD COLUMN model TEXT;")?;
+    }
+    if !has_column(transaction, "rollout_files", "physical_id")? {
+        transaction.execute_batch(
+            "ALTER TABLE rollout_files ADD COLUMN physical_id TEXT;
+             ALTER TABLE rollout_files ADD COLUMN prior_scope TEXT;
+             UPDATE rollout_files AS file SET prior_scope = namespace
+             WHERE EXISTS(SELECT 1 FROM rollout_files AS peer
+                WHERE peer.namespace = file.namespace
+                AND peer.content_length = file.content_length
+                AND peer.content_hash <> file.content_hash);",
+        )?;
+    }
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS rollout_by_physical_id ON rollout_files (physical_id)
+         WHERE physical_id IS NOT NULL;",
+    )?;
+    transaction.execute_batch(
+        "INSERT OR IGNORE INTO rollout_replay_evidence SELECT 'codex', * FROM codex_replay_evidence;
+         DELETE FROM codex_replay_evidence;
+         UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
+         WHERE cursor_key GLOB 'claude:*' OR cursor_key GLOB 'opencode:*';",
+    )?;
+    Ok(())
+}
+
+fn schedule_rollout_audits(transaction: &Connection) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "INSERT OR IGNORE INTO rollout_audits
+         SELECT file.namespace FROM rollout_files AS file
+         WHERE file.cursor_key GLOB 'codex:*' AND file.prior_scope IS NOT file.namespace
+         AND EXISTS (SELECT 1 FROM rollout_files AS peer
+             WHERE peer.namespace = file.namespace
+             AND (peer.content_length <> file.content_length
+                  OR peer.content_hash <> file.content_hash));",
+    )?;
+    Ok(())
+}
+
+fn restore_retired_names(transaction: &Connection) -> rusqlite::Result<()> {
+    if !has_column(transaction, "retired_rollout_files", "name_key")? {
+        transaction.execute_batch("ALTER TABLE retired_rollout_files ADD COLUMN name_key TEXT;")?;
+    }
+    // The origin is recoverable when the old namespace explicitly
+    // contains a still-known path key. Other names remain unknown.
+    transaction.execute_batch(
+        "UPDATE retired_rollout_files AS old SET name_key = (
+             SELECT file.name_key FROM rollout_files AS file
+             WHERE file.cursor_key = substr(old.namespace, 6, 22) AND file.compressed = 0
+               AND (old.namespace = 'file-' || file.cursor_key
+                    OR substr(old.namespace, 1, 28) = 'file-' || file.cursor_key || '-')
+         ) WHERE old.name_key IS NULL AND old.namespace GLOB 'file-codex:*';
+         CREATE INDEX IF NOT EXISTS retired_rollout_by_name
+         ON retired_rollout_files(name_key) WHERE name_key IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+fn review_legacy_cursors(transaction: &Connection) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "DROP INDEX IF EXISTS codex_legacy_guard;
+         CREATE INDEX codex_legacy_guard ON sync_cursors(guard)
+             WHERE cursor_key GLOB 'codex:*' AND byte_offset > 0
+             AND (state NOT GLOB 'rollout-*' OR state = 'rollout-review:');
+         UPDATE sync_cursors AS old SET state = 'rollout-review:'
+             WHERE old.cursor_key GLOB 'codex:*' AND old.state = 'rollout-retired:'
+               AND NOT EXISTS(SELECT 1 FROM legacy_rollout_bindings AS bound
+                              WHERE bound.cursor_key = old.cursor_key)
+               AND EXISTS(SELECT 1 FROM usage_events WHERE source = 'codex'
+                       AND (event_key GLOB 'offset:16:*' OR event_key GLOB 'event:16:*'
+                         OR event_key GLOB 'snapshot:16:*' OR event_key GLOB 'response:16:*'));
+         INSERT OR IGNORE INTO rollout_audits
+            SELECT archive.namespace FROM rollout_files AS archive
+            JOIN rollout_files AS plain USING (namespace)
+            WHERE archive.cursor_key GLOB 'codex:*'
+              AND archive.compressed = 1 AND plain.compressed = 0
+              AND archive.prior_scope IS NOT archive.namespace
+              AND plain.prior_scope IS NOT plain.namespace
+              AND (archive.content_length <> plain.content_length
+                OR archive.content_hash <> plain.content_hash);",
+    )?;
+    Ok(())
 }
 
 // Decode only the three fields present in the v2 cursor. Future parser changes
@@ -192,5 +223,36 @@ impl UsageBatch<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(db: &Connection) -> u32 {
+        db.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn newer_database_is_not_changed_by_an_older_writer() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "user_version", VERSION + 1).unwrap();
+        assert!(initialize(&mut db).is_err());
+        assert_eq!(version(&db), VERSION + 1);
+        assert!(!has_column(&db, "usage_events", "source").unwrap());
+    }
+
+    #[test]
+    fn legacy_fork_reader_does_not_require_current_parser_state() {
+        let value = r#"rollout-v2:{"codex":{"thread":"child","inherited_thread":"parent","inherited_before":4}}"#;
+        let fork = fork_from_checkpoint(value).unwrap();
+        assert_eq!(
+            (fork.thread.as_str(), fork.parent.as_str(), fork.cutoff),
+            ("child", "parent", 4)
+        );
+        assert!(fork_from_checkpoint(r#"rollout-v2:{"codex":{"thread":"child"}}"#).is_none());
+        assert!(fork_from_checkpoint(&value.replace("v2", "v5")).is_none());
     }
 }

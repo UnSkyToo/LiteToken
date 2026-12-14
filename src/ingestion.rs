@@ -5,6 +5,21 @@ use crate::domain::{Tokens, UsageEvent};
 // Preserve the format tier ahead of the observation time in the stored revision.
 pub(crate) const GEMINI_JSONL_PRIORITY: i64 = 1 << 62;
 
+pub(crate) enum GeminiFormat {
+    Snapshot,
+    JsonLines,
+}
+
+impl GeminiFormat {
+    pub(crate) fn revision(self, modified_micros: i64) -> i64 {
+        let timestamp = modified_micros.min(GEMINI_JSONL_PRIORITY - 1);
+        match self {
+            Self::Snapshot => timestamp,
+            Self::JsonLines => GEMINI_JSONL_PRIORITY + timestamp,
+        }
+    }
+}
+
 pub(crate) struct IngestEvent {
     pub event: UsageEvent,
     pub evidence: Evidence,
@@ -94,6 +109,13 @@ pub(crate) fn monotonic_merge(prior: Tokens, next: Tokens) -> Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_snapshot_cannot_outrank_a_jsonl_record() {
+        assert!(GeminiFormat::Snapshot.revision(i64::MAX) < GeminiFormat::JsonLines.revision(0));
+        assert_eq!(GeminiFormat::JsonLines.revision(i64::MAX), i64::MAX);
+        assert!(GeminiFormat::JsonLines.revision(2) > GeminiFormat::JsonLines.revision(1));
+    }
 
     #[test]
     fn scoped_ids_keep_embedded_separators_and_legacy_utf8_lengths() {
