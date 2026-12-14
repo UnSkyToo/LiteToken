@@ -1,0 +1,227 @@
+#requires -Version 7.2
+# Run on an interactive Windows desktop with a dedicated synthetic fixture.
+# Example: .\scripts\measure-release.ps1 -Exe C:\Build\LiteToken.exe -LocalData C:\Fixtures\Run1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$LocalData,
+    [ValidateRange(1, 3600)][int]$Seconds = 60,
+    [ValidateRange(0, 600)][int]$SettleSeconds = 32,
+    [ValidateRange(1, 3600)][int]$SyncTimeoutSeconds = 300
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Resolve-LocalPath([string]$Path) {
+    if ($Path -notmatch '^[a-z]:[\\/]' -or $Path.Substring(2).Contains(':') -or
+        $Path -match '[. ]([\\/]|$)') {
+        throw "Expected an absolute local path without relative components: $Path"
+    }
+    [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+}
+
+function Assert-SyntheticData([string]$Root) {
+    if (!(Test-Path -LiteralPath $Root -PathType Container) -or
+        $Root -eq [IO.Path]::GetPathRoot($Root)) { throw 'Provide a dedicated fixture directory.' }
+    foreach ($real in @($env:LOCALAPPDATA, [Environment]::GetFolderPath('LocalApplicationData'))) {
+        if ($real -and $Root -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($real))) {
+            throw 'Refusing to use the real LOCALAPPDATA.'
+        }
+    }
+    for ($dir = [IO.DirectoryInfo]::new($Root); $dir; $dir = $dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked directory: $dir" }
+    }
+    if (Get-ChildItem -LiteralPath $Root -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {
+        throw 'The fixture must not contain links or junctions.'
+    }
+    $file = Join-Path $Root 'LiteToken\settings.json'
+    $document = [Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($file))
+    try {
+        # Use exact, case-sensitive keys, just as the Rust settings reader does.
+        $paths = $document.RootElement.GetProperty('paths')
+        foreach ($name in 'claude', 'codex', 'opencode', 'gemini', 'antigravity') {
+            $raw = $paths.GetProperty($name).GetString()
+            if ([string]::IsNullOrWhiteSpace($raw)) { throw "Missing explicit source: $name" }
+            $path = Resolve-LocalPath $raw.Trim()
+            if (!$path.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Source outside fixture: $name"
+            }
+        }
+    } finally {
+        $document.Dispose()
+    }
+}
+
+if (!$IsWindows) { throw 'Requires Windows.' }
+$Exe = Resolve-LocalPath $Exe
+$LocalData = Resolve-LocalPath $LocalData
+if ([IO.Path]::GetFileName($Exe) -ne 'LiteToken.exe' -or ![IO.File]::Exists($Exe)) {
+    throw 'Provide the absolute path of the built LiteToken.exe.'
+}
+Assert-SyntheticData $LocalData
+
+if (!('LiteTokenProbe' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+public static class LiteTokenProbe {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr w);
+
+    static bool Owned(Process child, IntPtr w) {
+        return w != IntPtr.Zero && GetWindowThreadProcessId(w, out int pid) != 0 && pid == child.Id && !child.HasExited;
+    }
+    public static IntPtr Find(Process child, string role) {
+        string cls = role == "Owner" ? "LiteToken.Desktop.Owner.v1" : null;
+        string title = role == "Owner" ? null : role == "Main" ? "LiteToken" : "LiteToken · 托盘用量";
+        IntPtr w = IntPtr.Zero;
+        while ((w = FindWindowExW(IntPtr.Zero, w, cls, title)) != IntPtr.Zero)
+            if (Owned(child, w) && (cls != null || IsWindowVisible(w))) return w;
+        return IntPtr.Zero;
+    }
+    public static void MoveOffscreen(Process child, IntPtr w) {
+        // SM_XVIRTUALSCREEN, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        if (!Owned(child, w) || !SetWindowPos(w, IntPtr.Zero, GetSystemMetrics(76)-8192, 0, 0, 0, 0x15))
+            throw new InvalidOperationException("Cannot move measured window.");
+    }
+    public static void Post(Process child, uint msg, IntPtr wp, IntPtr lp) {
+        IntPtr owner = Find(child, "Owner");
+        if (!Owned(child, owner) || !PostMessageW(owner, msg, wp, lp))
+            throw new InvalidOperationException("Cannot message measured owner.");
+    }
+}
+'@
+}
+
+function Wait-ProbeState([string]$Description, [scriptblock]$Ready, [int]$Timeout = 15) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($child.HasExited) { throw "LiteToken exited while waiting for $Description." }
+        if (& $Ready) { return }
+        Start-Sleep -Milliseconds 50
+    } while ($clock.Elapsed.TotalSeconds -lt $Timeout)
+    throw "Timed out waiting for $Description (PID $($child.Id))."
+}
+
+function Measure-IdleUsage {
+    $child.Refresh()
+    $startCpu = $child.TotalProcessorTime
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $maxBytes = 0L
+    $maxPrivate = 0L
+    for ($i = 0; $i -lt $Seconds; $i++) {
+        if ($child.WaitForExit(1000)) { throw 'LiteToken exited while sampling.' }
+        $child.Refresh()
+        $maxBytes = [Math]::Max($maxBytes, $child.WorkingSet64)
+        $maxPrivate = [Math]::Max($maxPrivate, $child.PrivateMemorySize64)
+    }
+    $cpu = ($child.TotalProcessorTime - $startCpu).TotalSeconds
+    [pscustomobject]@{
+        MaxWorkingSetMiB = [Math]::Round($maxBytes / 1MB, 3)
+        MaxPrivateCommitMiB = [Math]::Round($maxPrivate / 1MB, 3)
+        SingleCoreCpuPercent = [Math]::Round(100 * $cpu / $clock.Elapsed.TotalSeconds, 4)
+        ElapsedSeconds = [Math]::Round($clock.Elapsed.TotalSeconds, 3)
+    }
+}
+
+$state = Join-Path $LocalData 'LiteToken\sync-state.json'
+$previous = [IO.File]::GetLastWriteTimeUtc($state)
+$start = [Diagnostics.ProcessStartInfo]::new($Exe)
+$start.UseShellExecute = $false
+$start.WindowStyle = 'Hidden'
+$start.Environment['LOCALAPPDATA'] = $LocalData
+$mutex = $null
+if ([Threading.Mutex]::TryOpenExisting('Local\LiteToken.Desktop.v1', [ref]$mutex)) {
+    $mutex.Dispose()
+    throw 'An existing LiteToken instance owns the desktop mutex.'
+}
+if ([Diagnostics.Process]::GetProcessesByName('LiteToken').Count) { throw 'LiteToken is already running.' }
+
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$child = [Diagnostics.Process]::Start($start)
+try {
+    Wait-ProbeState 'main window' { [LiteTokenProbe]::Find($child, 'Main') -ne 0 }
+    $main = [LiteTokenProbe]::Find($child, 'Main')
+    [LiteTokenProbe]::MoveOffscreen($child, $main)
+    Wait-ProbeState 'fresh sync-state.json' {
+        [IO.File]::Exists($state) -and [IO.File]::GetLastWriteTimeUtc($state) -gt $previous
+    } $SyncTimeoutSeconds
+    $syncSeconds = $timer.Elapsed.TotalSeconds
+    $child.Refresh()
+    $importPeak = $child.PeakWorkingSet64
+    $sync = (Get-Content -LiteralPath $state -Raw | ConvertFrom-Json -AsHashtable).source_sync
+    if ($sync.Count -ne 5 -or ($sync.Values | Where-Object { $_.io_errors -ne 0 -or $_.skipped -ne 0 })) {
+        throw 'Incomplete synchronization, skipped records or fixture I/O errors.'
+    }
+    Start-Sleep -Seconds ([Math]::Min(5, $SettleSeconds))
+    [LiteTokenProbe]::MoveOffscreen($child, $main)
+    $dpi = [LiteTokenProbe]::GetDpiForWindow($main)
+    $overview = Measure-IdleUsage
+
+    # src/ui/win32.rs: WM_TRAY + WM_CONTEXTMENU, WM_CLOSE_QUICK, WM_CLOSE_OVERVIEW.
+    [LiteTokenProbe]::Post($child, 0x8001, 0, 0x007B)
+    Wait-ProbeState 'tray popup' { [LiteTokenProbe]::Find($child, 'Quick') -ne 0 }
+    $quick = [LiteTokenProbe]::Find($child, 'Quick')
+    [LiteTokenProbe]::MoveOffscreen($child, $quick)
+    Start-Sleep -Milliseconds 500
+    [LiteTokenProbe]::Post($child, 0x8005, $quick, 0)
+    Wait-ProbeState 'popup close' { [LiteTokenProbe]::Find($child, 'Quick') -eq 0 }
+    [LiteTokenProbe]::Post($child, 0x8004, 0, 0)
+    Wait-ProbeState 'overview close' { [LiteTokenProbe]::Find($child, 'Main') -eq 0 }
+    # Show both sides of the idle transition. Trimming resident pages does
+    # not imply the same reduction in private committed memory.
+    $firstDelay = [Math]::Min(2, $SettleSeconds)
+    Start-Sleep -Seconds $firstDelay
+    $child.Refresh()
+    $afterClose = [Math]::Round($child.WorkingSet64 / 1MB, 3)
+    $afterClosePrivate = [Math]::Round($child.PrivateMemorySize64 / 1MB, 3)
+    Start-Sleep -Seconds ($SettleSeconds - $firstDelay)
+    $tray = Measure-IdleUsage
+
+    # Measure visibility, not completion of the asynchronous report query.
+    $resume = [Diagnostics.Stopwatch]::StartNew()
+    [LiteTokenProbe]::Post($child, 0x8002, 0, 0)
+    do {
+        $window = [LiteTokenProbe]::Find($child, 'Main')
+        if ($window -ne 0) { break }
+        if ($child.HasExited -or $resume.Elapsed.TotalSeconds -gt 15) { throw 'Main window did not reopen.' }
+        Start-Sleep -Milliseconds 5
+    } while ($true)
+    $resumeMs = $resume.Elapsed.TotalMilliseconds
+    [LiteTokenProbe]::MoveOffscreen($child, $window)
+    Start-Sleep -Seconds 2
+    $child.Refresh()
+    $result = [pscustomobject]@{
+        WindowsVersion = [Environment]::OSVersion.Version.ToString()
+        Dpi = $dpi
+        SamplesPerPhase = $Seconds
+        TraySettleSeconds = $SettleSeconds
+        StartupThroughSyncSeconds = [Math]::Round($syncSeconds, 3)
+        ImportPeakMiB = [Math]::Round($importPeak / 1MB, 3)
+        ProcessPeakMiB = [Math]::Round($child.PeakWorkingSet64 / 1MB, 3)
+        Main = $overview
+        AfterCloseWorkingSetMiB = $afterClose
+        AfterClosePrivateCommitMiB = $afterClosePrivate
+        Tray = $tray
+        ReopenVisibleMs = [Math]::Round($resumeMs, 2)
+        ReopenedWorkingSetMiB = [Math]::Round($child.WorkingSet64 / 1MB, 3)
+    }
+} finally {
+    try {
+        if (!$child.HasExited) {
+            [LiteTokenProbe]::Post($child, 0x0010, 0, 0) # WM_CLOSE
+            if (!$child.WaitForExit(15000)) { throw "Exit timed out for PID $($child.Id)." }
+        }
+    } finally {
+        $child.Dispose()
+    }
+}
+$result
