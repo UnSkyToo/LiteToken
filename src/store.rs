@@ -100,4 +100,6 @@ fn decode_count(count: Option<i64>) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod benchmarks;
+#[cfg(test)]
 mod tests;

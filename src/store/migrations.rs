@@ -6,7 +6,25 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
+
+// Match event_usage: use the reported count, otherwise checked_add the two parts.
+// Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
+// iff x <= -1 - y (= ~y). Add 2^63 to the smaller (negative) operand first
+// so every intermediate result fits i64 and SQLite never promotes it to REAL.
+const ADD_TOKEN_ORDER: &str = "
+ALTER TABLE usage_events ADD COLUMN token_order INTEGER GENERATED ALWAYS AS (
+    CASE
+        WHEN total_tokens IS NOT NULL THEN total_tokens
+        WHEN input_tokens <= ~output_tokens THEN
+            (min(input_tokens, output_tokens) - (-9223372036854775808))
+            + max(input_tokens, output_tokens)
+    END
+) VIRTUAL;";
+
+const CREATE_TOKEN_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS usage_by_tokens
+ON usage_events (token_order, timestamp, source, event_key);";
 
 fn schema_version(connection: &Connection) -> rusqlite::Result<u32> {
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -49,6 +67,10 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
         batch.load_codex_forks()?;
         batch.repair_codex_ordinals()?;
     }
+    if !has_column(&batch.0, "usage_events", "token_order")? {
+        batch.0.execute_batch(ADD_TOKEN_ORDER)?;
+    }
+    batch.0.execute_batch(CREATE_TOKEN_INDEX)?;
     if version < VERSION {
         batch.0.pragma_update(None, "user_version", VERSION)?;
     }
@@ -233,6 +255,50 @@ mod tests {
     fn version(db: &Connection) -> u32 {
         db.pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn failed_index_creation_rolls_back_all_repairs_and_retries() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO sync_cursors VALUES ('claude:test', 9, 'old', 'old');
+             INSERT INTO sync_cursors VALUES ('agy:test', 17, 'old', 'snapshot:proof');
+             INSERT INTO usage_events (source,event_key,timestamp,source_revision)
+                 VALUES ('gemini','shared',12,21);
+             CREATE TABLE usage_by_tokens (name TEXT);",
+        )
+        .unwrap();
+        let revision = |db: &Connection| {
+            db.query_row(
+                "SELECT source_revision FROM usage_events WHERE source='gemini'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let cursor = |db: &Connection, key: &str| {
+            db.query_row(
+                "SELECT byte_offset,guard FROM sync_cursors WHERE cursor_key = ?1",
+                [key],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        assert!(initialize(&mut db).is_err());
+        assert!(!has_column(&db, "usage_events", "token_order").unwrap());
+        assert_eq!(version(&db), 0);
+        assert_eq!(revision(&db), 21);
+        assert_eq!(cursor(&db, "claude:test"), (9, "old".into()));
+        db.execute_batch("DROP TABLE usage_by_tokens").unwrap();
+        for _ in 0..2 {
+            initialize(&mut db).unwrap();
+            assert!(has_column(&db, "usage_events", "token_order").unwrap());
+            assert_eq!(version(&db), VERSION);
+            assert_eq!(revision(&db), GEMINI_JSONL_PRIORITY + 10);
+            assert_eq!(cursor(&db, "claude:test"), (0, String::new()));
+            assert_eq!(cursor(&db, "agy:test"), (17, "snapshot:proof".into()));
+        }
     }
 
     #[test]

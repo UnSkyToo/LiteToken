@@ -119,13 +119,15 @@ fn sorted_page_yields_after_scanning_and_can_be_retried() {
     let mut store = Store::open(&database).unwrap();
     let records: Vec<_> = (1..=260)
         .map(|value| {
-            event(
+            let mut row = event(
                 Source::Codex,
                 &value.to_string(),
                 1_767_225_600,
                 Some("gpt-5.4"),
                 value,
-            )
+            );
+            row.tokens.cache_read = Some(0);
+            row
         })
         .collect();
     store
@@ -133,7 +135,7 @@ fn sorted_page_yields_after_scanning_and_can_be_retried() {
         .unwrap();
     let reader = ReportReader::open(&database).unwrap();
     let options = UsageOptions {
-        sort: UsageSort::Tokens,
+        sort: UsageSort::Cost,
         ..UsageOptions::default()
     };
     let mut calls = 0;
@@ -154,6 +156,7 @@ fn sorted_page_yields_after_scanning_and_can_be_retried() {
     let page = reader
         .usage_page(&Query::default(), options, &UsagePosition::First, false)
         .unwrap();
+    assert_eq!(page.rows.len(), details::PAGE_SIZE);
     assert_eq!(page.rows[0].totals.total, Some(260));
     assert!(page.has_next);
 }
