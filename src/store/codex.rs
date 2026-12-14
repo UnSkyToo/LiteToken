@@ -3,8 +3,8 @@ use std::collections::{BTreeSet, HashSet};
 use rusqlite::{OptionalExtension, params};
 
 use super::{UsageBatch, encode_count, rollouts::read_rollout_event};
-use crate::adapters::{fork_from_checkpoint, monotonic_merge, scoped_key};
-use crate::domain::{CodexFork, CodexResponse, PriorEvent, Source, UsageEvent};
+use crate::domain::{Source, UsageEvent};
+use crate::ingestion::{CodexFork, CodexResponse, PriorEvent, monotonic_merge, scoped_key};
 
 const OBSERVED: &str = "event_key, timestamp, model, input_tokens, output_tokens, total_tokens,
                         cache_read_tokens, cache_write_tokens, cache_write_extended_tokens";
@@ -29,19 +29,6 @@ impl UsageBatch<'_> {
              JOIN usage_events AS event ON event.source = 'codex' AND event.event_key = origin.event_key;
              DELETE FROM codex_response_origins;",
         )
-    }
-
-    pub(super) fn load_codex_forks(&self) -> rusqlite::Result<()> {
-        let mut statement = self.0.prepare_cached(
-            "SELECT state FROM sync_cursors WHERE cursor_key GLOB 'codex:*' AND state LIKE 'rollout-v2:%'",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            if let Some(fork) = fork_from_checkpoint(row.get_ref(0)?.as_str().unwrap_or_default()) {
-                self.record_codex_fork(&fork)?;
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn record_codex_fork(&self, fork: &CodexFork) -> rusqlite::Result<usize> {

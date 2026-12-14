@@ -1,7 +1,8 @@
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::pricing::UsagePrice;
+mod price;
+pub use price::{PriceBasis, PriceError, Rates, UsagePrice};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Source {
@@ -83,48 +84,6 @@ pub struct UsageEvent {
     pub tokens: Tokens,
     pub recorded_cost: Option<u128>,
     pub revision: Option<i64>,
-}
-
-pub(crate) struct IngestEvent {
-    pub event: UsageEvent,
-    pub claude_usage: Option<Tokens>,
-    pub prior_event: Option<PriorEvent>,
-    pub codex_response: Option<CodexResponse>,
-}
-
-pub(crate) enum IngestRecord {
-    Usage(IngestEvent),
-    Fork(CodexFork),
-}
-
-pub(crate) struct CodexFork {
-    pub thread: String,
-    pub parent: String,
-    pub cutoff: u64,
-}
-
-pub(crate) struct CodexResponse {
-    pub thread: String,
-    pub ordinal: u64,
-    pub id: Option<String>,
-    pub explicit_thread: bool,
-}
-
-pub(crate) enum PriorEvent {
-    Inherited(String),
-    File(String),
-    DeferredLegacy,
-}
-
-impl From<UsageEvent> for IngestEvent {
-    fn from(event: UsageEvent) -> Self {
-        Self {
-            event,
-            claude_usage: None,
-            prior_event: None,
-            codex_response: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

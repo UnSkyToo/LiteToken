@@ -1,8 +1,18 @@
 use chrono::{FixedOffset, Utc};
 
+use super::migrations::SCHEMA;
+use super::read::{coverage_in_timezone, read_report};
 use super::*;
-use crate::domain::UsageSort;
+use crate::domain::{
+    GroupBy, Period, Source, SourceCoverage, Tokens, Totals, UnpricedCounts, UsageOptions,
+    UsagePosition, UsageSort,
+};
 use crate::pricing::CODEX_AUTO_REVIEW_MODEL;
+use crate::pricing::PriceError;
+use crate::reporting::merge_totals;
+use chrono::{NaiveDate, TimeZone};
+use rusqlite::params;
+use std::collections::BTreeSet;
 
 #[test]
 fn upgrading_trial_replay_evidence_releases_independent_records() {
@@ -47,41 +57,57 @@ fn upgrading_trial_replay_evidence_releases_independent_records() {
 
 #[test]
 fn upgrading_repairs_proven_ordinal_aliases_without_the_source_files() {
-    use crate::adapters::scoped_key;
+    use crate::ingestion::scoped_key;
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("usage.sqlite3");
     let mut store = Store::open(&database).unwrap();
     let at = 1_767_225_600;
     for (origin, ordinal, id, inferred, tokens) in [
-        ("A", 4, None, false, 10), ("A", 4, Some("known"), true, 10),
-        ("B", 8, None, true, 15), ("B", 8, Some("one"), true, 20),
+        ("A", 4, None, false, 10),
+        ("A", 4, Some("known"), true, 10),
+        ("B", 8, None, true, 15),
+        ("B", 8, Some("one"), true, 20),
         ("B", 8, Some("two"), true, 25),
     ] {
         let key = match id {
             Some(id) => scoped_key("response", origin, id),
             None => scoped_key("ordinal", origin, &ordinal.to_string()),
         };
-        store.apply_batch("trial", &Cursor::default(), &[
-            event(Source::Codex, &key, at, Some("gpt-5.4"), tokens)
-        ]).unwrap();
-        store.connection.execute(
-            "INSERT INTO codex_response_origins VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![key, origin, ordinal, id, inferred],
-        ).unwrap();
+        store
+            .apply_batch(
+                "trial",
+                &Cursor::default(),
+                &[event(Source::Codex, &key, at, Some("gpt-5.4"), tokens)],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO codex_response_origins VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key, origin, ordinal, id, inferred],
+            )
+            .unwrap();
     }
-    store.connection.pragma_update(None, "user_version", 2).unwrap();
+    store
+        .connection
+        .pragma_update(None, "user_version", 2)
+        .unwrap();
     drop(store);
 
     for _ in 0..2 {
         let store = Store::open(&database).unwrap();
         let totals = store.report(&Query::default()).unwrap().totals;
         assert_eq!((totals.records, totals.total), (4, Some(70)));
-        let explicit: bool = store.connection.query_row(
-            "SELECT max(explicit_thread) FROM codex_response_observations
+        let explicit: bool = store
+            .connection
+            .query_row(
+                "SELECT max(explicit_thread) FROM codex_response_observations
              WHERE origin = 'A' AND event_key = 'response:1:A:known'",
-            [], |row| row.get(0),
-        ).unwrap();
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(explicit);
     }
 }
@@ -190,7 +216,12 @@ fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
     let query = Query::default();
     let page = |position: &UsagePosition| {
         details::page(
-            &reader.connection, &query, &Utc, UsageOptions::default(), position, false,
+            &reader.connection,
+            &query,
+            &Utc,
+            UsageOptions::default(),
+            position,
+            false,
         )
         .unwrap()
     };
@@ -269,12 +300,20 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
     let mut events = Vec::new();
     let mut expected = Vec::new();
     for index in 0..38 {
-        let source = if index % 2 == 0 { Source::OpenCode } else { Source::Codex };
+        let source = if index % 2 == 0 {
+            Source::OpenCode
+        } else {
+            Source::Codex
+        };
         let key = format!("event-{index:02}");
         let (model, log_cost, cost) = match index % 5 {
             0 => ("unknown", None, None),
             1 => ("unknown", Some(0), Some(0)),
-            2 => ("gpt-6.2-sol", None, Some(2_000_000 * (index % 3 + 1) as u128)),
+            2 => (
+                "gpt-6.2-sol",
+                None,
+                Some(2_000_000 * (index % 3 + 1) as u128),
+            ),
             3 => ("unknown", Some(1 << 75), Some(1 << 75)),
             _ => ("gpt-6.2-sol", None, None),
         };
@@ -287,20 +326,33 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
         expected.push((source.id(), key, cost, u128::from(count)));
     }
     events.push(event(
-        Source::OpenCode, "outside-day", timestamp - 1, None, u64::MAX,
+        Source::OpenCode,
+        "outside-day",
+        timestamp - 1,
+        None,
+        u64::MAX,
     ));
     let mut missing = event(Source::OpenCode, "missing-total", timestamp, None, 1);
     missing.tokens = Tokens::default();
     events.push(missing);
     expected.push((Source::OpenCode.id(), "missing-total".to_owned(), None, 0));
-    store.apply_batch("fixture", &Cursor::default(), &events).unwrap();
+    store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
 
     let date = date(2026, 12, 2);
     let zone = FixedOffset::east_opt(8 * 3600).unwrap();
-    let query = Query { start: Some(date), end: Some(date), ..Query::default() };
+    let query = Query {
+        start: Some(date),
+        end: Some(date),
+        ..Query::default()
+    };
     for sort in [UsageSort::Cost, UsageSort::Tokens] {
         for unpriced_only in [false, true] {
-            let options = UsageOptions { sort, unpriced_only };
+            let options = UsageOptions {
+                sort,
+                unpriced_only,
+            };
             let read = |position: &UsagePosition| {
                 details::page(&store.connection, &query, &zone, options, position, false).unwrap()
             };
@@ -321,22 +373,34 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
             assert!(!page.has_previous);
             let mut seen = 0;
             loop {
-                let got: Vec<_> = page.rows.iter().map(|row| {
-                    (
-                        row.cursor.value,
-                        row.cursor.source.as_str(),
-                        row.cursor.event_key.as_str(),
-                    )
-                }).collect();
+                let got: Vec<_> = page
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.cursor.value,
+                            row.cursor.source.as_str(),
+                            row.cursor.event_key.as_str(),
+                        )
+                    })
+                    .collect();
                 assert_eq!(got, want[seen..seen + got.len()]);
                 seen += got.len();
                 if !page.has_next {
                     break;
                 }
-                let next = read(&UsagePosition::Next(page.rows.last().unwrap().cursor.clone()));
+                let next = read(&UsagePosition::Next(
+                    page.rows.last().unwrap().cursor.clone(),
+                ));
                 assert!(next.has_previous);
                 let previous = read(&UsagePosition::Previous(next.rows[0].cursor.clone()));
-                assert!(previous.rows.iter().map(|row| &row.cursor).eq(page.rows.iter().map(|row| &row.cursor)));
+                assert!(
+                    previous
+                        .rows
+                        .iter()
+                        .map(|row| &row.cursor)
+                        .eq(page.rows.iter().map(|row| &row.cursor))
+                );
                 page = next;
             }
             assert_eq!(seen, want.len());
@@ -345,101 +409,27 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
 
     let only_open_code = details::page(
         &store.connection,
-        &Query { source: Some(Source::OpenCode.id().into()), model: Some("unknown".into()), ..query },
+        &Query {
+            source: Some(Source::OpenCode.id().into()),
+            model: Some("unknown".into()),
+            ..query
+        },
         &zone,
-        UsageOptions { sort: UsageSort::Time, unpriced_only: true },
+        UsageOptions {
+            sort: UsageSort::Time,
+            unpriced_only: true,
+        },
         &UsagePosition::First,
         false,
-    ).unwrap();
+    )
+    .unwrap();
     assert!(!only_open_code.has_next);
     assert_eq!(only_open_code.rows.len(), 4);
     assert!(only_open_code.rows.iter().all(|row| {
-        row.cursor.source == Source::OpenCode.id() && row.model == "unknown"
+        row.cursor.source == Source::OpenCode.id()
+            && row.model == "unknown"
             && row.price.amount == Err(PriceError::UnknownModel)
     }));
-}
-
-#[test]
-fn daily_buckets_sum_tokens_and_known_costs_across_date_boundaries() {
-    let day = |date, total, cost| Period {
-        date,
-        totals: Totals {
-            total: Some(total),
-            estimated_usd: cost,
-            records: 1,
-            ..Totals::default()
-        },
-    };
-    let daily = [
-        day(date(2026, 1, 30), 100, Some(20)),
-        day(date(2026, 2, 1), 250, Some(30)),
-        day(date(2026, 2, 7), 700, None),
-        day(date(2026, 2, 8), 9, Some(4)),
-        day(date(2026, 2, 9), 11, None),
-    ];
-    let buckets = daily_buckets(&daily, 4);
-    assert_eq!(buckets.len(), 4);
-    let first = buckets[0].as_ref().unwrap();
-    assert_eq!(
-        (first.start, first.end),
-        (date(2026, 1, 30), date(2026, 2, 1))
-    );
-    assert_eq!(first.totals.total, Some(350));
-    assert_eq!(first.totals.estimated_usd, Some(50));
-    assert!(buckets[1].is_none());
-    let unpaid = buckets[2].as_ref().unwrap();
-    assert_eq!(
-        (unpaid.start, unpaid.end),
-        (date(2026, 2, 5), date(2026, 2, 7))
-    );
-    assert_eq!(unpaid.totals.estimated_usd, None);
-    let last = buckets[3].as_ref().unwrap();
-    assert_eq!((last.start, last.end), (date(2026, 2, 8), date(2026, 2, 9)));
-    assert_eq!(last.totals.total, Some(20));
-    assert_eq!(last.totals.estimated_usd, Some(4));
-
-    let all = daily_buckets(&daily, 1).pop().flatten().unwrap();
-    assert_eq!(all.totals.total, Some(1_070));
-    assert_eq!(all.totals.estimated_usd, Some(54));
-    assert_eq!(daily_buckets(&daily[..1], 60).len(), 1);
-    assert!(daily_buckets(&[], 60).is_empty());
-}
-
-#[test]
-fn short_trends_keep_natural_periods_inside_the_date_filter() {
-    let lower = date(2026, 12, 30);
-    let upper = date(2027, 1, 5);
-    let points = [date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 4)].map(|date| Period {
-        date,
-        totals: Totals {
-            total: Some(1),
-            ..Totals::default()
-        },
-    });
-    let bounds = (Some(lower), Some(upper));
-    let days = period_buckets(&points, GroupBy::Day, bounds, 58);
-    assert_eq!(days.len(), 7);
-    assert!(days[0].is_none());
-    assert_eq!(days[1].as_ref().unwrap().start, date(2026, 12, 31));
-    assert_eq!(days[1].as_ref().unwrap().end, date(2026, 12, 31));
-    for (group, expected) in [
-        (
-            GroupBy::Week,
-            [(lower, date(2027, 1, 3), 2), (date(2027, 1, 4), upper, 1)],
-        ),
-        (
-            GroupBy::Month,
-            [(lower, date(2026, 12, 31), 1), (date(2027, 1, 1), upper, 2)],
-        ),
-    ] {
-        let buckets = period_buckets(&points, group, bounds, 58);
-        let ranges: Vec<_> = buckets
-            .iter()
-            .flatten()
-            .map(|bucket| (bucket.start, bucket.end, bucket.totals.total.unwrap()))
-            .collect();
-        assert_eq!(ranges, expected, "{group:?}");
-    }
 }
 
 #[test]
@@ -680,8 +670,12 @@ fn upgrading_an_existing_database_replays_only_claude_without_dropping_usage() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("旧库.sqlite3");
     let old = Connection::open(&path).unwrap();
-    old.execute_batch(&SCHEMA.replace("    cache_write_extended_tokens INTEGER,\n", ""))
-        .unwrap();
+    old.execute_batch(
+        &SCHEMA
+            .replace("\r\n", "\n")
+            .replace("    cache_write_extended_tokens INTEGER,\n", ""),
+    )
+    .unwrap();
     old.execute(
         "INSERT INTO usage_events (source,event_key,timestamp,model,input_tokens,output_tokens,
             total_tokens,cache_read_tokens,cache_write_tokens)
@@ -851,7 +845,10 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     // Begin reading the saved history before the writer commits the overlapping event.
     assert_eq!(history::saved_history(&snapshot, &all).unwrap().len(), 3);
     batch.commit("archive", &Cursor::default()).unwrap();
-    assert_eq!(read_report(&snapshot, &all, &Local, false).unwrap(), report);
+    assert_eq!(
+        read_report(&snapshot, &all, &Local, false, || false).unwrap(),
+        Some(report.clone())
+    );
     snapshot.commit().unwrap();
 
     let filter = |model: &str| Query {
@@ -919,7 +916,9 @@ fn source_coverage_checks_for_actual_records_between_its_first_and_last_dates() 
                 ..Query::default()
             },
             &zone,
+            || false,
         )
+        .unwrap()
         .unwrap()
     };
     let empty_day = for_day(first.succ_opt().unwrap());
@@ -1187,7 +1186,12 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     assert_eq!(page.rows[0].totals.fresh_input, Some(800_000));
     assert_eq!(page.rows[0].totals, report(&query, true).totals);
     let page = details::page(
-        &reader.connection, &all, &Utc, UsageOptions::default(), &UsagePosition::First, true,
+        &reader.connection,
+        &all,
+        &Utc,
+        UsageOptions::default(),
+        &UsagePosition::First,
+        true,
     )
     .unwrap();
     let logged = page

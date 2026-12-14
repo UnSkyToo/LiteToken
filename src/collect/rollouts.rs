@@ -122,7 +122,7 @@ impl Fingerprint {
         self.length
     }
 
-    fn include(&mut self, bytes: &[u8]) {
+    pub(super) fn include(&mut self, bytes: &[u8]) {
         self.length += bytes.len() as u64;
         self.hash = extend_hash(self.hash, bytes);
     }
@@ -330,10 +330,8 @@ impl RolloutFile {
         }
         let copies = &peers[file_peers..];
         if !copies.is_empty() {
-            if self.compressed {
-                if self.probe.is_none() {
-                    self.probe = probe(None)?;
-                }
+            if self.compressed && self.probe.is_none() {
+                self.probe = probe(None)?;
             }
             let mut matched: Option<(&RolloutIdentity, u64)> = None;
             let mut ambiguous = false;
@@ -584,7 +582,7 @@ fn matches_identity(fingerprint: Fingerprint, identity: &RolloutIdentity) -> boo
 }
 
 #[cfg(windows)]
-fn file_id(file: &File) -> Option<String> {
+pub(super) fn file_id(file: &File) -> Option<String> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -609,13 +607,13 @@ fn file_id(file: &File) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn file_id(file: &File) -> Option<String> {
+pub(super) fn file_id(file: &File) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata().ok()?;
     Some(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_id(_: &File) -> Option<String> {
+pub(super) fn file_id(_: &File) -> Option<String> {
     None
 }

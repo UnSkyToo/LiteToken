@@ -1,0 +1,454 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+
+use super::{
+    LogLine, LogPayload, ParseError, Parser, count, decode, event_time, raw_counts, sum_known, text,
+};
+use crate::domain::{Source, Tokens, UsageEvent};
+use crate::ingestion::{
+    CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord, PriorEvent, counter_values,
+    has_usage, monotonic_merge, scoped_key,
+};
+
+const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
+const SNAPSHOT_SOURCE_LIMIT: usize = 8;
+const SNAPSHOT_SOURCE_NAME_LIMIT: usize = 128;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct CodexState {
+    thread: Option<String>,
+    model: Option<String>,
+    cumulative: Option<Tokens>,
+    modern: Option<RecentResponse>,
+    snapshot: Option<SnapshotCounters>,
+    snapshots_by_source: BTreeMap<String, SnapshotCounters>,
+    inherited_before: Option<u64>,
+    inherited_thread: Option<String>,
+    needs_baseline: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RecentResponse {
+    id: Option<String>,
+    usage: Tokens,
+    timestamp_ms: Option<i64>,
+    thread_total: Option<Tokens>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+struct SnapshotCounters {
+    cumulative: Tokens,
+    last: Option<Tokens>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotInfo<'a> {
+    model: Option<String>,
+    model_name: Option<String>,
+    response_id: Option<String>,
+    #[serde(borrow)]
+    total_token_usage: Option<&'a RawValue>,
+    #[serde(borrow)]
+    last_token_usage: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ModelSettings {
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RateLimitSource<'a> {
+    limit_id: Option<&'a str>,
+}
+
+impl Parser {
+    pub(super) fn codex(
+        &mut self,
+        offset: u64,
+        row: &LogLine,
+    ) -> Result<Option<IngestRecord>, ParseError> {
+        let kind = row.kind.as_str();
+        match kind {
+            "session_meta" | "turn_context" | "token_usage_record" | "event_msg" => {}
+            _ => return Ok(None),
+        }
+        let payload: LogPayload = decode(row.payload)?.ok_or(ParseError::Record)?;
+        let state = &mut self.state.codex;
+        match kind {
+            "session_meta" => {
+                let thread = text(&payload.thread_id).or_else(|| text(&payload.id));
+                if let Some(thread) = thread {
+                    // A genuinely new logical thread needs a fresh baseline. A new run
+                    // within the same thread can restate the saved cumulative counters.
+                    if state.thread.as_deref().is_some_and(|prior| prior != thread) {
+                        *state = CodexState::default();
+                    }
+                    state.thread = Some(thread.to_owned());
+                }
+                state.modern = None;
+                let parent = text(&payload.forked_from_id);
+                let history_thread = payload
+                    .history_base
+                    .as_ref()
+                    .and_then(|base| text(&base.thread_id));
+                let declared_parent = match (parent, history_thread) {
+                    (Some(parent), Some(history)) if parent != history => None,
+                    _ => parent.or(history_thread),
+                };
+                state.inherited_thread = declared_parent
+                    .filter(|parent| {
+                        state
+                            .thread
+                            .as_deref()
+                            .is_some_and(|thread| thread != *parent)
+                    })
+                    .map(str::to_owned);
+                let history_end = payload
+                    .history_base
+                    .as_ref()
+                    .and_then(|base| base.end_ordinal_exclusive);
+                state.inherited_before = state.inherited_thread.as_ref().and_then(|_| {
+                    match (payload.forked_from_ordinal_exclusive, history_end) {
+                        (Some(declared), Some(stored)) => Some(declared.min(stored)),
+                        (declared, stored) => declared.or(stored),
+                    }
+                });
+                state.needs_baseline =
+                    state.cumulative.is_none() && history_end.is_some_and(|end| end > 0);
+                state.update_model(text(&payload.model));
+                Ok(state.fork().map(IngestRecord::Fork))
+            }
+            "turn_context" => {
+                state.modern = None;
+                state.update_model(text(&payload.model));
+                Ok(None)
+            }
+            "token_usage_record" => state
+                .response(
+                    &self.namespace,
+                    self.legacy_namespace
+                        .as_ref()
+                        .map_or(self.namespace.as_str(), |(_, legacy)| legacy),
+                    offset,
+                    row,
+                    &payload,
+                )
+                .map(|event| event.map(IngestRecord::Usage)),
+            "event_msg" => match text(&payload.kind) {
+                Some("thread_settings_applied") => {
+                    let settings: Option<ModelSettings> = decode(payload.thread_settings)?;
+                    state
+                        .update_model(settings.as_ref().and_then(|settings| text(&settings.model)));
+                    Ok(None)
+                }
+                Some("token_count") => state
+                    .snapshot(&self.namespace, row, &payload)
+                    .map(|event| event.map(|event| IngestRecord::Usage(event.into()))),
+                Some("task_started" | "turn_started" | "turn_aborted" | "user_message") => {
+                    state.modern = None;
+                    Ok(None)
+                }
+                _ => Ok(None),
+            },
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl CodexState {
+    fn fork(&self) -> Option<CodexFork> {
+        Some(CodexFork {
+            thread: self.thread.as_ref()?.clone(),
+            parent: self.inherited_thread.as_ref()?.clone(),
+            cutoff: self.inherited_before?,
+        })
+    }
+
+    fn is_inherited(&self, row: &LogLine) -> bool {
+        row.ordinal
+            .zip(self.inherited_before)
+            .is_some_and(|(ordinal, cutoff)| ordinal < cutoff)
+    }
+
+    fn update_model(&mut self, model: Option<&str>) {
+        if let Some(model) = model {
+            self.model = Some(model.to_owned());
+        }
+    }
+
+    fn response(
+        &mut self,
+        namespace: &str,
+        legacy_namespace: &str,
+        offset: u64,
+        row: &LogLine,
+        payload: &LogPayload,
+    ) -> Result<Option<IngestEvent>, ParseError> {
+        let raw = payload.usage.ok_or(ParseError::Record)?;
+        let usage = tokens(raw)?;
+        if !has_usage(usage) {
+            return Ok(None);
+        }
+        let time = event_time(&row.timestamp, &payload.timestamp)?;
+        // Replayed or archived responses retain the thread that issued the request.
+        let former_thread = text(&payload.thread_id)
+            .or(self.thread.as_deref())
+            .or_else(|| text(&payload.session_id))
+            .unwrap_or(namespace);
+        let id = text(&payload.response_id);
+        let thread = if id.is_some() && text(&payload.thread_id).is_none() && self.is_inherited(row)
+        {
+            self.inherited_thread.as_deref().unwrap_or(former_thread)
+        } else {
+            former_thread
+        };
+        let key = id.map_or_else(
+            || scoped_key("offset", thread, &offset.to_string()),
+            |id| scoped_key("response", thread, id),
+        );
+        self.modern = Some(RecentResponse {
+            id: id.map(str::to_owned),
+            usage,
+            timestamp_ms: Some(time.timestamp_millis()),
+            thread_total: payload.thread_token_usage.and_then(|raw| tokens(raw).ok()),
+        });
+        Ok(Some(IngestEvent {
+            event: UsageEvent {
+                source: Source::Codex,
+                key,
+                timestamp: time.timestamp(),
+                model: text(&payload.model)
+                    .or_else(|| text(&row.model))
+                    .map(str::to_owned)
+                    .or_else(|| self.model.clone()),
+                tokens: usage,
+                recorded_cost: None,
+                revision: None,
+            },
+            prior_event: id.filter(|_| thread != former_thread).map(|id| {
+                let old_scope = if former_thread == namespace {
+                    legacy_namespace
+                } else {
+                    former_thread
+                };
+                PriorEvent::Inherited(scoped_key("response", old_scope, id))
+            }),
+            evidence: row
+                .ordinal
+                .filter(|ordinal| *ordinal <= i64::MAX as u64 && former_thread != namespace)
+                .map_or(Evidence::Direct, |ordinal| {
+                    Evidence::Codex(CodexResponse {
+                        thread: former_thread.to_owned(),
+                        ordinal,
+                        id: id.map(str::to_owned),
+                        explicit_thread: text(&payload.thread_id).is_some(),
+                    })
+                }),
+        }))
+    }
+
+    fn snapshot(
+        &mut self,
+        namespace: &str,
+        row: &LogLine,
+        payload: &LogPayload,
+    ) -> Result<Option<UsageEvent>, ParseError> {
+        let Some(info): Option<SnapshotInfo> = decode(payload.info)? else {
+            // Rate-limit-only events may carry null info.
+            return Ok(None);
+        };
+        let cumulative = info.total_token_usage.map(tokens).transpose()?;
+        let last = info.last_token_usage.map(tokens).transpose()?;
+
+        // Codex also reports locally estimated context size through token_count.
+        // Its last-token snapshot has zero input and output but a nonzero total.
+        if last.is_some_and(context_estimate) || cumulative.is_some_and(context_estimate) {
+            return Ok(None);
+        }
+        let response_id = text(&payload.response_id).or_else(|| text(&info.response_id));
+        let event_id = text(&payload.event_id).or_else(|| text(&row.id));
+        let mut repeated = false;
+        let anchored_delta = cumulative
+            .zip(self.cumulative)
+            .map(|(current, prior)| cumulative_delta(prior, current));
+        let delta = anchored_delta.or(cumulative);
+        if let Some(current) = cumulative {
+            let signature = SnapshotCounters {
+                cumulative: current,
+                last,
+            };
+            repeated = self
+                .snapshot
+                .as_ref()
+                .map_or(self.cumulative == cumulative, |prior| *prior == signature);
+            // A rate-limit refresh can replay a source's previous snapshot
+            // after a different source has already advanced its counters.
+            if let Some(source) = snapshot_source(payload.rate_limits) {
+                repeated |= self.snapshots_by_source.get(source) == Some(&signature);
+                if self.snapshots_by_source.len() < SNAPSHOT_SOURCE_LIMIT
+                    || self.snapshots_by_source.contains_key(source)
+                {
+                    self.snapshots_by_source
+                        .insert(source.to_owned(), signature);
+                }
+            }
+            self.snapshot = Some(signature);
+            self.cumulative = Some(
+                self.cumulative
+                    .map_or(current, |prior| monotonic_merge(prior, current)),
+            );
+        }
+        let establishing_baseline = self.needs_baseline && cumulative.is_some();
+        self.needs_baseline &= cumulative.is_none();
+        let inherited = self.is_inherited(row);
+        let Some(usage) = last.or(delta) else {
+            return Ok(None);
+        };
+        if !has_usage(usage) || (repeated && response_id.is_none() && event_id.is_none()) {
+            return Ok(None);
+        }
+        let response = self.modern.take();
+        if inherited || (establishing_baseline && last.is_none() && response_id.is_none()) {
+            return Ok(None);
+        }
+        let time = event_time(&row.timestamp, &payload.timestamp)?;
+        if response.as_ref().is_some_and(|response| {
+            response.covers(
+                response_id,
+                usage,
+                cumulative,
+                anchored_delta,
+                time.timestamp_millis(),
+            )
+        }) {
+            return Ok(None);
+        }
+        let model = text(&info.model)
+            .or_else(|| text(&info.model_name))
+            .or_else(|| text(&payload.model))
+            .or_else(|| text(&row.model));
+        self.update_model(model);
+        let thread = self.thread.as_deref().unwrap_or(namespace);
+        let key = if let Some(id) = response_id {
+            scoped_key("response", thread, id)
+        } else if let Some(id) = event_id {
+            scoped_key("event", thread, id)
+        } else {
+            // Legacy events lack response ids. Timestamp and counters are stable if
+            // the file is moved or reserialized, unlike physical byte positions.
+            let identity = snapshot_identity(time, cumulative.unwrap_or(usage));
+            scoped_key("snapshot", thread, &identity)
+        };
+        Ok(Some(UsageEvent {
+            source: Source::Codex,
+            key,
+            timestamp: time.timestamp(),
+            model: self.model.clone(),
+            tokens: usage,
+            recorded_cost: None,
+            revision: None,
+        }))
+    }
+}
+
+impl RecentResponse {
+    fn covers(
+        &self,
+        response_id: Option<&str>,
+        usage: Tokens,
+        cumulative: Option<Tokens>,
+        anchored_delta: Option<Tokens>,
+        timestamp_ms: i64,
+    ) -> bool {
+        if let Some(id) = response_id {
+            return self.id.as_deref() == Some(id);
+        }
+        if self.timestamp_ms.is_some_and(|at| {
+            !timestamp_ms
+                .checked_sub(at)
+                .is_some_and(|lag| (0..=RESPONSE_SNAPSHOT_WINDOW_MS).contains(&lag))
+        }) {
+            return false;
+        }
+        same_usage(usage, self.usage)
+            && (cumulative
+                .zip(self.thread_total)
+                .is_none_or(|(snapshot, thread)| same_usage(snapshot, thread))
+                || anchored_delta.is_some_and(|delta| same_usage(delta, self.usage)))
+    }
+}
+
+fn snapshot_source(raw: Option<&RawValue>) -> Option<&str> {
+    decode::<RateLimitSource>(raw)
+        .ok()
+        .flatten()?
+        .limit_id
+        .filter(|source| !source.is_empty() && source.len() <= SNAPSHOT_SOURCE_NAME_LIMIT)
+}
+
+fn tokens(raw: &RawValue) -> Result<Tokens, ParseError> {
+    let (mut usage, counts) = raw_counts(raw)?;
+    usage.total = usage.total.or(sum_known(&[usage.input, usage.output])?);
+    usage.cache_read = count(counts.cached_input_tokens)?.or(usage.cache_read);
+    usage.cache_write = count(counts.cache_write_input_tokens)?.or(usage.cache_write);
+    Ok(usage)
+}
+
+fn context_estimate(tokens: Tokens) -> bool {
+    tokens.input == Some(0)
+        && tokens.output == Some(0)
+        && tokens.total.is_some_and(|total| total > 0)
+}
+
+fn cumulative_delta(previous: Tokens, current: Tokens) -> Tokens {
+    // Legacy totals can rewind or replay on resume. Only exact last-request
+    // counters can prove additional usage below the highest observed total.
+    if current
+        .total
+        .zip(previous.total)
+        .is_some_and(|(after, before)| after <= before)
+    {
+        return Tokens::default();
+    }
+    let difference = |after: Option<u64>, before: Option<u64>| after?.checked_sub(before?);
+    Tokens {
+        input: difference(current.input, previous.input),
+        output: difference(current.output, previous.output),
+        total: difference(current.total, previous.total),
+        cache_read: difference(current.cache_read, previous.cache_read),
+        cache_write: difference(current.cache_write, previous.cache_write),
+        cache_write_extended: difference(
+            current.cache_write_extended,
+            previous.cache_write_extended,
+        ),
+    }
+}
+
+fn same_usage(left: Tokens, right: Tokens) -> bool {
+    if left.input.is_none()
+        || left.input != right.input
+        || left.output.is_none()
+        || left.output != right.output
+    {
+        return false;
+    }
+    counter_values(left)
+        .into_iter()
+        .zip(counter_values(right))
+        .all(|(left, right)| left.zip(right).is_none_or(|(left, right)| left == right))
+}
+
+fn snapshot_identity(time: DateTime<Utc>, tokens: Tokens) -> String {
+    let counts =
+        counter_values(tokens).map(|value| value.map_or_else(String::new, |n| n.to_string()));
+    format!(
+        "{}.{:09}:{}",
+        time.timestamp(),
+        time.timestamp_subsec_nanos(),
+        counts.join(",")
+    )
+}

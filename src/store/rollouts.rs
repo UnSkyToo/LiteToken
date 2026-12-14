@@ -1,7 +1,7 @@
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::adapters::scoped_key;
 use crate::domain::{Source, Tokens, UsageEvent};
+use crate::ingestion::scoped_key;
 
 use super::{Store, UsageBatch, decode_count, encode_count};
 

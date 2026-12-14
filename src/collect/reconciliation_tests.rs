@@ -5,8 +5,8 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use super::*;
-use crate::adapters::scoped_key;
 use crate::domain::Query;
+use crate::ingestion::scoped_key;
 
 #[derive(Clone, Copy)]
 struct Call {
@@ -409,7 +409,7 @@ fn offline_archive_matching_ignores_the_plain_files_unterminated_tail() {
             .append(true)
             .open(&plain)
             .unwrap()
-            .write_all(second[41..].as_bytes())
+            .write_all(&second.as_bytes()[41..])
             .unwrap();
         for _ in 0..2 {
             let mut store = Store::open(&database).unwrap();
@@ -461,7 +461,7 @@ fn an_old_offline_archive_duplicate_is_rekeyed_from_saved_complete_line_fingerpr
                 .append(true)
                 .open(&plain)
                 .unwrap()
-                .write_all(second[41..].as_bytes())
+                .write_all(&second.as_bytes()[41..])
                 .unwrap();
             synchronize(&mut store, &paths(root), |_, _| {}).unwrap();
         }
@@ -498,7 +498,7 @@ fn an_old_offline_archive_duplicate_is_rekeyed_from_saved_complete_line_fingerpr
                 .append(true)
                 .open(&plain)
                 .unwrap()
-                .write_all(second[41..].as_bytes())
+                .write_all(&second.as_bytes()[41..])
                 .unwrap();
         }
         let mut store = Store::open(&database).unwrap();

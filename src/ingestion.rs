@@ -1,0 +1,133 @@
+//! Evidence attached to a parsed event until the writer reconciles it with
+//! existing usage. These values are never part of a report or UI request.
+use crate::domain::{Tokens, UsageEvent};
+
+// Preserve the format tier ahead of the observation time in the stored revision.
+pub(crate) const GEMINI_JSONL_PRIORITY: i64 = 1 << 62;
+
+pub(crate) struct IngestEvent {
+    pub event: UsageEvent,
+    pub evidence: Evidence,
+    pub prior_event: Option<PriorEvent>,
+}
+
+/// Source-specific evidence is mutually exclusive. Direct events can be upserted
+/// immediately, while fragments and forked responses need a committed baseline.
+pub(crate) enum Evidence {
+    Direct,
+    Claude(Tokens),
+    Codex(CodexResponse),
+}
+
+// Almost every record is usage. Keep the bounded batch contiguous instead
+// of allocating one box per parsed line just to shrink the rare fork variant.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum IngestRecord {
+    Usage(IngestEvent),
+    Fork(CodexFork),
+}
+
+pub(crate) struct CodexFork {
+    pub thread: String,
+    pub parent: String,
+    pub cutoff: u64,
+}
+
+pub(crate) struct CodexResponse {
+    pub thread: String,
+    pub ordinal: u64,
+    pub id: Option<String>,
+    pub explicit_thread: bool,
+}
+
+pub(crate) enum PriorEvent {
+    Inherited(String),
+    File(String),
+    DeferredLegacy,
+}
+
+impl From<UsageEvent> for IngestEvent {
+    fn from(event: UsageEvent) -> Self {
+        Self {
+            event,
+            evidence: Evidence::Direct,
+            prior_event: None,
+        }
+    }
+}
+
+/// Length-prefix the scope so separators inside identifiers are unambiguous.
+pub(crate) fn scoped_key(kind: &str, scope: &str, suffix: &str) -> String {
+    format!("{kind}:{}:{scope}:{suffix}", scope.len())
+}
+
+pub(crate) fn counter_values(tokens: Tokens) -> [Option<u64>; 5] {
+    [
+        tokens.input,
+        tokens.output,
+        tokens.total,
+        tokens.cache_read,
+        tokens.cache_write,
+    ]
+}
+
+pub(crate) fn has_usage(tokens: Tokens) -> bool {
+    counter_values(tokens)
+        .into_iter()
+        .chain([tokens.cache_write_extended])
+        .flatten()
+        .any(|value| value > 0)
+}
+
+/// Only for monotonic counters. Revised snapshots can legitimately decrease.
+pub(crate) fn monotonic_merge(prior: Tokens, next: Tokens) -> Tokens {
+    Tokens {
+        input: prior.input.max(next.input),
+        output: prior.output.max(next.output),
+        total: prior.total.max(next.total),
+        cache_read: prior.cache_read.max(next.cache_read),
+        cache_write: prior.cache_write.max(next.cache_write),
+        cache_write_extended: prior.cache_write_extended.max(next.cache_write_extended),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_ids_keep_embedded_separators_and_legacy_utf8_lengths() {
+        assert_ne!(
+            scoped_key("step", "a:b", "c"),
+            scoped_key("step", "a", "b:c")
+        );
+        assert_eq!(scoped_key("message", "会话 A", "1"), "message:8:会话 A:1");
+    }
+
+    #[test]
+    fn monotonic_fragments_preserve_unknown_and_observed_zero_in_any_order() {
+        let first = Tokens {
+            input: Some(8),
+            output: None,
+            cache_read: Some(0),
+            ..Tokens::default()
+        };
+        let second = Tokens {
+            input: Some(1),
+            output: Some(3),
+            ..Tokens::default()
+        };
+        let combined = monotonic_merge(first, second);
+        assert_eq!(combined, monotonic_merge(second, first));
+        assert_eq!(combined, monotonic_merge(combined, first));
+        assert_eq!(
+            (
+                combined.input,
+                combined.output,
+                combined.cache_read,
+                combined.cache_write
+            ),
+            (Some(8), Some(3), Some(0), None)
+        );
+    }
+}
