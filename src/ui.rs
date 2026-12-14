@@ -500,6 +500,7 @@ fn drain_updates() {
             let mut details_changed = false;
             let mut usage_reload = false;
             let mut usage_changed = false;
+            let mut released = false;
             while let Some(update) = ui.backend.try_recv() {
                 match update {
                     Update::Report {
@@ -569,6 +570,7 @@ fn drain_updates() {
                         main_changed = true;
                         quick_changed = true;
                     }
+                    Update::ReportCacheReleased => released = true,
                     Update::CodexReviewPricingChanged => {
                         ui.settings_error = None;
                         refresh = true;
@@ -590,6 +592,15 @@ fn drain_updates() {
                         main_changed = true;
                         quick_changed = true;
                     }
+                }
+            }
+            // A reopen, or a newer close with its own timer, invalidates an
+            // outstanding idle notification. Never evict an active import.
+            if released && !ui.has_open_report_window() && !ui.report_cache_timer.running() {
+                if ui.sync.busy() {
+                    ui.schedule_report_cache_release();
+                } else {
+                    win32::release_idle_pages();
                 }
             }
             (

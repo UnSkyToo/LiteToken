@@ -252,8 +252,11 @@ pub(super) fn run_reports(
             (next, release_cache)
         };
         let Some(request) = next else {
-            if release_cache && let Some(reader) = &reader {
-                reader.release_cache();
+            if release_cache {
+                if let Some(reader) = &reader {
+                    reader.release_cache();
+                }
+                updates.publish(Update::ReportCacheReleased);
             }
             if wakeups.recv().is_err() {
                 return;

@@ -8,7 +8,12 @@ use windows_sys::Win32::{
         Dwm::DwmSetWindowAttribute,
         Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
     },
-    System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::CreateMutexW},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        ProcessStatus::K32EmptyWorkingSet,
+        Registry::*,
+        Threading::{CreateMutexW, GetCurrentProcess},
+    },
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         HiDpi::{
@@ -394,6 +399,16 @@ pub(super) fn quick_window_rect(anchor: RECT, work: RECT, size: (i32, i32), dpi:
         top: y,
         right: x + width,
         bottom: y + height,
+    }
+}
+
+/// Once per transition to tray-only idle, allow Windows to reclaim cold
+/// image, font and database pages. Reopening may fault them back in.
+/// This does not free live allocations or change the process quota.
+pub(super) fn release_idle_pages() {
+    // SAFETY: the pseudo-handle is for this process only and is not owned.
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
 

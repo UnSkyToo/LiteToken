@@ -60,6 +60,7 @@ pub enum Update {
         page: Option<UsagePage>,
     },
     Sync(SyncStatus),
+    ReportCacheReleased,
     CodexReviewPricingChanged,
     SettingsFinished {
         request_id: u64,

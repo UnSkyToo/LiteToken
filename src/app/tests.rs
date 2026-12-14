@@ -560,3 +560,20 @@ fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_cha
     assert!(!refreshed.source_sync.contains_key("codex"));
     assert!(refreshed.source_sync.contains_key("claude"));
 }
+
+#[test]
+fn idle_release_acknowledges_the_reader_and_allows_a_fresh_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let backend =
+        Backend::open_in(directory.path().to_path_buf(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    let query = Query::default();
+    backend.request_report(ReportTarget::Main, 1, query.clone());
+    assert_eq!(await_report(&backend, 1, &query).totals.records, 0);
+    backend.release_report_cache();
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_secs(3)),
+        Ok(Update::ReportCacheReleased)
+    ));
+    backend.request_report(ReportTarget::Quick, 2, query.clone());
+    assert_eq!(await_report(&backend, 2, &query).totals.records, 0);
+}
