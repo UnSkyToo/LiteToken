@@ -57,6 +57,7 @@ export struct FeeView {
     gaps: [FeeGapRow],
     review-range: string,
     review-luna: bool,
+    review-enabled: bool,
     review-updating: bool,
     error: string,
 }
@@ -134,11 +135,13 @@ export component FeeDetailsPanel inherits Panel {
                         Label { text: "Codex 自动审查"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
                         CheckBox {
                             text: "按 GPT-5.6 Luna 估算";
+                            enabled: root.data.review-enabled;
                             checked: root.data.review-luna;
                             toggled => { root.set-review-luna(self.checked); }
                         }
                     }
                     if root.data.review-range != "" : Label { text: "当前记录 · " + root.data.review-range; font-size: 12px; color: Appearance.muted; height: 19px; }
+                    if root.data.error != "" : Label { text: root.data.error; color: Appearance.warning; font-size: 12px; height: 20px; }
                     if root.data.review-updating : Label { text: "正在更新估算…"; font-size: 12px; color: Appearance.accent; height: 18px; }
                 }
                 VerticalLayout {
@@ -157,7 +160,6 @@ export component FeeDetailsPanel inherits Panel {
                         Label { text: gap.reason; font-size: 11px; color: Appearance.muted; height: 20px; }
                     }
                 }
-                if root.data.error != "" : Label { text: root.data.error; font-size: 12px; height: 20px; }
             }
         }
     }

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::{Datelike, Days, Months};
-use litetoken::store::period_buckets;
+use litetoken::reporting::period_buckets;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::{
     event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
@@ -18,6 +18,7 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::app::{SettingsError, SyncStatus};
 use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
@@ -25,11 +26,13 @@ use super::view::{
     TrendBar, date_text, empty_trend, format_count, model_name, period_label, review_price_note,
     token_count,
 };
+use super::win32::{
+    WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
+    set_window_icons, work_area,
+};
 use super::{
     Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
-    WM_CLOSE_OVERVIEW, animations_enabled, dpi, handle_action, high_contrast, scale,
-    set_title_theme, set_window_icons, slint_dialogs, sync_details, today, usage_details, with_ui,
-    work_area,
+    handle_action, slint_dialogs, sync_details, sync_status, today, usage_details, with_ui,
 };
 
 slint::include_modules!();
@@ -82,7 +85,7 @@ pub(super) fn apply_appearance(appearance: Appearance<'_>) {
         });
         luminance < 128_000
     } else {
-        super::dark()
+        dark()
     };
     appearance.set_dark(dark);
     appearance.set_palette_index(theme.index());
@@ -94,7 +97,9 @@ pub(super) fn refresh_palette() {
     let Some((palette, main, quick)) = with_ui(|ui| {
         (
             ui.appearance_theme().index(),
-            ui.dashboard.as_ref().map(|dashboard| dashboard.window.clone_strong()),
+            ui.dashboard
+                .as_ref()
+                .map(|dashboard| dashboard.window.clone_strong()),
             ui.quick_panel.as_ref().map(ComponentHandle::clone_strong),
         )
     }) else {
@@ -134,7 +139,10 @@ fn hook_controls(window: &Overview) {
     window.on_sync_now(|| dispatch(Action::Sync));
     window.on_sync_details(|| dispatch(Action::SyncDetails));
     window.on_close_sync_details(|| {
-        with_ui(|ui| ui.sync_details = None);
+        with_ui(|ui| {
+            ui.sync_details = None;
+            ui.backend.cancel_coverage();
+        });
         refresh_sync_details();
     });
     window.on_select_sync_tool(|index| {
@@ -350,7 +358,7 @@ pub(super) fn close() {
         ui.main.surface = Surface::default();
         ui.main.report = None;
         ui.main.usage_details = usage_details::Details::default();
-        ui.backend.cancel_usage_page();
+        ui.backend.cancel_report(Kind::Main);
         ui.sync_details = None;
         Some((dashboard, ui.preview_theme.take().is_some()))
     })
@@ -397,7 +405,7 @@ pub(super) fn refresh_sync_details() {
 pub(super) fn refresh_usage_details() {
     let Some((window, view)) = with_ui(|ui| {
         let window = ui.dashboard.as_ref()?.window.clone_strong();
-        Some((window, usage_details::view(ui)))
+        Some((window, usage_details::view(&ui.main)))
     })
     .flatten() else {
         return;
@@ -409,7 +417,7 @@ pub(super) fn refresh() {
     let Some((window, state, usage, report_changed)) = with_ui(|ui| {
         let capacity = ui.dashboard.as_ref()?.window.get_rank_capacity();
         let (state, sources, models) = snapshot(ui, capacity);
-        let usage = usage_details::view(ui);
+        let usage = usage_details::view(&ui.main);
         let query = ui.main.report.as_ref().map(|report| &report.query);
         let dashboard = ui.dashboard.as_mut()?;
         dashboard.sources = sources;
@@ -509,9 +517,9 @@ fn snapshot(
                 .map(|item| item.as_deref().map_or("全部模型", model_name).into())
                 .collect(),
         ),
-        status: footer_status(ui).into(),
-        busy: ui.busy,
-        pending: main.surface.pending,
+        status: sync_status::footer(&ui.sync, ui.settings_error, &main.surface, report).into(),
+        busy: ui.sync.busy(),
+        pending: main.surface.pending(),
         cost: main.metric == Metric::Cost,
         calendar: main.chart == Chart::Calendar,
         group: match main.group {
@@ -523,9 +531,9 @@ fn snapshot(
         by_model: main.rank == Rank::Models,
         ..OverviewData::default()
     };
-    if main.surface.pending && report.is_some() {
+    if main.surface.pending() && report.is_some() {
         state.range_caption = format!("{} · 正在更新", state.range_caption).into();
-    } else if main.report_error.is_some() && report.is_some() {
+    } else if main.surface.failed() && report.is_some() {
         state.range_caption = format!("{} · 上次结果", state.range_caption).into();
     }
     let totals = report.map(|report| &report.totals);
@@ -556,39 +564,22 @@ fn snapshot(
         fill_plot(&mut state, main);
     }
     fill_ranking(&mut state, main, rank_capacity);
-    state.fees = fee_view(ui);
+    state.fees = fee_view(
+        main,
+        &ui.sync,
+        ui.settings_error,
+        ui.backend.codex_review_luna(),
+    );
     (state, sources, models)
 }
 
-fn footer_status(ui: &Ui) -> String {
-    if let Some(error) = &ui.main.report_error {
-        return error.clone();
-    }
-    if ui.busy || ui.error {
-        return ui.status.clone();
-    }
-    // The saved sync summary starts with the check time, followed by source diagnostics.
-    let Some((checked, diagnostics)) = ui.status.split_once(" · ") else {
-        return ui.status.clone();
-    };
-    let mut status = format!("最近检查 {checked}");
-    if let Some(report) = ui.main.displayed_report()
-        && let Some((first, last)) = report.daily.first().zip(report.daily.last())
-    {
-        let range = date_text((Some(first.date), Some(last.date)));
-        status.push_str(&format!(" · 数据覆盖 {range}"));
-        if report.totals.incomplete {
-            status.push_str(" · 部分计数缺失");
-        }
-    } else if let Some(summary) = diagnostics.split(" · ").next() {
-        status.push_str(" · ");
-        status.push_str(summary);
-    }
-    status
-}
-
-fn fee_view(ui: &Ui) -> FeeView {
-    let Some(shown) = ui.main.report.as_ref() else {
+fn fee_view(
+    main: &Main,
+    sync: &SyncStatus,
+    settings_error: Option<SettingsError>,
+    saved_luna: bool,
+) -> FeeView {
+    let Some(shown) = main.report.as_ref() else {
         return FeeView::default();
     };
     let report = &shown.data;
@@ -598,7 +589,17 @@ fn fee_view(ui: &Ui) -> FeeView {
         .priced_records
         .saturating_sub(totals.historical_records);
     let review_dates = report.fees.review_dates;
-    let review_luna = ui.backend.codex_review_luna();
+    let config_error = matches!(sync, SyncStatus::ConfigError);
+    let stale = main.surface.failed();
+    let error = if config_error {
+        "配置读取失败，请先在设置中重新保存日志路径。"
+    } else if stale {
+        "报表读取失败，金额和计价选项沿用上次结果。请重新同步。"
+    } else {
+        settings_error
+            .map(sync_status::settings_message)
+            .unwrap_or_default()
+    };
     let review_range = |range: Option<(NaiveDate, NaiveDate)>| {
         range.map_or_else(String::new, |(start, end)| {
             date_text((Some(start), Some(end)))
@@ -637,7 +638,7 @@ fn fee_view(ui: &Ui) -> FeeView {
         available: true,
         scope: format!(
             "{} · {} · {}",
-            date_text(ui.main.displayed_dates()),
+            date_text(main.displayed_dates()),
             shown.query.source.as_deref().map_or("全部工具", app_label),
             shown.query.model.as_deref().map_or("全部模型", model_name)
         )
@@ -695,13 +696,14 @@ fn fee_view(ui: &Ui) -> FeeView {
             .into(),
         gaps: list(gaps),
         review_range: review_range(review_dates).into(),
-        review_luna,
-        review_updating: ui.main.surface.pending && report.fees.review_luna != review_luna,
-        error: if ui.error {
-            ui.status.as_str().into()
+        review_luna: if stale || config_error {
+            report.fees.review_luna
         } else {
-            SharedString::default()
+            saved_luna
         },
+        review_enabled: !config_error && !stale,
+        review_updating: main.surface.pending() && report.fees.review_luna != saved_luna,
+        error: error.into(),
     }
 }
 
@@ -710,7 +712,9 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         .displayed_report()
         .map_or(&[][..], |report| &report.series[..]);
     if let Some(reason) = empty_trend(points, main.metric) {
-        state.plot_empty = if main.surface.pending && main.displayed_report().is_none() {
+        state.plot_empty = if main.surface.failed() {
+            "报表读取失败"
+        } else if main.surface.pending() && main.displayed_report().is_none() {
             "正在读取用量…"
         } else {
             reason
@@ -732,7 +736,8 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         .max()
         .unwrap_or(0);
     let selected = columns.iter().rposition(|bucket| {
-        bucket.as_ref()
+        bucket
+            .as_ref()
             .and_then(|bucket| main.metric.value(&bucket.totals))
             .is_some_and(|value| value > 0)
     });
@@ -932,7 +937,9 @@ mod tests {
     use std::rc::Rc;
 
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-    use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent, set_platform};
+    use slint::platform::{
+        Key, Platform, PointerEventButton, WindowAdapter, WindowEvent, set_platform,
+    };
     use slint::{LogicalPosition, PhysicalSize, PlatformError};
 
     use crate::app::Theme;
@@ -945,6 +952,26 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
         }
+    }
+
+    #[test]
+    fn fee_dialog_rejects_stale_pricing_and_explains_unreadable_settings() {
+        let mut main = Main::new();
+        let mut previous = crate::domain::Report::default();
+        previous.totals.estimated_usd = Some(crate::pricing::UNITS_PER_USD);
+        main.apply_report(Query::default(), Box::new(previous));
+        let broken = fee_view(&main, &SyncStatus::ConfigError, None, true);
+        assert!(broken.available && !broken.review_enabled && !broken.review_luna);
+        assert!(broken.error.as_str().contains("配置读取失败"));
+        let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
+        main.surface.load = crate::ui::ReportLoad::Pending(1);
+        let updating = fee_view(&main, &sync, None, true);
+        assert!(updating.review_updating && updating.review_luna);
+        main.surface.load = crate::ui::ReportLoad::Failed;
+        let failed = fee_view(&main, &sync, None, true);
+        assert!(!failed.review_luna && !failed.review_enabled && !failed.review_updating);
+        assert_eq!(failed.total, broken.total);
+        assert!(failed.error.as_str().contains("上次结果"));
     }
 
     #[test]
@@ -1012,14 +1039,18 @@ mod tests {
         window.dispatch_event(WindowEvent::WindowActiveChanged(true));
         let weak = overview.as_weak();
         overview.on_sync_details(move || {
-            weak.upgrade().unwrap().set_sync_details_view(SyncDetailsView {
-                open: true,
-                ..SyncDetailsView::default()
-            });
+            weak.upgrade()
+                .unwrap()
+                .set_sync_details_view(SyncDetailsView {
+                    open: true,
+                    ..SyncDetailsView::default()
+                });
         });
         let weak = overview.as_weak();
         overview.on_close_sync_details(move || {
-            weak.upgrade().unwrap().set_sync_details_view(SyncDetailsView::default());
+            weak.upgrade()
+                .unwrap()
+                .set_sync_details_view(SyncDetailsView::default());
         });
 
         let click = |x, y| {
@@ -1114,10 +1145,12 @@ mod tests {
             for window in [overview.window(), tray.window()] {
                 let pixels = window.take_snapshot().unwrap();
                 for (r, g, b) in [canvas, bar] {
-                    assert!(pixels
-                        .as_slice()
-                        .iter()
-                        .any(|pixel| (pixel.r, pixel.g, pixel.b, pixel.a) == (r, g, b, 255)));
+                    assert!(
+                        pixels
+                            .as_slice()
+                            .iter()
+                            .any(|pixel| (pixel.r, pixel.g, pixel.b, pixel.a) == (r, g, b, 255))
+                    );
                 }
             }
         }
@@ -1146,7 +1179,10 @@ mod tests {
         window.dispatch_event(WindowEvent::WindowActiveChanged(true));
         let weak = overview.as_weak();
         overview.on_preview_theme(move |index| {
-            weak.upgrade().unwrap().global::<Appearance>().set_palette_index(index);
+            weak.upgrade()
+                .unwrap()
+                .global::<Appearance>()
+                .set_palette_index(index);
         });
         let weak = overview.as_weak();
         overview.on_end_theme_preview(move || {

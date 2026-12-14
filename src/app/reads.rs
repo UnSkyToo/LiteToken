@@ -1,0 +1,494 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Mutex, mpsc::Receiver};
+
+use chrono::NaiveDate;
+
+use super::{Backend, ReportTarget, SettingsState, Update, UpdateSender};
+use crate::domain::{Query, UsageOptions, UsagePosition};
+use crate::store::ReportReader;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Report(ReportTarget),
+    Coverage,
+    UsagePage,
+}
+
+enum ReadTarget {
+    Report(ReportTarget),
+    Coverage,
+    UsagePage(UsageOptions, UsagePosition),
+}
+
+impl ReadTarget {
+    fn slot(&self) -> Slot {
+        match self {
+            Self::Report(target) => Slot::Report(*target),
+            Self::Coverage => Slot::Coverage,
+            Self::UsagePage(..) => Slot::UsagePage,
+        }
+    }
+}
+
+struct ReadRequest {
+    target: ReadTarget,
+    id: u64,
+    query: Query,
+}
+
+impl ReadRequest {
+    fn execute(
+        &self,
+        reader: &ReportReader,
+        review_luna: bool,
+        should_yield: impl FnMut() -> bool,
+    ) -> rusqlite::Result<Option<Update>> {
+        let request_id = self.id;
+        Ok(match &self.target {
+            ReadTarget::Report(_) => reader
+                .report_interruptible(&self.query, review_luna, should_yield)?
+                .map(|report| Update::Report {
+                    request_id,
+                    query: self.query.clone(),
+                    report: Box::new(report),
+                }),
+            ReadTarget::Coverage => reader
+                .coverage_interruptible(&self.query, should_yield)?
+                .map(|coverage| Update::Coverage {
+                    request_id,
+                    coverage: Some(coverage),
+                }),
+            ReadTarget::UsagePage(options, position) => reader
+                .usage_page_interruptible(
+                    &self.query,
+                    *options,
+                    position,
+                    review_luna,
+                    should_yield,
+                )?
+                .map(|page| Update::UsagePage {
+                    request_id,
+                    page: Some(page),
+                }),
+        })
+    }
+
+    fn error(&self) -> Update {
+        let request_id = self.id;
+        match self.target {
+            ReadTarget::Report(_) => Update::ReportError { request_id },
+            ReadTarget::Coverage => Update::Coverage {
+                request_id,
+                coverage: None,
+            },
+            ReadTarget::UsagePage(..) => Update::UsagePage {
+                request_id,
+                page: None,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReadQueue {
+    pending: VecDeque<ReadRequest>,
+    // Only the reader starts work. A replacement or close invalidates its
+    // current slot until it finishes, even if the same view reopens meanwhile.
+    active: Option<Slot>,
+    // Row polling cannot see work SQLite performs before the next result
+    // (sparse WHERE, DISTINCT, history and temporary sorts).
+    interrupt: Option<rusqlite::InterruptHandle>,
+    release_cache: bool,
+}
+
+impl ReadQueue {
+    fn interrupt_active(&self) {
+        if self.active.is_some()
+            && let Some(handle) = &self.interrupt
+        {
+            handle.interrupt();
+        }
+    }
+
+    fn cancel(&mut self, slot: Slot) {
+        if self.active == Some(slot) {
+            self.interrupt_active();
+            self.active = None;
+        }
+        self.pending.retain(|request| request.target.slot() != slot);
+    }
+
+    fn push(&mut self, request: ReadRequest) {
+        let slot = request.target.slot();
+        if slot == Slot::Report(ReportTarget::Main) {
+            self.cancel(Slot::UsagePage);
+        }
+        self.cancel(slot);
+        self.release_cache = false;
+        if slot == Slot::Report(ReportTarget::Quick) {
+            self.interrupt_active();
+            self.pending.push_front(request);
+        } else {
+            self.pending.push_back(request);
+        }
+    }
+
+    fn next(&mut self) -> Option<ReadRequest> {
+        let request = self.pending.pop_front()?;
+        self.active = Some(request.target.slot());
+        Some(request)
+    }
+
+    fn should_yield(&self) -> bool {
+        self.active.is_none()
+            || self
+                .pending
+                .front()
+                .is_some_and(|request| request.target.slot() == Slot::Report(ReportTarget::Quick))
+    }
+
+    fn finish(
+        &mut self,
+        request: ReadRequest,
+        result: rusqlite::Result<Option<Update>>,
+    ) -> Option<Update> {
+        self.active.take()?;
+        match result {
+            Ok(Some(update)) => Some(update),
+            Err(error)
+                if error.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted) =>
+            {
+                Some(request.error())
+            }
+            Ok(None) | Err(_) => {
+                // The tray interrupted this read. It may already have closed,
+                // but the active request still needs a fresh snapshot.
+                self.pending.push_back(request);
+                None
+            }
+        }
+    }
+}
+
+impl Backend {
+    pub fn request_report(&self, target: ReportTarget, request_id: u64, query: Query) {
+        self.request_read(ReadTarget::Report(target), request_id, query);
+    }
+
+    pub fn request_usage_page(
+        &self,
+        request_id: u64,
+        query: Query,
+        options: UsageOptions,
+        position: UsagePosition,
+    ) {
+        self.request_read(ReadTarget::UsagePage(options, position), request_id, query);
+    }
+
+    pub fn request_coverage(
+        &self,
+        request_id: u64,
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+    ) {
+        self.request_read(
+            ReadTarget::Coverage,
+            request_id,
+            Query {
+                start,
+                end,
+                ..Query::default()
+            },
+        );
+    }
+
+    fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
+        self.reports.lock().unwrap().push(ReadRequest {
+            target,
+            id: request_id,
+            query,
+        });
+        // A queued wakeup is enough for all pending reads.
+        let _ = self.report_ready.try_send(());
+    }
+
+    pub fn cancel_report(&self, target: ReportTarget) {
+        let mut queue = self.reports.lock().unwrap();
+        queue.cancel(Slot::Report(target));
+        if target == ReportTarget::Main {
+            queue.cancel(Slot::UsagePage);
+            queue.cancel(Slot::Coverage);
+        }
+    }
+
+    pub fn cancel_usage_page(&self) {
+        self.reports.lock().unwrap().cancel(Slot::UsagePage);
+    }
+
+    pub fn cancel_coverage(&self) {
+        self.reports.lock().unwrap().cancel(Slot::Coverage);
+    }
+
+    pub fn release_report_cache(&self) {
+        self.reports.lock().unwrap().release_cache = true;
+        let _ = self.report_ready.try_send(());
+    }
+}
+
+pub(super) fn run_reports(
+    database: &Path,
+    reports: &Mutex<ReadQueue>,
+    wakeups: Receiver<()>,
+    settings: &Mutex<SettingsState>,
+    updates: &UpdateSender,
+) {
+    let mut reader: Option<ReportReader> = None;
+    loop {
+        let (next, release_cache) = {
+            let mut queue = reports.lock().unwrap();
+            let next = queue.next();
+            let release_cache = next.is_none() && std::mem::take(&mut queue.release_cache);
+            (next, release_cache)
+        };
+        let Some(request) = next else {
+            if release_cache && let Some(reader) = &reader {
+                reader.release_cache();
+            }
+            if wakeups.recv().is_err() {
+                return;
+            }
+            continue;
+        };
+        let result = (|| {
+            if reader.is_none() {
+                let opened = ReportReader::open(database)?;
+                reports.lock().unwrap().interrupt = Some(opened.interrupt_handle());
+                reader = Some(opened);
+            }
+            let review_luna = settings.lock().unwrap().preferences.codex_review_luna;
+            request.execute(reader.as_ref().unwrap(), review_luna, || {
+                reports.lock().unwrap().should_yield()
+            })
+        })();
+        if result.is_err() {
+            // Reopen after SQLite errors, including a forcibly interrupted
+            // statement, so a retried read always takes a fresh snapshot.
+            reports.lock().unwrap().interrupt = None;
+            reader = None;
+        }
+        let update = reports.lock().unwrap().finish(request, result);
+        if let Some(update) = update {
+            updates.publish(update);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        DATABASE_NAME,
+        settings::{Preferences, SyncState},
+        tests::event,
+    };
+    use crate::domain::{Cursor, Source, UsageSort};
+    use crate::store::Store;
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    fn request(id: u64, target: ReadTarget) -> ReadRequest {
+        ReadRequest {
+            id,
+            target,
+            query: Query::default(),
+        }
+    }
+
+    #[test]
+    fn a_tray_request_interrupts_sqlite_even_between_returned_rows() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let mut queue = ReadQueue {
+            interrupt: Some(connection.get_interrupt_handle()),
+            ..ReadQueue::default()
+        };
+        queue.push(request(1, ReadTarget::Coverage));
+        let active = queue.next().unwrap();
+        let mut stmt = connection
+            .prepare(
+                "WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<10000)
+             SELECT n FROM t WHERE n=1 OR n=10000",
+            )
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        queue.push(request(2, ReadTarget::Report(ReportTarget::Quick)));
+        let interruption = rows.next().unwrap_err();
+        assert_eq!(
+            interruption.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(queue.finish(active, Err(interruption)).is_none());
+        assert_eq!(queue.next().unwrap().id, 2);
+        assert_eq!(queue.next().unwrap().id, 1);
+    }
+
+    #[test]
+    fn tray_interrupts_and_retries_active_scans_without_reporting_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join(DATABASE_NAME);
+        let mut store = Store::open(&database).unwrap();
+        let records = (1..=256)
+            .map(|i| event(Source::Codex, &i.to_string(), i))
+            .collect::<Vec<_>>();
+        store
+            .apply_batch("fixture", &Cursor::default(), &records)
+            .unwrap();
+        let reader = ReportReader::open(&database).unwrap();
+        for target in [
+            ReadTarget::Report(ReportTarget::Main),
+            ReadTarget::Coverage,
+            ReadTarget::UsagePage(
+                UsageOptions {
+                    sort: UsageSort::Cost,
+                    ..UsageOptions::default()
+                },
+                UsagePosition::First,
+            ),
+        ] {
+            let mut queue = ReadQueue::default();
+            queue.push(request(1, target));
+            let active = queue.next().unwrap();
+            let mut polls = 0;
+            let result = active.execute(&reader, false, || {
+                polls += 1;
+                if polls == 2 {
+                    queue.push(request(2, ReadTarget::Report(ReportTarget::Quick)));
+                }
+                queue.should_yield()
+            });
+            assert!(matches!(result, Ok(None)));
+            assert!(queue.finish(active, result).is_none());
+            let tray = queue.next().unwrap();
+            let result = tray.execute(&reader, false, || queue.should_yield());
+            assert!(matches!(
+                queue.finish(tray, result),
+                Some(Update::Report { request_id: 2, .. })
+            ));
+            let retry = queue.next().unwrap();
+            let result = retry.execute(&reader, false, || queue.should_yield());
+            assert!(matches!(
+                queue.finish(retry, result),
+                Some(
+                    Update::Report { request_id: 1, .. }
+                        | Update::Coverage {
+                            request_id: 1,
+                            coverage: Some(_)
+                        }
+                        | Update::UsagePage {
+                            request_id: 1,
+                            page: Some(_)
+                        }
+                )
+            ));
+            assert!(queue.next().is_none());
+        }
+    }
+
+    #[test]
+    fn replacements_and_reopened_views_never_revive_old_reads() {
+        for make_target in [
+            (|| ReadTarget::Report(ReportTarget::Main)) as fn() -> ReadTarget,
+            || ReadTarget::Report(ReportTarget::Quick),
+            || ReadTarget::Coverage,
+            || ReadTarget::UsagePage(UsageOptions::default(), UsagePosition::First),
+        ] {
+            let mut queue = ReadQueue::default();
+            queue.push(request(1, make_target()));
+            let active = queue.next().unwrap();
+            queue.push(request(2, make_target()));
+            queue.push(request(3, make_target()));
+            assert!(queue.should_yield());
+            assert!(queue.finish(active, Ok(None)).is_none());
+            let latest = queue.next().unwrap();
+            assert_eq!(latest.id, 3);
+            queue.cancel(latest.target.slot());
+            queue.push(request(4, make_target()));
+            assert!(queue.should_yield());
+            assert!(
+                queue
+                    .finish(latest, Err(rusqlite::Error::InvalidQuery))
+                    .is_none()
+            );
+            assert_eq!(queue.next().unwrap().id, 4);
+            assert!(!queue.should_yield());
+            assert!(queue.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn quick_report_overtakes_a_queued_sorted_page_on_one_hundred_thousand_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join(DATABASE_NAME);
+        let mut store = Store::open(&database).unwrap();
+        let records = (1..=100_000)
+            .map(|value| event(Source::Codex, &value.to_string(), value))
+            .collect::<Vec<_>>();
+        store
+            .apply_batch("fixture", &Cursor::default(), &records)
+            .unwrap();
+        drop(records);
+        drop(store);
+
+        let mut queue = ReadQueue::default();
+        queue.push(ReadRequest {
+            target: ReadTarget::UsagePage(
+                UsageOptions {
+                    sort: UsageSort::Tokens,
+                    ..UsageOptions::default()
+                },
+                UsagePosition::First,
+            ),
+            id: 1,
+            query: Query::default(),
+        });
+        queue.push(ReadRequest {
+            target: ReadTarget::Report(ReportTarget::Quick),
+            id: 2,
+            query: Query {
+                source: Some("empty".into()),
+                ..Query::default()
+            },
+        });
+
+        let queue = Mutex::new(queue);
+        let settings = Mutex::new(SettingsState {
+            preferences: Preferences::default(),
+            sync: SyncState::default(),
+        });
+        let (ready, wakeups) = mpsc::channel();
+        let (updates, received) = mpsc::channel();
+        let sender = UpdateSender {
+            updates,
+            wake: Arc::new(Mutex::new(None)),
+        };
+
+        thread::scope(|scope| {
+            scope.spawn(|| run_reports(&database, &queue, wakeups, &settings, &sender));
+            drop(ready);
+            let timeout = Duration::from_secs(5);
+            assert!(matches!(
+                received.recv_timeout(timeout).unwrap(),
+                Update::Report { request_id: 2, report, .. } if report.totals.records == 0
+            ));
+            assert!(matches!(
+                received.recv_timeout(timeout).unwrap(),
+                Update::UsagePage { request_id: 1, page: Some(page) }
+                    if page.rows.len() == 12 && page.rows[0].totals.total == Some(100_000)
+            ));
+        });
+    }
+}

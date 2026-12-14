@@ -1,4 +1,12 @@
+use super::settings::{
+    PREFERENCES_NAME, Preferences, SYNC_STATE_NAME, save_json, save_preferences,
+};
 use super::*;
+use crate::collect::{SourceStats, SyncStats};
+use crate::store::{ReportReader, Store};
+use std::io::Write;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Instant;
 
 #[test]
 fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
@@ -44,7 +52,7 @@ fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
 }
 use crate::domain::{Cursor, Tokens, UsageEvent};
 
-fn event(source: Source, key: &str, total: u64) -> UsageEvent {
+pub(super) fn event(source: Source, key: &str, total: u64) -> UsageEvent {
     UsageEvent {
         source,
         key: key.into(),
@@ -69,12 +77,12 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
     let backend = Backend::open_in(directory.path().to_owned(), interval).unwrap();
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
-        Ok(Update::Error(_))
+        Ok(Update::Sync(SyncStatus::ConfigError))
     ));
     backend.sync(false);
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
-        Ok(Update::Error(_))
+        Ok(Update::Sync(SyncStatus::ConfigError))
     ));
     assert!(matches!(
         backend.updates.recv_timeout(interval * 3),
@@ -148,8 +156,9 @@ fn broken_legacy_diagnostics_do_not_reset_preferences_on_sync() {
             .recv_timeout(Duration::from_secs(3))
             .unwrap()
         {
-            Update::Sync { busy: false, .. } => break,
-            Update::Error(error) => panic!("{error}"),
+            Update::Sync(SyncStatus::Finished(_)) => break,
+            Update::SettingsError(error) => panic!("{error:?}"),
+            Update::Sync(SyncStatus::Failed) => panic!("sync failed"),
             _ => {}
         }
     }
@@ -174,8 +183,8 @@ fn await_report(backend: &Backend, expected_id: u64, expected_query: &Query) -> 
                 assert_eq!(&query, expected_query);
                 return report;
             }
-            Update::ReportError { message, .. } => panic!("{message}"),
-            Update::Sync { busy: false, .. } => panic!("sync finished before the report"),
+            Update::ReportError { .. } => panic!("report failed"),
+            Update::Sync(SyncStatus::Finished(_)) => panic!("sync finished before the report"),
             _ => {}
         }
     }
@@ -219,14 +228,13 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("periodic sync should complete with no UI request")
             {
-                Update::Sync {
-                    status,
-                    busy: false,
-                } => {
-                    assert!(status.contains("Claude Code 1 个文件"), "{status}");
+                Update::Sync(SyncStatus::Finished(summary)) => {
+                    assert_eq!(summary.files, 1);
+                    assert_eq!(backend.source_sync(Source::Claude).1.unwrap().files, 1);
                     return;
                 }
-                Update::Error(error) => panic!("{error}"),
+                Update::SettingsError(error) => panic!("{error:?}"),
+                Update::Sync(SyncStatus::Failed) => panic!("sync failed"),
                 _ => {}
             }
         }
@@ -274,6 +282,35 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => panic!("background threads should exit"),
             Ok(_) => {}
+        }
+    }
+}
+
+fn assert_both_reports(backend: &Backend, expected: [(u64, &Query, u64); 2]) {
+    // A tiny main report can complete before the tray request is submitted.
+    let mut remaining = Vec::from(expected);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !remaining.is_empty() {
+        match backend
+            .updates
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            Update::Report {
+                request_id,
+                query,
+                report,
+            } => {
+                let index = remaining
+                    .iter()
+                    .position(|(id, _, _)| *id == request_id)
+                    .unwrap();
+                let (_, expected_query, total) = remaining.remove(index);
+                assert_eq!(&query, expected_query);
+                assert_eq!(report.totals.total, Some(total));
+            }
+            Update::Sync(SyncStatus::Progress { .. }) => {}
+            _ => panic!("report expected"),
         }
     }
 }
@@ -328,7 +365,7 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     backend.sync(true);
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
-        Ok(Update::Sync { busy: true, .. })
+        Ok(Update::Sync(SyncStatus::Searching))
     ));
     let claude = Query {
         source: Some(Source::Claude.id().into()),
@@ -336,8 +373,7 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     };
     backend.request_report(ReportTarget::Main, 2, claude.clone());
     backend.request_report(ReportTarget::Quick, 3, all.clone());
-    assert_eq!(await_report(&backend, 2, &claude).totals.total, Some(20));
-    assert_eq!(await_report(&backend, 3, &all).totals.total, Some(20));
+    assert_both_reports(&backend, [(2, &claude, 20), (3, &all, 20)]);
     backend.request_coverage(6, None, None);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -354,7 +390,7 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
                 assert_eq!(coverage[1], crate::domain::SourceCoverage::default());
                 break;
             }
-            Update::Coverage { .. } | Update::Sync { busy: false, .. } => {
+            Update::Coverage { .. } | Update::Sync(SyncStatus::Finished(_)) => {
                 panic!("coverage should arrive from committed data during sync");
             }
             _ => {}
@@ -365,23 +401,20 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     drop(writer);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if let Update::Sync {
-            status,
-            busy: false,
-        } = backend
+        if let Update::Sync(SyncStatus::Finished(summary)) = backend
             .updates
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("sync should finish after the writer releases its transaction")
         {
-            assert!(status.contains("Claude Code 1 个文件"), "{status}");
+            assert_eq!(summary.files, 1);
+            assert_eq!(backend.source_sync(Source::Claude).1.unwrap().files, 1);
             break;
         }
     }
 
     backend.request_report(ReportTarget::Main, 4, claude.clone());
     backend.request_report(ReportTarget::Quick, 5, all.clone());
-    assert_eq!(await_report(&backend, 4, &claude).totals.total, Some(62));
-    assert_eq!(await_report(&backend, 5, &all).totals.total, Some(92));
+    assert_both_reports(&backend, [(4, &claude, 62), (5, &all, 92)]);
 
     let Backend {
         requests,
@@ -398,68 +431,94 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
 }
 
 #[test]
-fn quick_report_overtakes_a_queued_sorted_page_on_one_hundred_thousand_records() {
-    use crate::domain::UsageSort;
-
+fn legacy_status_is_opaque_and_valid_source_diagnostics_take_precedence() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join(DATABASE_NAME);
-    let mut store = Store::open(&database).unwrap();
-    let records = (1..=100_000)
-        .map(|value| event(Source::Codex, &value.to_string(), value))
-        .collect::<Vec<_>>();
-    store
-        .apply_batch("fixture", &Cursor::default(), &records)
-        .unwrap();
-    drop(records);
-    drop(store);
+    let root = directory.path();
+    let paths = SourcePaths::default();
+    let mut saved = serde_json::json!({"status": "opaque · old · text"});
+    save_json(root, PREFERENCES_NAME, &saved).unwrap();
+    assert_eq!(
+        load_sync_state(root, &paths).restored_status(),
+        Some(SyncStatus::Legacy("opaque · old · text".into()))
+    );
 
-    let mut queue = ReadQueue::default();
-    queue.pending.push_back(ReadRequest::Query {
-        target: ReadTarget::UsagePage(
-            UsageOptions {
-                sort: UsageSort::Tokens,
-                ..UsageOptions::default()
+    saved["source_sync"] = serde_json::json!({
+        "claude": {"checked_at": "bad"},
+        "codex": {
+            "paths": ["合成 归档"], "checked_at": 200, "last_success_at": 100,
+            "found": true, "files": 3, "compressed_files": 1, "skipped": 4, "io_errors": 2
+        }
+    });
+    for filename in [PREFERENCES_NAME, SYNC_STATE_NAME] {
+        save_json(root, filename, &saved).unwrap();
+        let state = load_sync_state(root, &paths);
+        assert_eq!(state.source_sync["codex"].last_success_at, Some(100));
+        assert_eq!(
+            state.restored_status(),
+            Some(SyncStatus::Finished(SyncSummary {
+                checked_at: 200,
+                found: true,
+                files: 3,
+                skipped: 4,
+                io_errors: 2,
+            }))
+        );
+        assert!(serde_json::to_value(state).unwrap().get("status").is_none());
+    }
+}
+
+#[test]
+fn failed_database_open_can_be_retried_immediately() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let absent = root.join("missing").to_string_lossy().into_owned();
+    save_preferences(
+        root,
+        &Preferences {
+            paths: SourcePaths {
+                claude: absent.clone(),
+                codex: absent.clone(),
+                opencode: absent.clone(),
+                gemini: absent.clone(),
+                antigravity: absent,
             },
-            UsagePosition::First,
-        ),
-        id: 1,
-        query: Query::default(),
-    });
-    queue.pending.push_back(ReadRequest::Query {
-        target: ReadTarget::Report(ReportTarget::Quick),
-        id: 2,
-        query: Query {
-            source: Some("empty".into()),
-            ..Query::default()
+            ..Preferences::default()
         },
-    });
-    assert!(queue.should_yield_usage_page(queue.usage_generation));
-    let queue = Mutex::new(queue);
-    let settings = Mutex::new(SettingsState {
-        preferences: Preferences::default(),
-        sync: SyncState::default(),
-    });
-    let (ready, wakeups) = mpsc::channel();
-    let (updates, received) = mpsc::channel();
-    let sender = UpdateSender {
-        updates,
-        wake: Arc::new(Mutex::new(None)),
+    )
+    .unwrap();
+    // A directory at the database path blocks both reader and writer.
+    let blocker = tempfile::Builder::new()
+        .prefix(DATABASE_NAME)
+        .rand_bytes(0)
+        .tempdir_in(root)
+        .unwrap();
+    let backend = Backend::open_in(root.to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    let receive = || {
+        backend
+            .updates
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
     };
-
-    thread::scope(|scope| {
-        scope.spawn(|| run_reports(&database, &queue, wakeups, &settings, &sender));
-        drop(ready);
-        let timeout = Duration::from_secs(5);
-        assert!(matches!(
-            received.recv_timeout(timeout).unwrap(),
-            Update::Report { request_id: 2, report, .. } if report.totals.records == 0
-        ));
-        assert!(matches!(
-            received.recv_timeout(timeout).unwrap(),
-            Update::UsagePage { request_id: 1, page: Some(page) }
-                if page.rows.len() == 12 && page.rows[0].totals.total == Some(100_000)
-        ));
-    });
+    backend.sync(true);
+    assert!(matches!(receive(), Update::Sync(SyncStatus::Searching)));
+    assert!(matches!(receive(), Update::Sync(SyncStatus::Failed)));
+    backend.request_report(ReportTarget::Quick, 1, Query::default());
+    assert!(matches!(receive(), Update::ReportError { request_id: 1 }));
+    blocker.close().unwrap();
+    backend.sync(true);
+    assert!(matches!(receive(), Update::Sync(SyncStatus::Searching)));
+    loop {
+        match receive() {
+            Update::Sync(SyncStatus::Progress { .. }) => {}
+            Update::Sync(SyncStatus::Finished(summary)) if !summary.found => break,
+            _ => panic!("expected a successful retry"),
+        }
+    }
+    backend.request_report(ReportTarget::Quick, 2, Query::default());
+    assert_eq!(
+        await_report(&backend, 2, &Query::default()).totals.records,
+        0
+    );
 }
 
 #[test]

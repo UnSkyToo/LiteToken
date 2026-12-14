@@ -37,6 +37,13 @@ impl Store {
         Ok(Self { connection })
     }
 
+    /// A sync can fill both the main and temporary page caches. The writer
+    /// normally sleeps for 15 minutes, so release them once the file is committed.
+    pub(crate) fn release_cache(&self) {
+        self.connection.flush_prepared_statement_cache();
+        let _ = self.connection.release_memory();
+    }
+
     pub fn cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
         self.connection
             .prepare_cached(

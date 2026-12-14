@@ -1,11 +1,15 @@
 use chrono::{Local, NaiveDate, TimeZone};
 
-use crate::domain::{Query, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label};
+use crate::domain::{
+    Query, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label,
+};
 use crate::pricing::{PriceBasis, PriceError, UNITS_PER_USD, rate_label};
 
-use super::slint_main::{self, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView, list};
+use super::slint_main::{
+    self, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView, list,
+};
 use super::view::{date_text, format_count, model_name, token_count};
-use super::{Kind, Ui, with_ui};
+use super::{Kind, Main, ReportLoad, with_ui};
 
 #[derive(Default)]
 pub(super) struct Details {
@@ -33,7 +37,11 @@ impl Details {
     }
 
     pub(super) fn cancel(&mut self) {
+        // Page cursors are only meaningful for the report that supplied them.
         self.pending = None;
+        self.page = UsagePage::default();
+        self.number = 0;
+        self.failed = false;
     }
 
     pub(super) fn clear_period(&mut self) {
@@ -105,8 +113,12 @@ pub(super) fn close() {
     slint_main::refresh_usage_details();
 }
 
+fn needs_report(main: &Main) -> bool {
+    main.report.is_none() || main.surface.failed()
+}
+
 pub(super) fn reload() {
-    if with_ui(|ui| ui.main.report.is_none()) == Some(true) {
+    if with_ui(|ui| needs_report(&ui.main)) == Some(true) {
         super::request(Kind::Main);
     } else {
         first_page();
@@ -116,7 +128,7 @@ pub(super) fn reload() {
 pub(super) fn drill(start: i32, end: i32) {
     let selected = with_ui(|ui| {
         let report = ui.main.report.as_ref()?;
-        if ui.main.surface.pending {
+        if ui.main.surface.load != ReportLoad::Idle {
             return None;
         }
         let mut start = NaiveDate::from_num_days_from_ce_opt(start)?;
@@ -146,7 +158,8 @@ pub(super) fn clear_period() {
 }
 
 pub(super) fn set_sort(index: i32) {
-    let Some(&sort) = [UsageSort::Time, UsageSort::Cost, UsageSort::Tokens].get(index as usize) else {
+    let Some(&sort) = [UsageSort::Time, UsageSort::Cost, UsageSort::Tokens].get(index as usize)
+    else {
         return;
     };
     if with_ui(|ui| std::mem::replace(&mut ui.main.usage_details.options.sort, sort) != sort)
@@ -174,7 +187,7 @@ fn request(position: UsagePosition, number: usize) {
             return false;
         }
         if let Some(report) = ui.main.report.as_ref()
-            && !ui.main.surface.pending
+            && ui.main.surface.load == ReportLoad::Idle
         {
             ui.next_request = ui.next_request.wrapping_add(1);
             let id = ui.next_request;
@@ -195,13 +208,17 @@ fn request(position: UsagePosition, number: usize) {
     }
 }
 
-pub(super) fn view(ui: &Ui) -> UsageDetailsView {
-    let details = &ui.main.usage_details;
+pub(super) fn view(main: &Main) -> UsageDetailsView {
+    let details = &main.usage_details;
     if !details.open {
         return UsageDetailsView::default();
     }
+    let (source, model) = main.report.as_ref().map_or_else(
+        || (main.source.as_deref(), main.model.as_deref()),
+        |shown| (shown.query.source.as_deref(), shown.query.model.as_deref()),
+    );
     let dates = details.period.map_or_else(
-        || ui.main.displayed_dates(),
+        || main.displayed_dates(),
         |(start, end)| (Some(start), Some(end)),
     );
     UsageDetailsView {
@@ -245,8 +262,8 @@ pub(super) fn view(ui: &Ui) -> UsageDetailsView {
         scope: date_text(dates).into(),
         filters: format!(
             "{} · {}",
-            ui.main.source.as_deref().map_or("全部工具", app_label),
-            ui.main.model.as_deref().map_or("全部模型", model_name),
+            source.map_or("全部工具", app_label),
+            model.map_or("全部模型", model_name),
         )
         .into(),
         has_period: details.period.is_some(),
@@ -258,27 +275,24 @@ pub(super) fn view(ui: &Ui) -> UsageDetailsView {
         unpriced_only: details.options.unpriced_only,
         page: format!("第 {} 页", details.number.max(1)).into(),
         pending: details.pending.is_some(),
-        failed: details.failed || (ui.main.report.is_none() && ui.main.report_error.is_some()),
-        has_history: ui
-            .main
-            .displayed_report()
-            .is_some_and(|report| {
-                report.totals.historical_records > 0
-                    && details.period.is_none_or(|(start, end)| {
-                        report.daily.iter().any(|day| {
-                            day.date >= start && day.date <= end && day.totals.historical_records > 0
-                        })
+        failed: details.failed || main.surface.failed(),
+        has_history: main.displayed_report().is_some_and(|report| {
+            report.totals.historical_records > 0
+                && details.period.is_none_or(|(start, end)| {
+                    report.daily.iter().any(|day| {
+                        day.date >= start && day.date <= end && day.totals.historical_records > 0
                     })
-            }),
-        can_previous: details.page.has_previous,
-        can_next: details.page.has_next,
+                })
+        }),
+        can_previous: !main.surface.failed() && details.page.has_previous,
+        can_next: !main.surface.failed() && details.page.has_next,
     }
 }
 
 pub(super) fn show_record_fee(index: i32) {
     let view = with_ui(|ui| {
         let details = &ui.main.usage_details;
-        if details.pending.is_some() || details.failed || ui.main.surface.pending {
+        if details.pending.is_some() || details.failed || ui.main.surface.load != ReportLoad::Idle {
             return None;
         }
         details.page.rows.get(index as usize).map(record_fee)
@@ -295,7 +309,9 @@ fn record_fee(record: &UsageDetail) -> RecordFeeView {
     let date_time = Local
         .timestamp_opt(record.cursor.timestamp, 0)
         .single()
-        .map_or_else(String::new, |time| time.format("%Y-%m-%d %H:%M:%S").to_string());
+        .map_or_else(String::new, |time| {
+            time.format("%Y-%m-%d %H:%M:%S").to_string()
+        });
     let price = record.price;
     let note = match price.amount {
         Err(PriceError::UnknownModel) => "当前费率表里没有这个模型的单价。",
@@ -315,7 +331,11 @@ fn record_fee(record: &UsageDetail) -> RecordFeeView {
         && let Ok(components) = rates.components(record.tokens)
     {
         for (label, (count, rate)) in [
-            "新增输入", "输出", "缓存读取", "常规缓存写入", "延长缓存写入",
+            "新增输入",
+            "输出",
+            "缓存读取",
+            "常规缓存写入",
+            "延长缓存写入",
         ]
         .into_iter()
         .zip(components)
@@ -326,7 +346,12 @@ fn record_fee(record: &UsageDetail) -> RecordFeeView {
             parts.push(RecordFeePart {
                 label: label.into(),
                 count: format_count(Some(count)).into(),
-                rate: if rate == 0 { "—".to_owned() } else { rate_label(rate) }.into(),
+                rate: if rate == 0 {
+                    "—".to_owned()
+                } else {
+                    rate_label(rate)
+                }
+                .into(),
                 subtotal: exact_cost(u128::from(count) * u128::from(rate)).into(),
             });
         }
@@ -334,7 +359,10 @@ fn record_fee(record: &UsageDetail) -> RecordFeeView {
     RecordFeeView {
         model: model_name(&record.model).into(),
         context: format!("{} · {date_time}", app_label(&record.cursor.source)).into(),
-        total: price.amount.map_or_else(|_| "未计价".to_owned(), exact_cost).into(),
+        total: price
+            .amount
+            .map_or_else(|_| "未计价".to_owned(), exact_cost)
+            .into(),
         note: note.into(),
         parts: list(parts),
     }
@@ -358,4 +386,35 @@ fn detail_cost(amount: Option<u128>) -> String {
     }
     let scaled = amount / UNITS + u128::from(amount % UNITS >= UNITS / 2);
     format!("${}.{:04}", scaled / PRECISION, scaled % PRECISION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_filter_change_keeps_details_on_the_shown_scope_until_retry() {
+        let mut main = Main::new();
+        let old = Query {
+            source: Some("claude".into()),
+            model: Some("model-a".into()),
+            ..Query::default()
+        };
+        main.apply_report(old, Box::default());
+        main.usage_details.open_at(None);
+        main.usage_details.page.has_next = true;
+        main.source = Some("codex".into());
+        main.model = Some("model-b".into());
+        main.usage_details.cancel();
+        main.surface.load = ReportLoad::Pending(42);
+        assert_eq!(view(&main).filters.as_str(), "Claude Code · model-a");
+        main.surface.load = ReportLoad::Failed;
+        let failed = view(&main);
+        assert!(failed.failed && !failed.can_next && !failed.can_previous);
+        assert!(needs_report(&main));
+        assert_eq!(failed.filters.as_str(), "Claude Code · model-a");
+        main.apply_report(main.query(), Box::default());
+        assert!(!needs_report(&main));
+        assert_eq!(view(&main).filters.as_str(), "Codex CLI · model-b");
+    }
 }

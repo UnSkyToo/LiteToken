@@ -37,11 +37,8 @@ pub(super) fn hook_controls(window: &Overview) {
                 },
                 theme: Theme::from_index(index),
             };
-            ui.backend.set_settings(
-                settings.paths.clone(),
-                settings.theme,
-                settings.request_id,
-            );
+            ui.backend
+                .set_settings(settings.paths.clone(), settings.theme, settings.request_id);
             ui.pending_settings = Some(settings);
             ui.preview_theme = None;
         });

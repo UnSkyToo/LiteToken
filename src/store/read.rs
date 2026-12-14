@@ -29,6 +29,25 @@ impl ReportReader {
         Ok(Self { connection })
     }
 
+    pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.connection.get_interrupt_handle()
+    }
+
+    pub(crate) fn report_interruptible(
+        &self,
+        query: &Query,
+        codex_review_luna: bool,
+        should_yield: impl FnMut() -> bool,
+    ) -> rusqlite::Result<Option<Report>> {
+        report_snapshot(
+            &self.connection,
+            query,
+            &Local,
+            codex_review_luna,
+            should_yield,
+        )
+    }
+
     pub(crate) fn coverage_interruptible(
         &self,
         dates: &Query,
@@ -37,6 +56,7 @@ impl ReportReader {
         coverage_in_timezone(&self.connection, dates, &Local, should_yield)
     }
 
+    #[cfg(test)]
     pub(crate) fn report(
         &self,
         query: &Query,
@@ -45,6 +65,7 @@ impl ReportReader {
         report_in_timezone(&self.connection, query, &Local, codex_review_luna)
     }
 
+    #[cfg(test)]
     pub(crate) fn coverage(&self, dates: &Query) -> rusqlite::Result<SourceCoverages> {
         self.coverage_interruptible(dates, || false)
             .map(|c| c.expect("uninterrupted coverage"))

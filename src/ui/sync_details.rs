@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use chrono::{Local, TimeZone};
 
-use crate::app::SourceSync;
+use crate::app::{SourceSync, SyncStatus};
 use crate::domain::{Source, SourceCoverages};
 
 use super::{DateBounds, Ui, view::date_text, with_ui};
@@ -41,26 +41,27 @@ pub(super) fn selected_source(ui: &Ui) -> usize {
 
 pub(super) fn open() {
     with_ui(|ui| {
+        let dates = ui.main.range.bounds();
         ui.sync_details = Some(Details {
-            dates: ui.main.range.bounds(),
+            dates,
             tool_index: selected_source(ui),
             request_id: 0,
             coverage: Coverage::Loading,
         });
+        request(ui, dates);
     });
-    request();
 }
 
-pub(super) fn request() {
-    with_ui(|ui| {
-        let Some(details) = ui.sync_details.as_mut() else {
-            return;
-        };
-        ui.next_request = ui.next_request.wrapping_add(1);
-        details.request_id = ui.next_request;
-        ui.backend
-            .request_coverage(details.request_id, details.dates.0, details.dates.1);
-    });
+pub(super) fn request(ui: &mut Ui, dates: DateBounds) {
+    let Some(details) = ui.sync_details.as_mut() else {
+        return;
+    };
+    ui.next_request = ui.next_request.wrapping_add(1);
+    details.dates = dates;
+    details.coverage = Coverage::Loading;
+    details.request_id = ui.next_request;
+    ui.backend
+        .request_coverage(details.request_id, details.dates.0, details.dates.1);
 }
 
 pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
@@ -68,10 +69,11 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     let source = *Source::ALL.get(index)?;
     let (configured, recent) = ui.backend.source_sync(source);
     let scope = date_text(details.dates);
-    let scope = if ui.busy {
-        format!("主窗口日期 · {scope}    正在同步，显示已入库用量")
-    } else {
-        format!("主窗口日期 · {scope}")
+    let scope = match ui.sync {
+        SyncStatus::Failed => format!("主窗口日期 · {scope}    同步失败，显示上次检查结果"),
+        SyncStatus::ConfigError => format!("主窗口日期 · {scope}    配置读取失败"),
+        _ if ui.sync.busy() => format!("主窗口日期 · {scope}    正在同步，显示已入库用量"),
+        _ => format!("主窗口日期 · {scope}"),
     };
     let mut counts = String::new();
     if let Some(recent) = &recent {

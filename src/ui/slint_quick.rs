@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::mem::size_of_val;
 use std::time::Duration;
 
-use litetoken::store::daily_buckets;
+use litetoken::reporting::daily_buckets;
 use slint::winit_030::{
     EventResult, WinitWindowAccessor,
     winit::{
@@ -29,9 +29,10 @@ use super::slint_main::{
     Appearance, QuickBar, QuickData, QuickPanel, apply_appearance, list, native_handle,
 };
 use super::view::{TrendBar, empty_trend, format_count, price_note, short_date, token_count};
+use super::win32::{WM_CLOSE_QUICK, close_quick_on_blur, dpi, quick_window_rect, work_area};
 use super::{
-    Action, DateBounds, Kind, Metric, Range, Surface, Ui, WM_CLOSE_QUICK, close_quick_on_blur, dpi,
-    handle_action, quick_window_rect, request, with_ui, work_area,
+    Action, DateBounds, Kind, Metric, Range, Surface, Ui, handle_action, request, sync_status,
+    with_ui,
 };
 
 const POPUP_SIZE: (i32, i32) = (344, 414);
@@ -217,6 +218,7 @@ fn attach_window(popup: &QuickPanel, rect: RECT) -> bool {
 pub(super) fn close() {
     let popup = with_ui(|ui| {
         let popup = ui.quick_panel.take()?;
+        ui.backend.cancel_report(Kind::Quick);
         ui.quick.surface = Surface::default();
         ui.quick.report = None;
         Some(popup)
@@ -247,23 +249,14 @@ fn snapshot(ui: &Ui) -> QuickData {
     let quick = &ui.quick;
     let report = quick.displayed_report();
     let totals = report.map(|report| &report.totals);
-    let activity = if ui.busy {
-        "正在同步…"
-    } else if quick.surface.pending {
-        "正在读取…"
-    } else if ui.error {
-        "同步失败"
-    } else {
-        ""
-    };
     let mut data = QuickData {
         period: RANGES
             .iter()
             .position(|&range| range == quick.range)
             .map_or(-1, |index| index as i32),
         cost: quick.metric == Metric::Cost,
-        activity: activity.into(),
-        busy: ui.busy,
+        activity: sync_status::activity(&ui.sync, ui.settings_error, &quick.surface).into(),
+        busy: ui.sync.busy(),
         total: token_count(totals.and_then(|total| total.total)).into(),
         records: totals
             .map_or_else(String::new, |total| {
@@ -280,7 +273,9 @@ fn snapshot(ui: &Ui) -> QuickData {
     };
     let series = report.map_or(&[][..], |report| report.series.as_slice());
     if let Some(empty) = empty_trend(series, quick.metric) {
-        data.empty = if quick.surface.pending && report.is_none() {
+        data.empty = if quick.surface.failed() {
+            "报表读取失败"
+        } else if quick.surface.pending() && report.is_none() {
             "正在读取用量…"
         } else {
             empty
