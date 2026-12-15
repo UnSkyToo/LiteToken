@@ -68,7 +68,7 @@ Codex 日志中的 `codex-auto-review` 默认按 $0 估算。勾选「按 GPT-5.
 
 ## 构建
 
-在 Windows 11 x64 上使用 Rust 的 MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。构建时会把应用图标编译进可执行文件。
+在 Windows 11 x64 上使用 Rust 的 MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。构建时会把应用图标和版本信息编译进可执行文件。Windows 文件属性中的文件版本、产品版本和「关于」界面统一读取 `Cargo.toml` 的包版本。
 
 ```powershell
 cargo test --locked

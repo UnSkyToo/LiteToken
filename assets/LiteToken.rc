@@ -1,2 +1,28 @@
+#include "LiteTokenVersion.h"
+
 LANGUAGE 0, 0
 1 ICON "LiteToken.ico"
+
+1 VERSIONINFO
+FILEVERSION LITETOKEN_VERSION
+PRODUCTVERSION LITETOKEN_VERSION
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "LiteToken"
+            VALUE "FileVersion", LITETOKEN_VERSION_TEXT
+            VALUE "InternalName", "LiteToken"
+            VALUE "OriginalFilename", "LiteToken.exe"
+            VALUE "ProductName", "LiteToken"
+            VALUE "ProductVersion", LITETOKEN_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
