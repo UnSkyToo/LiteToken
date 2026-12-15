@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS gemini_locations (
     file_key TEXT NOT NULL,
     layer_key TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gemini_location_file ON gemini_locations(file_key);
 CREATE TABLE IF NOT EXISTS gemini_observations (
     cursor_key TEXT NOT NULL,
     event_key TEXT NOT NULL,

@@ -1,6 +1,6 @@
 mod gemini;
 
-pub(super) use gemini::upgrade_gemini;
+pub(super) use gemini::{compact_gemini_cursors, upgrade_gemini};
 use rusqlite::{OptionalExtension, params};
 
 use super::{Store, UsageBatch, encode_count};

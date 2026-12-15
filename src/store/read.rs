@@ -200,7 +200,7 @@ pub(super) fn snapshot_version(
     // Check the file format on this read snapshot too. A compatible read-only
     // connection can predate the migration, or outlive a newer writer.
     let schema = migrations::schema_version(db)?;
-    let (database, generation) = if schema == migrations::VERSION {
+    let (database, generation) = if schema >= 7 {
         db.prepare_cached("SELECT database_id, generation FROM report_version WHERE singleton=1")?
             .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?
     } else {

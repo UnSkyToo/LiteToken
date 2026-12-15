@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-pub(super) const VERSION: u32 = 7;
+pub(super) const VERSION: u32 = 8;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -74,6 +74,15 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     batch.0.execute_batch(CREATE_TOKEN_INDEX)?;
     if version < 7 {
         super::native::upgrade_gemini(&batch.0)?;
+    }
+    if version < 8 {
+        super::native::compact_gemini_cursors(&batch.0)?;
+        // Replace the v7 generation-only triggers in this same transaction.
+        batch.0.execute_batch(
+            "DROP TRIGGER IF EXISTS report_event_added;
+             DROP TRIGGER IF EXISTS report_event_removed;
+             DROP TRIGGER IF EXISTS report_event_changed;",
+        )?;
     }
     // Run repairs before enabling the generation counter for new databases.
     batch.0.execute_batch(include_str!("report_version.sql"))?;

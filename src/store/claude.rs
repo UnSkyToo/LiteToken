@@ -24,6 +24,25 @@ CREATE INDEX IF NOT EXISTS claude_by_origin ON claude_observations(origin);
 CREATE TABLE IF NOT EXISTS claude_unverified (
     event_key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS claude_prefixes (
+    origin TEXT PRIMARY KEY,
+    content_length INTEGER NOT NULL,
+    content_hash INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS claude_pending (
+    event_key TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    fragments INTEGER NOT NULL,
+    timestamp INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    reported_total INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    cache_write_extended_tokens INTEGER,
+    PRIMARY KEY (origin, event_key)
+) WITHOUT ROWID;
 ";
 
 impl Store {

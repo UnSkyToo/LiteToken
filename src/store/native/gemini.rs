@@ -10,6 +10,19 @@ mod migration;
 pub(in crate::store) use migration::upgrade_gemini;
 
 impl Store {
+    // A displaced JSONL can return without a cursor. Its own history must
+    // then take precedence over any legacy cursor at the destination. An
+    // empty shell left by a path-key migration has no history to preserve.
+    pub(crate) fn has_gemini_head(&self, file: &str) -> rusqlite::Result<bool> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM gemini_heads h WHERE h.file_key=?1 AND (
+                 EXISTS(SELECT 1 FROM gemini_observations WHERE cursor_key=h.layer_key)
+              OR EXISTS(SELECT 1 FROM gemini_parents p WHERE p.layer_key=h.layer_key)))",
+            )?
+            .query_row([file], |row| row.get(0))
+    }
+
     pub(crate) fn gemini_conflicts(&self) -> rusqlite::Result<u64> {
         self.connection
             .query_row("SELECT count(*) FROM gemini_conflicts", [], |row| {
@@ -17,6 +30,31 @@ impl Store {
             })
             .map(|n| n as u64)
     }
+}
+
+// The prefix is a read accelerator, never the revision authority for v7+
+// JSONL. Keep the physical head and its ancestors so replay after a move
+// cannot date unchanged observations by the file's new mtime. A path can
+// have aliases, and legacy guard-only cursors still carry revision evidence.
+fn discard_detached_cursor(db: &Connection, file: &str) -> rusqlite::Result<()> {
+    db.prepare_cached(
+        "DELETE FROM sync_cursors WHERE cursor_key=?1 AND cursor_key GLOB 'gemini:file:*'
+         AND state GLOB 'jsonl-v1:*'
+         AND EXISTS(SELECT 1 FROM gemini_heads WHERE file_key=?1)
+         AND NOT EXISTS(SELECT 1 FROM gemini_locations WHERE file_key=?1)",
+    )?
+    .execute([file])?;
+    Ok(())
+}
+
+pub(in crate::store) fn compact_gemini_cursors(db: &Connection) -> rusqlite::Result<()> {
+    let mut files =
+        db.prepare("SELECT file_key FROM gemini_heads WHERE file_key GLOB 'gemini:file:*'")?;
+    let mut rows = files.query([])?;
+    while let Some(row) = rows.next()? {
+        discard_detached_cursor(db, &row.get::<_, String>(0)?)?;
+    }
+    Ok(())
 }
 
 fn head(db: &Connection, file: &str) -> rusqlite::Result<Option<String>> {
@@ -69,6 +107,28 @@ const PREPARE_RECHECK: &str = "CREATE TEMP TABLE IF NOT EXISTS gemini_recheck (
     event_key TEXT PRIMARY KEY
 ) WITHOUT ROWID;";
 
+// Walk the branch once per file, not once per replayed message. The event
+// index then probes only versions of that ID, and depth selects the nearest
+// ancestor, even when an older layer has a higher revision. Unbranched
+// histories can go directly to the observation primary key.
+fn prepare_ancestry(db: &Connection, layer: &str) -> rusqlite::Result<bool> {
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS gemini_chain (
+            layer TEXT PRIMARY KEY, depth INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         DELETE FROM temp.gemini_chain;",
+    )?;
+    let layers = db
+        .prepare_cached(
+            "WITH RECURSIVE chain(layer,depth) AS (
+            VALUES(?1,0)
+            UNION ALL SELECT parent_key,depth+1 FROM gemini_parents JOIN chain ON layer_key=layer
+         ) INSERT INTO temp.gemini_chain SELECT * FROM chain",
+        )?
+        .execute([layer])?;
+    Ok(layers > 1)
+}
+
 // A move back and forth can leave a chain of empty, unreferenced layers.
 // Once its last observation was unreachable, the layer can be bypassed.
 fn bypass_empty_layer(db: &Connection, layer: &str) -> rusqlite::Result<()> {
@@ -105,13 +165,14 @@ impl UsageBatch<'_> {
         inherit: Option<&str>,
     ) -> rusqlite::Result<()> {
         let db = &self.0;
-        let frozen: Option<String> = db
+        let binding: Option<(String, String)> = db
             .query_row(
-                "SELECT layer_key FROM gemini_locations WHERE path_key=?1",
+                "SELECT file_key,layer_key FROM gemini_locations WHERE path_key=?1",
                 [path],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let (displaced, frozen) = binding.unzip();
         if let Some(layer) = &frozen
             && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM gemini_heads WHERE layer_key=?1)",
@@ -153,6 +214,11 @@ impl UsageBatch<'_> {
              ON CONFLICT(path_key) DO UPDATE SET file_key=excluded.file_key,layer_key=excluded.layer_key",
             params![path, key,layer],
         )?;
+        if let Some(old) = displaced
+            && old != key
+        {
+            discard_detached_cursor(db, &old)?;
+        }
         Ok(())
     }
 
@@ -199,15 +265,16 @@ impl UsageBatch<'_> {
         let db = &self.0;
         db.execute_batch(PREPARE_RECHECK)?;
         let layer = head(db, file)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let branched = prepare_ancestry(db, &layer)?;
+        let direct = (!branched).then_some(&layer);
         let mut messages = db.prepare_cached("SELECT * FROM temp.gemini_pending")?;
         let mut prior = db.prepare_cached(
-            "WITH RECURSIVE chain(layer) AS (
-                VALUES (?1)
-                UNION ALL SELECT parent_key FROM gemini_parents JOIN chain ON layer_key=layer
-                WHERE NOT EXISTS(SELECT 1 FROM gemini_observations WHERE cursor_key=layer AND event_key=?2)
-             ) SELECT event_key,projection,revision,timestamp,model,model_revision,
+            "SELECT event_key,projection,revision,timestamp,model,model_revision,
                  input_tokens,output_tokens,total_tokens,cache_read_tokens,cache_write_tokens
-               FROM chain JOIN gemini_observations ON cursor_key=layer AND event_key=?2 LIMIT 1",
+             FROM gemini_observations WHERE event_key=?2 AND cursor_key=coalesce(?1,(
+                 SELECT cursor_key FROM gemini_observations CROSS JOIN temp.gemini_chain
+                 WHERE event_key=?2 AND cursor_key=layer ORDER BY depth LIMIT 1
+             ))",
         )?;
         let mut observe = db.prepare_cached(
             "INSERT OR REPLACE INTO gemini_observations VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -217,7 +284,7 @@ impl UsageBatch<'_> {
         let mut writable = None;
         while let Some(row) = rows.next()? {
             let mut next = observation(row)?;
-            let mut previous = prior.query(params![layer, next.event.key])?;
+            let mut previous = prior.query(params![direct, next.event.key])?;
             if let Some(old) = previous.next()? {
                 if old.get::<_, Option<i64>>(3)?.is_none() {
                     if old.get::<_, i64>(1)? == next.raw {

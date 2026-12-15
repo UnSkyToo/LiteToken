@@ -77,6 +77,56 @@ fn equal_stamps_and_model_recovery_commute_across_files_and_restarts() {
 }
 
 #[test]
+fn identical_files_can_follow_opposite_histories_and_rebuild_with_one_stable_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a.jsonl");
+    let b = root.path().join("b.jsonl");
+    let low = root.path().join("snapshot.json");
+    let left = data("jsonl", &[message(100, Some(A))]);
+    let right = data("jsonl", &[message(10, Some(B))]);
+    write_at(&low, &data("json", &[message(500, Some("other"))]), 99);
+    // The final bytes and mtimes are identical in both histories. Only
+    // the committed observations show which file was merely touched.
+    for (i, (old, original, new, edited, expected)) in
+        [(&a, &left, &b, &right, 20), (&b, &right, &a, &left, 110)]
+            .into_iter()
+            .enumerate()
+    {
+        let mut store = Store::open(&root.path().join(format!("history{i}.db"))).unwrap();
+        write_at(old, original, 1);
+        write_at(new, edited, 2);
+        collect(SOURCE, old, &mut store);
+        collect(SOURCE, new, &mut store);
+        write_at(old, original, 2);
+        collect(SOURCE, old, &mut store);
+        assert_eq!(collect(SOURCE, &low, &mut store).conflicts, 0);
+        assert_eq!(report(&store, SOURCE).totals.total, Some(expected));
+    }
+    let mut rebuilt = None;
+    for (i, order) in [
+        [&a, &b, &low],
+        [&b, &a, &low],
+        [&low, &a, &b],
+        [&low, &b, &a],
+        [&a, &low, &b],
+        [&b, &low, &a],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = root.path().join(format!("empty{i}.db"));
+        for file in order {
+            collect(SOURCE, file, &mut Store::open(&db).unwrap());
+        }
+        let store = Store::open(&db).unwrap();
+        let result = report(&store, SOURCE);
+        assert!(matches!(result.totals.total, Some(20 | 110)));
+        assert_eq!(store.gemini_conflicts().unwrap(), 1);
+        assert_eq!(rebuilt.get_or_insert_with(|| result.clone()), &result);
+    }
+}
+
+#[test]
 fn last_raw_and_last_known_model_survive_every_partition_and_checkpoint() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("模型 修订.jsonl");
@@ -140,6 +190,7 @@ fn replacements_share_the_base_and_isolate_both_branches_after_they_move() {
             512
         );
         assert_eq!(count(&conn, "SELECT count(*) FROM gemini_parents"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM sync_cursors"), 1);
         if i == 1 {
             if file_id(&File::open(&path).unwrap()).is_none() {
                 return;
@@ -161,6 +212,165 @@ fn replacements_share_the_base_and_isolate_both_branches_after_they_move() {
         assert_eq!(collect(SOURCE, file, &mut store).changes, 0);
     }
     assert_eq!(report(&store, SOURCE).totals.total, Some(20 * 512 + 3));
+}
+
+#[test]
+fn repeated_replacements_keep_only_deltas_and_the_bound_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("多轮 替换.jsonl");
+    let temp = root.path().join("replace.tmp");
+    let db = root.path().join("usage.sqlite3");
+    let mut store = Store::open(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    let base = (0..255)
+        .map(|n| format!("{}\n", gemini_message(&n.to_string(), 10)))
+        .collect::<String>();
+    let log = |n| format!("{base}{}\n", message(n, Some(A)));
+    let mut cursor_bytes = 0;
+    let mut snapshots = Vec::new();
+    let started = std::time::Instant::now();
+    for n in 1..=48 {
+        write_at(&temp, &log(n), n);
+        fs::rename(&temp, &path).unwrap();
+        if n == 1 && file_id(&File::open(&path).unwrap()).is_none() {
+            return;
+        }
+        let stats = collect(SOURCE, &path, &mut store);
+        assert_eq!(stats.changes, if n == 1 { 256 } else { 1 });
+        assert_eq!(count(&conn, "SELECT count(*) FROM sync_cursors"), 1);
+        cursor_bytes += count(
+            &conn,
+            "SELECT length(state)+length(guard) FROM sync_cursors",
+        );
+        // Keep each physical file alive off the scan path, including on
+        // filesystems that can immediately reuse a deleted file's identity.
+        let offline = root.path().join(format!("离线 {n}.jsonl"));
+        fs::hard_link(&path, &offline).unwrap();
+        snapshots.push(offline);
+    }
+    eprintln!(
+        "48 replacements in {:?}, state + guard bytes: {cursor_bytes} -> {}",
+        started.elapsed(),
+        count(
+            &conn,
+            "SELECT length(state)+length(guard) FROM sync_cursors"
+        )
+    );
+    assert_eq!(count(&conn, "SELECT count(*) FROM gemini_heads"), 48);
+    assert_eq!(count(&conn, "SELECT count(*) FROM gemini_parents"), 47);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM gemini_observations"),
+        255 + 48
+    );
+    let expected = report(&store, SOURCE);
+    assert_eq!(expected.totals.total, Some(255 * 20 + 58));
+    drop(store);
+
+    let mut store = Store::open(&db).unwrap();
+    for n in [1, 23, 41] {
+        let file = &snapshots[n - 1];
+        write_at(file, &log(n as u64), 100);
+        let stats = collect(SOURCE, file, &mut store);
+        assert_eq!((stats.changes, stats.conflicts), (0, 0));
+        assert_eq!(report(&store, SOURCE), expected);
+    }
+    // Genuine edits on separate branches at the same observed time are
+    // ambiguous. A later touch of either must not settle the conflict.
+    for (i, value) in [(0, 61), (22, 62), (40, 63)] {
+        write_at(&snapshots[i], &log(value), 101);
+        let stats = collect(SOURCE, &snapshots[i], &mut store);
+        assert_eq!(stats.conflicts, u64::from(i != 0));
+    }
+    let tied = report(&store, SOURCE);
+    for (i, value) in [(40, 63), (22, 62), (0, 61)] {
+        write_at(&snapshots[i], &log(value), 102);
+        let stats = collect(SOURCE, &snapshots[i], &mut store);
+        assert_eq!((stats.changes, stats.conflicts), (0, 1));
+        assert_eq!(report(&store, SOURCE), tied);
+    }
+    write_at(&path, &log(1), 103);
+    assert_eq!(collect(SOURCE, &path, &mut store).conflicts, 0);
+    assert_eq!(report(&store, SOURCE).totals.total, Some(255 * 20 + 11));
+}
+
+#[test]
+fn v7_compaction_preserves_aliases_legacy_guards_and_moved_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("usage.sqlite3");
+    let p = root.path().join("已替换.jsonl");
+    let alias = root.path().join("别名.jsonl");
+    let offline = root.path().join("离线.jsonl");
+    let tmp = root.path().join("new.tmp");
+    let old = data("jsonl", &[message(100, Some(A)), message(100, None)]);
+    let fresh = data("jsonl", &[message(10, Some(B))]);
+    write_at(&p, &old, 1);
+    let Some(id) = file_id(&File::open(&p).unwrap()) else {
+        return;
+    };
+    let key = jsonl_key(SOURCE, &p, Some(&id));
+    fs::hard_link(&p, &alias).unwrap();
+    let mut store = Store::open(&db).unwrap();
+    collect(SOURCE, &p, &mut store);
+    collect(SOURCE, &alias, &mut store);
+    let before = store.cursor(&key).unwrap().unwrap();
+    write_at(&tmp, &fresh, 2);
+    fs::rename(&tmp, &p).unwrap();
+    collect(SOURCE, &p, &mut store);
+    assert!(store.cursor(&key).unwrap().is_some());
+    fs::rename(&alias, &offline).unwrap();
+    fs::hard_link(&p, &alias).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_rebind BEFORE INSERT ON sync_cursors
+         BEGIN SELECT raise(ABORT,'test failure'); END;",
+    )
+    .unwrap();
+    assert!(
+        sync(
+            SOURCE,
+            alias.to_str().unwrap(),
+            &mut store,
+            &mut SourceStats::default(),
+            &mut |_| {}
+        )
+        .is_err()
+    );
+    assert!(store.cursor(&key).unwrap().is_some());
+    assert_eq!(
+        store.gemini_location(&file_key(SOURCE, &alias)).unwrap(),
+        Some(key.clone())
+    );
+    conn.execute_batch("DROP TRIGGER reject_rebind").unwrap();
+    collect(SOURCE, &alias, &mut store);
+    assert!(store.cursor(&key).unwrap().is_none());
+    drop(store);
+
+    // Restore the unbound cursor as it would have survived in a v7 DB.
+    // A guard-only cursor still carries its own revision. A cursor without
+    // a physical head has no independently verified replay baseline.
+    conn.execute(
+        "INSERT INTO sync_cursors VALUES (?1,?2,?3,?4)",
+        params![key, before.offset as i64, before.state, before.guard],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO sync_cursors VALUES ('gemini:file:guard', 1, '', 'snapshot:old');
+         INSERT INTO gemini_heads VALUES ('gemini:file:guard','gemini:file:guard');
+         INSERT INTO sync_cursors VALUES ('gemini:file:unbound', 1, 'jsonl-v1:{}', '');
+         PRAGMA user_version=7;",
+    )
+    .unwrap();
+    let mut store = Store::open(&db).unwrap();
+    assert!(store.cursor(&key).unwrap().is_none());
+    assert_eq!(count(&conn, "SELECT count(*) FROM sync_cursors"), 3);
+    assert!(store.cursor("gemini:file:guard").unwrap().is_some());
+    assert!(store.cursor("gemini:file:unbound").unwrap().is_some());
+    write_at(&offline, &old, 3);
+    let stats = collect(SOURCE, &offline, &mut store);
+    assert_eq!((stats.changes, stats.conflicts), (0, 0));
+    let result = report(&store, SOURCE);
+    assert_eq!(result.totals.total, Some(20));
+    assert_eq!(result.models[0].name, B);
 }
 
 #[test]

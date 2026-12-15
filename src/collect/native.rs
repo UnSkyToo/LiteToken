@@ -304,10 +304,12 @@ fn scan_jsonl(
         ANTIGRAVITY_STATE
     };
     let current_cursor = store.cursor(&key)?;
-    let known_file = current_cursor.is_some();
+    // An unbound Gemini file can retain its evidence after its cursor
+    // was retired. Replay that file against its own head on a later move.
+    let known_file = current_cursor.is_some() || (is_gemini && store.has_gemini_head(&key)?);
     let (saved, path_cursor) = match current_cursor {
         Some(cursor) => (cursor, false),
-        None if old_key != key => match store.cursor(&old_key)? {
+        None if !known_file && old_key != key => match store.cursor(&old_key)? {
             Some(cursor) => (cursor, true),
             None => (Cursor::default(), false),
         },
