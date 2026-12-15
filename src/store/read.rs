@@ -20,6 +20,15 @@ pub(super) const EVENT_COLUMNS: &str =
                             cache_read_tokens, cache_write_tokens, cache_write_extended_tokens,
                             recorded_cost_units";
 
+// Seek past a whole tool on the leading column of (source, model). This
+// also discovers legacy tools that aren't among today's built-in sources.
+const DISTINCT_TOOLS: &str = "WITH RECURSIVE tools(app) AS (
+    SELECT min(source) FROM usage_events
+    UNION ALL
+    SELECT (SELECT source FROM usage_events WHERE source > app ORDER BY source LIMIT 1)
+    FROM tools WHERE app IS NOT NULL
+)";
+
 impl ReportReader {
     pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
         let connection = Connection::open_with_flags(
@@ -315,6 +324,56 @@ pub(super) fn day_preferences(
     preferences
 }
 
+// SQLite can seek (source, model) for a model-only filter if we supply
+// the leading key. Step directly to the next distinct source, including
+// any legacy source names, without scanning all entries for each tool.
+pub(super) fn source_model_range<'a>(sql: &mut String, query: &'a Query) -> Vec<&'a dyn ToSql> {
+    let mut args: Vec<&dyn ToSql> = Vec::new();
+    sql.push_str(" FROM ");
+    if query.source.is_none() {
+        sql.push('(');
+        sql.push_str(DISTINCT_TOOLS);
+        sql.push_str(" SELECT app FROM tools) CROSS JOIN ");
+    }
+    if query.model.as_deref() == Some("") {
+        // Two equality seeks. An OR can degrade to scanning the whole tool.
+        sql.push_str("(SELECT NULL AS name UNION ALL SELECT '') CROSS JOIN ");
+    }
+    sql.push_str("usage_events INDEXED BY usage_by_source_model WHERE source = ");
+    if let Some(source) = &query.source {
+        sql.push('?');
+        args.push(source);
+    } else {
+        sql.push_str("app");
+    }
+    if let Some(model) = &query.model {
+        if model.is_empty() {
+            sql.push_str(" AND model IS name");
+        } else {
+            sql.push_str(" AND model = ?");
+            args.push(model);
+        }
+    }
+    args
+}
+
+pub(super) fn small_source_model(connection: &Connection, query: &Query) -> rusqlite::Result<bool> {
+    const LIMIT: i64 = 4096;
+    if query.source.is_some() || query.model.is_some() {
+        let mut sql = String::from("SELECT EXISTS(SELECT 1");
+        let mut args = source_model_range(&mut sql, query);
+        sql.push_str(" LIMIT 1 OFFSET ?)");
+        args.push(&LIMIT);
+        let large: bool = connection
+            .prepare_cached(&sql)?
+            .query_row(args.as_slice(), |row| row.get(0))?;
+        if !large {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn filter_events<'a>(
     sql: &mut String,
     query: &'a Query,
@@ -326,6 +385,16 @@ pub(super) fn filter_events<'a>(
         sql.push_str(" AND timestamp BETWEEN ? AND ?");
         arguments.extend([&bounds.0 as &dyn ToSql, &bounds.1]);
     }
+    filter_names(sql, query, by_model, &mut arguments);
+    arguments
+}
+
+pub(super) fn filter_names<'a>(
+    sql: &mut String,
+    query: &'a Query,
+    by_model: bool,
+    arguments: &mut Vec<&'a dyn ToSql>,
+) {
     if let Some(source) = &query.source {
         sql.push_str(" AND source = ?");
         arguments.push(source);
@@ -338,7 +407,26 @@ pub(super) fn filter_events<'a>(
             arguments.push(model);
         }
     }
-    arguments
+}
+
+pub(super) fn event_tokens(row: &Row<'_>) -> rusqlite::Result<Tokens> {
+    let input = decode_count(row.get(3)?);
+    let output = decode_count(row.get(4)?);
+    let reported_total = decode_count(row.get(5)?);
+    Ok(Tokens {
+        input,
+        output,
+        // Response fragments can independently supply input and output counts.
+        total: reported_total.or_else(|| input?.checked_add(output?)),
+        cache_read: decode_count(row.get(6)?),
+        cache_write: decode_count(row.get(7)?),
+        cache_write_extended: decode_count(row.get(8)?),
+    })
+}
+
+pub(super) fn recorded_cost(row: &Row<'_>) -> rusqlite::Result<Option<u128>> {
+    let recorded = row.get_ref(9)?.as_str_or_null()?;
+    Ok(recorded.and_then(|cost| cost.parse::<u128>().ok()))
 }
 
 pub(super) fn event_usage(
@@ -347,20 +435,8 @@ pub(super) fn event_usage(
     model: Option<&str>,
     codex_review_luna: bool,
 ) -> rusqlite::Result<(Totals, Tokens, UsagePrice)> {
-    let input = decode_count(row.get(3)?);
-    let output = decode_count(row.get(4)?);
-    let reported_total = decode_count(row.get(5)?);
-    let tokens = Tokens {
-        input,
-        output,
-        // Response fragments can independently supply input and output counts.
-        total: reported_total.or_else(|| input?.checked_add(output?)),
-        cache_read: decode_count(row.get(6)?),
-        cache_write: decode_count(row.get(7)?),
-        cache_write_extended: decode_count(row.get(8)?),
-    };
-    let recorded = row.get_ref(9)?.as_str_or_null()?;
-    let recorded = recorded.and_then(|cost| cost.parse::<u128>().ok());
+    let tokens = event_tokens(row)?;
+    let recorded = recorded_cost(row)?;
     let price = usage_price(source, model, tokens, recorded, codex_review_luna);
     let totals = event_totals(tokens, price.amount, price.basis == PriceBasis::Recorded);
     Ok((totals, tokens, price))
@@ -371,17 +447,22 @@ fn available_names(
     has_saved_history: bool,
     source: Option<&str>,
 ) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
-    // Match the covering index, then combine the distinct names across sources in memory.
-    let model_query = if source.is_some() {
-        "SELECT DISTINCT source, model FROM usage_events WHERE source = ?1"
-    } else {
-        "SELECT DISTINCT source, model FROM usage_events"
-    };
-    let mut models = connection.prepare_cached(model_query)?;
+    // Display all model options independently of the selected date. Jump
+    // to each distinct name instead of scanning every event on every read.
+    // NULL and an empty name correspond to the same UI filter.
+    let mut models = connection.prepare_cached(&format!(
+        "{DISTINCT_TOOLS}, names(tool,name) AS (
+            SELECT app, coalesce((SELECT model FROM usage_events
+                WHERE source=app ORDER BY model LIMIT 1),'')
+            FROM tools WHERE app IS NOT NULL AND (?1 IS NULL OR app=?1)
+            UNION ALL
+            SELECT tool, (SELECT model FROM usage_events
+                WHERE source=tool AND model>name ORDER BY model LIMIT 1)
+            FROM names WHERE name IS NOT NULL
+        ) SELECT name FROM names WHERE name IS NOT NULL"
+    ))?;
     let mut model_names = models
-        .query_map(params_from_iter(source), |row| {
-            Ok(row.get::<_, Option<String>>(1)?.unwrap_or_default())
-        })?
+        .query_map([source], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     let mut source_names: BTreeSet<_> = Source::ALL.iter().map(|s| s.id().to_owned()).collect();
     if has_saved_history {

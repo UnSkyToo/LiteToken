@@ -48,6 +48,54 @@ pub(crate) fn usage_price(
     }
 }
 
+// Only retain one model's pricing rule per query, even on logs with unique
+// model names. Recorded amounts always override the model and review policy.
+#[derive(Default)]
+pub(crate) struct PagePricing {
+    review_luna: bool,
+    source: String,
+    model: String,
+    rule: Option<UsagePrice>,
+}
+
+impl PagePricing {
+    pub(crate) fn new(review_luna: bool) -> Self {
+        Self {
+            review_luna,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn price(
+        &mut self,
+        source: &str,
+        model: Option<&str>,
+        tokens: Tokens,
+        recorded: Option<u128>,
+    ) -> UsagePrice {
+        if recorded.is_some() {
+            return usage_price(source, model, tokens, recorded, self.review_luna);
+        }
+        let name = model.unwrap_or_default();
+        if let Some(mut rule) = self.rule
+            && self.source == source
+            && self.model == name
+        {
+            // With no rates, usage_price returns a fixed zero or unknown
+            // model. Every other rule must check the current row's counts.
+            if let Some(rates) = rule.rates {
+                rule.amount = rates.estimate_checked(tokens);
+            }
+            return rule;
+        }
+        let price = usage_price(source, model, tokens, None, self.review_luna);
+        source.clone_into(&mut self.source);
+        name.clone_into(&mut self.model);
+        self.rule = Some(price);
+        price
+    }
+}
+
 impl Rates {
     pub fn estimate(self, tokens: Tokens) -> Option<u128> {
         self.estimate_checked(tokens).ok()

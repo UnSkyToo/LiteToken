@@ -4,12 +4,157 @@ use chrono::{FixedOffset, NaiveDate, Utc};
 use rusqlite::{StatementStatus, params};
 
 use super::*;
-use crate::store::{ReportReader, Store, migrations::SCHEMA};
+use crate::store::{ReportReader, Store, migrations::SCHEMA, read::event_usage};
 
 const TOKENS: UsageOptions = UsageOptions {
     sort: UsageSort::Tokens,
     unpriced_only: false,
 };
+
+const COST: UsageOptions = UsageOptions {
+    sort: UsageSort::Cost,
+    unpriced_only: false,
+};
+
+#[test]
+fn model_only_probes_seek_across_tools_for_named_empty_and_missing_models() {
+    // A pre-token-index reader must also use the existing source/model index.
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version = 5;
+         WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<20000)
+         INSERT INTO usage_events(source,event_key,timestamp,model)
+         SELECT CASE i%2 WHEN 0 THEN 'codex' ELSE 'legacy' END,i,10,'common' FROM ids;
+         INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
+         VALUES ('legacy','a',1,'rare',1,'2'),('codex','b',2,'rare',2,'1'),
+                ('legacy','c',1,NULL,1,NULL),('codex','d',2,'',2,NULL);",
+    )
+    .unwrap();
+    for (model, keys) in [("rare", "ba"), ("", "dc"), ("absent", "")] {
+        let q = Query {
+            model: Some(model.to_owned()),
+            ..Query::default()
+        };
+        let bounds = timestamp_bounds(&q);
+        for options in [UsageOptions::default(), TOKENS, COST] {
+            let scans = page_scans(&db, &q, &bounds, options, &UsagePosition::First).unwrap();
+            assert!(matches!(scans, [Scan::SmallSourceModel]));
+            let (sql, args, _) = scans[0].sql(&q, &bounds, None, &None, false);
+            let mut stmt = db.prepare(&sql).unwrap();
+            assert_eq!(
+                stmt.query_map(args.as_slice(), |_| Ok(())).unwrap().count(),
+                keys.len()
+            );
+            assert!(stmt.get_status(StatementStatus::VmStep) < 1024, "{sql}");
+            let result = page(&db, &q, &Utc, options, &UsagePosition::First, false).unwrap();
+            let actual: String = result
+                .rows
+                .iter()
+                .map(|r| r.cursor.event_key.as_str())
+                .collect();
+            assert_eq!(
+                actual,
+                if options == COST && model == "rare" {
+                    "ab"
+                } else {
+                    keys
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policies() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let db = &store.connection;
+    for i in 0..96u64 {
+        let model = match (i / 8) % 3 {
+            0 => "openai/gpt-5.4-2026-03-05:high",
+            1 => "codex-auto-review",
+            _ => "unknown",
+        };
+        let recorded = match i % 8 {
+            0 | 1 => Some(u128::MAX - u128::from(i % 2)),
+            2 => Some(0),
+            _ => None,
+        };
+        db.execute(
+            "INSERT INTO usage_events(source,event_key,timestamp,model,input_tokens,output_tokens,
+             cache_read_tokens,recorded_cost_units) VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                if i < 48 { "codex" } else { "opencode" },
+                format!("事件-{i:03}"),
+                (i % 3) as i64,
+                model,
+                encode_count(Some(100)),
+                encode_count(Some(i)),
+                encode_count((i % 4 != 0).then_some(if i % 8 == 5 { 101 } else { 5 })),
+                recorded.map(|c| c.to_string()),
+            ],
+        )
+        .unwrap();
+    }
+    // An invalid timestamp cannot displace a valid row from the page.
+    db.execute(
+        "INSERT INTO usage_events(source,event_key,timestamp,recorded_cost_units)
+        VALUES('codex','bad',9223372036854775807,?)",
+        [u128::MAX.to_string()],
+    )
+    .unwrap();
+    for review in [false, true] {
+        let version = snapshot_version(db, review).unwrap();
+        let mut expected = db
+            .prepare(&format!(
+                "SELECT {EVENT_COLUMNS},event_key FROM usage_events WHERE event_key != 'bad'"
+            ))
+            .unwrap()
+            .query_map([], |r| {
+                let source: String = r.get(1)?;
+                let (_, _, price) =
+                    event_usage(r, &source, r.get_ref(2)?.as_str_or_null()?, review)?;
+                Ok(UsageCursor {
+                    value: price.amount.ok(),
+                    timestamp: r.get(0)?,
+                    source,
+                    event_key: r.get(10)?,
+                    version,
+                })
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        for unpriced_only in [false, true] {
+            if unpriced_only {
+                expected.retain(|r| r.value.is_none());
+            }
+            let options = UsageOptions {
+                unpriced_only,
+                ..COST
+            };
+            let read = |pos| page(db, &Query::default(), &Utc, options, &pos, review).unwrap();
+            let mut result = read(UsagePosition::First);
+            for (index, chunk) in expected.chunks(PAGE_SIZE).enumerate() {
+                assert!(result.rows.iter().map(|r| &r.cursor).eq(chunk));
+                assert!(
+                    result
+                        .rows
+                        .iter()
+                        .all(|r| r.price.amount.ok() == r.cursor.value)
+                );
+                assert_eq!(result.has_previous, index > 0);
+                assert_eq!(result.has_next, (index + 1) * PAGE_SIZE < expected.len());
+                if result.has_next {
+                    result = read(UsagePosition::Next(chunk.last().unwrap().clone()));
+                    let prev = read(UsagePosition::Previous(result.rows[0].cursor.clone()));
+                    assert!(prev.rows.iter().map(|r| &r.cursor).eq(chunk));
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn upgrading_a_live_reader_preserves_history_and_filtered_token_totals() {

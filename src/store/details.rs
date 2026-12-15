@@ -2,15 +2,19 @@ use chrono::TimeZone;
 use rusqlite::{Connection, ToSql};
 
 use crate::domain::{
-    Query, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort,
+    PriceBasis, Query, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort,
 };
+use crate::pricing::PagePricing;
+use crate::reporting::event_totals;
 
 use super::read::{
-    EVENT_COLUMNS, day_preferences, event_usage, filter_events, in_range, local_date,
-    snapshot_version, timestamp_bounds,
+    EVENT_COLUMNS, day_preferences, event_tokens, filter_events, in_range, local_date,
+    recorded_cost, small_source_model, snapshot_version, source_model_range, timestamp_bounds,
 };
 use super::{encode_count, history};
 
+#[cfg(test)]
+mod benchmarks;
 #[cfg(test)]
 mod tests;
 
@@ -107,7 +111,8 @@ fn read_page(
     {
         return Ok(None);
     }
-    let mut rows = Vec::with_capacity(PAGE_SIZE + 1);
+    let mut rows = Vec::<UsageDetail>::with_capacity(PAGE_SIZE + 1);
+    let mut pricing = PagePricing::new(codex_review_luna);
     let mut scanned = 0;
     'page: for &scan in scans {
         // When crossing from known totals to NULLs (or back) the second
@@ -123,52 +128,70 @@ fn read_page(
             if projected && row.get::<_, Option<bool>>(11)? != Some(true) {
                 continue;
             }
-            let timestamp = row.get(0)?;
-            let Some(date) = local_date(timezone, timestamp) else {
-                continue;
-            };
-            if !in_range(query, date) {
+            let recorded = recorded_cost(row)?;
+            if options.unpriced_only && recorded.is_some() {
                 continue;
             }
-            let source: String = row.get(1)?;
-            if preferences
-                .get(&date)
-                .and_then(|apps| apps.get(source.as_str()))
-                == Some(&true)
-            {
-                continue;
-            }
-            let model: Option<String> = row.get(2)?;
-            let (totals, tokens, price) =
-                event_usage(row, &source, model.as_deref(), codex_review_luna)?;
+            let source = row.get_ref(1)?.as_str()?;
+            let model = row.get_ref(2)?.as_str_or_null()?;
+            let tokens = event_tokens(row)?;
+            let price = pricing.price(source, model, tokens, recorded);
             if options.unpriced_only && price.amount.is_ok() {
                 continue;
             }
             let value = match options.sort {
                 UsageSort::Time => None,
                 UsageSort::Cost => price.amount.ok(),
-                UsageSort::Tokens => totals.total.map(u128::from),
+                UsageSort::Tokens => tokens.total.map(u128::from),
             };
+            // Avoid even reading long event keys when the value alone rules
+            // out this candidate. Ties still need the full cursor comparison.
+            if let Some(last) = rows.get(PAGE_SIZE) {
+                let cutoff = last.cursor.value;
+                if (reverse && value > cutoff) || (!reverse && value < cutoff) {
+                    continue;
+                }
+            }
+            let timestamp = row.get(0)?;
+            let event_key = row.get_ref(10)?.as_str()?;
+            let insert_at = if scan.ranked() {
+                let key = (value, timestamp, source, event_key);
+                let Some(index) = ranked_index(&rows, key, position, reverse) else {
+                    continue;
+                };
+                index
+            } else {
+                rows.len()
+            };
+            // Date conversion, allocating strings and building all display
+            // fields are only needed for contenders. A hidden candidate must
+            // never tighten the cutoff for subsequent rows.
+            let Some(date) = local_date(timezone, timestamp) else {
+                continue;
+            };
+            if !in_range(query, date) {
+                continue;
+            }
+            if preferences.get(&date).and_then(|apps| apps.get(source)) == Some(&true) {
+                continue;
+            }
             let record = UsageDetail {
                 cursor: UsageCursor {
                     value,
                     timestamp,
-                    source,
-                    event_key: row.get(10)?,
+                    source: source.to_owned(),
+                    event_key: event_key.to_owned(),
                     version,
                 },
-                model: model.unwrap_or_default(),
-                totals,
+                model: model.unwrap_or_default().to_owned(),
+                totals: event_totals(tokens, price.amount, price.basis == PriceBasis::Recorded),
                 tokens,
                 price,
             };
-            if scan.ranked() {
-                keep_ranked(&mut rows, record, position, reverse);
-            } else {
-                rows.push(record);
-                if rows.len() > PAGE_SIZE {
-                    break 'page;
-                }
+            rows.truncate(PAGE_SIZE);
+            rows.insert(insert_at, record);
+            if !scan.ranked() && rows.len() > PAGE_SIZE {
+                break 'page;
             }
         }
     }
@@ -219,26 +242,8 @@ fn small_range(
             return Ok(Some(Scan::SmallTimeRange));
         }
     }
-    if let Some(source) = &query.source {
-        let large: bool =
-            if let Some(model) = query.model.as_ref().filter(|model| !model.is_empty()) {
-                connection
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM usage_events INDEXED BY usage_by_source_model
-                 WHERE source = ?1 AND model = ?2 LIMIT 1 OFFSET ?3)",
-                    )?
-                    .query_row(rusqlite::params![source, model, LIMIT], |row| row.get(0))?
-            } else {
-                connection
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM usage_events INDEXED BY usage_by_source_model
-                 WHERE source = ?1 LIMIT 1 OFFSET ?2)",
-                    )?
-                    .query_row(rusqlite::params![source, LIMIT], |row| row.get(0))?
-            };
-        if !large {
-            return Ok(Some(Scan::SmallSourceModel));
-        }
+    if small_source_model(connection, query)? {
+        return Ok(Some(Scan::SmallSourceModel));
     }
     Ok(None)
 }
@@ -251,17 +256,23 @@ fn page_scans(
     position: &UsagePosition,
 ) -> rusqlite::Result<&'static [Scan]> {
     use Scan::*;
+    if options.sort == UsageSort::Tokens || query.model.is_some() || query.source.is_some() {
+        match small_range(connection, query, bounds)? {
+            Some(SmallTimeRange)
+                if options.sort == UsageSort::Tokens
+                    || (options.sort == UsageSort::Cost && !options.unpriced_only) =>
+            {
+                return Ok(&[SmallTimeRange]);
+            }
+            Some(SmallSourceModel) => return Ok(&[SmallSourceModel]),
+            _ => {}
+        }
+    }
     match options.sort {
         UsageSort::Time => return Ok(&[Time]),
         UsageSort::Cost if options.unpriced_only => return Ok(&[Time]),
         UsageSort::Cost => return Ok(&[Ranked]),
         UsageSort::Tokens => {}
-    }
-
-    match small_range(connection, query, bounds)? {
-        Some(SmallTimeRange) => return Ok(&[SmallTimeRange]),
-        Some(SmallSourceModel) => return Ok(&[SmallSourceModel]),
-        _ => {}
     }
 
     // A read-only connection can see the old snapshot until migration commits.
@@ -311,6 +322,12 @@ impl Scan {
         reverse: bool,
     ) -> (String, Vec<&'a dyn ToSql>, bool) {
         let mut sql = format!("SELECT {EVENT_COLUMNS}, event_key");
+        if self == Self::SmallSourceModel {
+            let args = source_model_range(&mut sql, query);
+            // The probe bounded all matching dates together. read_page
+            // applies the exact local date range to these candidates.
+            return (sql, args, false);
+        }
         let mut filters = String::new();
         let mut args = filter_events(&mut filters, query, bounds, true);
         let projected = self.by_tokens() && !filters.is_empty();
@@ -329,7 +346,7 @@ impl Scan {
             Self::UnknownTokens => " INDEXED BY usage_by_tokens WHERE token_order IS NULL",
             Self::Ranked => " WHERE 1",
             Self::SmallTimeRange => " INDEXED BY usage_by_timestamp WHERE 1",
-            Self::SmallSourceModel => " INDEXED BY usage_by_source_model WHERE 1",
+            Self::SmallSourceModel => unreachable!(),
         });
         if !projected {
             sql.push_str(&filters);
@@ -369,31 +386,44 @@ impl Scan {
     }
 }
 
-fn keep_ranked(
-    rows: &mut Vec<UsageDetail>,
-    record: UsageDetail,
+// The snapshot version was checked once before scanning. Compare the same
+// remaining fields as UsageCursor, borrowing both strings from SQLite.
+type Rank<'a> = (Option<u128>, i64, &'a str, &'a str);
+
+fn rank(cursor: &UsageCursor) -> Rank<'_> {
+    (
+        cursor.value,
+        cursor.timestamp,
+        &cursor.source,
+        &cursor.event_key,
+    )
+}
+
+fn ranked_index(
+    rows: &[UsageDetail],
+    key: Rank<'_>,
     position: &UsagePosition,
     reverse: bool,
-) {
+) -> Option<usize> {
     let in_page = match position {
         UsagePosition::First | UsagePosition::FirstAt(_) => true,
-        UsagePosition::Next(cursor) => &record.cursor < cursor,
-        UsagePosition::Previous(cursor) => &record.cursor > cursor,
+        UsagePosition::Next(cursor) => key < rank(cursor),
+        UsagePosition::Previous(cursor) => key > rank(cursor),
     };
     if !in_page {
-        return;
+        return None;
     }
     // Keep only the closest page and one lookahead. Exact USD values may exceed
     // SQLite's integer range, and must use the same pricing rules as the report.
-    let insert_at = rows.partition_point(|item| {
+    let precedes = |item: &UsageDetail| {
         if reverse {
-            item.cursor < record.cursor
+            rank(&item.cursor) < key
         } else {
-            item.cursor > record.cursor
+            rank(&item.cursor) > key
         }
-    });
-    if insert_at <= PAGE_SIZE {
-        rows.truncate(PAGE_SIZE);
-        rows.insert(insert_at, record);
+    };
+    if rows.get(PAGE_SIZE).is_some_and(precedes) {
+        return None;
     }
+    Some(rows.partition_point(precedes))
 }
