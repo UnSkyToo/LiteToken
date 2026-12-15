@@ -9,6 +9,7 @@ use crate::domain::{Cursor, Source, SourcePaths};
 use crate::ingestion::IngestRecord;
 use crate::store::Store;
 
+mod change;
 mod claude;
 mod legacy;
 mod native;
@@ -34,6 +35,7 @@ const HASH_OFFSET: u64 = 0xcbf29ce484222325;
 
 #[derive(Default)]
 pub(crate) struct SourceStats {
+    pub verify_contents: bool,
     pub paths: Vec<String>,
     pub found: bool,
     pub files: u64,
@@ -55,12 +57,25 @@ impl SourceStats {
 
 pub(crate) type SyncStats = [SourceStats; Source::ALL.len()];
 
+#[cfg(test)]
 pub(crate) fn synchronize(
     store: &mut Store,
     paths: &SourcePaths,
+    progress: impl FnMut(Source, &SourceStats),
+) -> rusqlite::Result<SyncStats> {
+    synchronize_with_verification(store, paths, false, progress)
+}
+
+pub(crate) fn synchronize_with_verification(
+    store: &mut Store,
+    paths: &SourcePaths,
+    verify_contents: bool,
     mut progress: impl FnMut(Source, &SourceStats),
 ) -> rusqlite::Result<SyncStats> {
-    let mut result: SyncStats = std::array::from_fn(|_| SourceStats::default());
+    let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
+        verify_contents,
+        ..SourceStats::default()
+    });
     let mut last_progress = Instant::now();
     for (source, stats) in Source::ALL.into_iter().zip(result.iter_mut()) {
         progress(source, stats);

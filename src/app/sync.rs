@@ -154,7 +154,7 @@ impl SyncWorker {
                 // A timeout may have claimed a request before its wakeup.
                 continue;
             }
-            self.sync(due || pending == Some(true));
+            self.sync(due, pending == Some(true));
             if let Some(completed) = self.last_sync {
                 next_background = completed + background_interval;
             }
@@ -175,10 +175,11 @@ impl SyncWorker {
         Ok(())
     }
 
-    fn sync(&mut self, force: bool) {
+    fn sync(&mut self, due: bool, forced: bool) {
         let (paths, generation, config_error) = {
             let settings = self.settings.lock().unwrap();
-            if !force
+            if !due
+                && !forced
                 && self
                     .last_sync
                     .is_some_and(|previous| previous.elapsed() < AUTO_SYNC_INTERVAL)
@@ -205,17 +206,18 @@ impl SyncWorker {
             return;
         }
         let result = self.store.as_mut().and_then(|store| {
-            let result = collect::synchronize(store, &paths, |source, stats| {
-                self.updates.publish_sync(
-                    &self.settings,
-                    generation,
-                    SyncStatus::Progress {
-                        source,
-                        files: stats.files,
-                        changes: stats.changes,
-                    },
-                );
-            });
+            let result =
+                collect::synchronize_with_verification(store, &paths, forced, |source, stats| {
+                    self.updates.publish_sync(
+                        &self.settings,
+                        generation,
+                        SyncStatus::Progress {
+                            source,
+                            files: stats.files,
+                            changes: stats.changes,
+                        },
+                    );
+                });
             store.release_cache();
             result.ok()
         });

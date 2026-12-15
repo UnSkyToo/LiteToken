@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(test))]
+use super::change::stamp as change_stamp;
 use super::{
     BATCH_BYTES, BATCH_EVENTS, READ_BUFFER, ScanError, SourceStats, archive_stamp,
     complete_line_end, file_key, metadata, read_line,
@@ -21,6 +23,8 @@ use super::{
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
 use crate::ingestion::GeminiFormat;
 use crate::store::{Store, UsageBatch};
+#[cfg(test)]
+use tests::incremental::change_stamp;
 
 pub(super) fn sync(
     source: Source,
@@ -155,6 +159,11 @@ fn scan_file(
     if matches!(format, Format::GeminiJsonl | Format::AntigravityJsonl) {
         return scan_jsonl(&mut file, source, path, store, stats, progress);
     }
+    let before = if matches!(format, Format::GeminiJson) {
+        change_stamp(&file)
+    } else {
+        None
+    };
     let stamp = archive_stamp(&file)?;
     let length = file.metadata()?.len();
     let prefix = match format {
@@ -172,17 +181,29 @@ fn scan_file(
         let identity = snapshot_identity(&file, &key);
         let previous = store.gemini_location(&key)?;
         revision = revision_for_file(&file)?;
-        if let Some(saved) = saved
+        if let Some(mut saved) = saved
             && saved.offset == length
-            && serde_json::from_str::<Fingerprint>(&saved.state).ok()
-                == Some(Fingerprint::default().through(&mut file, length)?)
+            && let Ok(mut state) = serde_json::from_str::<SnapshotState>(&saved.state)
+            && state.fingerprint.length() == length
         {
-            if saved.guard == stamp && previous.as_ref() == Some(&identity) {
+            let same_location = saved.guard == stamp && previous.as_ref() == Some(&identity);
+            if same_location && !stats.verify_contents && unchanged(&file, &before, &state.change) {
                 return Ok(());
             }
-            // v6 snapshots had no per-message evidence. A verified replay
-            // can still recover the stamp from before a touch.
-            revision = snapshot_micros(&saved.guard).unwrap_or(revision);
+            if state.fingerprint == fingerprint(&mut file, length)? {
+                if same_location {
+                    // Upgrade an old cursor without republishing any evidence.
+                    if let Some(stamp) = confirmed_change(&file, &before) {
+                        state.change = Some(stamp);
+                        saved.state = serde_json::to_string(&state).map_err(io::Error::other)?;
+                        store.begin_batch()?.commit(&key, &saved)?;
+                    }
+                    return Ok(());
+                }
+                // v6 snapshots had no per-message evidence. A verified replay
+                // can still recover the stamp from before a touch.
+                revision = snapshot_micros(&saved.guard).unwrap_or(revision);
+            }
         }
         revision = GeminiFormat::Snapshot.revision(revision);
         observation = Some((identity, previous));
@@ -215,8 +236,7 @@ fn scan_file(
     let mut current = File::open(path)?;
     if let Some((identity, _)) = &batch.observe_gemini
         && (*identity != snapshot_identity(&current, &batch.key)
-            || reader.get_ref().fingerprint
-                != Fingerprint::default().through(&mut current, length)?)
+            || reader.get_ref().fingerprint != fingerprint(&mut current, length)?)
     {
         return Err(ScanError::File);
     }
@@ -224,7 +244,11 @@ fn scan_file(
         return Err(ScanError::File);
     }
     let state = if matches!(format, Format::GeminiJson) {
-        serde_json::to_string(&reader.get_ref().fingerprint).map_err(io::Error::other)?
+        serde_json::to_string(&SnapshotState {
+            fingerprint: reader.get_ref().fingerprint,
+            change: confirmed_change(&current, &before),
+        })
+        .map_err(io::Error::other)?
     } else {
         String::new()
     };
@@ -239,6 +263,36 @@ fn snapshot_identity(file: &File, key: &str) -> String {
     file_id(file).map_or_else(|| key.to_owned(), |id| format!("gemini:json:{id}"))
 }
 
+// Sample on both sides of reading the file (even just the guard). A missing
+// stamp requires content verification and cannot authorize a later shortcut.
+fn confirmed_change(file: &File, before: &Option<String>) -> Option<String> {
+    let expected = before.as_ref()?;
+    change_stamp(file)
+        .filter(|now| now == expected)
+        .map(|stamp| super::change::verified(&stamp))
+}
+
+fn unchanged(file: &File, before: &Option<String>, saved: &Option<String>) -> bool {
+    matches!((before, saved), (Some(now), Some(previous))
+        if super::change::reusable(previous, now) && change_stamp(file).as_ref() == Some(now))
+}
+
+// Keep the v6 snapshot's top-level length and hash fields readable.
+#[derive(Deserialize, Serialize)]
+struct SnapshotState {
+    #[serde(flatten)]
+    fingerprint: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<String>,
+}
+
+fn fingerprint(file: &mut File, length: u64) -> io::Result<Fingerprint> {
+    let result = Fingerprint::default().through(file, length)?;
+    #[cfg(test)]
+    tests::incremental::record_bytes(result.length());
+    Ok(result)
+}
+
 struct SnapshotReader<R> {
     input: io::Take<R>,
     fingerprint: Fingerprint,
@@ -247,6 +301,8 @@ struct SnapshotReader<R> {
 impl<R: Read> Read for SnapshotReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.input.read(buffer)?;
+        #[cfg(test)]
+        tests::incremental::record_bytes(count as u64);
         self.fingerprint.include(&buffer[..count]);
         Ok(count)
     }
@@ -258,6 +314,8 @@ const ANTIGRAVITY_STATE: &str = "jsonl-v2:";
 #[derive(Default, Deserialize, Serialize)]
 struct LogState {
     prefix: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<String>,
     antigravity: antigravity::ModelContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_identity: Option<String>,
@@ -292,6 +350,7 @@ fn scan_jsonl(
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
+    let before = change_stamp(file);
     let stamp = format!("snapshot:{}", archive_stamp(file)?);
     let size = file.metadata()?.len();
     let id = file_id(file);
@@ -307,7 +366,7 @@ fn scan_jsonl(
     // An unbound Gemini file can retain its evidence after its cursor
     // was retired. Replay that file against its own head on a later move.
     let known_file = current_cursor.is_some() || (is_gemini && store.has_gemini_head(&key)?);
-    let (saved, path_cursor) = match current_cursor {
+    let (mut saved, path_cursor) = match current_cursor {
         Some(cursor) => (cursor, false),
         None if !known_file && old_key != key => match store.cursor(&old_key)? {
             Some(cursor) => (cursor, true),
@@ -315,27 +374,44 @@ fn scan_jsonl(
         },
         None => (Cursor::default(), false),
     };
-    let previous = saved
+    let mut previous = saved
         .state
         .strip_prefix(version)
         .and_then(|state| serde_json::from_str::<LogState>(state).ok())
         .filter(|state| state.file_identity.is_none() || state.file_identity == id);
-    let verified = if let Some(state) = &previous {
-        state.prefix.length() == saved.offset
-            && saved.offset <= size
-            && Fingerprint::default().through(file, saved.offset)? == state.prefix
-    } else {
-        false
-    };
     let last_location = if is_gemini {
         store.gemini_location(&old_key)?
     } else {
         None
     };
     let bind_location = is_gemini && (path_cursor || last_location.as_deref() != Some(&key));
-    if verified && !path_cursor && !bind_location && saved.guard == stamp {
-        return Ok(());
-    }
+    let same_location = !path_cursor && !bind_location && saved.guard == stamp;
+    let verified = if let Some(state) = &mut previous
+        && state.prefix.length() == saved.offset
+        && saved.offset <= size
+    {
+        if same_location
+            && saved.offset == size
+            && !stats.verify_contents
+            && unchanged(file, &before, &state.change)
+        {
+            return Ok(());
+        }
+        let verified = fingerprint(file, saved.offset)? == state.prefix;
+        if verified && same_location && complete_line_end(file, saved.offset, size)? == saved.offset
+        {
+            if let Some(stamp) = confirmed_change(file, &before) {
+                state.change = Some(stamp);
+                let json = serde_json::to_string(state).map_err(io::Error::other)?;
+                saved.state = format!("{version}{json}");
+                store.begin_batch()?.commit(&key, &saved)?;
+            }
+            return Ok(());
+        }
+        verified
+    } else {
+        false
+    };
     let legacy = if !saved.state.starts_with(version) {
         prior_snapshot(&saved, &stamp, file, size)?
     } else {
@@ -413,12 +489,15 @@ fn scan_jsonl(
     // complete lines after verifying that none of their bytes changed.
     let mut current = File::open(path)?;
     if file_id(&current) != id
-        || Fingerprint::default().through(&mut current, end)? != state.prefix
+        || fingerprint(&mut current, end)? != state.prefix
         || (format!("snapshot:{}", archive_stamp(&current)?) != stamp
             && current.metadata()?.len() <= size)
     {
         return Err(ScanError::File);
     }
+    // A concurrent append can leave the prefix valid but the file longer.
+    // Never associate the new file's stamp with that older boundary.
+    state.change = confirmed_change(&current, &before);
     let json = serde_json::to_string(&state)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     batch.finish(Cursor {
@@ -459,7 +538,7 @@ fn prior_snapshot(
         if saved.offset == 0
             || saved.offset > length
             || saved.offset != prior.prefix.length()
-            || Fingerprint::default().through(file, saved.offset)? != prior.prefix
+            || fingerprint(file, saved.offset)? != prior.prefix
         {
             return Ok(None);
         }
