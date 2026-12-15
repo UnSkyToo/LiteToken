@@ -1,0 +1,283 @@
+//! Plan reads inside the caller's WAL snapshot. The query can use just raw
+//! events, just complete hours, or disjoint ranges from both.
+use super::{RAW, REVIEW_FREE, REVIEW_LUNA, current, limits, totals};
+use crate::domain::{Query, Totals};
+use crate::store::{
+    migrations,
+    read::{
+        EVENT_COLUMNS, event_usage, filter_events, filter_names, in_range, local_date,
+        local_date_and_offset, small_source_model, source_model_range, timestamp_bounds,
+    },
+};
+use chrono::{NaiveDate, TimeZone};
+use rusqlite::{Connection, ToSql};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy)]
+pub(in crate::store) enum Read {
+    Coverage,
+    Usage { review_luna: bool, all_models: bool },
+}
+
+enum Plan {
+    Events,
+    Selected,
+    Hourly {
+        bounds: [i64; 2],
+        raw: BTreeSet<i64>,
+    },
+}
+
+impl Read {
+    fn by_model(self) -> bool {
+        matches!(
+            self,
+            Self::Usage {
+                all_models: false,
+                ..
+            }
+        )
+    }
+
+    fn plan(self, db: &Connection, query: &Query) -> rusqlite::Result<Plan> {
+        if migrations::schema_version(db)? < 8 {
+            return Ok(Plan::Events);
+        }
+        // History can require a check for local events of other models.
+        if (self.by_model() || query.model.is_none()) && small_source_model(db, query)? {
+            return Ok(Plan::Selected);
+        }
+        if !current(db)? {
+            return Ok(Plan::Events);
+        }
+        let (start, end) = timestamp_bounds(query);
+        let bounds = [start.div_euclid(3600), end.div_euclid(3600)];
+        // During a bulk import prefer one scan to thousands of short reads.
+        let raw = db
+            .prepare_cached("SELECT hour FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 257")?
+            .query_map(bounds, |r| r.get(0))?
+            .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
+        Ok(if raw.len() <= 256 {
+            Plan::Hourly { bounds, raw }
+        } else {
+            Plan::Events
+        })
+    }
+
+    pub(in crate::store) fn visit(
+        self,
+        db: &Connection,
+        query: &Query,
+        tz: &impl TimeZone,
+        mut should_yield: impl FnMut() -> bool,
+        mut emit: impl FnMut(NaiveDate, &str, &str, &Totals, bool),
+    ) -> rusqlite::Result<bool> {
+        let mut scanned = 0usize;
+        let mut interrupted = || {
+            scanned += 1;
+            scanned.is_multiple_of(128) && should_yield()
+        };
+        let mut plan = self.plan(db, query)?;
+        let review_luna = matches!(
+            self,
+            Self::Usage {
+                review_luna: true,
+                ..
+            }
+        );
+        if let Plan::Hourly { bounds, raw } = &mut plan {
+            let mut stmt = db.prepare_cached(match self {
+                Self::Coverage => {
+                    "SELECT hour,source,model,basis FROM report_hourly
+                        WHERE hour BETWEEN ?1 AND ?2 ORDER BY hour"
+                }
+                Self::Usage { .. } => {
+                    "SELECT hour,source,model,basis,records,priced,input_tokens,
+                        fresh_input,output_tokens,total_tokens,cache_read,cache_write,cost_units,
+                        unknown_model,missing_counts,invalid_counts,missing_rate,incomplete
+                        FROM report_hourly WHERE hour BETWEEN ?1 AND ?2 ORDER BY hour"
+                }
+            })?;
+            let mut rows = stmt.query(*bounds)?;
+            let mut last = None;
+            let mut day = None;
+            while let Some(row) = rows.next()? {
+                if interrupted() {
+                    return Ok(false);
+                }
+                let hour = row.get(0)?;
+                let basis: i64 = row.get(3)?;
+                if last != Some(hour) {
+                    last = Some(hour);
+                    day = None;
+                    if raw.contains(&hour) {
+                        continue;
+                    }
+                    if basis != RAW
+                        && let Some(date) = whole_day(tz, hour)
+                    {
+                        day = in_range(query, date).then_some(date);
+                    } else {
+                        raw.insert(hour);
+                    }
+                }
+                let Some(date) = day else { continue };
+                let source = row.get_ref(1)?.as_str()?;
+                if query.source.as_deref().is_some_and(|s| s != source) {
+                    continue;
+                }
+                if matches!(self, Self::Coverage) {
+                    emit(date, source, "", &Totals::default(), false);
+                } else if !matches!(
+                    (basis, review_luna),
+                    (REVIEW_FREE, true) | (REVIEW_LUNA, false)
+                ) {
+                    let model = row.get_ref(2)?.as_str()?;
+                    if !self.by_model() || query.model.as_deref().is_none_or(|name| name == model) {
+                        emit(
+                            date,
+                            source,
+                            model,
+                            &totals(row, basis)?,
+                            matches!(basis, REVIEW_FREE | REVIEW_LUNA),
+                        );
+                    }
+                }
+            }
+            if raw.is_empty() {
+                return Ok(true);
+            }
+        }
+
+        let bounds = timestamp_bounds(query);
+        let (sql, filters) = self.event_query(&plan, query, &bounds);
+        let mut stmt = db.prepare_cached(&sql)?;
+        let mut scan = |range: Option<(i64, i64)>| -> rusqlite::Result<bool> {
+            let mut args: Vec<&dyn ToSql> = Vec::new();
+            if let Some((ref lo, ref hi)) = range {
+                args.extend([lo as &dyn ToSql, hi]);
+            }
+            args.extend_from_slice(&filters);
+            let mut rows = stmt.query(args.as_slice())?;
+            while let Some(row) = rows.next()? {
+                if interrupted() {
+                    return Ok(false);
+                }
+                let Some(date) = local_date(tz, row.get(0)?).filter(|d| in_range(query, *d)) else {
+                    continue;
+                };
+                let source = row.get_ref(1)?.as_str()?;
+                if matches!(self, Self::Coverage) {
+                    emit(date, source, "", &Totals::default(), false);
+                } else {
+                    let model = row.get_ref(2)?.as_str_or_null()?;
+                    let (totals, _, price) = event_usage(row, source, model, review_luna)?;
+                    emit(
+                        date,
+                        source,
+                        model.unwrap_or(""),
+                        &totals,
+                        price.basis.is_review(),
+                    );
+                }
+            }
+            Ok(true)
+        };
+        if let Plan::Hourly { raw, .. } = plan {
+            for hour in raw {
+                if !scan(Some(limits(hour)))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        } else {
+            scan(None)
+        }
+    }
+
+    fn event_query<'a>(
+        self,
+        plan: &Plan,
+        query: &'a Query,
+        bounds: &'a (i64, i64),
+    ) -> (String, Vec<&'a dyn ToSql>) {
+        let mut sql = match self {
+            Self::Coverage => "SELECT timestamp,source".to_owned(),
+            Self::Usage { .. } => format!("SELECT {EVENT_COLUMNS}"),
+        };
+        let filters = match plan {
+            Plan::Selected => source_model_range(&mut sql, query),
+            Plan::Hourly { .. } => {
+                // A second, date-wide BETWEEN can force SQLite to scan the
+                // entire selected range for each individual fallback hour.
+                sql.push_str(" FROM usage_events INDEXED BY usage_by_timestamp WHERE timestamp BETWEEN ? AND ?");
+                let mut args = Vec::new();
+                filter_names(&mut sql, query, self.by_model(), &mut args);
+                args
+            }
+            Plan::Events => {
+                sql.push_str(" FROM usage_events WHERE 1");
+                filter_events(&mut sql, query, bounds, self.by_model())
+            }
+        };
+        (sql, filters)
+    }
+}
+
+// A clock rollback just after midnight can put both endpoints on one
+// date and a minute in between on the next. Compare the offsets too.
+fn whole_day(tz: &impl TimeZone, hour: i64) -> Option<NaiveDate> {
+    let (first, last) = limits(hour);
+    let start = local_date_and_offset(tz, first)?;
+    (local_date_and_offset(tz, last)? == start).then_some(start.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use rusqlite::StatementStatus;
+
+    #[test]
+    fn fallback_scans_only_its_hour_and_sparse_models_use_the_existing_index() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = &store.connection;
+        db.execute_batch(
+            "WITH RECURSIVE seq(i) AS (VALUES (0) UNION ALL SELECT i+1 FROM seq WHERE i<19999)
+             INSERT INTO usage_events(source,event_key,timestamp,model)
+             SELECT 'codex',i,i*60,CASE WHEN i<7 THEN 'rare' ELSE 'common' END FROM seq",
+        )
+        .unwrap();
+        let read = Read::Usage {
+            review_luna: false,
+            all_models: false,
+        };
+        let day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let query = Query {
+            start: Some(day),
+            ..Query::default()
+        };
+        let bounds = timestamp_bounds(&query);
+        let (sql, args) = read.event_query(
+            &Plan::Hourly {
+                bounds: [0, 333],
+                raw: BTreeSet::new(),
+            },
+            &query,
+            &bounds,
+        );
+        assert!(args.is_empty());
+        let mut stmt = db.prepare(&sql).unwrap();
+        assert_eq!(
+            stmt.query_map([0i64, 3599], |_| Ok(())).unwrap().count(),
+            60
+        );
+        assert!(stmt.get_status(StatementStatus::VmStep) < 2000);
+        let rare = Query {
+            model: Some("rare".into()),
+            ..query
+        };
+        assert!(matches!(read.plan(db, &rare).unwrap(), Plan::Selected));
+        assert_eq!(store.report(&rare).unwrap().totals.records, 7);
+    }
+}

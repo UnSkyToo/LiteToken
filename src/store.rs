@@ -13,6 +13,7 @@ mod migrations;
 mod native;
 mod read;
 mod rollouts;
+mod rollups;
 mod write;
 
 use read::report_in_timezone;

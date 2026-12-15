@@ -7,7 +7,7 @@ use std::{
 use chrono::{Local, NaiveDate, NaiveTime, Offset, TimeZone};
 use rusqlite::{Connection, OpenFlags, Row, ToSql, params_from_iter};
 
-use super::{ReportReader, decode_count, details, history, migrations};
+use super::{ReportReader, decode_count, details, history, migrations, rollups};
 use crate::domain::{
     PriceBasis, Query, Report, ReportVersion, Source, SourceCoverage, SourceCoverages, Tokens,
     Totals, UsageOptions, UsagePage, UsagePosition, UsagePrice,
@@ -137,20 +137,15 @@ pub(super) fn coverage_in_timezone(
     let snapshot = connection.unchecked_transaction()?;
     migrations::schema_version(&snapshot)?;
     let mut totals = [SourceCoverage::default(); Source::ALL.len()];
+    if !rollups::Read::Coverage.visit(
+        &snapshot,
+        &Query::default(),
+        timezone,
+        &mut should_yield,
+        |date, source, _, _, _| include_coverage(&mut totals, source, date, dates),
+    )? || should_yield()
     {
-        let mut statement =
-            snapshot.prepare_cached("SELECT source, timestamp FROM usage_events")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            scanned += 1;
-            if scanned.is_multiple_of(128) && should_yield() {
-                return Ok(None);
-            }
-            if let Some(date) = local_date(timezone, row.get(1)?) {
-                let source = row.get_ref(0)?.as_str()?;
-                include_coverage(&mut totals, source, date, dates);
-            }
-        }
+        return Ok(None);
     }
     if history::has_saved_history(&snapshot)? {
         let mut statement =
@@ -254,43 +249,33 @@ pub(super) fn read_report(
     }
     let preferences = day_preferences(&history);
     let mut local_days = BTreeSet::new();
-    let mut sql = format!("SELECT {EVENT_COLUMNS} FROM usage_events WHERE 1");
-    let bounds = timestamp_bounds(query);
-    // A day's precedence must include all its models even when a single model is visible.
-    let arguments = filter_events(&mut sql, query, &bounds, history.is_empty());
-    let mut events = connection.prepare_cached(&sql)?;
-    let mut rows = events.query(arguments.as_slice())?;
     let mut result = ReportBuilder::new(codex_review_luna);
-    let mut scanned = 0usize;
-
-    while let Some(row) = rows.next()? {
-        scanned += 1;
-        if scanned.is_multiple_of(128) && should_yield() {
-            return Ok(None);
-        }
-        let Some(date) = local_date(timezone, row.get(0)?) else {
-            continue;
-        };
-        if !in_range(query, date) {
-            continue;
-        }
-        let source_id = row.get_ref(1)?.as_str()?;
-        if let Some((app, prefer_history)) = preferences
-            .get(&date)
-            .and_then(|apps| apps.get_key_value(source_id))
-        {
-            if *prefer_history {
-                continue;
+    let usage = rollups::Read::Usage {
+        review_luna: codex_review_luna,
+        // A local model hidden by the filter can still supersede a saved day.
+        all_models: !history.is_empty(),
+    };
+    if !usage.visit(
+        connection,
+        query,
+        timezone,
+        &mut should_yield,
+        |date, source_id, model, totals, review| {
+            if let Some((app, prefer_history)) = preferences
+                .get(&date)
+                .and_then(|apps| apps.get_key_value(source_id))
+            {
+                if *prefer_history {
+                    return;
+                }
+                local_days.insert((date, *app));
             }
-            local_days.insert((date, *app));
-        }
-        let model = row.get_ref(2)?.as_str_or_null()?;
-        if !matches_filter(query.model.as_deref(), model.unwrap_or("")) {
-            continue;
-        }
-        let (totals, _, price) = event_usage(row, source_id, model, codex_review_luna)?;
-        let is_review = price.basis.is_review();
-        result.add(date, source_id, model.unwrap_or(""), &totals, is_review);
+            if matches_filter(query.model.as_deref(), model) {
+                result.add(date, source_id, model, totals, review);
+            }
+        },
+    )? {
+        return Ok(None);
     }
 
     for (i, day) in history.iter().enumerate() {
@@ -509,11 +494,17 @@ pub(super) fn timestamp_bounds(query: &Query) -> (i64, i64) {
 }
 
 pub(super) fn local_date(timezone: &impl TimeZone, timestamp: i64) -> Option<NaiveDate> {
+    local_date_and_offset(timezone, timestamp).map(|(day, _)| day)
+}
+
+pub(super) fn local_date_and_offset(
+    timezone: &impl TimeZone,
+    timestamp: i64,
+) -> Option<(NaiveDate, chrono::FixedOffset)> {
     let instant = timezone.timestamp_opt(timestamp, 0).single()?;
-    Some(
-        instant
-            .naive_utc()
-            .checked_add_offset(instant.offset().fix())?
-            .date(),
-    )
+    let offset = instant.offset().fix();
+    Some((
+        instant.naive_utc().checked_add_offset(offset)?.date(),
+        offset,
+    ))
 }

@@ -468,7 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn quick_report_overtakes_a_queued_sorted_page_on_one_hundred_thousand_records() {
+    fn quick_report_overtakes_a_queued_page_during_a_pending_write_on_one_hundred_thousand_records()
+    {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join(DATABASE_NAME);
         let mut store = Store::open(&database).unwrap();
@@ -479,7 +480,11 @@ mod tests {
             .apply_batch("fixture", &Cursor::default(), &records)
             .unwrap();
         drop(records);
-        drop(store);
+        store.refresh_rollups().unwrap();
+        let pending = store.begin_batch().unwrap();
+        pending
+            .write(&[event(Source::Codex, "pending", 100_001)])
+            .unwrap();
 
         let mut queue = ReadQueue::default();
         queue.push(ReadRequest {
@@ -496,10 +501,7 @@ mod tests {
         queue.push(ReadRequest {
             target: ReadTarget::Report(ReportTarget::Quick),
             id: 2,
-            query: Query {
-                source: Some("empty".into()),
-                ..Query::default()
-            },
+            query: Query::default(),
         });
 
         let queue = Mutex::new(queue);
@@ -516,13 +518,18 @@ mod tests {
         };
 
         thread::scope(|scope| {
+            let start = std::time::Instant::now();
             scope.spawn(|| run_reports(&database, &queue, wakeups, &settings, &sender));
             drop(ready);
             let timeout = Duration::from_secs(5);
             assert!(matches!(
                 received.recv_timeout(timeout).unwrap(),
-                Update::Report { request_id: 2, report, .. } if report.totals.records == 0
+                Update::Report { request_id: 2, report, .. } if report.totals.records == 100_000
             ));
+            eprintln!(
+                "records=100000 queued tray report with writer open(us)={}",
+                start.elapsed().as_micros()
+            );
             assert!(matches!(
                 received.recv_timeout(timeout).unwrap(),
                 Update::UsagePage { request_id: 1, page: Some(page) }

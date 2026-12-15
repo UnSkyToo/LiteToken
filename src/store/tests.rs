@@ -801,6 +801,8 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
     assert!(reader.connection.is_readonly("main").unwrap());
     let all = Query::default();
     let report = reader.report(&all, false).unwrap();
+    store.refresh_rollups().unwrap();
+    assert_eq!(reader.report(&all, false).unwrap(), report);
     assert_eq!(report.totals.total, Some(660));
     assert_eq!(report.totals.historical_records, 12);
     assert_eq!(report.totals.estimated_usd, Some(60_000));
@@ -860,6 +862,11 @@ fn opening_v03_preserves_saved_days_and_their_precedence() {
         ..Query::default()
     };
     let filtered = reader.report(&filter("history-only"), false).unwrap();
+    store.refresh_rollups().unwrap();
+    assert_eq!(
+        reader.report(&filter("history-only"), false).unwrap(),
+        filtered
+    );
     assert_eq!(filtered.totals.records, 0);
     assert_eq!(
         filtered.model_names,

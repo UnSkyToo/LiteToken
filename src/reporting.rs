@@ -102,7 +102,7 @@ impl ReportBuilder {
                 self.fees.review_priced_records = self
                     .fees
                     .review_priced_records
-                    .saturating_add(usage.records);
+                    .saturating_add(usage.priced_records);
                 &mut self.fees.review_usd
             } else if usage.historical_records != 0 {
                 &mut self.fees.historical_usd

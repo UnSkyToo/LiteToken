@@ -1,0 +1,486 @@
+use super::*;
+use crate::domain::{Cursor, GroupBy, Query, Source, Tokens, UsageEvent};
+use crate::pricing::CODEX_AUTO_REVIEW_MODEL;
+use crate::store::{
+    ReportReader,
+    read::{coverage_in_timezone, report_in_timezone, snapshot_version},
+};
+use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
+use std::path::Path;
+
+fn event(key: &str, timestamp: i64, model: &str) -> UsageEvent {
+    UsageEvent {
+        source: Source::Codex,
+        key: key.into(),
+        timestamp,
+        model: (!model.is_empty()).then(|| model.to_owned()),
+        tokens: Tokens {
+            input: Some(10),
+            output: Some(2),
+            cache_read: Some(1),
+            ..Tokens::default()
+        },
+        recorded_cost: None,
+        revision: Some(1),
+    }
+}
+
+fn count(db: &Connection, table: &str) -> i64 {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+#[ignore = "release comparison of 432 queries before and after hourly maintenance"]
+fn history_and_live_edits_agree_for_every_report_filter_combination() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let events = (0..4000)
+        .map(|i| {
+            let mut row = event(
+                &format!("test-{i}"),
+                i * 477 - 99000,
+                [
+                    "gpt-5.4",
+                    CODEX_AUTO_REVIEW_MODEL,
+                    "",
+                    "unknown",
+                    "claude-sonnet-4-6",
+                ][i as usize % 5],
+            );
+            if i % 3 == 0 {
+                row.source = Source::Claude;
+            }
+            if i % 7 != 0 {
+                row.tokens.total = Some((i % 1000) as u64);
+            }
+            if i % 8 == 0 {
+                row.recorded_cost = Some(5);
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
+    store.connection.execute_batch(
+        "CREATE TABLE imported_daily_usage (
+            date, app, model, records, input_tokens, fresh_input_tokens, output_tokens,
+            total_tokens, cache_read_tokens, cache_write_tokens, cost_units, incomplete, preferred
+         );
+         INSERT INTO imported_daily_usage(date, app, model, records, total_tokens, cost_units, incomplete, preferred)
+         VALUES ('1970-01-01','codex','legacy',-9223372036854775807,-9223372036854775800,'101',1,1),
+                ('1970-01-02','codex','legacy',-9223372036854775807,-9223372036854775800,'102',1,0),
+                ('1970-01-04','other','legacy',-9223372036854775807,-9223372036854775800,'103',1,0);"
+    ).unwrap();
+    store.refresh_rollups().unwrap();
+    store
+        .connection
+        .execute_batch(
+            "UPDATE usage_events SET timestamp=timestamp-100000 WHERE event_key LIKE '%53';
+         DELETE FROM usage_events WHERE event_key LIKE '%23';",
+        )
+        .unwrap();
+    let mut queries = Vec::new();
+    for group in [GroupBy::Day, GroupBy::Week, GroupBy::Month] {
+        for source in [None, Some("codex"), Some("other")] {
+            for model in [
+                None,
+                Some(""),
+                Some("legacy"),
+                Some(CODEX_AUTO_REVIEW_MODEL),
+            ] {
+                for bounded in [true, false] {
+                    queries.push(Query {
+                        source: source.map(String::from),
+                        model: model.map(String::from),
+                        group,
+                        start: bounded.then(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
+                        end: bounded.then(|| NaiveDate::from_ymd_opt(1970, 1, 8).unwrap()),
+                    });
+                }
+            }
+        }
+    }
+    let read = |db: &Connection| {
+        let mut results = vec![];
+        for query in &queries {
+            for offset in [-19800, 0, 19800] {
+                let zone = FixedOffset::east_opt(offset).unwrap();
+                let coverage = coverage_in_timezone(db, query, &zone, || false)
+                    .unwrap()
+                    .unwrap();
+                for luna in [true, false] {
+                    results.push((
+                        report_in_timezone(db, query, &zone, luna).unwrap(),
+                        coverage,
+                    ));
+                }
+            }
+        }
+        results
+    };
+    let pending = read(&store.connection);
+    assert_eq!(pending.len(), 432);
+    store
+        .connection
+        .execute_batch("UPDATE report_policy SET policy='obsolete';")
+        .unwrap();
+    let reference = read(&store.connection);
+    store.refresh_rollups().unwrap();
+    let rebuilt = read(&store.connection);
+    for (index, expected) in reference.iter().enumerate() {
+        assert_eq!(
+            &pending[index], expected,
+            "before maintenance, case {index}"
+        );
+        assert_eq!(&rebuilt[index], expected, "after maintenance, case {index}");
+    }
+}
+
+#[test]
+fn an_hour_that_revisits_the_previous_month_is_counted_by_event() {
+    // Model a transition from UTC-02:30 to UTC-03:30 one minute after
+    // midnight. Both ends of the hour fall on October 31.
+    #[derive(Clone)]
+    struct Rollback;
+    impl TimeZone for Rollback {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            Self
+        }
+        fn offset_from_local_date(&self, _: &NaiveDate) -> chrono::LocalResult<FixedOffset> {
+            unreachable!()
+        }
+        fn offset_from_local_datetime(
+            &self,
+            _: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<FixedOffset> {
+            unreachable!()
+        }
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+            unreachable!()
+        }
+        fn offset_from_utc_datetime(&self, dt: &chrono::NaiveDateTime) -> FixedOffset {
+            let switch = Utc
+                .with_ymd_and_hms(2009, 11, 1, 2, 31, 0)
+                .unwrap()
+                .naive_utc();
+            FixedOffset::west_opt(if *dt < switch { 9000 } else { 12600 }).unwrap()
+        }
+    }
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let at = Utc
+        .with_ymd_and_hms(2009, 11, 1, 2, 30, 0)
+        .unwrap()
+        .timestamp();
+    store
+        .apply_batch(
+            "file",
+            &Cursor::default(),
+            &[
+                event("before", at - 1, "gpt-5.4"),
+                event("during", at, "gpt-5.4"),
+                event("after", at + 60, "gpt-5.4"),
+            ],
+        )
+        .unwrap();
+    let q = Query {
+        group: GroupBy::Month,
+        ..Query::default()
+    };
+    let direct = store.report_in_timezone(&q, &Rollback).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    let grouped = store.report_in_timezone(&q, &Rollback).unwrap();
+    assert_eq!(direct, grouped);
+    assert_eq!(grouped.series.len(), 2);
+    assert_eq!(grouped.series[1].totals.total, Some(12));
+}
+
+#[test]
+fn v7_upgrade_replaces_generation_only_triggers_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("版本 7.db");
+    let mut store = Store::open(&path).unwrap();
+    store
+        .apply_batch("file", &Cursor::default(), &[event("a", 0, "gpt-5.4")])
+        .unwrap();
+    let expected = store.report(&Query::default()).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "DROP TRIGGER report_event_added;
+         DROP TRIGGER report_event_removed;
+         DROP TRIGGER report_event_changed;
+         DROP TABLE report_hourly;
+         DROP TABLE report_dirty;
+         DROP TABLE report_policy;
+         CREATE TRIGGER report_event_added AFTER INSERT ON usage_events
+         BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
+         PRAGMA user_version=7;",
+        )
+        .unwrap();
+    drop(store);
+    let reader = ReportReader::open(&path).unwrap();
+    assert_eq!(reader.report(&Query::default(), false).unwrap(), expected);
+    let v = snapshot_version(&reader.connection, false).unwrap();
+    // Force a table-name collision after dropping the old triggers.
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("CREATE INDEX report_hourly ON usage_events(model);")
+        .unwrap();
+    assert!(Store::open(&path).is_err());
+    assert_eq!(crate::store::migrations::schema_version(&old).unwrap(), 7);
+    old.execute_batch("DROP INDEX report_hourly;").unwrap();
+    let mut migrated = Store::open(&path).unwrap();
+    assert_eq!(migrated.refresh_rollups().unwrap(), 1);
+    assert_eq!(reader.report(&Query::default(), false).unwrap(), expected);
+    assert_eq!(snapshot_version(&reader.connection, false).unwrap(), v);
+    migrated
+        .apply_batch("file", &Cursor::default(), &[event("b", 1, "gpt-5.4")])
+        .unwrap();
+    assert_eq!(count(&old, "report_dirty"), 1);
+    assert_eq!(
+        reader
+            .report(&Query::default(), false)
+            .unwrap()
+            .totals
+            .total,
+        Some(24)
+    );
+}
+
+#[test]
+fn materialization_preserves_prices_gaps_extreme_values_and_local_boundaries() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    // Sunday, January 31 to Monday, February 1 in UTC+05:30.
+    let boundary = Utc
+        .with_ymd_and_hms(2027, 1, 31, 18, 30, 0)
+        .unwrap()
+        .timestamp();
+    let mut events = vec![
+        event("a", boundary - 1, "gpt-5.4"),
+        event("b", boundary, "gpt-5.4"),
+        event("c", boundary + 3600, CODEX_AUTO_REVIEW_MODEL),
+        event("d", boundary + 3601, CODEX_AUTO_REVIEW_MODEL),
+        event("e", boundary + 3602, CODEX_AUTO_REVIEW_MODEL),
+        event("f", boundary + 3603, ""),
+        event("g", boundary + 3604, "gpt-5.4"),
+        event("h", boundary + 3605, "gpt-5.4"),
+        event("i", boundary + 3606, "gpt-5.4"),
+        event("j", -1, "unknown"),
+        event("k", 0, "gpt-5.4"),
+        event("l", i64::MIN, "too-old"),
+        event("m", i64::MAX, "too-new"),
+    ];
+    events[3].tokens.input = None;
+    events[4].recorded_cost = Some(17);
+    events[6].recorded_cost = Some(u128::MAX);
+    events[7].recorded_cost = Some(23);
+    events[8].tokens.input = Some(u64::MAX);
+    store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
+    let day = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
+    let read = |db: &Connection| {
+        let mut results = Vec::new();
+        for offset in [0, 8 * 3600, 19800, -12 * 3600] {
+            let tz = FixedOffset::east_opt(offset).unwrap();
+            for group in [GroupBy::Day, GroupBy::Week, GroupBy::Month] {
+                for (start, end, source, model) in [
+                    (None, None, None, None),
+                    (None, Some(day.pred_opt().unwrap()), Some("codex"), None),
+                    (Some(day), Some(day), None, Some("gpt-5.4")),
+                    (Some(day), None, None, Some(CODEX_AUTO_REVIEW_MODEL)),
+                    (None, None, Some("codex"), Some("")),
+                    (None, None, Some("claude"), None),
+                ] {
+                    let query = Query {
+                        start,
+                        end,
+                        source: source.map(str::to_owned),
+                        model: model.map(str::to_owned),
+                        group,
+                    };
+                    for luna in [false, true] {
+                        results.push((
+                            report_in_timezone(db, &query, &tz, luna).unwrap(),
+                            coverage_in_timezone(db, &query, &tz, || false)
+                                .unwrap()
+                                .unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+        results
+    };
+    let expected = read(&store.connection);
+    assert_eq!(store.refresh_rollups().unwrap(), 6);
+    assert_eq!(store.refresh_rollups().unwrap(), 0);
+    assert_eq!(count(&store.connection, "report_dirty"), 0);
+    assert_eq!(read(&store.connection), expected);
+    let tz = FixedOffset::east_opt(19800).unwrap();
+    let first = report_in_timezone(
+        &store.connection,
+        &Query {
+            start: day.pred_opt(),
+            end: day.pred_opt(),
+            ..Query::default()
+        },
+        &tz,
+        false,
+    )
+    .unwrap();
+    assert_eq!(first.totals.total, Some(12));
+    // 9 fresh * 2.5 + 1 cached * 0.25 + 2 output * 15 microdollars.
+    assert_eq!(first.totals.estimated_usd, Some(52_750_000));
+    let report = report_in_timezone(&store.connection, &Query::default(), &Utc, true).unwrap();
+    assert_eq!(report.fees.review_priced_records, 1);
+    assert_eq!(report.fees.review_usd, Some(4_220_000));
+    assert_eq!(report.totals.estimated_usd, Some(u128::MAX));
+    assert!(report.totals.incomplete);
+    assert_eq!(report.totals.input, Some(u64::MAX));
+}
+
+#[test]
+fn committed_edits_use_live_hours_until_maintenance_and_never_mix_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("跨小时 汇总.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let a = event("a", 1, "gpt-5.4");
+    let b = event("b", 3600, "gpt-5.4");
+    store
+        .apply_batch("file", &Cursor::default(), &[a.clone(), b])
+        .unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 2);
+    let reader = ReportReader::open(&path).unwrap();
+    let read = || reader.report(&Query::default(), false).unwrap();
+    let version = || snapshot_version(&reader.connection, false).unwrap();
+    let initial = read();
+    let v = version();
+    let mut corrected = a;
+    corrected.timestamp = 7200;
+    corrected.revision = Some(2);
+    corrected.tokens.input = Some(5);
+    {
+        let batch = store.begin_batch().unwrap();
+        batch.write(std::slice::from_ref(&corrected)).unwrap();
+        assert_eq!(count(&batch.0, "report_dirty"), 2);
+        assert_eq!(read(), initial);
+    }
+    assert_eq!(count(&store.connection, "report_dirty"), 0);
+    assert_eq!(version(), v);
+    let old = reader.connection.unchecked_transaction().unwrap();
+    assert_eq!(snapshot_version(&old, false).unwrap(), v);
+    store
+        .apply_batch("file", &Cursor::default(), &[corrected])
+        .unwrap();
+    assert_eq!(
+        super::super::read::read_report(&old, &Query::default(), &Utc, false, || false)
+            .unwrap()
+            .unwrap()
+            .totals
+            .total,
+        Some(24)
+    );
+    old.commit().unwrap();
+    let next = version();
+    assert_ne!(next, v);
+    assert_eq!(count(&store.connection, "report_dirty"), 2);
+    let pending = read();
+    assert_eq!(pending.totals.total, Some(19));
+    assert_eq!(store.refresh_rollups().unwrap(), 2);
+    assert_eq!(read(), pending);
+    assert_eq!(version(), next);
+    store
+        .connection
+        .execute("DELETE FROM usage_events WHERE event_key='b'", [])
+        .unwrap();
+    assert_eq!(read().totals.total, Some(7));
+    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    assert_eq!(count(&store.connection, "report_hourly"), 1);
+    store
+        .connection
+        .execute("UPDATE usage_events SET source_revision=9", [])
+        .unwrap();
+    store.apply_batch("file", &Cursor::default(), &[]).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 0);
+    drop(store);
+    assert_eq!(Store::open(&path).unwrap().refresh_rollups().unwrap(), 0);
+}
+
+#[test]
+fn failed_maintenance_and_obsolete_policy_do_not_publish_partial_or_stale_charges() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let query = Query::default();
+    store
+        .apply_batch("files", &Cursor::default(), &[event("a", 1, "gpt-5.4")])
+        .unwrap();
+    store.refresh_rollups().unwrap();
+    store
+        .apply_batch("files", &Cursor::default(), &[event("b", 1, "gpt-5.4")])
+        .unwrap();
+    store
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER fail_refresh BEFORE DELETE ON report_dirty
+         BEGIN SELECT RAISE(ABORT,'maintenance interrupted'); END;",
+        )
+        .unwrap();
+    assert!(store.refresh_rollups().is_err());
+    assert_eq!(count(&store.connection, "report_dirty"), 1);
+    assert_eq!(store.report(&query).unwrap().totals.total, Some(24));
+    store
+        .connection
+        .execute_batch("DROP TRIGGER fail_refresh;")
+        .unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    let expected = store.report(&query).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "UPDATE report_policy SET policy='obsolete';
+         UPDATE report_hourly SET cost_units='123';",
+        )
+        .unwrap();
+    assert_eq!(store.report(&query).unwrap(), expected);
+    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    assert_eq!(store.report(&query).unwrap(), expected);
+}
+
+#[test]
+fn sparse_or_high_cardinality_data_uses_bounded_fallback_and_can_yield() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut events = (0..2050)
+        .map(|i| event(&format!("s{i}"), 5, &format!("model-{i}")))
+        .collect::<Vec<_>>();
+    events.extend((1..=300).map(|i| event(&format!("h{i}"), 3600 * i, "gpt-5.4")));
+    store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
+    let query = Query::default();
+    let expected = store.report(&query).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 301);
+    assert_eq!(count(&store.connection, "report_hourly"), 301);
+    assert_eq!(store.report(&query).unwrap(), expected);
+    let mut calls = 0;
+    assert!(
+        super::super::read::read_report(&store.connection, &query, &Utc, false, || {
+            calls += 1;
+            calls == 2
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        coverage_in_timezone(&store.connection, &query, &Utc, || true)
+            .unwrap()
+            .is_none()
+    );
+    store
+        .connection
+        .execute_batch("DELETE FROM usage_events")
+        .unwrap();
+    assert_eq!(store.report(&query).unwrap().totals.records, 0);
+    assert_eq!(store.refresh_rollups().unwrap(), 301);
+    assert_eq!(count(&store.connection, "report_hourly"), 0);
+}

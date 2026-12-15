@@ -218,6 +218,12 @@ impl SyncWorker {
                         },
                     );
                 });
+            // Coalesce all batches for the same hour. Dirty hours remain
+            // readable from their events if maintenance is interrupted.
+            let result = result.and_then(|stats| {
+                store.refresh_rollups()?;
+                Ok(stats)
+            });
             store.release_cache();
             result.ok()
         });

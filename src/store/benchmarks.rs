@@ -38,6 +38,21 @@ fn query_latency() {
                 .unwrap();
             count += chunk.len();
         }
+        // Read the same snapshot before and after the sync worker's
+        // maintenance step. Time maintenance separately from interactive reads.
+        let before = Instant::now();
+        let reference = reader.report(&query, false).unwrap();
+        let raw_overview = before.elapsed().as_micros();
+        let before = Instant::now();
+        let raw_coverage = reader.coverage(&query).unwrap();
+        let coverage_us = before.elapsed().as_micros();
+        let before = Instant::now();
+        let refreshed = store.refresh_rollups().unwrap();
+        let refresh_us = before.elapsed().as_micros();
+        assert_eq!(store.refresh_rollups().unwrap(), 0);
+        eprintln!(
+            "events={limit} raw report/coverage(us)={raw_overview}/{coverage_us} refresh {refreshed} hours(us)={refresh_us}"
+        );
         let mut timers = [[0u128; 3]; 5];
         let this_day = chrono::DateTime::from_timestamp(1781000000 + (limit - 1) as i64 * 60, 0)
             .unwrap()
@@ -53,12 +68,14 @@ fn query_latency() {
             let report = reader.report(&query, false).unwrap();
             timers[0][sample] = started.elapsed().as_micros();
             assert_eq!(report.totals.records, limit as u64);
+            assert_eq!(report, reference);
             let started = Instant::now();
             let _ = reader.report(&today, false).unwrap();
             timers[1][sample] = started.elapsed().as_micros();
             let started = Instant::now();
-            let _ = reader.coverage(&query).unwrap();
+            let coverage = reader.coverage(&query).unwrap();
             timers[2][sample] = started.elapsed().as_micros();
+            assert_eq!(coverage, raw_coverage);
             for (idx, sort) in [UsageSort::Time, UsageSort::Tokens].into_iter().enumerate() {
                 let started = Instant::now();
                 let page = reader
@@ -81,6 +98,14 @@ fn query_latency() {
             a[1]
         });
         if limit == 500_000 {
+            assert!(
+                medians[0] < 150_000,
+                "Overview exceeded 150ms: {medians:?} us"
+            );
+            assert!(
+                medians[2] < 75_000,
+                "Coverage exceeded 75ms: {medians:?} us"
+            );
             assert!(
                 medians[4] < 50_000,
                 "Token page exceeded 50ms: {medians:?} us"
