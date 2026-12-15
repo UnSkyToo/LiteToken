@@ -51,6 +51,8 @@ pub struct SourceSync {
     pub compressed_files: u64,
     pub skipped: u64,
     pub io_errors: u64,
+    #[serde(default)]
+    pub conflicts: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -101,6 +103,7 @@ impl SyncState {
             summary.files = summary.files.saturating_add(row.files);
             summary.skipped = summary.skipped.saturating_add(row.skipped);
             summary.io_errors = summary.io_errors.saturating_add(row.io_errors);
+            summary.conflicts = summary.conflicts.saturating_add(row.conflicts);
         }
         summary
     }
@@ -139,6 +142,7 @@ impl SyncState {
                     compressed_files: stats.compressed_files,
                     skipped: stats.skipped,
                     io_errors: stats.io_errors,
+                    conflicts: stats.conflicts,
                 },
             );
         }

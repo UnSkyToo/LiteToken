@@ -461,6 +461,7 @@ fn legacy_status_is_opaque_and_valid_source_diagnostics_take_precedence() {
                 files: 3,
                 skipped: 4,
                 io_errors: 2,
+                conflicts: 0,
             }))
         );
         assert!(serde_json::to_value(state).unwrap().get("status").is_none());
@@ -543,12 +544,14 @@ fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_cha
             io_errors,
             ..SourceStats::default()
         };
+        stats[3].conflicts = 2;
         stats
     };
     state.record_sync(100, run(0));
-    state.record_sync(200, run(1));
+    assert_eq!(state.record_sync(200, run(1)).conflicts, 2);
     save_json(directory.path(), SYNC_STATE_NAME, &state).unwrap();
     let mut refreshed = load_sync_state(directory.path(), &preferences.paths);
+    assert_eq!(refreshed.source_sync["gemini"].conflicts, 2);
     let codex = &refreshed.source_sync["codex"];
     assert_eq!(codex.checked_at, 200);
     assert_eq!(codex.last_success_at, Some(100));

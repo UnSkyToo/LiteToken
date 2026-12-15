@@ -86,6 +86,9 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
             " · 跳过 {} 条 · 读取异常 {}",
             recent.skipped, recent.io_errors,
         );
+        if recent.conflicts != 0 {
+            let _ = write!(counts, " · 冲突 {} 条", recent.conflicts);
+        }
     }
     let (coverage, date_hint) = match &details.coverage {
         Coverage::Loading => ("正在查询…".into(), ""),
@@ -115,9 +118,9 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     Some(DetailsText {
         scope,
         status: recent.as_ref().map_or("尚无同步检查结果", check_status),
-        warning: recent
-            .as_ref()
-            .is_some_and(|stats| stats.io_errors != 0 || stats.skipped != 0),
+        warning: recent.as_ref().is_some_and(|stats| {
+            stats.io_errors != 0 || stats.skipped != 0 || stats.conflicts != 0
+        }),
         counts,
         checked: display_time(recent.as_ref().map(|stats| stats.checked_at)),
         last_success: display_time(recent.as_ref().and_then(|stats| stats.last_success_at)),
@@ -130,6 +133,8 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
 fn check_status(recent: &SourceSync) -> &'static str {
     if recent.io_errors != 0 {
         "读取有异常"
+    } else if recent.conflicts != 0 {
+        "来源记录有冲突"
     } else if !recent.found {
         "路径未找到"
     } else if recent.files == 0 {

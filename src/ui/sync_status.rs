@@ -50,6 +50,9 @@ pub(super) fn footer(
             if summary.skipped != 0 {
                 let _ = write!(text, " · 跳过 {} 条", summary.skipped);
             }
+            if summary.conflicts != 0 {
+                let _ = write!(text, " · 来源冲突 {} 条", summary.conflicts);
+            }
             if let Some(report) = report {
                 if let Some((first, last)) = report.daily.first().zip(report.daily.last()) {
                     let range = date_text((Some(first.date), Some(last.date)));
@@ -86,6 +89,7 @@ pub(super) fn activity(
         SyncStatus::Searching | SyncStatus::Progress { .. } => "正在同步…",
         _ if settings_error.is_some() => "设置保存失败",
         SyncStatus::Finished(summary) if summary.io_errors != 0 => "日志读取异常",
+        SyncStatus::Finished(summary) if summary.conflicts != 0 => "用量来源有冲突",
         SyncStatus::Finished(summary) if summary.skipped != 0 => "部分记录已跳过",
         SyncStatus::Finished(summary) if !summary.found => "未找到用量数据源",
         SyncStatus::Finished(summary) if summary.files == 0 => "暂无日志",
@@ -136,10 +140,12 @@ mod tests {
             files: 2,
             skipped: 4,
             io_errors: 3,
+            conflicts: 2,
         });
         let text = footer(&status, None, &surface, None);
         assert!(text.contains("读取异常 3") && text.contains("跳过 4 条"));
         assert_eq!(activity(&status, None, &surface), "日志读取异常");
+        assert!(text.contains("来源冲突 2 条"));
         let legacy = SyncStatus::Legacy("older · opaque · summary".into());
         assert_eq!(
             footer(&legacy, None, &surface, None),

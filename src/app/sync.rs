@@ -24,6 +24,7 @@ pub struct SyncSummary {
     pub files: u64,
     pub skipped: u64,
     pub io_errors: u64,
+    pub conflicts: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
