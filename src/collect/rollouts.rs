@@ -157,6 +157,7 @@ pub(super) struct RolloutFile {
     stored: Option<RolloutIdentity>,
     compressed: bool,
     physical_id: Option<String>,
+    known_handle: bool,
     prior_scope: Option<String>,
     known_generation: bool,
     probe: Option<Fingerprint>,
@@ -184,6 +185,7 @@ impl RolloutFile {
             stored: store.rollout_identity(key)?,
             compressed: matches!(kind, RolloutKind::Compressed),
             physical_id: file_id(file).map(|id| format!("{source}:{id}")),
+            known_handle: false,
             prior_scope: None,
             known_generation: false,
             probe: None,
@@ -202,6 +204,26 @@ impl RolloutFile {
 
     pub(super) fn has_known_generation(&self) -> bool {
         self.known_generation
+    }
+
+    pub(super) fn physical_id(&self) -> Option<&str> {
+        self.physical_id.as_deref()
+    }
+
+    pub(super) fn known_handle(&self) -> bool {
+        self.known_handle || (self.stored.is_some() && self.cursor_matches_handle())
+    }
+
+    pub(super) fn matches_saved_prefix(&self, fingerprint: Fingerprint) -> bool {
+        self.stored
+            .as_ref()
+            .is_some_and(|identity| matches_identity(fingerprint, identity))
+    }
+
+    pub(super) fn has_prefix_at(&self, length: u64) -> bool {
+        self.stored
+            .as_ref()
+            .is_some_and(|identity| identity.length == length)
     }
 
     pub(super) fn matching_plain_copy(
@@ -316,6 +338,7 @@ impl RolloutFile {
         let file_peers = peers.partition_point(|peer| {
             self.physical_id.is_some() && self.physical_id == peer.identity.physical_id
         });
+        self.known_handle = file_peers != 0;
         if !self.known_generation {
             for peer in peers[..file_peers].iter().map(|peer| &peer.identity) {
                 if probe(Some(peer.length))?

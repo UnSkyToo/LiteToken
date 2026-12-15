@@ -9,6 +9,7 @@ use crate::domain::{Cursor, Source, SourcePaths};
 use crate::ingestion::IngestRecord;
 use crate::store::Store;
 
+mod claude;
 mod legacy;
 mod native;
 #[cfg(test)]
@@ -100,6 +101,9 @@ pub(crate) fn synchronize(
             for file in files.iter().filter(|file| file.kind == kind) {
                 visit_file(source, file, &catalog, store, stats, &mut report)?;
             }
+        }
+        if source == Source::Claude {
+            stats.conflicts = store.claude_conflicts()?;
         }
     }
     Ok(result)
@@ -322,7 +326,48 @@ fn scan_file(
     } else {
         None
     };
-    if legacy.is_some()
+    let mut checked_prefix = None;
+    let upgrading_claude = source == Source::Claude
+        && cursor.state.starts_with("rollout-v3:")
+        && cursor.offset != 0
+        && cursor.offset <= size
+        && rollout.cursor_matches_handle()
+        && guard(&mut reader, cursor.offset, created)? == cursor.guard;
+    let mut reuse_stable_scope = false;
+    if source == Source::Claude
+        && current_format
+        && cursor.offset != 0
+        && rollout.cursor_matches_handle()
+        && rollout.has_prefix_at(cursor.offset)
+        && cursor.offset <= size
+    {
+        let mut observed = claude::stamp(&mut reader, cursor.offset, &metadata)?;
+        let pending = cursor.guard.starts_with(claude::PENDING);
+        if pending {
+            observed.insert_str(0, claude::PENDING);
+        }
+        if observed != cursor.guard || metadata.modified().is_err() {
+            let prefix = Fingerprint::default().through(&mut reader, cursor.offset)?;
+            checked_prefix = Some(prefix);
+            if !rollout.matches_saved_prefix(prefix) {
+                // Stable-only files have no offset keys to retire on correction.
+                reuse_stable_scope = !Parser::new(source, "", Some(parser_state(source, &cursor)))
+                    .uses_file_namespace();
+                cursor = Cursor::default();
+            } else if cursor.offset == complete_line_end(&mut reader, cursor.offset, size)? {
+                cursor.guard = observed;
+                store.begin_batch()?.commit(file_key, &cursor)?;
+                return Ok(());
+            } else if pending {
+                // The old prefix matches, but its published counters still
+                // include fragments beyond this checkpoint. Reassemble them.
+                reuse_stable_scope = true;
+                cursor = Cursor::default();
+            }
+        } else if pending {
+            return Ok(());
+        }
+    } else if legacy.is_some()
         || !current_format
         || !rollout.cursor_matches_handle()
         || cursor.offset > size
@@ -338,14 +383,20 @@ fn scan_file(
         store,
         entry,
         catalog,
-        cursor.offset != 0,
+        cursor.offset != 0 || reuse_stable_scope,
         source == Source::Codex && !current_format,
         |requested| {
             let length = requested.unwrap_or(complete_size);
             if length > complete_size {
                 return Ok(None);
             }
-            Ok(Some(Fingerprint::default().through(&mut reader, length)?))
+            if let Some(prefix) = checked_prefix
+                && prefix.length() == length
+            {
+                return Ok(Some(prefix));
+            }
+            checked_prefix = Some(Fingerprint::default().through(&mut reader, length)?);
+            Ok(checked_prefix)
         },
     )?;
     if source == Source::Codex {
@@ -398,6 +449,17 @@ fn scan_file(
     if let Some(old) = &legacy {
         parser = parser.with_verified_legacy_prefix(old.length, legacy_scope.clone());
     }
+    if source == Source::Claude {
+        return claude::Log {
+            reader,
+            metadata,
+            complete_size,
+            rollout,
+            file_key,
+            upgrading: upgrading_claude,
+        }
+        .scan(store, parser, fingerprint, stats, progress);
+    }
     let mut saved_offset = cursor.offset;
     scan_lines(
         &mut reader,
@@ -415,7 +477,7 @@ fn scan_file(
                 };
                 cursor.guard = guard(reader, offset, created)?;
                 let batch = store.begin_batch()?;
-                let changes = batch.write_ingested(events)?;
+                let changes = batch.write_ingested(events, None)?;
                 if let Some(identity) = identity.as_ref() {
                     batch.record_rollout(file_key, &rollout.name, false, identity)?;
                 }
@@ -550,7 +612,7 @@ fn scan_archive(
         parser,
         offset,
         |_, _, _, events, batch_skipped| {
-            changes += batch.write_ingested(events)?;
+            changes += batch.write_ingested(events, None)?;
             skipped += batch_skipped;
             progress(stats);
             Ok(())
@@ -653,7 +715,7 @@ fn rollout_cursor_prefix(source: Source) -> &'static str {
     if source == Source::Codex {
         "rollout-v5:"
     } else {
-        "rollout-v3:"
+        "rollout-v4:"
     }
 }
 

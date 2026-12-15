@@ -46,6 +46,7 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     let version = schema_version(&transaction)?;
     transaction.execute_batch(SCHEMA)?;
     ensure_event_columns(&transaction)?;
+    transaction.execute_batch(super::claude::SCHEMA)?;
     if version == 0 {
         upgrade_revisions(&transaction)?;
     }

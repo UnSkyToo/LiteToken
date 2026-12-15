@@ -2,7 +2,7 @@
 use rusqlite::{CachedStatement, Connection, params};
 
 use super::{UsageBatch, encode_count};
-use crate::domain::{Cursor, Tokens, UsageEvent};
+use crate::domain::{Cursor, UsageEvent};
 use crate::ingestion::{Evidence, IngestRecord, PriorEvent};
 
 const UPSERT_EVENT: &str = "
@@ -63,27 +63,31 @@ ON CONFLICT (cursor_key) DO UPDATE SET
     byte_offset = excluded.byte_offset, state = excluded.state, guard = excluded.guard;
 ";
 
-struct EventWriter<'a> {
+pub(super) struct EventWriter<'a> {
     monotonic: CachedStatement<'a>,
     revised: CachedStatement<'a>,
 }
 
 impl<'a> EventWriter<'a> {
-    fn new(connection: &'a Connection) -> rusqlite::Result<Self> {
+    pub(super) fn new(connection: &'a Connection) -> rusqlite::Result<Self> {
         Ok(Self {
             monotonic: connection.prepare_cached(UPSERT_EVENT)?,
             revised: connection.prepare_cached(UPSERT_NATIVE_EVENT)?,
         })
     }
 
-    fn save(
+    fn save(&mut self, event: &UsageEvent) -> rusqlite::Result<usize> {
+        self.save_projection(event, event.revision.is_some())
+    }
+
+    pub(super) fn save_projection(
         &mut self,
         event: &UsageEvent,
-        tokens: Tokens,
-        model: Option<&str>,
+        replace: bool,
     ) -> rusqlite::Result<usize> {
-        let model = model.filter(|name| !name.is_empty());
-        let statement = if event.revision.is_some() {
+        let tokens = event.tokens;
+        let model = event.model.as_deref().filter(|name| !name.is_empty());
+        let statement = if replace {
             &mut self.revised
         } else {
             &mut self.monotonic
@@ -113,12 +117,16 @@ impl UsageBatch<'_> {
         let mut writer = EventWriter::new(&self.0)?;
         let mut changed = 0;
         for event in events {
-            changed += writer.save(event, event.tokens, event.model.as_deref())?;
+            changed += writer.save(event)?;
         }
         Ok(changed)
     }
 
-    pub(crate) fn write_ingested(&self, records: &[IngestRecord]) -> rusqlite::Result<usize> {
+    pub(crate) fn write_ingested(
+        &self,
+        records: &[IngestRecord],
+        claude_origin: Option<&str>,
+    ) -> rusqlite::Result<usize> {
         if records.is_empty() {
             return Ok(0);
         }
@@ -137,35 +145,28 @@ impl UsageBatch<'_> {
             if matches!(prior, Some(PriorEvent::DeferredLegacy)) {
                 continue;
             }
-            let (tokens, merged_model) = match &ingest.evidence {
+            match &ingest.evidence {
                 Evidence::Codex(response) => {
                     changed += self.write_codex_response(event, response, prior)?;
                     continue;
                 }
                 Evidence::Claude(usage) => {
-                    let Some(fragment) =
-                        self.merge_claude_fragments(&event.key, *usage, event.model.as_deref())?
-                    else {
-                        continue;
+                    let (origin, legacy) = match prior {
+                        Some(PriorEvent::File(key)) => ("anonymous", Some(key.as_str())),
+                        _ => (claude_origin.unwrap_or("unknown"), None),
                     };
-                    fragment
-                }
-                Evidence::Direct => (event.tokens, None),
-            };
-            let model = merged_model
-                .as_deref()
-                .or(event.model.as_deref())
-                .filter(|model| !model.is_empty());
-            if let Some(PriorEvent::File(key)) = prior {
-                let mut projected = event.clone();
-                projected.tokens = tokens;
-                projected.model = model.map(str::to_owned);
-                if let Some(repaired) = self.replay_legacy_offset(&projected, key)? {
-                    changed += repaired;
+                    changed += self.observe_claude(&mut writer, event, *usage, origin, legacy)?;
                     continue;
                 }
+                Evidence::Direct => {}
+            };
+            if let Some(PriorEvent::File(key)) = prior
+                && let Some(repaired) = self.replay_legacy_offset(event, key)?
+            {
+                changed += repaired;
+                continue;
             }
-            changed += writer.save(event, tokens, model)?;
+            changed += writer.save(event)?;
             if let Some(PriorEvent::Inherited(key)) = prior
                 && key != &event.key
             {

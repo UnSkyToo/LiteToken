@@ -4,7 +4,9 @@ use super::{
     LogLine, LogPayload, ParseError, Parser, count, decode, event_time, raw_counts, sum_known, text,
 };
 use crate::domain::{Source, Tokens, UsageEvent};
-use crate::ingestion::{Evidence, IngestEvent, counter_values, monotonic_merge, scoped_key};
+use crate::ingestion::{
+    Evidence, IngestEvent, counter_values, has_usage, monotonic_merge, scoped_key,
+};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct ClaudeFragment {
@@ -94,4 +96,49 @@ pub(crate) fn normalize_claude_usage(usage: Tokens) -> Result<Tokens, ParseError
         total: usage.total.or(sum_known(&[input, usage.output])?),
         ..usage
     })
+}
+
+/// Raw component evidence for one message in one physical log. A partial
+/// fragment may only raise a component. A complete replay can revise it.
+pub(crate) struct Observation {
+    pub usage: Tokens,
+    pub timestamp: i64,
+    pub model: Option<String>,
+    pub fragments: i64,
+}
+
+impl Observation {
+    pub(crate) fn can_revise(&self, previous: &Self) -> bool {
+        // A truncated log can end with a zero-valued placeholder. Only a
+        // complete set of explicit zero counters can withdraw published usage.
+        let raw = self.usage;
+        self.fragments >= previous.fragments
+            && (!has_usage(previous.usage)
+                || has_usage(raw)
+                || [raw.input, raw.output, raw.cache_read, raw.cache_write]
+                    .into_iter()
+                    .all(|count| count == Some(0)))
+    }
+
+    pub(crate) fn merge(&mut self, previous: Self) {
+        self.usage = monotonic_merge(previous.usage, self.usage);
+        self.model = previous.model.or(self.model.take());
+        self.timestamp = previous.timestamp.min(self.timestamp);
+    }
+
+    pub(crate) fn revise(&mut self, previous: Self) {
+        // A missing component isn't evidence of zero. Only replace components
+        // explicitly present in the reassembled message.
+        let new = self.usage;
+        let old = previous.usage;
+        self.usage = Tokens {
+            input: new.input.or(old.input),
+            output: new.output.or(old.output),
+            total: new.total.or(old.total),
+            cache_read: new.cache_read.or(old.cache_read),
+            cache_write: new.cache_write.or(old.cache_write),
+            cache_write_extended: new.cache_write_extended.or(old.cache_write_extended),
+        };
+        self.model = self.model.take().or(previous.model);
+    }
 }
