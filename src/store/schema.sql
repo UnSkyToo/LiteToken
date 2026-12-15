@@ -116,13 +116,37 @@ CREATE TABLE IF NOT EXISTS rollout_replay_evidence (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gemini_locations (
     path_key TEXT PRIMARY KEY,
-    file_key TEXT NOT NULL
+    file_key TEXT NOT NULL,
+    layer_key TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gemini_observations (
     cursor_key TEXT NOT NULL,
     event_key TEXT NOT NULL,
     projection INTEGER NOT NULL,
+    revision INTEGER,
+    timestamp INTEGER,
+    model TEXT,
+    model_revision INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
     PRIMARY KEY (cursor_key, event_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gemini_by_event ON gemini_observations(event_key);
+CREATE TABLE IF NOT EXISTS gemini_heads (
+    file_key TEXT PRIMARY KEY,
+    layer_key TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gemini_by_layer ON gemini_heads(layer_key);
+CREATE TABLE IF NOT EXISTS gemini_parents (
+    layer_key TEXT PRIMARY KEY,
+    parent_key TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS gemini_by_parent ON gemini_parents(parent_key);
+CREATE TABLE IF NOT EXISTS gemini_conflicts (
+    event_key TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sync_cursors (
     cursor_key TEXT PRIMARY KEY,

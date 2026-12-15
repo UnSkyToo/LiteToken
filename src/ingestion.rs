@@ -2,6 +2,8 @@
 //! existing usage. These values are never part of a report or UI request.
 use crate::domain::{Tokens, UsageEvent};
 
+pub(crate) mod gemini;
+
 // Preserve the format tier ahead of the observation time in the stored revision.
 pub(crate) const GEMINI_JSONL_PRIORITY: i64 = 1 << 62;
 

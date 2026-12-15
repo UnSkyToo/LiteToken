@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BATCH_BYTES, BATCH_EVENTS, READ_BUFFER, ScanError, SourceStats, archive_stamp,
-    complete_line_end, extend_hash, file_key, hash_bytes, metadata, read_line,
+    complete_line_end, file_key, metadata, read_line,
     rollouts::{Fingerprint, file_id},
     time_stamp, visit_directory,
 };
@@ -62,6 +62,9 @@ pub(super) fn sync(
             };
             visit_directory(&root, stats, &mut discover)?;
         }
+    }
+    if source == Source::Gemini {
+        stats.conflicts = store.gemini_conflicts()?;
     }
     Ok(())
 }
@@ -160,24 +163,32 @@ fn scan_file(
     };
     let stamp = format!("{prefix}{stamp}");
     let key = file_key(source, path);
-    if let Some(saved) = store.cursor(&key)?
-        && saved.guard == stamp
-    {
-        // The size, timestamps and end blocks do not cover edits in the
-        // middle of a snapshot. Old cursors without a digest are rechecked.
-        if matches!(format, Format::OpenCodeJson)
-            || (saved.offset == length
-                && serde_json::from_str::<Fingerprint>(&saved.state).ok()
-                    == Some(Fingerprint::default().through(&mut file, length)?))
+    let saved = store.cursor(&key)?;
+    let mut observation = None;
+    let mut revision = 0;
+    if matches!(format, Format::GeminiJson) {
+        // Keep the legacy snapshot cursor at the path. Evidence follows
+        // physical identity even after a move or an atomic replacement.
+        let identity = snapshot_identity(&file, &key);
+        let previous = store.gemini_location(&key)?;
+        revision = revision_for_file(&file)?;
+        if let Some(saved) = saved
+            && saved.offset == length
+            && serde_json::from_str::<Fingerprint>(&saved.state).ok()
+                == Some(Fingerprint::default().through(&mut file, length)?)
         {
-            return Ok(());
+            if saved.guard == stamp && previous.as_ref() == Some(&identity) {
+                return Ok(());
+            }
+            // v6 snapshots had no per-message evidence. A verified replay
+            // can still recover the stamp from before a touch.
+            revision = snapshot_micros(&saved.guard).unwrap_or(revision);
         }
+        revision = GeminiFormat::Snapshot.revision(revision);
+        observation = Some((identity, previous));
+    } else if saved.is_some_and(|saved| saved.guard == stamp) {
+        return Ok(());
     }
-    let revision = revision_for_file(&file)?;
-    let revision = match format {
-        Format::GeminiJson => GeminiFormat::Snapshot.revision(revision),
-        _ => revision,
-    };
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::with_capacity(
         READ_BUFFER,
@@ -187,6 +198,12 @@ fn scan_file(
         },
     );
     let mut batch = Batch::new(store, stats, progress, key)?;
+    if let Some((identity, previous)) = observation {
+        batch
+            .transaction
+            .bind_gemini_location(&batch.key, &identity, previous.as_deref())?;
+        batch.observe_gemini = Some((identity, batch.key.clone()));
+    }
     let complete = match format {
         Format::OpenCodeJson => opencode::legacy(&mut reader, path, &mut batch),
         Format::GeminiJson => gemini::document(&mut reader, revision, &mut batch),
@@ -196,8 +213,10 @@ fn scan_file(
         return Ok(());
     }
     let mut current = File::open(path)?;
-    if matches!(format, Format::GeminiJson)
-        && reader.get_ref().fingerprint != Fingerprint::default().through(&mut current, length)?
+    if let Some((identity, _)) = &batch.observe_gemini
+        && (*identity != snapshot_identity(&current, &batch.key)
+            || reader.get_ref().fingerprint
+                != Fingerprint::default().through(&mut current, length)?)
     {
         return Err(ScanError::File);
     }
@@ -214,6 +233,10 @@ fn scan_file(
         state,
         guard: stamp,
     })
+}
+
+fn snapshot_identity(file: &File, key: &str) -> String {
+    file_id(file).map_or_else(|| key.to_owned(), |id| format!("gemini:json:{id}"))
 }
 
 struct SnapshotReader<R> {
@@ -365,7 +388,7 @@ fn scan_jsonl(
             .transaction
             .bind_gemini_location(&old_key, &batch.key, inherit)?;
     }
-    batch.observe_gemini = is_gemini;
+    batch.observe_gemini = is_gemini.then(|| (batch.key.clone(), old_key));
     let end = if !is_gemini {
         let identity = id.as_deref().unwrap_or(&batch.key).to_owned();
         antigravity::transcript(
@@ -403,6 +426,11 @@ fn scan_jsonl(
     })
 }
 
+fn snapshot_micros(guard: &str) -> Option<i64> {
+    let modified = guard.strip_prefix("snapshot:")?.split(':').nth(1)?;
+    i64::try_from(u128::from_str_radix(modified, 16).ok()? / 1_000).ok()
+}
+
 fn prior_snapshot(
     saved: &Cursor,
     current: &str,
@@ -414,13 +442,10 @@ fn prior_snapshot(
         let (modified, guard) = rest.split_once(':')?;
         Some((size, modified, guard))
     }
-    let Some((size, modified, guard)) = parts(&saved.guard) else {
+    let Some((size, _, guard)) = parts(&saved.guard) else {
         return Ok(None);
     };
-    let Some(revision) = u128::from_str_radix(modified, 16)
-        .ok()
-        .and_then(|nanos| i64::try_from(nanos / 1_000).ok())
-    else {
+    let Some(revision) = snapshot_micros(&saved.guard) else {
         return Ok(None);
     };
     if let Some(v1) = saved.state.strip_prefix(JSONL_V1) {
@@ -452,28 +477,6 @@ fn prior_snapshot(
     }))
 }
 
-fn gemini_projection(event: &UsageEvent) -> u64 {
-    let mut hash = hash_bytes(&event.timestamp.to_le_bytes());
-    let tokens = event.tokens;
-    for count in [
-        tokens.input,
-        tokens.output,
-        tokens.total,
-        tokens.cache_read,
-        tokens.cache_write,
-        tokens.cache_write_extended,
-    ] {
-        hash = extend_hash(hash, &[u8::from(count.is_some())]);
-        if let Some(count) = count {
-            hash = extend_hash(hash, &count.to_le_bytes());
-        }
-    }
-    event
-        .model
-        .as_deref()
-        .map_or(hash, |model| extend_hash(hash, model.as_bytes()))
-}
-
 fn revision_for_file(file: &File) -> io::Result<i64> {
     let nanos = time_stamp(file.metadata()?.modified().ok());
     // A microsecond stamp preserves write order for append-only transcripts.
@@ -488,7 +491,7 @@ struct Batch<'a> {
     events: Vec<UsageEvent>,
     buffered_bytes: usize,
     pending_changes: usize,
-    observe_gemini: bool,
+    observe_gemini: Option<(String, String)>,
 }
 
 impl<'a> Batch<'a> {
@@ -506,7 +509,7 @@ impl<'a> Batch<'a> {
             events: Vec::with_capacity(BATCH_EVENTS),
             buffered_bytes: 0,
             pending_changes: 0,
-            observe_gemini: false,
+            observe_gemini: None,
         })
     }
 
@@ -527,9 +530,8 @@ impl<'a> Batch<'a> {
     // Flush bounded chunks without publishing a partial file or changing
     // its cursor. Dropping the transaction discards an invalid snapshot.
     fn flush(&mut self) -> Result<(), ScanError> {
-        if self.observe_gemini {
-            self.transaction
-                .stage_gemini(&self.events, gemini_projection)?;
+        if self.observe_gemini.is_some() {
+            self.transaction.stage_gemini(&self.events)?;
         } else {
             self.pending_changes += self.transaction.write(&self.events)?;
         }
@@ -540,8 +542,8 @@ impl<'a> Batch<'a> {
 
     fn finish(mut self, cursor: Cursor) -> Result<(), ScanError> {
         self.flush()?;
-        if self.observe_gemini {
-            self.pending_changes += self.transaction.publish_gemini(&self.key)?;
+        if let Some((identity, path)) = &self.observe_gemini {
+            self.pending_changes += self.transaction.publish_gemini(identity, path)?;
         }
         self.transaction.commit(&self.key, &cursor)?;
         self.stats.changes += self.pending_changes;

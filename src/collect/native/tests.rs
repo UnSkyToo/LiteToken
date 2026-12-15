@@ -1240,3 +1240,5 @@ fn gemini_moved_copy_does_not_inherit_the_replacement_files_revisions() {
         assert_eq!((totals.records, totals.total), (1, Some(20)));
     }
 }
+
+mod gemini_policy;

@@ -54,7 +54,7 @@ struct Message {
     kind: String,
     id: String,
     timestamp: String,
-    model: String,
+    model: Option<String>,
     tokens: Option<Usage>,
     #[serde(rename = "$set")]
     checkpoint: Option<Box<RawValue>>,
@@ -83,7 +83,10 @@ impl Message {
             return Err("missing message id");
         }
         let tokens = usage.tokens().ok_or("invalid token counts")?;
-        let model = usable_model(self.model.strip_prefix("models/").unwrap_or(&self.model))
+        let model = self
+            .model
+            .as_deref()
+            .and_then(|name| usable_model(name.strip_prefix("models/").unwrap_or(name)))
             .map(str::to_owned);
         Ok(Some(UsageEvent {
             source: Source::Gemini,

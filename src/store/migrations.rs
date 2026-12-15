@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-const VERSION: u32 = 6;
+pub(super) const VERSION: u32 = 7;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -71,6 +71,9 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
         batch.0.execute_batch(ADD_TOKEN_ORDER)?;
     }
     batch.0.execute_batch(CREATE_TOKEN_INDEX)?;
+    if version < 7 {
+        super::native::upgrade_gemini(&batch.0)?;
+    }
     if version < VERSION {
         batch.0.pragma_update(None, "user_version", VERSION)?;
     }

@@ -38,6 +38,7 @@ pub(crate) struct SourceStats {
     pub files: u64,
     pub compressed_files: u64,
     pub changes: usize,
+    pub conflicts: u64,
     pub skipped: u64,
     pub io_errors: u64,
 }
