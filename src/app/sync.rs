@@ -33,6 +33,7 @@ pub enum SyncStatus {
     },
     Finished(SyncSummary),
     Failed,
+    IncompatibleDatabase,
     ConfigError,
     Legacy(String),
 }
@@ -109,7 +110,11 @@ impl SyncWorker {
     }
 
     pub(super) fn initialize(&mut self) {
-        self.open_store();
+        if let Err(SyncStatus::IncompatibleDatabase) = self.open_store() {
+            self.updates
+                .publish(Update::Sync(SyncStatus::IncompatibleDatabase));
+            return;
+        }
         let (generation, status) = {
             let settings = self.settings.lock().unwrap();
             let status = if settings.config_error {
@@ -156,10 +161,18 @@ impl SyncWorker {
         }
     }
 
-    fn open_store(&mut self) {
+    fn open_store(&mut self) -> Result<(), SyncStatus> {
         if self.store.is_none() {
-            self.store = Store::open(&self.directory.join(DATABASE_NAME)).ok();
+            let store = Store::open(&self.directory.join(DATABASE_NAME)).map_err(|error| {
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::SchemaChanged) {
+                    SyncStatus::IncompatibleDatabase
+                } else {
+                    SyncStatus::Failed
+                }
+            })?;
+            self.store = Some(store);
         }
+        Ok(())
     }
 
     fn sync(&mut self, force: bool) {
@@ -185,7 +198,12 @@ impl SyncWorker {
         }
         self.updates
             .publish_sync(&self.settings, generation, SyncStatus::Searching);
-        self.open_store();
+        if let Err(status) = self.open_store() {
+            self.last_sync = Some(Instant::now());
+            self.updates
+                .publish_sync(&self.settings, generation, status);
+            return;
+        }
         let result = self.store.as_mut().and_then(|store| {
             let result = collect::synchronize(store, &paths, |source, stats| {
                 self.updates.publish_sync(

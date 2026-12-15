@@ -71,6 +71,7 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     let scope = date_text(details.dates);
     let scope = match ui.sync {
         SyncStatus::Failed => format!("主窗口日期 · {scope}    同步失败，显示上次检查结果"),
+        SyncStatus::IncompatibleDatabase => format!("主窗口日期 · {scope}    数据库版本较新"),
         SyncStatus::ConfigError => format!("主窗口日期 · {scope}    配置读取失败"),
         _ if ui.sync.busy() => format!("主窗口日期 · {scope}    正在同步，显示已入库用量"),
         _ => format!("主窗口日期 · {scope}"),

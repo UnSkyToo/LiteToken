@@ -561,8 +561,12 @@ fn drain_updates() {
                         }
                     }
                     Update::Sync(status) => {
-                        let finished =
-                            matches!(status, SyncStatus::Finished(_) | SyncStatus::Failed);
+                        let finished = matches!(
+                            status,
+                            SyncStatus::Finished(_)
+                                | SyncStatus::Failed
+                                | SyncStatus::IncompatibleDatabase
+                        );
                         details_changed |= ui.sync_details.is_some()
                             && (ui.sync.busy() != status.busy() || !status.busy());
                         ui.sync = status;

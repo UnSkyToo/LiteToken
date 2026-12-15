@@ -18,6 +18,7 @@ pub(super) fn footer(
     report: Option<&Report>,
 ) -> String {
     let mut text = match sync {
+        SyncStatus::IncompatibleDatabase => "数据库版本较新，请用新版 LiteToken 打开。".to_owned(),
         SyncStatus::Searching => "正在查找本地会话日志…".to_owned(),
         SyncStatus::Progress {
             source,
@@ -70,7 +71,7 @@ pub(super) fn footer(
     if let Some(error) = settings_error {
         text = format!("{} · {text}", settings_message(error));
     }
-    if surface.failed() {
+    if surface.failed() && !matches!(sync, SyncStatus::IncompatibleDatabase) {
         text = format!("无法读取本地用量数据库。 · {text}");
     } else if surface.pending() && report.is_none() {
         text.push_str(" · 正在读取用量…");
@@ -84,6 +85,7 @@ pub(super) fn activity(
     surface: &Surface,
 ) -> String {
     let status = match sync {
+        SyncStatus::IncompatibleDatabase => "数据库版本较新",
         SyncStatus::Failed => "同步失败",
         SyncStatus::ConfigError => "配置读取失败",
         SyncStatus::Searching | SyncStatus::Progress { .. } => "正在同步…",
@@ -146,6 +148,9 @@ mod tests {
         assert!(text.contains("读取异常 3") && text.contains("跳过 4 条"));
         assert_eq!(activity(&status, None, &surface), "日志读取异常");
         assert!(text.contains("来源冲突 2 条"));
+        let incompatible = SyncStatus::IncompatibleDatabase;
+        assert!(footer(&incompatible, None, &surface, None).contains("新版 LiteToken"));
+        assert!(activity(&incompatible, None, &surface).contains("数据库版本较新"));
         let legacy = SyncStatus::Legacy("older · opaque · summary".into());
         assert_eq!(
             footer(&legacy, None, &surface, None),

@@ -47,6 +47,7 @@ pub(super) fn page_interruptible(
     should_yield: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<UsagePage>> {
     let snapshot = connection.unchecked_transaction()?;
+    super::migrations::schema_version(&snapshot)?;
     let page = read_page(
         &snapshot,
         query,

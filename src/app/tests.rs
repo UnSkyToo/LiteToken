@@ -818,3 +818,31 @@ fn failed_preference_writes_keep_the_previous_snapshot_until_retried() {
     assert!(saved.codex_review_luna);
     assert_eq!(saved.theme, Theme::ClassicTeal);
 }
+
+#[test]
+fn newer_database_is_reported_at_initialization_and_manual_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(DATABASE_NAME);
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "user_version", i32::MAX)
+        .unwrap();
+    let backend = Backend::open_in(directory.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::IncompatibleDatabase)
+    ));
+    backend.sync(true);
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::Searching)
+    ));
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::IncompatibleDatabase)
+    ));
+    let version: i32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, i32::MAX);
+}

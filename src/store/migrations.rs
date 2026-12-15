@@ -26,7 +26,7 @@ const CREATE_TOKEN_INDEX: &str = "
 CREATE INDEX IF NOT EXISTS usage_by_tokens
 ON usage_events (token_order, timestamp, source, event_key);";
 
-fn schema_version(connection: &Connection) -> rusqlite::Result<u32> {
+pub(super) fn schema_version(connection: &Connection) -> rusqlite::Result<u32> {
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > VERSION {
         return Err(rusqlite::Error::SqliteFailure(
@@ -312,6 +312,41 @@ mod tests {
         assert!(initialize(&mut db).is_err());
         assert_eq!(version(&db), VERSION + 1);
         assert!(!has_column(&db, "usage_events", "source").unwrap());
+    }
+
+    #[test]
+    fn newer_schema_is_rejected_by_new_and_existing_report_readers() {
+        use crate::domain::{Query, UsageOptions, UsagePosition};
+        use crate::store::{ReportReader, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("高版本 数据库.sqlite3");
+        let writer = Store::open(&path).unwrap();
+        let reader = ReportReader::open(&path).unwrap();
+        let query = Query::default();
+        let before = reader.report(&query, false).unwrap();
+        writer
+            .connection
+            .pragma_update(None, "user_version", VERSION + 1)
+            .unwrap();
+        drop(writer);
+        assert!(Store::open(&path).is_err());
+        assert!(ReportReader::open(&path).is_err());
+        assert!(reader.report(&query, false).is_err());
+        assert!(reader.coverage(&query).is_err());
+        assert!(
+            reader
+                .usage_page(
+                    &query,
+                    UsageOptions::default(),
+                    &UsagePosition::First,
+                    false
+                )
+                .is_err()
+        );
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(version(&db), VERSION + 1);
+        db.pragma_update(None, "user_version", VERSION).unwrap();
+        assert_eq!(reader.report(&query, false).unwrap(), before);
     }
 
     #[test]

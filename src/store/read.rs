@@ -7,7 +7,7 @@ use std::{
 use chrono::{Local, NaiveDate, NaiveTime, Offset, TimeZone};
 use rusqlite::{Connection, OpenFlags, Row, ToSql, params_from_iter};
 
-use super::{ReportReader, decode_count, details, history};
+use super::{ReportReader, decode_count, details, history, migrations};
 use crate::domain::{
     PriceBasis, Query, Report, Source, SourceCoverage, SourceCoverages, Tokens, Totals,
     UsageOptions, UsagePage, UsagePosition, UsagePrice,
@@ -26,6 +26,7 @@ impl ReportReader {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        migrations::schema_version(&connection)?;
         Ok(Self { connection })
     }
 
@@ -125,6 +126,7 @@ pub(super) fn coverage_in_timezone(
     }
     let mut scanned = 0usize;
     let snapshot = connection.unchecked_transaction()?;
+    migrations::schema_version(&snapshot)?;
     let mut totals = [SourceCoverage::default(); Source::ALL.len()];
     {
         let mut statement =
@@ -191,6 +193,7 @@ fn report_snapshot(
 ) -> rusqlite::Result<Option<Report>> {
     // Keep historical precedence, local events, and filter options on one WAL snapshot.
     let snapshot = connection.unchecked_transaction()?;
+    migrations::schema_version(&snapshot)?;
     let report = read_report(&snapshot, query, timezone, codex_review_luna, should_yield)?;
     snapshot.commit()?;
     Ok(report)
