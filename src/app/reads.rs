@@ -48,7 +48,8 @@ impl ReadRequest {
         Ok(match &self.target {
             ReadTarget::Report(_) => reader
                 .report_interruptible(&self.query, review_luna, should_yield)?
-                .map(|report| Update::Report {
+                .map(|(version, report)| Update::Report {
+                    version,
                     request_id,
                     query: self.query.clone(),
                     report: Box::new(report),
@@ -67,9 +68,15 @@ impl ReadRequest {
                     review_luna,
                     should_yield,
                 )?
-                .map(|page| Update::UsagePage {
-                    request_id,
-                    page: Some(page),
+                .map(|page| {
+                    if page.stale {
+                        Update::ReportStale { request_id }
+                    } else {
+                        Update::UsagePage {
+                            request_id,
+                            page: Some(page),
+                        }
+                    }
                 }),
         })
     }
@@ -309,6 +316,34 @@ mod tests {
             target,
             query: Query::default(),
         }
+    }
+
+    #[test]
+    fn stale_pricing_is_not_a_read_error_or_a_retry_of_an_obsolete_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join(DATABASE_NAME);
+        let _writer = Store::open(&database).unwrap();
+        let reader = ReportReader::open(&database).unwrap();
+        let query = request(1, ReadTarget::Report(ReportTarget::Main));
+        let Some(Update::Report { version, .. }) = query.execute(&reader, false, || false).unwrap()
+        else {
+            panic!("missing overview")
+        };
+        let page = request(
+            2,
+            ReadTarget::UsagePage(UsageOptions::default(), UsagePosition::FirstAt(version)),
+        );
+        assert!(matches!(
+            page.execute(&reader, true, || false).unwrap(),
+            Some(Update::ReportStale { request_id: 2 })
+        ));
+        assert!(matches!(
+            page.execute(&reader, false, || false).unwrap(),
+            Some(Update::UsagePage {
+                request_id: 2,
+                page: Some(_)
+            })
+        ));
     }
 
     #[test]

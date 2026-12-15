@@ -75,6 +75,8 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     if version < 7 {
         super::native::upgrade_gemini(&batch.0)?;
     }
+    // Run repairs before enabling the generation counter for new databases.
+    batch.0.execute_batch(include_str!("report_version.sql"))?;
     if version < VERSION {
         batch.0.pragma_update(None, "user_version", VERSION)?;
     }

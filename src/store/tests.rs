@@ -189,7 +189,7 @@ fn event(source: Source, key: &str, timestamp: i64, model: Option<&str>, count: 
 }
 
 #[test]
-fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
+fn usage_pages_keep_their_order_across_timestamp_ties_and_reject_stale_cursors() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("用量 明细.sqlite3");
     let mut store = Store::open(&path).unwrap();
@@ -267,12 +267,12 @@ fn usage_pages_keep_their_order_across_timestamp_ties_and_newer_inserts() {
         )
         .unwrap();
     let next_after_append = page(&boundary);
-    assert!(
-        next_after_append
-            .rows
-            .iter()
-            .map(|row| &row.cursor)
-            .eq(second.rows.iter().map(|row| &row.cursor))
+    assert!(next_after_append.stale && next_after_append.rows.is_empty());
+    let refreshed = page(&UsagePosition::First);
+    assert_eq!(refreshed.rows[0].cursor.event_key, "new");
+    assert_ne!(
+        refreshed.rows[0].cursor.version,
+        first.rows[0].cursor.version
     );
     let from_codex = details::page(
         &reader.connection,

@@ -9,8 +9,8 @@ use rusqlite::{Connection, OpenFlags, Row, ToSql, params_from_iter};
 
 use super::{ReportReader, decode_count, details, history, migrations};
 use crate::domain::{
-    PriceBasis, Query, Report, Source, SourceCoverage, SourceCoverages, Tokens, Totals,
-    UsageOptions, UsagePage, UsagePosition, UsagePrice,
+    PriceBasis, Query, Report, ReportVersion, Source, SourceCoverage, SourceCoverages, Tokens,
+    Totals, UsageOptions, UsagePage, UsagePosition, UsagePrice,
 };
 use crate::pricing::usage_price;
 use crate::reporting::{ReportBuilder, event_totals};
@@ -39,7 +39,7 @@ impl ReportReader {
         query: &Query,
         codex_review_luna: bool,
         should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<Report>> {
+    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
         report_snapshot(
             &self.connection,
             query,
@@ -181,7 +181,32 @@ pub(super) fn report_in_timezone(
     codex_review_luna: bool,
 ) -> rusqlite::Result<Report> {
     report_snapshot(connection, query, timezone, codex_review_luna, || false)
-        .map(|report| report.expect("uninterrupted report"))
+        .map(|report| report.expect("uninterrupted report").1)
+}
+
+pub(super) fn snapshot_version(
+    db: &Connection,
+    review_luna: bool,
+) -> rusqlite::Result<ReportVersion> {
+    // Check the file format on this read snapshot too. A compatible read-only
+    // connection can predate the migration, or outlive a newer writer.
+    let schema = migrations::schema_version(db)?;
+    let (database, generation) = if schema == migrations::VERSION {
+        db.prepare_cached("SELECT database_id, generation FROM report_version WHERE singleton=1")?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    } else {
+        // Old snapshots have no persisted generation. A negative schema tag
+        // separates these reads from the subsequently upgraded database.
+        (
+            -(schema as i64),
+            db.pragma_query_value(None, "data_version", |row| row.get(0))?,
+        )
+    };
+    Ok(ReportVersion {
+        database,
+        generation,
+        review_luna,
+    })
 }
 
 fn report_snapshot(
@@ -190,13 +215,13 @@ fn report_snapshot(
     timezone: &impl TimeZone,
     codex_review_luna: bool,
     should_yield: impl FnMut() -> bool,
-) -> rusqlite::Result<Option<Report>> {
+) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
     // Keep historical precedence, local events, and filter options on one WAL snapshot.
     let snapshot = connection.unchecked_transaction()?;
-    migrations::schema_version(&snapshot)?;
+    let version = snapshot_version(&snapshot, codex_review_luna)?;
     let report = read_report(&snapshot, query, timezone, codex_review_luna, should_yield)?;
     snapshot.commit()?;
-    Ok(report)
+    Ok(report.map(|report| (version, report)))
 }
 
 pub(super) fn read_report(

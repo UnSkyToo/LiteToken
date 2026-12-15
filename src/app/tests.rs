@@ -185,6 +185,7 @@ fn await_report(backend: &Backend, expected_id: u64, expected_query: &Query) -> 
                 request_id,
                 query,
                 report,
+                ..
             } => {
                 assert_eq!(request_id, expected_id);
                 assert_eq!(&query, expected_query);
@@ -309,6 +310,7 @@ fn assert_both_reports(backend: &Backend, expected: [(u64, &Query, u64); 2]) {
                 request_id,
                 query,
                 report,
+                ..
             } => {
                 let index = remaining
                     .iter()

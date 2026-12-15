@@ -9,7 +9,7 @@ export struct UsageDetailView {
 export struct UsageDetailsView {
     open: bool, rows: [UsageDetailView], page: string, scope: string, filters: string, has-period: bool,
     sort: int, unpriced-only: bool, pending: bool, failed: bool, has-history: bool,
-    can-previous: bool, can-next: bool,
+    can-previous: bool, can-next: bool, notice: string,
 }
 
 component DetailCell inherits Label {
@@ -154,6 +154,12 @@ export component UsageDetailsPanel inherits Panel {
                 clicked => { root.retry(); }
             }
             Rectangle { horizontal-stretch: 1; }
+        }
+        if root.data.notice != "" : Label {
+            text: root.data.notice;
+            color: Appearance.accent;
+            height: 18px;
+            font-size: 12px;
         }
         if root.data.has-history : Label {
             height: 18px;

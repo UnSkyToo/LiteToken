@@ -959,7 +959,7 @@ mod tests {
         let mut main = Main::new();
         let mut previous = crate::domain::Report::default();
         previous.totals.estimated_usd = Some(crate::pricing::UNITS_PER_USD);
-        main.apply_report(Query::default(), Box::new(previous));
+        main.apply_report(Query::default(), Box::new(previous), Default::default());
         let broken = fee_view(&main, &SyncStatus::ConfigError, None, true);
         assert!(broken.available && !broken.review_enabled && !broken.review_luna);
         assert!(broken.error.as_str().contains("配置读取失败"));
@@ -1005,6 +1005,7 @@ mod tests {
                     .collect(),
                 ..Report::default()
             }),
+            Default::default(),
         );
 
         for (metric, value, peak) in [

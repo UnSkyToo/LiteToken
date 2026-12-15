@@ -7,7 +7,7 @@ use crate::domain::{
 
 use super::read::{
     EVENT_COLUMNS, day_preferences, event_usage, filter_events, in_range, local_date,
-    timestamp_bounds,
+    snapshot_version, timestamp_bounds,
 };
 use super::{encode_count, history};
 
@@ -47,7 +47,6 @@ pub(super) fn page_interruptible(
     should_yield: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<UsagePage>> {
     let snapshot = connection.unchecked_transaction()?;
-    super::migrations::schema_version(&snapshot)?;
     let page = read_page(
         &snapshot,
         query,
@@ -73,6 +72,18 @@ fn read_page(
     if should_yield() {
         return Ok(None);
     }
+    let version = snapshot_version(connection, codex_review_luna)?;
+    let expected = match position {
+        UsagePosition::First => None,
+        UsagePosition::FirstAt(version) => Some(*version),
+        UsagePosition::Previous(cursor) | UsagePosition::Next(cursor) => Some(cursor.version),
+    };
+    if expected.is_some_and(|expected| expected != version) {
+        return Ok(Some(UsagePage {
+            stale: true,
+            ..UsagePage::default()
+        }));
+    }
     let saved = if history::has_saved_history(connection)? {
         history::saved_history(connection, query)?
     } else {
@@ -82,7 +93,7 @@ fn read_page(
     let bounds = timestamp_bounds(query);
     let reverse = matches!(position, UsagePosition::Previous(_));
     let mut cursor = match position {
-        UsagePosition::First => None,
+        UsagePosition::First | UsagePosition::FirstAt(_) => None,
         UsagePosition::Next(cursor) | UsagePosition::Previous(cursor) => Some(cursor),
     };
     let token = encode_count(cursor.and_then(|c| c.value).and_then(|v| v.try_into().ok()));
@@ -144,6 +155,7 @@ fn read_page(
                     timestamp,
                     source,
                     event_key: row.get(10)?,
+                    version,
                 },
                 model: model.unwrap_or_default(),
                 totals,
@@ -167,6 +179,7 @@ fn read_page(
     }
     let nonempty = !rows.is_empty();
     Ok(Some(UsagePage {
+        stale: false,
         rows,
         has_previous: if reverse {
             more
@@ -363,7 +376,7 @@ fn keep_ranked(
     reverse: bool,
 ) {
     let in_page = match position {
-        UsagePosition::First => true,
+        UsagePosition::First | UsagePosition::FirstAt(_) => true,
         UsagePosition::Next(cursor) => &record.cursor < cursor,
         UsagePosition::Previous(cursor) => &record.cursor > cursor,
     };

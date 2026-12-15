@@ -16,7 +16,7 @@ use slint::{Timer, TimerMode};
 use windows_sys::Win32::Foundation::HWND;
 
 use crate::app::{Backend, ReportTarget as Kind, SettingsError, SyncStatus, Theme, Update};
-use crate::domain::{Breakdown, GroupBy, Query, Report, SourcePaths};
+use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion, SourcePaths};
 
 use icon::AppIcons;
 pub use win32::run;
@@ -115,6 +115,7 @@ impl Surface {
 }
 
 struct DisplayedReport {
+    version: ReportVersion,
     query: Query,
     data: Box<Report>,
 }
@@ -204,7 +205,7 @@ impl Main {
             .map_or(self.group, |shown| shown.query.group)
     }
 
-    fn apply_report(&mut self, query: Query, data: Box<Report>) {
+    fn apply_report(&mut self, query: Query, data: Box<Report>, version: ReportVersion) {
         let dates_changed = self
             .report
             .as_ref()
@@ -220,7 +221,11 @@ impl Main {
             self.calendar_month = None;
             self.usage_details.clear_period();
         }
-        self.report = Some(DisplayedReport { query, data });
+        self.report = Some(DisplayedReport {
+            version,
+            query,
+            data,
+        });
         self.surface.load = ReportLoad::Idle;
     }
 }
@@ -242,14 +247,14 @@ mod tests {
             start: end.checked_sub_days(Days::new(29)),
             ..week.clone()
         };
-        main.apply_report(week.clone(), Box::default());
+        main.apply_report(week.clone(), Box::default(), ReportVersion::default());
 
         main.range = Range::Month;
         main.surface.load = ReportLoad::Pending(1);
         assert_eq!(main.displayed_dates(), (week.start, week.end));
         assert!(main.displayed_report().is_some());
 
-        main.apply_report(month.clone(), Box::default());
+        main.apply_report(month.clone(), Box::default(), ReportVersion::default());
         assert_eq!(main.displayed_dates(), (month.start, month.end));
         assert!(!main.surface.pending());
     }
@@ -507,11 +512,12 @@ fn drain_updates() {
                         request_id,
                         query,
                         report,
+                        version,
                     } => {
                         if ui.is_open(Kind::Main)
                             && ui.main.surface.load == ReportLoad::Pending(request_id)
                         {
-                            ui.main.apply_report(query, report);
+                            ui.main.apply_report(query, report, version);
                             main_changed = true;
                             usage_reload = true;
                         } else if ui.is_open(Kind::Quick)
@@ -519,6 +525,7 @@ fn drain_updates() {
                         {
                             ui.quick.surface.load = ReportLoad::Idle;
                             ui.quick.report = Some(DisplayedReport {
+                                version,
                                 query,
                                 data: report,
                             });
@@ -553,6 +560,16 @@ fn drain_updates() {
                                 sync_details::Coverage::Ready,
                             );
                             details_changed = true;
+                        }
+                    }
+                    Update::ReportStale { request_id } => {
+                        if ui.is_open(Kind::Main)
+                            && ui.main.usage_details.invalidate(request_id, ui.sync.busy())
+                        {
+                            // Do not loop over a changing database during a long
+                            // import. Its completion already refreshes the views.
+                            refresh |= !ui.sync.busy();
+                            usage_changed = true;
                         }
                     }
                     Update::UsagePage { request_id, page } => {

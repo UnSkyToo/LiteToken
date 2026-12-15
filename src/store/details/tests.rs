@@ -111,6 +111,7 @@ fn token_pages_match_checked_unsigned_totals_across_nulls_in_both_directions() {
                 .unwrap();
                 let total = reported.or_else(|| input?.checked_add(output?));
                 expected.push(UsageCursor {
+                    version: Default::default(),
                     value: total.map(u128::from),
                     timestamp,
                     source: source.to_owned(),
@@ -118,6 +119,10 @@ fn token_pages_match_checked_unsigned_totals_across_nulls_in_both_directions() {
                 });
             }
         }
+    }
+    let version = snapshot_version(db, false).unwrap();
+    for row in &mut expected {
+        row.version = version;
     }
     expected.sort_unstable_by(|a, b| b.cmp(a));
     let read = |position| page(db, &Query::default(), &Utc, TOKENS, &position, false).unwrap();
@@ -157,6 +162,7 @@ fn token_queries_seek_into_deep_ties_without_sorting_or_scanning_the_prefix() {
         (Scan::UnknownTokens, None, 3072),
     ] {
         let cursor = UsageCursor {
+            version: Default::default(),
             value,
             timestamp: 1,
             source: "codex".into(),
@@ -271,4 +277,206 @@ fn sparse_filters_use_small_indexes_and_preserve_ranked_pagination() {
                 .all(|(a, b)| a.cursor == b.cursor)
         );
     }
+}
+
+#[test]
+fn cross_page_corrections_require_a_new_report_and_preserve_all_24_events() {
+    use crate::domain::{Cursor, Source, Tokens, UsageEvent};
+    use std::collections::BTreeSet;
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("跨页 修订.db");
+    let mut store = Store::open(&db).unwrap();
+    let reader = ReportReader::open(&db).unwrap();
+    let record = |id: u64, amount: u64, revision: i64| UsageEvent {
+        source: Source::Gemini,
+        key: format!("id-{id}"),
+        timestamp: id as i64,
+        model: Some("synthetic".to_owned()),
+        tokens: Tokens {
+            total: Some(amount),
+            ..Default::default()
+        },
+        recorded_cost: Some(amount.into()),
+        revision: Some(revision),
+    };
+    let bulk = (1..=24).map(|n| record(n, 10 * n, 1)).collect::<Vec<_>>();
+    store
+        .apply_batch("fixture", &Cursor::default(), &bulk)
+        .unwrap();
+    let all = Query::default();
+    let first_report = reader
+        .report_interruptible(&all, false, || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_report.1.totals.total, Some(3000));
+    let page = |sort, position, pricing| {
+        reader
+            .usage_page(
+                &all,
+                UsageOptions {
+                    sort,
+                    unpriced_only: false,
+                },
+                &position,
+                pricing,
+            )
+            .unwrap()
+    };
+    let options = [UsageSort::Time, UsageSort::Tokens, UsageSort::Cost];
+    let boundaries = options.map(|sort| {
+        let first = page(sort, UsagePosition::FirstAt(first_report.0), false);
+        assert_eq!(first.rows.len(), 12);
+        let next = UsagePosition::Next(first.rows.last().unwrap().cursor.clone());
+        let second = page(sort, next.clone(), false);
+        let previous = UsagePosition::Previous(second.rows[0].cursor.clone());
+        (sort, next, previous)
+    });
+    // Move two records in opposite directions across the page boundary.
+    store
+        .apply_batch(
+            "fixture",
+            &Cursor::default(),
+            &[record(24, 5, 2), record(1, 280, 2)],
+        )
+        .unwrap();
+    let (version, report) = reader
+        .report_interruptible(&all, false, || false)
+        .unwrap()
+        .unwrap();
+    assert_ne!(version, first_report.0);
+    assert_eq!(report.totals.total, Some(3035));
+    for (sort, next, previous) in boundaries {
+        for old in [UsagePosition::FirstAt(first_report.0), next, previous] {
+            let stale = page(sort, old, false);
+            assert!(stale.stale && stale.rows.is_empty() && !stale.has_next && !stale.has_previous);
+        }
+        let first = page(sort, UsagePosition::FirstAt(version), false);
+        let boundary = UsagePosition::Next(first.rows.last().unwrap().cursor.clone());
+        assert!(page(sort, boundary.clone(), true).stale);
+        let second = page(sort, boundary, false);
+        let keys: BTreeSet<_> = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|record| &record.cursor.event_key)
+            .collect();
+        assert_eq!(keys.len(), 24);
+        assert!(!second.has_next);
+    }
+}
+
+#[test]
+fn the_report_and_its_version_share_a_snapshot_across_a_concurrent_commit() {
+    use crate::domain::{Cursor, Source, Tokens, UsageEvent};
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("version.db");
+    let mut writer = Store::open(&path).unwrap();
+    let reader = ReportReader::open(&path).unwrap();
+    let row = UsageEvent {
+        source: Source::Codex,
+        key: "single".into(),
+        model: None,
+        timestamp: 100,
+        tokens: Tokens {
+            total: Some(10),
+            ..Tokens::default()
+        },
+        recorded_cost: None,
+        revision: None,
+    };
+    let mut wrote = false;
+    let query = Query::default();
+    let (before, report) = reader
+        .report_interruptible(&query, false, || {
+            if !wrote {
+                writer
+                    .apply_batch("file", &Cursor::default(), std::slice::from_ref(&row))
+                    .unwrap();
+                wrote = true;
+            }
+            false
+        })
+        .unwrap()
+        .unwrap();
+    assert!(wrote);
+    assert_eq!(report.totals.records, 0);
+    let current = || {
+        reader
+            .report_interruptible(&query, false, || false)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let after = current();
+    assert_ne!(after, before);
+    assert!(
+        reader
+            .usage_page(&query, TOKENS, &UsagePosition::FirstAt(before), false)
+            .unwrap()
+            .stale
+    );
+    // Replaying the same event, moving just a cursor, or rolling back a delete
+    // does not invalidate the committed page.
+    writer
+        .apply_batch(
+            "file",
+            &Cursor {
+                offset: 20,
+                ..Default::default()
+            },
+            &[row],
+        )
+        .unwrap();
+    assert_eq!(current(), after);
+    {
+        let tx = writer.begin_batch().unwrap();
+        tx.0.execute("DELETE FROM usage_events", []).unwrap();
+        assert_eq!(current(), after);
+    }
+    assert_eq!(current(), after);
+    writer
+        .connection
+        .execute("DELETE FROM usage_events", [])
+        .unwrap();
+    assert_ne!(current(), after);
+    assert!(reader.connection.is_autocommit());
+}
+
+#[test]
+fn the_sparse_probe_switches_at_the_documented_candidate_limit() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let db = &store.connection;
+    db.execute_batch(
+        "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id<4096)
+        INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens)
+        SELECT 'codex',printf('%04d',id),1,'stable',id FROM ids;",
+    )
+    .unwrap();
+    let filtered = Query {
+        source: Some("codex".into()),
+        model: Some("stable".into()),
+        ..Query::default()
+    };
+    let scans = || {
+        page_scans(
+            db,
+            &filtered,
+            &timestamp_bounds(&filtered),
+            TOKENS,
+            &UsagePosition::First,
+        )
+        .unwrap()
+    };
+    assert!(matches!(scans(), [Scan::SmallSourceModel]));
+    let first = || page(db, &filtered, &Utc, TOKENS, &UsagePosition::First, false).unwrap();
+    let keys = |page: UsagePage| {
+        page.rows
+            .into_iter()
+            .map(|r| r.cursor.event_key)
+            .collect::<Vec<_>>()
+    };
+    let before = keys(first());
+    db.execute("INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens) VALUES('codex','low',1,'stable',0)",[]).unwrap();
+    assert!(matches!(scans(), [Scan::KnownTokens, Scan::UnknownTokens]));
+    assert_eq!(before, keys(first()));
 }

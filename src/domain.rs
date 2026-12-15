@@ -152,18 +152,30 @@ pub struct UsageOptions {
     pub unpriced_only: bool,
 }
 
+/// Opaque identity of the committed usage and pricing policy used for a read.
+/// Distinct from UI request IDs, which only order work for a particular view.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ReportVersion {
+    pub(crate) database: i64,
+    pub(crate) generation: i64,
+    pub(crate) review_luna: bool,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct UsageCursor {
     pub value: Option<u128>,
     pub timestamp: i64,
     pub source: String,
     pub event_key: String,
+    pub version: ReportVersion,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum UsagePosition {
     #[default]
     First,
+    /// First page of an already displayed overview.
+    FirstAt(ReportVersion),
     Next(UsageCursor),
     Previous(UsageCursor),
 }
@@ -179,6 +191,8 @@ pub struct UsageDetail {
 
 #[derive(Debug, Default)]
 pub struct UsagePage {
+    /// The requested snapshot is no longer available. No rows were read.
+    pub stale: bool,
     pub rows: Vec<UsageDetail>,
     pub has_previous: bool,
     pub has_next: bool,

@@ -20,6 +20,8 @@ pub(super) struct Details {
     number: usize,
     pending: Option<(u64, usize)>,
     failed: bool,
+    waiting_for_sync: bool,
+    restarted: bool,
 }
 
 impl Details {
@@ -39,9 +41,21 @@ impl Details {
     pub(super) fn cancel(&mut self) {
         // Page cursors are only meaningful for the report that supplied them.
         self.pending = None;
+        self.restarted |= self.number > 1;
+        self.waiting_for_sync = false;
         self.page = UsagePage::default();
         self.number = 0;
         self.failed = false;
+    }
+
+    pub(super) fn invalidate(&mut self, id: u64, busy: bool) -> bool {
+        if !self.open || self.pending.is_none_or(|(pending, _)| pending != id) {
+            return false;
+        }
+        self.cancel();
+        self.waiting_for_sync = busy;
+        self.restarted = true;
+        true
     }
 
     pub(super) fn clear_period(&mut self) {
@@ -69,6 +83,7 @@ impl Details {
         if let Some(page) = page.filter(|page| number == 1 || !page.rows.is_empty()) {
             self.page = page;
             self.number = number;
+            self.restarted &= number == 1;
             self.failed = false;
         } else if number == 1 {
             self.page = UsagePage::default();
@@ -188,7 +203,12 @@ fn request(position: UsagePosition, number: usize) {
         }
         if let Some(report) = ui.main.report.as_ref()
             && ui.main.surface.load == ReportLoad::Idle
+            && !ui.main.usage_details.waiting_for_sync
         {
+            let position = match position {
+                UsagePosition::First => UsagePosition::FirstAt(report.version),
+                other => other,
+            };
             ui.next_request = ui.next_request.wrapping_add(1);
             let id = ui.next_request;
             let details = &mut ui.main.usage_details;
@@ -274,7 +294,15 @@ pub(super) fn view(main: &Main) -> UsageDetailsView {
         },
         unpriced_only: details.options.unpriced_only,
         page: format!("第 {} 页", details.number.max(1)).into(),
-        pending: details.pending.is_some(),
+        pending: details.pending.is_some() || details.waiting_for_sync,
+        notice: if details.waiting_for_sync {
+            "用量正在变化，同步完成后会刷新首页。"
+        } else if details.restarted && details.number == 1 && !details.failed {
+            "用量或计价已更新，明细已返回首页。"
+        } else {
+            ""
+        }
+        .into(),
         failed: details.failed || main.surface.failed(),
         has_history: main.displayed_report().is_some_and(|report| {
             report.totals.historical_records > 0
@@ -393,6 +421,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn obsolete_page_waits_at_most_one_sync_and_keeps_the_period() {
+        let mut main = Main::new();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        main.usage_details.open_at(Some((day, day)));
+        main.usage_details.pending = Some((7, 2));
+        main.usage_details.number = 1;
+        main.usage_details.page.has_next = true;
+        assert!(!main.usage_details.invalidate(6, true));
+        assert!(main.usage_details.invalidate(7, true));
+        let waiting = view(&main);
+        assert!(waiting.pending && !waiting.can_next && !waiting.failed);
+        assert!(waiting.notice.as_str().contains("同步完成"));
+        assert!(!main.usage_details.apply(7, Some(UsagePage::default())));
+        main.usage_details.cancel();
+        main.usage_details.pending = Some((8, 1));
+        assert!(main.usage_details.apply(8, Some(UsagePage::default())));
+        let refreshed = view(&main);
+        assert!(refreshed.has_period && !refreshed.pending);
+        assert!(refreshed.notice.as_str().contains("首页"));
+        main.usage_details.leave();
+        assert!(!main.usage_details.invalidate(8, false));
+    }
+
+    #[test]
     fn failed_filter_change_keeps_details_on_the_shown_scope_until_retry() {
         let mut main = Main::new();
         let old = Query {
@@ -400,7 +452,7 @@ mod tests {
             model: Some("model-a".into()),
             ..Query::default()
         };
-        main.apply_report(old, Box::default());
+        main.apply_report(old, Box::default(), Default::default());
         main.usage_details.open_at(None);
         main.usage_details.page.has_next = true;
         main.source = Some("codex".into());
@@ -413,7 +465,7 @@ mod tests {
         assert!(failed.failed && !failed.can_next && !failed.can_previous);
         assert!(needs_report(&main));
         assert_eq!(failed.filters.as_str(), "Claude Code · model-a");
-        main.apply_report(main.query(), Box::default());
+        main.apply_report(main.query(), Box::default(), Default::default());
         assert!(!needs_report(&main));
         assert_eq!(view(&main).filters.as_str(), "Codex CLI · model-b");
     }

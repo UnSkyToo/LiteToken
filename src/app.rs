@@ -48,6 +48,10 @@ pub enum Update {
         request_id: u64,
         query: Query,
         report: Box<Report>,
+        version: crate::domain::ReportVersion,
+    },
+    ReportStale {
+        request_id: u64,
     },
     ReportError {
         request_id: u64,
