@@ -1,26 +1,33 @@
 //! Claude messages can span many checkpoints. A changed prefix is reassembled
 //! in one transaction, while verified appends keep the normal batch limits.
 use super::{
-    BufRead, BufReader, File, Fingerprint, Parser, RolloutFile, ScanError, Source, SourceStats,
-    Store, fs, guard, io, scan_lines, time_stamp, versioned_checkpoint,
+    BufRead, BufReader, Cursor, File, Fingerprint, Parser, RolloutFile, ScanError, Source,
+    SourceStats, Store, change, io, scan_lines, versioned_checkpoint,
 };
 use crate::store::UsageBatch;
 
-pub(super) const PENDING: &str = "pending:";
-
-pub(super) fn stamp(
+// A missing stamp never authorizes the fast path, even when the saved guard
+// is empty (an unsupported filesystem or a partially committed scan).
+pub(super) fn verify_prefix(
     reader: &mut BufReader<File>,
-    offset: u64,
-    metadata: &fs::Metadata,
-) -> io::Result<String> {
-    let physical = guard(reader, offset, metadata.created().ok())?;
-    let modified = time_stamp(metadata.modified().ok());
-    Ok(format!("{physical}:{:x}:{modified:x}", metadata.len()))
+    cursor: &Cursor,
+    stamp: Option<&str>,
+    stats: &mut SourceStats,
+) -> io::Result<Option<Fingerprint>> {
+    if !stats.verify_contents && stamp.is_some_and(|s| change::reusable(&cursor.guard, s)) {
+        return Ok(None);
+    }
+    let prefix = Fingerprint::default().through(reader, cursor.offset)?;
+    #[cfg(test)]
+    {
+        stats.claude_verified_bytes += prefix.length();
+    }
+    Ok(Some(prefix))
 }
 
 pub(super) struct Log<'a> {
     pub reader: BufReader<File>,
-    pub metadata: fs::Metadata,
+    pub stamp: Option<String>,
     pub complete_size: u64,
     pub rollout: RolloutFile,
     pub file_key: &'a str,
@@ -38,14 +45,15 @@ impl Log<'_> {
     ) -> Result<(), ScanError> {
         let origin = self.rollout.physical_id().unwrap_or(self.file_key);
         let commit = |batch: UsageBatch<'_>,
-                      reader: &mut DigestReader<'_>,
-                      parser: &Parser,
-                      pending: bool|
+                      reader: &DigestReader<'_>,
+                      parser: &Parser|
          -> Result<(), ScanError> {
             let mut cursor = versioned_checkpoint(Source::Claude, parser, reader.digest.length());
-            cursor.guard = stamp(reader.inner, cursor.offset, &self.metadata)?;
-            if pending {
-                cursor.guard.insert_str(0, PENDING);
+            // A crash between batches must not mark unread full lines as seen.
+            if cursor.offset == self.complete_size
+                && let Some(stamp) = &self.stamp
+            {
+                cursor.guard = change::verified(stamp);
             }
             batch.record_rollout(
                 self.file_key,
@@ -53,6 +61,7 @@ impl Log<'_> {
                 false,
                 &self.rollout.identity(reader.digest),
             )?;
+            batch.record_claude_prefix(origin, self.file_key)?;
             batch.commit(self.file_key, &cursor)?;
             Ok(())
         };
@@ -61,7 +70,13 @@ impl Log<'_> {
             inner: &mut self.reader,
             digest: fingerprint,
         };
-        if start == 0 && (self.rollout.known_handle() || self.upgrading) {
+        // Resolution can match a different file at the same path before
+        // consulting moved handles. A known origin read from zero must replay.
+        if start == 0
+            && (self.rollout.known_handle()
+                || self.upgrading
+                || store.has_claude_history(origin)?)
+        {
             let batch = store.begin_batch()?;
             let mut changes = 0;
             let mut skipped = 0;
@@ -82,31 +97,37 @@ impl Log<'_> {
             }
             // A writer may have appended while the replay was in flight. Only
             // publish the snapshot if the bytes we consumed still match.
-            let latest = reader.inner.get_ref().metadata()?;
-            if (latest.len() != self.metadata.len()
-                || latest.modified().ok() != self.metadata.modified().ok()
-                || latest.modified().is_err())
-                && Fingerprint::default().through(reader.inner, end)? != reader.digest
-            {
-                return Err(ScanError::File);
+            if self.stamp.is_none() || change::stamp(reader.inner.get_ref()) != self.stamp {
+                #[cfg(test)]
+                {
+                    stats.claude_verified_bytes += end;
+                }
+                if Fingerprint::default().through(reader.inner, end)? != reader.digest {
+                    return Err(ScanError::File);
+                }
             }
-            let (published, pending) = batch.finish_claude_replay(origin, self.upgrading)?;
-            changes += published;
-            commit(batch, &mut reader, &parser, pending)?;
+            changes += batch.finish_claude_replay(origin, self.upgrading)?;
+            commit(batch, &reader, &parser)?;
             stats.changes += changes;
             stats.skipped += skipped;
         } else {
             let mut saved = start;
-            scan_lines(
+            let (end, _) = scan_lines(
                 &mut reader,
                 self.complete_size,
                 parser,
                 start,
                 |reader, offset, parser, events, count| {
+                    // The writer may truncate a once-complete line after
+                    // discovery. read_line consumed its tail but the parser
+                    // did not accept it. Never checkpoint inside that line.
+                    if reader.digest.length() != offset {
+                        return Err(ScanError::File);
+                    }
                     if saved != offset {
                         let batch = store.begin_batch()?;
                         let changes = batch.write_ingested(events, Some(origin))?;
-                        commit(batch, reader, parser, false)?;
+                        commit(batch, reader, parser)?;
                         saved = offset;
                         stats.changes += changes;
                     }
@@ -115,13 +136,20 @@ impl Log<'_> {
                     Ok(())
                 },
             )?;
+            if end != self.complete_size {
+                return Err(ScanError::File);
+            }
+        }
+        #[cfg(test)]
+        {
+            stats.claude_parsed_bytes += reader.digest.length() - start;
         }
         Ok(())
     }
 }
 
 // Hash exactly what the parser consumed, including skipped and oversized lines.
-// Checkpoint reads go directly to the inner reader so they don't extend the hash.
+// Validation reads go directly to the inner reader so they don't extend the hash.
 struct DigestReader<'a> {
     inner: &'a mut BufReader<File>,
     digest: Fingerprint,

@@ -1,9 +1,9 @@
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Store, UsageBatch, decode_count, encode_count, write::EventWriter};
 use crate::adapters::claude::{Observation, normalize_claude_usage};
 use crate::domain::{Source, Tokens, UsageEvent};
-use crate::ingestion::has_usage;
+use crate::ingestion::{counter_values, has_usage};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS claude_observations (
@@ -46,6 +46,26 @@ CREATE TABLE IF NOT EXISTS claude_pending (
 ";
 
 impl Store {
+    pub(crate) fn has_claude_history(&self, origin: &str) -> rusqlite::Result<bool> {
+        // A v7 origin may still have observations but no v8 prefix checkpoint.
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM claude_prefixes WHERE origin=?1)
+                     OR EXISTS(SELECT 1 FROM claude_observations WHERE origin=?1)",
+            )?
+            .query_row([origin], |row| row.get(0))
+    }
+
+    pub(crate) fn claude_prefix_matches(&self, origin: &str, key: &str) -> rusqlite::Result<bool> {
+        self.connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM claude_prefixes p JOIN rollout_files f
+             ON p.content_length=f.content_length AND p.content_hash=f.content_hash
+             WHERE p.origin=?1 AND f.cursor_key=?2)",
+            )?
+            .query_row(params![origin, key], |row| row.get(0))
+    }
+
     pub(crate) fn claude_conflicts(&self) -> rusqlite::Result<u64> {
         self.connection
             .query_row("SELECT COUNT(*) FROM claude_unverified", [], |row| {
@@ -55,9 +75,14 @@ impl Store {
     }
 }
 
-struct Replay {
-    upgrading: bool,
-    remaining: i64,
+enum Scan {
+    Append,
+    Replay { upgrading: bool },
+}
+
+enum Evidence {
+    Published,
+    Pending,
 }
 
 impl Observation {
@@ -76,9 +101,29 @@ impl Observation {
             fragments: row.get(8)?,
         })
     }
+
+    fn missing_fields(&self, previous: &Self) -> bool {
+        (self.model.is_none() && previous.model.is_some())
+            || (self.usage.cache_write_extended.is_none()
+                && previous.usage.cache_write_extended.is_some())
+            || counter_values(self.usage)
+                .into_iter()
+                .zip(counter_values(previous.usage))
+                .any(|(new, old)| new.is_none() && old.is_some())
+    }
 }
 
 impl UsageBatch<'_> {
+    pub(crate) fn record_claude_prefix(&self, origin: &str, key: &str) -> rusqlite::Result<()> {
+        self.0
+            .prepare_cached(
+                "INSERT OR REPLACE INTO claude_prefixes
+             SELECT ?1, content_length, content_hash FROM rollout_files WHERE cursor_key=?2",
+            )?
+            .execute(params![origin, key])?;
+        Ok(())
+    }
+
     // An empty origin is transaction-local staging during a complete replay.
     // Normal appends update just the affected message in the physical file.
     pub(super) fn observe_claude(
@@ -95,23 +140,33 @@ impl UsageBatch<'_> {
             timestamp: event.timestamp,
             fragments: 1,
         };
-        self.save_claude(writer, &event.key, observation, origin, legacy_key, None)
+        self.save_claude(
+            writer,
+            &event.key,
+            observation,
+            origin,
+            legacy_key,
+            Scan::Append,
+        )
     }
 
     pub(crate) fn finish_claude_replay(
         &self,
         origin: &str,
         upgrading: bool,
-    ) -> rusqlite::Result<(usize, bool)> {
-        // The writer may have stopped between fragments, even at a newline.
-        // Retained evidence must not become the baseline for a later append.
-        let mut replay = Replay {
-            upgrading,
-            remaining: self
-                .0
-                .prepare_cached("SELECT COUNT(*) FROM claude_observations WHERE origin = ?1")?
-                .query_row([origin], |row| row.get(0))?,
-        };
+    ) -> rusqlite::Result<usize> {
+        // A new prefix supersedes all earlier partial reconstructions. An
+        // absent message has zero fragments here, regardless of its projection.
+        self.0
+            .execute("DELETE FROM claude_pending WHERE origin=?1", [origin])?;
+        self.0.execute(
+            "INSERT INTO claude_pending(event_key, origin, fragments, timestamp)
+             SELECT event_key, origin, 0, ?2 FROM claude_observations old
+             WHERE origin=?1 AND NOT EXISTS (
+                 SELECT 1 FROM claude_observations staged
+                 WHERE staged.origin='' AND staged.event_key=old.event_key)",
+            params![origin, i64::MAX],
+        )?;
         let mut writer = EventWriter::new(&self.0)?;
         let mut changes = 0;
         let mut after = String::new();
@@ -133,13 +188,13 @@ impl UsageBatch<'_> {
                     observation,
                     origin,
                     None,
-                    Some(&mut replay),
+                    Scan::Replay { upgrading },
                 )?;
             }
         }
         self.0
             .execute("DELETE FROM claude_observations WHERE origin = ''", [])?;
-        Ok((changes, replay.remaining != 0))
+        Ok(changes)
     }
 
     fn save_claude(
@@ -149,7 +204,7 @@ impl UsageBatch<'_> {
         mut observation: Observation,
         origin: &str,
         legacy_key: Option<&str>,
-        mut replay: Option<&mut Replay>,
+        scan: Scan,
     ) -> rusqlite::Result<usize> {
         let mut others = Observation {
             usage: Tokens::default(),
@@ -176,23 +231,10 @@ impl UsageBatch<'_> {
                 let previous = Observation::read(row)?;
                 let file: Option<String> = row.get(9)?;
                 if file.as_deref() == Some(origin) {
-                    if let Some(scan) = replay.as_deref_mut()
-                        && observation.can_revise(&previous)
-                    {
-                        scan.remaining -= 1;
-                        observation.revise(previous);
-                        revised = true;
-                    } else {
-                        // Shorter replays could be truncations or contain broken rows.
-                        observation.fragments = if replay.is_some() {
-                            previous.fragments
-                        } else {
-                            observation.fragments + previous.fragments
-                        };
-                        observation.merge(previous);
-                    }
+                    revised =
+                        self.merge_claude_prefix(key, origin, &mut observation, previous, &scan)?;
                 } else if file.is_none()
-                    && replay.as_ref().is_some_and(|scan| scan.upgrading)
+                    && matches!(scan, Scan::Replay { upgrading: true })
                     && previous.usage == observation.usage
                     && previous.model == observation.model
                     && self.matches_prior_usage(key, &observation)?
@@ -228,25 +270,7 @@ impl UsageBatch<'_> {
                 .prepare_cached("INSERT OR IGNORE INTO claude_unverified VALUES (?1)")?
                 .execute([key])?;
         }
-        let raw = observation.usage;
-        self.0
-            .prepare_cached(
-                "INSERT OR REPLACE INTO claude_observations VALUES
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?
-            .execute(params![
-                key,
-                origin,
-                observation.fragments,
-                observation.timestamp,
-                observation.model,
-                encode_count(raw.input),
-                encode_count(raw.output),
-                encode_count(raw.total),
-                encode_count(raw.cache_read),
-                encode_count(raw.cache_write),
-                encode_count(raw.cache_write_extended)
-            ])?;
+        self.store_claude_observation(key, origin, &observation, Evidence::Published)?;
         if origin.is_empty() {
             return Ok(0);
         }
@@ -281,6 +305,87 @@ impl UsageBatch<'_> {
             return Ok(changed);
         }
         writer.save_projection(&event, replace)
+    }
+
+    // Only merge appended lines with fragments that actually occur in this
+    // prefix. Historical counters retained for display must never enter that
+    // accumulator, even across restarts or a second truncation.
+    fn merge_claude_prefix(
+        &self,
+        key: &str,
+        origin: &str,
+        current: &mut Observation,
+        previous: Observation,
+        scan: &Scan,
+    ) -> rusqlite::Result<bool> {
+        if matches!(scan, Scan::Append) {
+            let pending = if origin.is_empty() {
+                None
+            } else {
+                self.0.prepare_cached(
+                    "SELECT input_tokens, output_tokens, reported_total, cache_read_tokens,
+                            cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments
+                     FROM claude_pending WHERE event_key=?1 AND origin=?2",
+                )?.query_row(params![key, origin], Observation::read).optional()?
+            };
+            let Some(prefix) = pending else {
+                current.fragments += previous.fragments;
+                current.merge(previous);
+                return Ok(false);
+            };
+            current.fragments += prefix.fragments;
+            current.merge(prefix);
+        }
+
+        let revise = current.can_revise(&previous);
+        if !revise || current.missing_fields(&previous) {
+            self.store_claude_observation(key, origin, current, Evidence::Pending)?;
+        } else if matches!(scan, Scan::Append) {
+            self.0
+                .prepare_cached("DELETE FROM claude_pending WHERE event_key=?1 AND origin=?2")?
+                .execute(params![key, origin])?;
+        }
+        if revise {
+            current.revise(previous);
+        } else {
+            current.fragments = previous.fragments;
+            current.merge(previous);
+        }
+        Ok(revise)
+    }
+
+    fn store_claude_observation(
+        &self,
+        key: &str,
+        origin: &str,
+        observation: &Observation,
+        evidence: Evidence,
+    ) -> rusqlite::Result<()> {
+        let sql = match evidence {
+            Evidence::Published => {
+                "INSERT OR REPLACE INTO claude_observations VALUES
+                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            }
+            Evidence::Pending => {
+                "INSERT OR REPLACE INTO claude_pending VALUES
+                (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            }
+        };
+        let raw = observation.usage;
+        self.0.prepare_cached(sql)?.execute(params![
+            key,
+            origin,
+            observation.fragments,
+            observation.timestamp,
+            observation.model,
+            encode_count(raw.input),
+            encode_count(raw.output),
+            encode_count(raw.total),
+            encode_count(raw.cache_read),
+            encode_count(raw.cache_write),
+            encode_count(raw.cache_write_extended)
+        ])?;
+        Ok(())
     }
 
     fn matches_prior_usage(&self, key: &str, observation: &Observation) -> rusqlite::Result<bool> {

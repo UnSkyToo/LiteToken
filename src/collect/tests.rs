@@ -3,6 +3,8 @@ use std::io::Write;
 use super::*;
 use crate::domain::Query;
 
+mod claude_pending;
+
 fn claude(id: &str, input: u64) -> String {
     format!(
         r#"{{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{{"id":"{id}","model":"claude-test","usage":{{"input_tokens":{input},"output_tokens":7,"cache_read_input_tokens":10,"cache_creation_input_tokens":0}}}}}}"#
@@ -1027,7 +1029,8 @@ fn claude_middle_corrections_match_a_fresh_import_and_resume_after_append() {
         if count == 2 {
             body.push('\n');
         }
-        replace_claude_log(&log, &body, version);
+        // Equal lengths and mtime, and the edits are beyond both edge guards.
+        replace_claude_log(&log, &body, 1);
         for db in [&database, &temp.path().join(format!("fresh-{version}"))] {
             let mut store = Store::open(db).unwrap();
             let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
@@ -1229,7 +1232,7 @@ fn claude_inflight_replay_rejects_a_changed_prefix_but_allows_a_later_append() {
             &mut |_| write(),
         )
     };
-    let result = scan(&mut store, &|| replace_claude_log(&log, &body(11), 3));
+    let result = scan(&mut store, &|| replace_claude_log(&log, &body(11), 2));
     assert!(matches!(result, Err(ScanError::File)));
     assert_eq!(store.cursor(&file.key).unwrap(), original);
     assert_eq!(
@@ -1354,7 +1357,8 @@ fn claude_truncated_replay_resumes_without_counting_retained_fragments_again() {
         let mut append = fs::OpenOptions::new().append(true).open(&log).unwrap();
         append.write_all(&revised.as_bytes()[split..]).unwrap();
         drop(append);
-        scan(11, 1);
+        // The broken header was already diagnosed during the replay.
+        scan(11, 0);
         scan(11, 0);
         writeln!(
             fs::OpenOptions::new().append(true).open(&log).unwrap(),

@@ -44,6 +44,10 @@ pub(crate) struct SourceStats {
     pub conflicts: u64,
     pub skipped: u64,
     pub io_errors: u64,
+    #[cfg(test)]
+    pub claude_verified_bytes: u64,
+    #[cfg(test)]
+    pub claude_parsed_bytes: u64,
 }
 
 impl SourceStats {
@@ -328,6 +332,11 @@ fn scan_file(
     let path = &entry.path;
     let file_key = entry.key.as_str();
     let file = File::open(path)?;
+    let claude_stamp = if source == Source::Claude {
+        change::stamp(&file)
+    } else {
+        None
+    };
     let metadata = file.metadata()?;
     let size = metadata.len();
     let created = metadata.created().ok();
@@ -349,38 +358,37 @@ fn scan_file(
         && rollout.cursor_matches_handle()
         && guard(&mut reader, cursor.offset, created)? == cursor.guard;
     let mut reuse_stable_scope = false;
-    if source == Source::Claude
-        && current_format
-        && cursor.offset != 0
-        && rollout.cursor_matches_handle()
-        && rollout.has_prefix_at(cursor.offset)
-        && cursor.offset <= size
-    {
-        let mut observed = claude::stamp(&mut reader, cursor.offset, &metadata)?;
-        let pending = cursor.guard.starts_with(claude::PENDING);
-        if pending {
-            observed.insert_str(0, claude::PENDING);
-        }
-        if observed != cursor.guard || metadata.modified().is_err() {
-            let prefix = Fingerprint::default().through(&mut reader, cursor.offset)?;
-            checked_prefix = Some(prefix);
-            if !rollout.matches_saved_prefix(prefix) {
+    if source == Source::Claude {
+        let origin = rollout.physical_id().unwrap_or(file_key);
+        if !current_format
+            || cursor.offset == 0
+            || !rollout.cursor_matches_handle()
+            || !rollout.has_prefix_at(cursor.offset)
+            || cursor.offset > size
+        {
+            cursor = Cursor::default();
+        } else {
+            // Older databases and stale paths of a moved file lack evidence
+            // that the physical file's fragments belong to this checkpoint.
+            if store.claude_prefix_matches(origin, file_key)? {
+                let reusable = claude_stamp.as_deref().filter(|_| cursor.offset == size);
+                checked_prefix = claude::verify_prefix(&mut reader, &cursor, reusable, stats)?;
+                if checked_prefix.is_none() {
+                    return Ok(());
+                }
+            }
+            if checked_prefix.is_none_or(|prefix| !rollout.matches_saved_prefix(prefix)) {
                 // Stable-only files have no offset keys to retire on correction.
                 reuse_stable_scope = !Parser::new(source, "", Some(parser_state(source, &cursor)))
                     .uses_file_namespace();
                 cursor = Cursor::default();
             } else if cursor.offset == complete_line_end(&mut reader, cursor.offset, size)? {
-                cursor.guard = observed;
-                store.begin_batch()?.commit(file_key, &cursor)?;
+                if let Some(stamp) = claude_stamp {
+                    cursor.guard = change::verified(&stamp);
+                    store.begin_batch()?.commit(file_key, &cursor)?;
+                }
                 return Ok(());
-            } else if pending {
-                // The old prefix matches, but its published counters still
-                // include fragments beyond this checkpoint. Reassemble them.
-                reuse_stable_scope = true;
-                cursor = Cursor::default();
             }
-        } else if pending {
-            return Ok(());
         }
     } else if legacy.is_some()
         || !current_format
@@ -411,6 +419,10 @@ fn scan_file(
                 return Ok(Some(prefix));
             }
             checked_prefix = Some(Fingerprint::default().through(&mut reader, length)?);
+            #[cfg(test)]
+            if source == Source::Claude {
+                stats.claude_verified_bytes += length;
+            }
             Ok(checked_prefix)
         },
     )?;
@@ -467,7 +479,7 @@ fn scan_file(
     if source == Source::Claude {
         return claude::Log {
             reader,
-            metadata,
+            stamp: claude_stamp,
             complete_size,
             rollout,
             file_key,
