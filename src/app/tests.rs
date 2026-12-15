@@ -88,6 +88,13 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
         backend.updates.recv_timeout(interval * 3),
         Err(RecvTimeoutError::Timeout)
     ));
+    backend.set_codex_review_luna(true);
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::ConfigError)
+    ));
+    assert!(!backend.codex_review_luna());
+    assert!(backend.flush_preferences().is_err());
     assert_eq!(fs::read(&settings).unwrap(), malformed);
 
     let absent = directory
@@ -269,11 +276,13 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
     }
 
     let Backend {
+        preferences,
         requests,
         report_ready,
         updates,
         ..
     } = backend;
+    drop(preferences);
     drop(requests);
     drop(report_ready);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -397,6 +406,15 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
         }
     }
 
+    // A real SQLite write lock must not hold up either preference command.
+    backend.set_settings(backend.paths(), Theme::ClassicTeal, 7);
+    backend.set_codex_review_luna(true);
+    backend.flush_preferences().unwrap();
+    let (saved, error) = load_preferences(database.parent().unwrap());
+    assert!(!error);
+    assert_eq!(saved.theme, Theme::ClassicTeal);
+    assert!(saved.codex_review_luna);
+
     batch.commit("pending", &Cursor::default()).unwrap();
     drop(writer);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -417,11 +435,13 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     assert_both_reports(&backend, [(4, &claude, 62), (5, &all, 92)]);
 
     let Backend {
+        preferences,
         requests,
         report_ready,
         updates,
         ..
     } = backend;
+    drop(preferences);
     drop(requests);
     drop(report_ready);
     assert!(matches!(
@@ -579,4 +599,222 @@ fn idle_release_acknowledges_the_reader_and_allows_a_fresh_request() {
     ));
     backend.request_report(ReportTarget::Quick, 2, query.clone());
     assert_eq!(await_report(&backend, 2, &query).totals.records, 0);
+}
+
+fn synthetic_backend(interval: Duration) -> (tempfile::TempDir, Backend) {
+    let directory = tempfile::tempdir().unwrap();
+    let absent = directory.path().join("missing").display().to_string();
+    let paths = SourcePaths {
+        claude: directory
+            .path()
+            .join("合成 日志.jsonl")
+            .display()
+            .to_string(),
+        codex: absent.clone(),
+        opencode: absent.clone(),
+        gemini: absent.clone(),
+        antigravity: absent,
+    };
+    save_preferences(
+        directory.path(),
+        &Preferences {
+            paths,
+            ..Preferences::default()
+        },
+    )
+    .unwrap();
+    let backend = Backend::open_in(directory.path().to_owned(), interval).unwrap();
+    (directory, backend)
+}
+
+// Pause one worker after each publication. Dropping the sender lets it run
+// freely again. Other workers keep their own wakeups.
+fn step_worker(backend: &Backend, name: &'static str) -> Sender<()> {
+    let (step, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    backend.set_waker(move || {
+        if thread::current().name() == Some(name) {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }
+    });
+    step
+}
+
+fn receive(backend: &Backend) -> Update {
+    backend
+        .updates
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+}
+
+fn finish_sync(backend: &Backend, step: Option<&Sender<()>>) -> SyncSummary {
+    loop {
+        match receive(backend) {
+            Update::Sync(SyncStatus::Finished(summary)) => return summary,
+            Update::Sync(SyncStatus::Searching | SyncStatus::Progress { .. }) => {
+                if let Some(step) = step {
+                    step.send(()).unwrap();
+                }
+            }
+            _ => panic!("expected a successful sync"),
+        }
+    }
+}
+
+#[test]
+fn manual_request_upgrades_a_queued_automatic_check_during_throttling() {
+    let (_directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let step = step_worker(&backend, "litetoken-sync");
+    backend.sync(true);
+    assert_eq!(finish_sync(&backend, Some(&step)).files, 0);
+    // Hold the first Finished callback until both requests are queued.
+    let path = backend.paths().claude;
+    fs::write(path, concat!(
+        r#"{"type":"assistant","timestamp":"2026-12-09T03:00:00Z","message":{"id":"second","model":"synthetic","usage":{"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        "\n",
+    )).unwrap();
+    backend.sync(false);
+    backend.sync(true);
+    backend.sync(false);
+    drop(step);
+    assert!(finish_sync(&backend, None).found);
+    assert_eq!(backend.source_sync(Source::Claude).1.unwrap().files, 1);
+    backend.request_report(ReportTarget::Main, 4, Query::default());
+    let report = await_report(&backend, 4, &Query::default());
+    assert_eq!((report.totals.records, report.totals.total), (1, Some(8)));
+    backend.sync(false);
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+}
+
+#[test]
+fn manual_requests_during_a_periodic_scan_reserve_one_follow_up() {
+    let (_directory, backend) = synthetic_backend(Duration::from_millis(400));
+    let step = step_worker(&backend, "litetoken-sync");
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::Searching)
+    ));
+    for _ in 0..32 {
+        backend.sync(true);
+        backend.sync(false);
+    }
+    drop(step);
+    finish_sync(&backend, None);
+    // A missing follow-up must not pass by waiting for the next periodic scan.
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(200)),
+        Ok(Update::Sync(SyncStatus::Searching))
+    ));
+    finish_sync(&backend, None);
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+}
+
+#[test]
+fn changed_paths_discard_in_flight_diagnostics_and_trigger_a_fresh_scan() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let step = step_worker(&backend, "litetoken-sync");
+    backend.sync(true);
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::Searching)
+    ));
+    let mut paths = backend.paths();
+    paths.claude = directory.path().join("新 日志.jsonl").display().to_string();
+    fs::write(&paths.claude, "").unwrap();
+    backend.set_settings(paths.clone(), Theme::WarmIndigo, 20);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 20,
+            saved: true
+        }
+    ));
+    assert!(backend.source_sync(Source::Claude).1.is_none());
+    drop(step);
+    assert_eq!(finish_sync(&backend, None).files, 1);
+    let state = load_sync_state(directory.path(), &paths);
+    assert_eq!(state.source_sync["claude"].paths, vec![paths.claude]);
+}
+
+#[test]
+fn closing_during_a_blocked_scan_drains_preference_changes_in_order() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let step = step_worker(&backend, "litetoken-sync");
+    backend.sync(true);
+    assert!(matches!(
+        receive(&backend),
+        Update::Sync(SyncStatus::Searching)
+    ));
+    backend.set_settings(backend.paths(), Theme::WarmIndigo, 7);
+    backend.set_codex_review_luna(true);
+    backend.set_settings(backend.paths(), Theme::ClassicTeal, 8);
+    drop(backend);
+    let (saved, error) = load_preferences(directory.path());
+    assert!(!error);
+    assert_eq!(saved.theme, Theme::ClassicTeal);
+    assert!(saved.codex_review_luna);
+    drop(step);
+}
+
+#[test]
+fn explicit_flush_reports_a_timeout_and_drop_does_not_wait_twice() {
+    let (_directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let step = step_worker(&backend, "litetoken-preferences");
+    backend.set_settings(backend.paths(), Theme::WarmIndigo, 7);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 7,
+            saved: true
+        }
+    ));
+    backend.set_codex_review_luna(true);
+    assert!(backend.flush_preferences().is_err());
+    assert!(!backend.codex_review_luna());
+    let start = Instant::now();
+    drop(backend);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(step);
+}
+
+#[test]
+fn failed_preference_writes_keep_the_previous_snapshot_until_retried() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let blocker = tempfile::Builder::new()
+        .prefix("settings.json.tmp")
+        .rand_bytes(0)
+        .tempdir_in(directory.path())
+        .unwrap();
+    backend.set_settings(backend.paths(), Theme::ClassicTeal, 5);
+    backend.set_codex_review_luna(true);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 5,
+            saved: false
+        }
+    ));
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsError(SettingsError::Pricing)
+    ));
+    assert!(backend.flush_preferences().is_err());
+    assert_eq!(backend.theme(), Theme::NeutralBlue);
+    assert!(!backend.codex_review_luna());
+    blocker.close().unwrap();
+    backend.set_codex_review_luna(true);
+    assert!(backend.flush_preferences().is_err());
+    assert!(backend.codex_review_luna());
+    backend.set_settings(backend.paths(), Theme::ClassicTeal, 6);
+    backend.flush_preferences().unwrap();
+    let (saved, error) = load_preferences(directory.path());
+    assert!(!error);
+    assert!(saved.codex_review_luna);
+    assert_eq!(saved.theme, Theme::ClassicTeal);
 }

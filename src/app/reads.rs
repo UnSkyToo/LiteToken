@@ -471,6 +471,7 @@ mod tests {
         let settings = Mutex::new(SettingsState {
             preferences: Preferences::default(),
             sync: SyncState::default(),
+            ..SettingsState::default()
         });
         let (ready, wakeups) = mpsc::channel();
         let (updates, received) = mpsc::channel();

@@ -1,0 +1,196 @@
+use std::cell::Cell;
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use super::settings::{Preferences, SettingsState, backup_settings, save_preferences};
+use super::{SettingsError, SyncRequests, Theme, Update, UpdateSender};
+use crate::domain::SourcePaths;
+
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum Request {
+    Settings(SourcePaths, Option<(u64, Theme)>),
+    CodexReviewPricing(bool),
+    Flush(Sender<bool>),
+}
+
+pub(super) struct PreferenceWriter {
+    requests: Sender<Request>,
+    updates: UpdateSender,
+    unconfirmed: Cell<bool>,
+}
+
+impl PreferenceWriter {
+    pub(super) fn start(
+        directory: PathBuf,
+        settings: Arc<Mutex<SettingsState>>,
+        updates: UpdateSender,
+        sync: SyncRequests,
+    ) -> Result<Self, String> {
+        let (requests, incoming) = mpsc::channel();
+        let worker = Worker {
+            directory,
+            settings,
+            updates: updates.clone(),
+            sync,
+        };
+        thread::Builder::new()
+            .name("litetoken-preferences".into())
+            .spawn(move || worker.run(incoming))
+            .map_err(|_| "无法启动 LiteToken 设置保存线程。".to_owned())?;
+        Ok(Self {
+            requests,
+            updates,
+            unconfirmed: Cell::new(false),
+        })
+    }
+
+    pub(super) fn set_settings(&self, paths: SourcePaths, selection: Option<(u64, Theme)>) {
+        self.unconfirmed.set(true);
+        if self
+            .requests
+            .send(Request::Settings(paths, selection))
+            .is_err()
+        {
+            self.updates.settings_finished(selection, false);
+        }
+    }
+
+    pub(super) fn set_pricing(&self, enabled: bool) {
+        self.unconfirmed.set(true);
+        if self
+            .requests
+            .send(Request::CodexReviewPricing(enabled))
+            .is_err()
+        {
+            self.updates
+                .publish(Update::SettingsError(SettingsError::Pricing));
+        }
+    }
+
+    pub(super) fn flush(&self) -> Result<(), String> {
+        self.unconfirmed.set(false);
+        let (reply, result) = mpsc::channel();
+        let _ = self.requests.send(Request::Flush(reply));
+        match result.recv_timeout(FLUSH_TIMEOUT) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("部分设置或计价选项未能保存，请重新打开 LiteToken 检查。".into()),
+            Err(_) => Err("未能确认设置和计价选项已保存，请重新打开 LiteToken 检查。".into()),
+        }
+    }
+}
+
+impl Drop for PreferenceWriter {
+    fn drop(&mut self) {
+        // The desktop calls flush explicitly to report errors. Other callers
+        // still get the same bounded wait unless they already did so.
+        if self.unconfirmed.get() {
+            let _ = self.flush();
+        }
+    }
+}
+
+impl UpdateSender {
+    fn settings_finished(&self, selection: Option<(u64, Theme)>, saved: bool) {
+        if let Some((request_id, _)) = selection {
+            self.publish(Update::SettingsFinished { request_id, saved });
+        } else if !saved {
+            self.publish(Update::SettingsError(SettingsError::Save));
+        }
+    }
+}
+
+struct Worker {
+    directory: PathBuf,
+    settings: Arc<Mutex<SettingsState>>,
+    updates: UpdateSender,
+    sync: SyncRequests,
+}
+
+impl Worker {
+    fn run(self, requests: Receiver<Request>) {
+        // A successful write to one category cannot acknowledge a failed
+        // change to the other. Retrying that change clears its own error.
+        let mut settings_saved = true;
+        let mut pricing_saved = true;
+        for request in requests {
+            match request {
+                Request::Settings(paths, selection) => {
+                    let result = self.apply_settings(paths, selection);
+                    settings_saved = result.is_ok();
+                    self.updates.settings_finished(selection, settings_saved);
+                    if matches!(result, Ok(true)) {
+                        self.sync.request(true);
+                    }
+                }
+                Request::CodexReviewPricing(enabled) => {
+                    pricing_saved = self.apply_pricing(enabled);
+                }
+                Request::Flush(reply) => {
+                    let _ = reply.send(settings_saved && pricing_saved);
+                }
+            }
+        }
+    }
+
+    fn apply_pricing(&self, enabled: bool) -> bool {
+        let (mut preferences, config_error) = self.snapshot();
+        if config_error {
+            self.updates
+                .publish(Update::Sync(super::SyncStatus::ConfigError));
+            return false;
+        }
+        preferences.codex_review_luna = enabled;
+        if save_preferences(&self.directory, &preferences).is_err() {
+            self.updates
+                .publish(Update::SettingsError(SettingsError::Pricing));
+            return false;
+        }
+        self.settings.lock().unwrap().preferences = preferences;
+        self.updates.publish(Update::CodexReviewPricingChanged);
+        true
+    }
+
+    fn snapshot(&self) -> (Preferences, bool) {
+        let settings = self.settings.lock().unwrap();
+        (settings.preferences.clone(), settings.config_error)
+    }
+
+    fn apply_settings(
+        &self,
+        paths: SourcePaths,
+        selection: Option<(u64, Theme)>,
+    ) -> io::Result<bool> {
+        let paths = SourcePaths {
+            claude: paths.claude.trim().to_owned(),
+            codex: paths.codex.trim().to_owned(),
+            opencode: paths.opencode.trim().to_owned(),
+            gemini: paths.gemini.trim().to_owned(),
+            antigravity: paths.antigravity.trim().to_owned(),
+        };
+        let (mut preferences, config_error) = self.snapshot();
+        let changed = paths != preferences.paths;
+        let resync = config_error || selection.is_none() || changed;
+        let theme = selection.map_or(preferences.theme, |(_, theme)| theme);
+        if resync || theme != preferences.theme {
+            preferences.paths = paths;
+            preferences.theme = theme;
+            if config_error {
+                backup_settings(&self.directory)?;
+            }
+            save_preferences(&self.directory, &preferences)?;
+            let mut settings = self.settings.lock().unwrap();
+            if changed || config_error {
+                settings.paths_generation = settings.paths_generation.wrapping_add(1);
+                settings.sync.apply_paths(&preferences.paths);
+            }
+            settings.preferences = preferences;
+            settings.config_error = false;
+        }
+        Ok(resync)
+    }
+}

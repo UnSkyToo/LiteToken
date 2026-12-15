@@ -1,3 +1,4 @@
+mod preferences;
 mod reads;
 mod settings;
 mod sync;
@@ -7,7 +8,6 @@ mod tests;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use crate::domain::{Query, Report, Source, SourceCoverages, SourcePaths, UsagePage};
 
+use preferences::PreferenceWriter;
 use reads::{ReadQueue, run_reports};
 use settings::{SettingsState, load_preferences, load_sync_state};
-use sync::SyncWorker;
+use sync::{SyncRequests, SyncWorker};
 
 pub use settings::{SourceSync, Theme};
 pub use sync::{SyncStatus, SyncSummary};
@@ -27,13 +28,13 @@ const DATABASE_NAME: &str = "usage.sqlite3";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Backend {
-    requests: Sender<Request>,
+    preferences: PreferenceWriter,
+    requests: SyncRequests,
     reports: Arc<Mutex<ReadQueue>>,
     report_ready: SyncSender<()>,
     updates: Receiver<Update>,
     settings: Arc<Mutex<SettingsState>>,
     wake: Arc<Mutex<Option<Wake>>>,
-    sync_pending: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,12 +76,6 @@ pub enum SettingsError {
     Pricing,
 }
 
-enum Request {
-    Sync(bool),
-    Settings(SourcePaths, Option<(u64, Theme)>),
-    CodexReviewPricing(bool),
-}
-
 #[derive(Clone)]
 struct UpdateSender {
     updates: Sender<Update>,
@@ -101,13 +96,16 @@ impl Backend {
         fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
         let (preferences, config_error) = load_preferences(&directory);
         let sync = load_sync_state(&directory, &preferences.paths);
-        let (request_tx, request_rx) = mpsc::channel();
         let (report_ready, report_wakeups) = mpsc::sync_channel(1);
         let (initialized_tx, initialized_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        let settings = Arc::new(Mutex::new(SettingsState { preferences, sync }));
+        let settings = Arc::new(Mutex::new(SettingsState {
+            preferences,
+            sync,
+            config_error,
+            paths_generation: 0,
+        }));
         let wake = Arc::new(Mutex::new(None));
-        let sync_pending = Arc::new(AtomicBool::new(false));
         let reports = Arc::new(Mutex::new(ReadQueue::default()));
         let updates = UpdateSender {
             updates: update_tx,
@@ -134,29 +132,26 @@ impl Backend {
             })
             .map_err(|_| "无法启动 LiteToken 报表线程。".to_owned())?;
 
-        let mut worker = SyncWorker::new(
-            directory,
-            Arc::clone(&settings),
-            config_error,
-            updates,
-            Arc::clone(&sync_pending),
-        );
+        let (requests, mut worker) =
+            SyncWorker::new(directory.clone(), Arc::clone(&settings), updates.clone());
+        let preferences =
+            PreferenceWriter::start(directory, Arc::clone(&settings), updates, requests.clone())?;
         thread::Builder::new()
             .name("litetoken-sync".into())
             .spawn(move || {
                 worker.initialize();
                 let _ = initialized_tx.send(());
-                worker.run(request_rx, background_interval);
+                worker.run(background_interval);
             })
             .map_err(|_| "无法启动 LiteToken 后台线程。".to_owned())?;
         Ok(Self {
-            requests: request_tx,
+            preferences,
+            requests,
             reports,
             report_ready,
             updates: update_rx,
             settings,
             wake,
-            sync_pending,
         })
     }
 
@@ -179,7 +174,7 @@ impl Backend {
     }
 
     pub fn set_paths(&self, paths: SourcePaths) {
-        let _ = self.requests.send(Request::Settings(paths, None));
+        self.preferences.set_settings(paths, None);
     }
 
     pub fn theme(&self) -> Theme {
@@ -187,9 +182,8 @@ impl Backend {
     }
 
     pub fn set_settings(&self, paths: SourcePaths, theme: Theme, request_id: u64) {
-        let _ = self
-            .requests
-            .send(Request::Settings(paths, Some((request_id, theme))));
+        self.preferences
+            .set_settings(paths, Some((request_id, theme)));
     }
 
     pub fn codex_review_luna(&self) -> bool {
@@ -197,7 +191,12 @@ impl Backend {
     }
 
     pub fn set_codex_review_luna(&self, enabled: bool) {
-        let _ = self.requests.send(Request::CodexReviewPricing(enabled));
+        self.preferences.set_pricing(enabled);
+    }
+
+    /// Confirm earlier preference writes without waiting for a running import.
+    pub fn flush_preferences(&self) -> Result<(), String> {
+        self.preferences.flush()
     }
 
     pub fn set_waker(&self, wake: impl Fn() + Send + Sync + 'static) {
@@ -207,12 +206,7 @@ impl Backend {
     }
 
     pub fn sync(&self, force: bool) {
-        if self.sync_pending.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if self.requests.send(Request::Sync(force)).is_err() {
-            self.sync_pending.store(false, Ordering::Release);
-        }
+        self.requests.request(force);
     }
 
     pub fn try_recv(&self) -> Option<Update> {
@@ -223,10 +217,14 @@ impl Backend {
 impl UpdateSender {
     fn publish(&self, update: Update) {
         if self.updates.send(update).is_ok() {
-            let wake = self.wake.lock().unwrap().clone();
-            if let Some(wake) = wake {
-                wake();
-            }
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        let wake = self.wake.lock().unwrap().clone();
+        if let Some(wake) = wake {
+            wake();
         }
     }
 }

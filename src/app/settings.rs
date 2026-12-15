@@ -66,9 +66,12 @@ pub(super) struct Preferences {
     pub(super) review_exemption: Option<ReviewExemption>,
 }
 
+#[derive(Default)]
 pub(super) struct SettingsState {
     pub(super) preferences: Preferences,
     pub(super) sync: SyncState,
+    pub(super) config_error: bool,
+    pub(super) paths_generation: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -128,7 +128,11 @@ pub fn run() -> Result<(), String> {
 
         let result = slint::run_event_loop_until_quit().map_err(|error| error.to_string());
         quit();
-        let _ = UI.with(|cell| cell.borrow_mut().take());
+        // The import can stop after its last committed batch. Settings have
+        // a separate writer and must acknowledge pending saves before exit.
+        if let Some(ui) = UI.with(|cell| cell.borrow_mut().take()) {
+            ui.backend.flush_preferences()?;
+        }
         result
     }
 }
