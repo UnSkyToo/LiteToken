@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory)][string]$LocalData,
     [ValidateRange(1, 3600)][int]$Seconds = 60,
     [ValidateRange(0, 600)][int]$SettleSeconds = 32,
-    [ValidateRange(1, 3600)][int]$SyncTimeoutSeconds = 300
+    [ValidateRange(1, 3600)][int]$SyncTimeoutSeconds = 300,
+    [switch]$ExerciseDesktop,
+    [ValidateSet('1', '1.5', '2')][string]$TestScale
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +77,15 @@ public static class LiteTokenProbe {
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr w);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr w, uint flags);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr w, out Rect rect);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern uint RegisterWindowMessageW(string message);
+    [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref IconId icon, out Rect rect);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct IconId { public uint Size; public IntPtr Owner; public uint Id; public Guid Guid; }
 
     static bool Owned(Process child, IntPtr w) {
         return w != IntPtr.Zero && GetWindowThreadProcessId(w, out int pid) != 0 && pid == child.Id && !child.HasExited;
@@ -96,6 +107,30 @@ public static class LiteTokenProbe {
         IntPtr owner = Find(child, "Owner");
         if (!Owned(child, owner) || !PostMessageW(owner, msg, wp, lp))
             throw new InvalidOperationException("Cannot message measured owner.");
+    }
+    public static long Place(Process child, IntPtr w, int left, int top) {
+        // Move only our test window. HWND_BOTTOM, SWP_NOSIZE | SWP_NOACTIVATE.
+        if (!Owned(child, w) || !SetWindowPos(w, new IntPtr(1), left, top, 0, 0, 0x11))
+            throw new InvalidOperationException("Cannot exercise monitor.");
+        return MonitorFromWindow(w, 0).ToInt64();
+    }
+    public static string Size(Process child, IntPtr w) {
+        Rect r;
+        if (!Owned(child, w) || !GetWindowRect(w, out r) || r.Right <= r.Left || r.Bottom <= r.Top)
+            throw new InvalidOperationException("Invalid test window.");
+        return (r.Right - r.Left) + "x" + (r.Bottom - r.Top);
+    }
+    public static void NotifyTaskbarCreated(Process child) {
+        // Exercise the Explorer notification without restarting the shell
+        // or broadcasting a message to the user's other applications.
+        uint msg = RegisterWindowMessageW("TaskbarCreated");
+        if (msg == 0) throw new InvalidOperationException("Cannot register TaskbarCreated.");
+        Post(child, msg, IntPtr.Zero, IntPtr.Zero);
+    }
+    public static bool HasTrayIcon(Process child) {
+        var id = new IconId { Size = (uint)Marshal.SizeOf<IconId>(), Owner = Find(child, "Owner"), Id = 1 };
+        Rect rect;
+        return Owned(child, id.Owner) && Shell_NotifyIconGetRect(ref id, out rect) >= 0;
     }
 }
 '@
@@ -138,6 +173,7 @@ $start = [Diagnostics.ProcessStartInfo]::new($Exe)
 $start.UseShellExecute = $false
 $start.WindowStyle = 'Hidden'
 $start.Environment['LOCALAPPDATA'] = $LocalData
+if ($TestScale) { $start.Environment['SLINT_SCALE_FACTOR'] = $TestScale }
 $mutex = $null
 if ([Threading.Mutex]::TryOpenExisting('Local\LiteToken.Desktop.v1', [ref]$mutex)) {
     $mutex.Dispose()
@@ -165,6 +201,26 @@ try {
     [LiteTokenProbe]::MoveOffscreen($child, $main)
     $dpi = [LiteTokenProbe]::GetDpiForWindow($main)
     $overview = Measure-IdleUsage
+
+    $desktop = $null
+    if ($ExerciseDesktop) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $seen = [Collections.Generic.HashSet[long]]::new()
+        $screens = foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
+            $work = $screen.WorkingArea
+            $monitor = [LiteTokenProbe]::Place($child, $main, ($work.Left + 4), ($work.Top + 4))
+            if (!$monitor -or !$seen.Add($monitor)) { throw 'Did not reach a distinct monitor.' }
+            Start-Sleep -Milliseconds 250
+            [pscustomobject]@{
+                Dpi = [LiteTokenProbe]::GetDpiForWindow($main)
+                MainWindow = [LiteTokenProbe]::Size($child, $main)
+            }
+        }
+        [LiteTokenProbe]::MoveOffscreen($child, $main)
+        [LiteTokenProbe]::NotifyTaskbarCreated($child)
+        Wait-ProbeState 'tray icon after TaskbarCreated' { [LiteTokenProbe]::HasTrayIcon($child) }
+        $desktop = [pscustomobject]@{ Monitors = @($screens); TaskbarMessage = $true }
+    }
 
     # src/ui/win32.rs: WM_TRAY + WM_CONTEXTMENU, WM_CLOSE_QUICK, WM_CLOSE_OVERVIEW.
     [LiteTokenProbe]::Post($child, 0x8001, 0, 0x007B)
@@ -201,6 +257,8 @@ try {
     $child.Refresh()
     $result = [pscustomobject]@{
         WindowsVersion = [Environment]::OSVersion.Version.ToString()
+        TestScale = $TestScale
+        Desktop = $desktop
         Dpi = $dpi
         SamplesPerPhase = $Seconds
         TraySettleSeconds = $SettleSeconds

@@ -75,6 +75,19 @@ def verify(root):
         ).fetchall()
         if cursors != [("claude", SIZE), ("codex", SIZE)]:
             raise ValueError(f"Incorrect committed cursors: {cursors}")
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError("SQLite integrity check failed")
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 8:
+            if db.execute("SELECT 1 FROM report_dirty LIMIT 1").fetchone():
+                raise ValueError("Incomplete hourly maintenance")
+            # Both fixture models use reference pricing, with one policy
+            # per row. Verify the summaries independently of the events.
+            hourly = db.execute(
+                "SELECT source, sum(records), sum(total_tokens - (-9223372036854775808)) "
+                "FROM report_hourly GROUP BY source ORDER BY source"
+            ).fetchall()
+            if hourly != expected:
+                raise ValueError(f"Incorrect hourly totals: {hourly}")
     print(results)
 
 
