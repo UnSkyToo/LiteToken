@@ -47,6 +47,8 @@ export struct FeeView {
     data-range: string,
     coverage: string,
     priced-note: string,
+    cache-ratio: string,
+    cache-coverage: string,
     unpriced: string,
     total: string,
     recorded: string,
@@ -120,6 +122,7 @@ export component FeeDetailsPanel inherits Panel {
                 Rectangle { height: 1px; background: Appearance.border; }
                 VerticalLayout {
                     spacing: 2px;
+                    FeeLine { title: "缓存读取占总输入比例 · " + root.data.cache-coverage; value: root.data.cache-ratio; }
                     FeeLine { title: "日志金额"; value: root.data.recorded; }
                     FeeLine { title: "公开 API 单价估算"; value: root.data.reference; }
                     if root.data.historical != "" : FeeLine { title: "历史日汇总"; value: root.data.historical; }

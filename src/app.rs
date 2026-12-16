@@ -1,3 +1,4 @@
+mod data;
 mod preferences;
 mod reads;
 mod settings;
@@ -20,6 +21,7 @@ use reads::{ReadQueue, run_reports};
 use settings::{SettingsState, load_preferences, load_sync_state};
 use sync::{SyncRequests, SyncWorker};
 
+pub use data::DataJob;
 pub use settings::{SourceSync, Theme};
 pub use sync::{SyncStatus, SyncSummary};
 
@@ -28,6 +30,7 @@ const DATABASE_NAME: &str = "usage.sqlite3";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Backend {
+    data: data::Files,
     preferences: PreferenceWriter,
     requests: SyncRequests,
     reports: Arc<Mutex<ReadQueue>>,
@@ -44,6 +47,12 @@ pub enum ReportTarget {
 }
 
 pub enum Update {
+    LabelSaved(bool),
+    Analysis {
+        request_id: u64,
+        result: Option<Box<crate::store::analysis::Analysis>>,
+    },
+    DataFinished(Result<String, String>),
     Report {
         request_id: u64,
         query: Query,
@@ -98,8 +107,13 @@ impl Backend {
 
     fn open_in(directory: PathBuf, background_interval: Duration) -> Result<Self, String> {
         fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
+        let data = data::Files::open(directory.clone());
         let (preferences, config_error) = load_preferences(&directory);
-        let sync = load_sync_state(&directory, &preferences.paths);
+        let sync = if data.restored() {
+            settings::SyncState::default()
+        } else {
+            load_sync_state(&directory, &preferences.paths)
+        };
         let (report_ready, report_wakeups) = mpsc::sync_channel(1);
         let (initialized_tx, initialized_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
@@ -149,6 +163,7 @@ impl Backend {
             })
             .map_err(|_| "无法启动 LiteToken 后台线程。".to_owned())?;
         Ok(Self {
+            data,
             preferences,
             requests,
             reports,
@@ -161,6 +176,37 @@ impl Backend {
 
     pub fn paths(&self) -> SourcePaths {
         self.settings.lock().unwrap().preferences.paths.clone()
+    }
+
+    pub fn analysis_label(&self, key: &str) -> Option<String> {
+        self.settings
+            .lock()
+            .unwrap()
+            .preferences
+            .analysis_names
+            .get(key)
+            .cloned()
+    }
+
+    pub fn set_analysis_label(&self, key: String, label: &str) -> Result<(), String> {
+        let label = label.trim();
+        if key.is_empty()
+            || key.len() > 120
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-')
+        {
+            return Err("无法识别这个分组。".into());
+        }
+        if label.chars().count() > 40
+            || label
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+        {
+            return Err("请填写 40 字以内的名称，避免输入路径。".into());
+        }
+        self.preferences.set_label(key, label.to_owned());
+        Ok(())
     }
 
     pub fn settings(&self) -> (SourcePaths, Theme) {

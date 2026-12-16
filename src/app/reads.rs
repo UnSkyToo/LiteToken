@@ -7,17 +7,20 @@ use chrono::NaiveDate;
 use super::{Backend, ReportTarget, SettingsState, Update, UpdateSender};
 use crate::domain::{Query, UsageOptions, UsagePosition};
 use crate::store::ReportReader;
+use crate::store::analysis::Selection;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Report(ReportTarget),
     Coverage,
+    Analysis,
     UsagePage,
 }
 
 enum ReadTarget {
     Report(ReportTarget),
     Coverage,
+    Analysis(crate::domain::ReportVersion, Selection),
     UsagePage(UsageOptions, UsagePosition),
 }
 
@@ -26,6 +29,7 @@ impl ReadTarget {
         match self {
             Self::Report(target) => Slot::Report(*target),
             Self::Coverage => Slot::Coverage,
+            Self::Analysis(..) => Slot::Analysis,
             Self::UsagePage(..) => Slot::UsagePage,
         }
     }
@@ -46,14 +50,35 @@ impl ReadRequest {
     ) -> rusqlite::Result<Option<Update>> {
         let request_id = self.id;
         Ok(match &self.target {
-            ReadTarget::Report(_) => reader
-                .report_interruptible(&self.query, review_luna, should_yield)?
-                .map(|(version, report)| Update::Report {
-                    version,
+            ReadTarget::Analysis(version, _) if version.review_luna != review_luna => {
+                Some(Update::Analysis {
                     request_id,
-                    query: self.query.clone(),
-                    report: Box::new(report),
+                    result: Some(Box::new(crate::store::analysis::Analysis {
+                        stale: true,
+                        ..Default::default()
+                    })),
+                })
+            }
+            ReadTarget::Analysis(version, selection) => reader
+                .analysis(&self.query, *version, selection, should_yield)?
+                .map(|result| Update::Analysis {
+                    request_id,
+                    result: Some(Box::new(result)),
                 }),
+            ReadTarget::Report(target) => match target {
+                ReportTarget::Main => {
+                    reader.comparison_report_interruptible(&self.query, review_luna, should_yield)
+                }
+                ReportTarget::Quick => {
+                    reader.report_interruptible(&self.query, review_luna, should_yield)
+                }
+            }?
+            .map(|(version, report)| Update::Report {
+                version,
+                request_id,
+                query: self.query.clone(),
+                report: Box::new(report),
+            }),
             ReadTarget::Coverage => reader
                 .coverage_interruptible(&self.query, should_yield)?
                 .map(|coverage| Update::Coverage {
@@ -84,6 +109,10 @@ impl ReadRequest {
     fn error(&self) -> Update {
         let request_id = self.id;
         match self.target {
+            ReadTarget::Analysis(..) => Update::Analysis {
+                request_id,
+                result: None,
+            },
             ReadTarget::Report(_) => Update::ReportError { request_id },
             ReadTarget::Coverage => Update::Coverage {
                 request_id,
@@ -130,6 +159,7 @@ impl ReadQueue {
         let slot = request.target.slot();
         if slot == Slot::Report(ReportTarget::Main) {
             self.cancel(Slot::UsagePage);
+            self.cancel(Slot::Analysis);
         }
         self.cancel(slot);
         self.release_cache = false;
@@ -179,6 +209,20 @@ impl ReadQueue {
 }
 
 impl Backend {
+    pub fn request_analysis(
+        &self,
+        request_id: u64,
+        query: Query,
+        version: crate::domain::ReportVersion,
+        selection: Selection,
+    ) {
+        self.request_read(ReadTarget::Analysis(version, selection), request_id, query);
+    }
+
+    pub fn cancel_analysis(&self) {
+        self.reports.lock().unwrap().cancel(Slot::Analysis);
+    }
+
     pub fn request_report(&self, target: ReportTarget, request_id: u64, query: Query) {
         self.request_read(ReadTarget::Report(target), request_id, query);
     }
@@ -226,6 +270,7 @@ impl Backend {
         if target == ReportTarget::Main {
             queue.cancel(Slot::UsagePage);
             queue.cancel(Slot::Coverage);
+            queue.cancel(Slot::Analysis);
         }
     }
 

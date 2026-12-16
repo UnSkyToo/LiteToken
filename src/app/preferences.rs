@@ -13,6 +13,7 @@ use crate::domain::SourcePaths;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum Request {
+    Label(String, String),
     Settings(SourcePaths, Option<(u64, Theme)>),
     CodexReviewPricing(bool),
     Flush(Sender<bool>),
@@ -20,11 +21,17 @@ enum Request {
 
 pub(super) struct PreferenceWriter {
     requests: Sender<Request>,
-    updates: UpdateSender,
+    pub(super) updates: UpdateSender,
     unconfirmed: Cell<bool>,
 }
 
 impl PreferenceWriter {
+    pub(super) fn set_label(&self, key: String, label: String) {
+        self.unconfirmed.set(true);
+        if self.requests.send(Request::Label(key, label)).is_err() {
+            self.updates.publish(Update::LabelSaved(false));
+        }
+    }
     pub(super) fn start(
         directory: PathBuf,
         settings: Arc<Mutex<SettingsState>>,
@@ -117,8 +124,25 @@ impl Worker {
         // change to the other. Retrying that change clears its own error.
         let mut settings_saved = true;
         let mut pricing_saved = true;
+        let mut label_failures = std::collections::BTreeSet::new();
         for request in requests {
             match request {
+                Request::Label(key, label) => {
+                    let (mut prefs, broken) = self.snapshot();
+                    if label.is_empty() {
+                        prefs.analysis_names.remove(&key);
+                    } else {
+                        prefs.analysis_names.insert(key.clone(), label);
+                    }
+                    let ok = !broken && save_preferences(&self.directory, &prefs).is_ok();
+                    if ok {
+                        self.settings.lock().unwrap().preferences = prefs;
+                        label_failures.remove(&key);
+                    } else {
+                        label_failures.insert(key);
+                    }
+                    self.updates.publish(Update::LabelSaved(ok));
+                }
                 Request::Settings(paths, selection) => {
                     let result = self.apply_settings(paths, selection);
                     settings_saved = result.is_ok();
@@ -131,7 +155,8 @@ impl Worker {
                     pricing_saved = self.apply_pricing(enabled);
                 }
                 Request::Flush(reply) => {
-                    let _ = reply.send(settings_saved && pricing_saved);
+                    let _ =
+                        reply.send(settings_saved && pricing_saved && label_failures.is_empty());
                 }
             }
         }

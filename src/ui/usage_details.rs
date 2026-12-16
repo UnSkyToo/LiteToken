@@ -25,6 +25,13 @@ pub(super) struct Details {
 }
 
 impl Details {
+    pub(super) fn export(&self, report: &Query) -> Option<(Query, bool)> {
+        if self.open && (self.pending.is_some() || self.waiting_for_sync || self.failed) {
+            return None;
+        }
+        Some((self.query(report), self.open && self.options.unpriced_only))
+    }
+
     fn open_at(&mut self, period: Option<(NaiveDate, NaiveDate)>) {
         self.leave();
         self.open = true;
@@ -333,7 +340,7 @@ pub(super) fn show_record_fee(index: i32) {
     }
 }
 
-fn record_fee(record: &UsageDetail) -> RecordFeeView {
+pub(super) fn record_fee(record: &UsageDetail) -> RecordFeeView {
     let date_time = Local
         .timestamp_opt(record.cursor.timestamp, 0)
         .single()
@@ -396,7 +403,7 @@ fn record_fee(record: &UsageDetail) -> RecordFeeView {
     }
 }
 
-fn exact_cost(amount: u128) -> String {
+pub(super) fn exact_cost(amount: u128) -> String {
     let whole = amount / UNITS_PER_USD;
     let fraction = format!("{:012}", amount % UNITS_PER_USD);
     let digits = fraction.trim_end_matches('0').len().max(2);

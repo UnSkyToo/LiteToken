@@ -1,0 +1,181 @@
+import { ScrollView } from "std-widgets.slint";
+import { Appearance, Choice, CloseIcon, Label, Panel, SegmentGroup } from "slint_controls.slint";
+
+export struct ChangeItem {
+    title: string, previous: string, current: string, change: string, increase: bool,
+}
+
+export struct ChangeMetric {
+    summary: string, value: string, baseline: string, reason: string, coverage: string,
+    models: [ChangeItem], sources: [ChangeItem],
+}
+
+export struct ChangeView {
+    scope: string, current: string, previous: string, tokens: ChangeMetric, cost: ChangeMetric,
+}
+
+export component CompareLink inherits Rectangle {
+    in property <ChangeMetric> metric;
+    in property <string> title;
+    in property <string> description;
+    out property <bool> active: pointer.has-hover || keys.has-focus;
+    callback pressed();
+    public function regain-focus() { keys.focus(); }
+    height: 22px;
+    border-radius: 4px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Appearance.accent;
+    background: root.active ? Appearance.soft : transparent;
+    accessible-role: button;
+    accessible-label: root.title + "周期对比 · " + root.metric.summary;
+    accessible-description: root.description;
+    accessible-action-default => { root.pressed(); }
+    Label {
+        x: 3px;
+        width: parent.width - 6px;
+        color: root.metric.reason == "" || root.active ? Appearance.accent : Appearance.muted;
+        text: (root.metric.reason == "" ? "较上期  " : "") + root.metric.summary + "  ›";
+        font-size: 12px;
+        font-weight: 500;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.pressed(); accept } else { reject }
+        }
+    }
+    pointer := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pressed(); } }
+}
+
+component Figures inherits Rectangle {
+    in property <string> heading;
+    in property <string> range;
+    in property <string> amount;
+    background: Appearance.canvas;
+    border-radius: 7px;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 3px;
+        Label { text: root.heading; font-size: 12px; color: Appearance.muted; height: 17px; }
+        Label { text: root.amount; height: 27px; font-size: 19px; font-weight: 600; }
+        Label { text: root.range; font-size: 12px; color: Appearance.muted; height: 18px; }
+    }
+}
+
+export component ComparisonPanel inherits Panel {
+    in property <ChangeView> view;
+    in-out property <bool> cost;
+    in-out property <bool> by-model;
+    private property <ChangeMetric> metric: root.cost ? root.view.cost : root.view.tokens;
+    private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
+    callback close(bool);
+    border-radius: 12px;
+    init => { panel-keys.focus(); }
+    panel-keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(true); accept } else { reject }
+        }
+        TouchArea { }
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            HorizontalLayout {
+                height: 30px;
+                spacing: 12px;
+                Label { text: "周期对比"; font-weight: 600; font-size: 19px; }
+                Label { text: root.view.scope; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
+                SegmentGroup {
+                    width: 128px;
+                    Choice { text: "Token"; selected: !root.cost; chosen => { root.cost = false; } }
+                    Choice { text: "费用"; selected: root.cost; chosen => { root.cost = true; } }
+                }
+                CloseIcon { accessible-label: "关闭周期对比"; width: 30px; pressed(keyboard) => { root.close(keyboard); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                height: 94px;
+                Figures { heading: root.cost ? "上期已计价 · USD" : "上期 Token"; range: root.view.previous; amount: root.metric.baseline; }
+                Figures { heading: root.cost ? "本期已计价 · USD" : "本期 Token"; range: root.view.current; amount: root.metric.value; }
+            }
+            Label {
+                height: 18px;
+                font-size: 12px;
+                color: Appearance.muted;
+                text: root.metric.coverage == "" ? "使用本地日期，截止时刻不计入用量" : root.metric.coverage + "    ·    截止时刻不计入用量";
+            }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 12px;
+                Label {
+                    horizontal-stretch: 1;
+                    text: root.metric.reason != "" ? root.metric.summary : "净变化    " + root.metric.summary;
+                    font-size: 15px; font-weight: 600;
+                }
+                if root.metric.reason == "" : SegmentGroup {
+                    width: 118px;
+                    Choice { text: "模型"; selected: root.by-model; chosen => { root.by-model = true; } }
+                    Choice { text: "工具"; selected: !root.by-model; chosen => { root.by-model = false; } }
+                }
+            }
+            if root.metric.reason == "" && root.rows.length > 0 : HorizontalLayout {
+                height: 20px;
+                spacing: 6px;
+                Label { text: "按变化量大小排列 · 点击核对"; font-size: 12px; color: Appearance.muted; horizontal-stretch: 1; }
+                for heading in ["上期", "本期", "变化"] : Label {
+                    text: heading; width: 108px; horizontal-alignment: right;
+                    font-size: 12px; color: Appearance.muted;
+                }
+            }
+            if root.metric.reason == "" && root.rows.length > 0 : ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    for row in root.rows : line := Rectangle {
+                        property <bool> expanded;
+                        height: self.expanded ? 154px : 34px;
+                        accessible-role: button;
+                        accessible-label: row.title + " · 上期 " + row.previous + " · 本期 " + row.current + " · 变化 " + row.change;
+                        accessible-action-default => { self.expanded = !self.expanded; }
+                        background: hit.has-hover || self.expanded ? Appearance.soft : transparent;
+                        border-color: Appearance.accent;
+                        border-width: focus.has-focus ? 1px : 0px;
+                        Rectangle { y: 0px; height: 1px; background: Appearance.border; }
+                        if !line.expanded : HorizontalLayout {
+                            spacing: 6px;
+                            Label { text: row.title; horizontal-stretch: 1; font-size: 13px; }
+                            for amount in [row.previous, row.current] : Label {
+                                text: amount; width: 108px; horizontal-alignment: right; font-size: 12px;
+                            }
+                            Label {
+                                text: row.change; width: 108px; horizontal-alignment: right;
+                                color: row.increase ? Appearance.accent : Appearance.ink;
+                                font-size: 13px; font-weight: 600;
+                            }
+                        }
+                        if line.expanded : VerticalLayout {
+                            padding: 10px;
+                            Label { text: row.title; wrap: char-wrap; font-size: 13px; font-weight: 600; height: 44px; }
+                            for value in ["上期    " + row.previous, "本期    " + row.current, "变化    " + row.change] : Label {
+                                text: value; font-size: 13px;
+                            }
+                        }
+                        focus := FocusScope {
+                            key-pressed(event) => {
+                                if event.text == Key.Return || event.text == " " {
+                                    line.expanded = !line.expanded; accept
+                                } else { reject }
+                            }
+                        }
+                        hit := TouchArea { mouse-cursor: pointer; clicked => { line.expanded = !line.expanded; } }
+                    }
+                }
+            }
+            if root.metric.reason != "" || root.rows.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                Label {
+                    text: root.metric.reason != "" ? root.metric.reason : "各项用量均与上期相同";
+                    color: Appearance.muted; wrap: word-wrap; horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

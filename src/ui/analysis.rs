@@ -1,0 +1,381 @@
+//! On-demand attribution browser. Keep navigation independent of the dashboard
+//! so that closing it never changes the selected chart, period, or scroll.
+use super::{
+    Metric, Ui,
+    slint_main::{self, AnalysisLine, AnalysisView, list},
+    usage_details,
+    view::{date_text, model_name, token_count},
+    with_ui,
+};
+use crate::domain::{ReportVersion, Totals, app_label};
+use crate::pricing::usd;
+use chrono::{Local, TimeZone};
+use litetoken::store::analysis::{Analysis, Bucket, Dimension, PAGE_SIZE, Selection};
+
+#[derive(Default)]
+pub(super) struct State {
+    selection: Selection,
+    parents: Vec<Selection>,
+    pending: Option<u64>,
+    version: Option<ReportVersion>,
+    result: Option<Box<Analysis>>,
+    message: String,
+    error: bool,
+}
+
+impl State {
+    pub(super) fn apply(&mut self, id: u64, result: Option<Box<Analysis>>) -> bool {
+        if self.pending != Some(id) {
+            return false;
+        }
+        self.pending = None;
+        match result {
+            None => {
+                self.error = true;
+                self.message = "无法读取归属数据，请重试。".into();
+            }
+            Some(data) if data.stale => {
+                self.message = "用量已更新，正在刷新…".into();
+                return true;
+            }
+            Some(data) => {
+                self.selection.page = data.page;
+                self.result = Some(data);
+            }
+        }
+        false
+    }
+
+    fn current(&self) -> Option<&Bucket> {
+        self.selection
+            .session
+            .as_ref()
+            .or(self.selection.directory.as_ref())
+    }
+
+    pub(super) fn saved(&mut self, saved: bool) {
+        self.message = if saved {
+            "名称已保存到本机设置。"
+        } else {
+            "名称保存失败，请检查设置文件。"
+        }
+        .into();
+    }
+}
+
+pub(super) fn reload(ui: &mut Ui) {
+    let (Some(state), Some(shown)) = (&mut ui.analysis, &ui.main.report) else {
+        return;
+    };
+    if ui.main.surface.pending() || ui.main.surface.failed() {
+        return;
+    }
+    if state.version.is_some_and(|old| old != shown.version) {
+        state.selection.page = 0;
+        for previous in &mut state.parents {
+            previous.page = 0;
+        }
+        state.message = "用量或计价已更新，返回首页。".into();
+    }
+    state.version = Some(shown.version);
+    ui.next_request = ui.next_request.wrapping_add(1);
+    state.result = None;
+    state.error = false;
+    state.pending = Some(ui.next_request);
+    ui.backend.request_analysis(
+        ui.next_request,
+        shown.query.clone(),
+        shown.version,
+        state.selection.clone(),
+    );
+}
+
+pub(super) fn verify(value: slint::SharedString) {
+    with_ui(|ui| {
+        let Some(state) = ui.analysis.as_mut() else {
+            return;
+        };
+        let Some(key @ Bucket::Known(_)) = state.selection.directory.as_ref() else {
+            return;
+        };
+        state.message = if key.matches_directory(&value) {
+            "目录标识匹配。可为此工作目录设置项目名称。"
+        } else {
+            "目录不匹配。请使用日志中的完整路径，注意大小写和分隔符。"
+        }
+        .into();
+    });
+    slint_main::refresh();
+}
+
+pub(super) fn label(value: slint::SharedString) {
+    with_ui(|ui| {
+        let Some(state) = ui.analysis.as_mut() else {
+            return;
+        };
+        let Some(Bucket::Known(key)) = state.current() else {
+            return;
+        };
+        state.message = match ui.backend.set_analysis_label(key.to_owned(), &value) {
+            Ok(()) => "正在保存名称…".into(),
+            Err(message) => message,
+        };
+    });
+    slint_main::refresh();
+}
+
+pub(super) fn action(code: i32) {
+    if code == 7 {
+        super::request(super::Kind::Main);
+        return;
+    }
+    let mut fee = None;
+    with_ui(|ui| {
+        if code == 0 {
+            ui.analysis = Some(State {
+                selection: Selection {
+                    cost: ui.main.metric == Metric::Cost,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            reload(ui);
+            return;
+        }
+        if code == 2 {
+            ui.backend.cancel_analysis();
+            ui.analysis = None;
+            return;
+        }
+        let Some(state) = ui.analysis.as_mut() else {
+            return;
+        };
+        if ui.main.surface.pending() || ui.main.surface.failed() {
+            return;
+        }
+        state.message.clear();
+        match code {
+            1 => {
+                if let Some(previous) = state.parents.pop() {
+                    state.selection = previous;
+                } else {
+                    return;
+                }
+            }
+            3 | 4 => {
+                state.parents.clear();
+                state.selection = Selection {
+                    dimension: if code == 3 {
+                        Dimension::Session
+                    } else {
+                        Dimension::Directory
+                    },
+                    cost: state.selection.cost,
+                    ..Default::default()
+                };
+            }
+            5 | 6 => {
+                state.selection.cost = code == 6;
+                state.selection.page = 0;
+            }
+            8 => state.selection.page = state.selection.page.saturating_sub(1),
+            9 if state.result.as_ref().is_some_and(|r| r.has_next) => state.selection.page += 1,
+            10.. => {
+                let Some(data) = &state.result else { return };
+                let i = (code - 10) as usize;
+                if state.selection.session.is_some() {
+                    fee = data.events.get(i).map(usage_details::record_fee);
+                    return;
+                }
+                let Some(row) = data.rows.get(i) else { return };
+                if row.key == Bucket::History {
+                    return;
+                }
+                state.parents.push(state.selection.clone());
+                if state.selection.dimension == Dimension::Directory {
+                    state.selection.directory = Some(row.key.clone());
+                    state.selection.dimension = Dimension::Session;
+                } else {
+                    state.selection.session = Some(row.key.clone());
+                }
+                state.selection.page = 0;
+            }
+            _ => return,
+        }
+        reload(ui);
+    });
+    if let Some(fee) = fee
+        && let Some(window) = slint_main::main_window()
+    {
+        window.invoke_show_record_fee(fee);
+    } else {
+        slint_main::refresh();
+    }
+}
+
+fn when(stamp: Option<i64>) -> String {
+    stamp
+        .and_then(|s| Local.timestamp_opt(s, 0).single())
+        .map_or_else(|| "—".into(), |t| t.format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn title(key: &Bucket, dimension: Dimension, ui: &Ui) -> String {
+    match key {
+        Bucket::Known(key) => {
+            let short = key.chars().take(8).collect::<String>();
+            let kind = if dimension == Dimension::Directory {
+                "工作目录"
+            } else {
+                "会话"
+            };
+            format!(
+                "{} · {short}",
+                ui.backend.analysis_label(key).as_deref().unwrap_or(kind)
+            )
+        }
+        Bucket::History => "仅历史汇总".into(),
+        Bucket::Unknown => "未归属".into(),
+        Bucket::Conflict => "归属冲突".into(),
+    }
+}
+
+fn amount(t: &Totals) -> String {
+    match t.estimated_usd {
+        None => "未计价".to_owned(),
+        value if t.priced_records < t.records => format!("{} *", usd(value)),
+        value => usd(value),
+    }
+}
+
+fn coverage(known: &Totals, total: &Totals) -> String {
+    let known = known.total.unwrap_or(0);
+    if let Some(all) = total.total.filter(|v| *v > 0)
+        && !total.incomplete
+    {
+        format!(
+            "已归属 {:.1}% · {} / {} Token",
+            100.0 * known as f64 / all as f64,
+            token_count(Some(known)),
+            token_count(Some(all))
+        )
+    } else {
+        format!(
+            "已识别 {} Token · 总量不完整或为零",
+            token_count(Some(known))
+        )
+    }
+}
+
+pub(super) fn view(ui: &Ui) -> AnalysisView {
+    let Some(state) = ui.analysis.as_ref() else {
+        return AnalysisView::default();
+    };
+    let choice = &state.selection;
+    let events = choice.session.is_some();
+    let directory = choice.dimension == Dimension::Directory;
+    let mut view = AnalysisView {
+        open: true,
+        directory,
+        events,
+        cost: choice.cost,
+        can_back: !state.parents.is_empty(),
+        busy: state.pending.is_some() || ui.main.surface.pending(),
+        failed: state.error || ui.main.surface.failed(),
+        notice: state.message.as_str().into(),
+        ..Default::default()
+    };
+    if let Some(shown) = ui.main.report.as_ref() {
+        let q = &shown.query;
+        view.scope = format!(
+            "{}  ·  {}  ·  {}",
+            date_text((q.start, q.end)),
+            q.source.as_deref().map_or("全部工具", app_label),
+            q.model.as_deref().map_or("全部模型", model_name)
+        )
+        .into();
+    }
+    if let Some(key) = state.current() {
+        let layer = if events {
+            Dimension::Session
+        } else {
+            Dimension::Directory
+        };
+        view.parent_title = title(key, layer, ui).into();
+        if let Bucket::Known(id) = key {
+            view.can_name = true;
+            view.alias = ui.backend.analysis_label(id).unwrap_or_default().into();
+        }
+    }
+    if view.failed {
+        view.busy = false;
+        return view;
+    }
+    let Some(result) = &state.result else {
+        return view;
+    };
+    view.page = format!(
+        "第 {} / {} 页  ·  {} 项",
+        result.page + 1,
+        result.group_count.div_ceil(PAGE_SIZE).max(1),
+        result.group_count
+    )
+    .into();
+    view.can_next = result.has_next;
+    view.can_previous = result.page > 0;
+    let sum = &result.matched;
+    view.total = format!("{} Token   ·   {}", token_count(sum.total), amount(sum)).into();
+    view.coverage = if events {
+        format!("{} 条明细 · 按时间倒序", result.group_count)
+    } else {
+        coverage(&result.identified, sum)
+    }
+    .into();
+    view.missing = if sum.priced_records < sum.records {
+        format!("* {} 条未计价", sum.records - sum.priced_records).into()
+    } else {
+        Default::default()
+    };
+    let rows = if events {
+        result
+            .events
+            .iter()
+            .map(|item| AnalysisLine {
+                title: model_name(&item.model).into(),
+                description: format!(
+                    "{}  ·  {}",
+                    app_label(&item.cursor.source),
+                    when(Some(item.cursor.timestamp))
+                )
+                .into(),
+                tokens: token_count(item.totals.total).into(),
+                cost: amount(&item.totals).into(),
+                enabled: true,
+            })
+            .collect()
+    } else {
+        result
+            .rows
+            .iter()
+            .map(|item| {
+                let source = item.source.as_deref().map_or("多来源", app_label);
+                let span = if item.key == Bucket::History {
+                    "历史日汇总无法还原逐条归属".to_owned()
+                } else if item.first == item.last {
+                    when(item.first)
+                } else {
+                    format!("{} 至 {}", when(item.first), when(item.last))
+                };
+                AnalysisLine {
+                    title: title(&item.key, choice.dimension, ui).into(),
+                    description: format!("{source}  ·  {} 条  ·  {span}", item.totals.records)
+                        .into(),
+                    tokens: token_count(item.totals.total).into(),
+                    cost: amount(&item.totals).into(),
+                    enabled: item.key != Bucket::History,
+                }
+            })
+            .collect()
+    };
+    view.rows = list(rows);
+    view
+}

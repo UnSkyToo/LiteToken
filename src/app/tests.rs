@@ -649,6 +649,167 @@ fn receive(backend: &Backend) -> Update {
         .unwrap()
 }
 
+#[test]
+fn dashboard_drilldown_and_export_use_one_committed_version() {
+    use crate::store::analysis::{Bucket, Dimension, Selection};
+    let (directory, mut backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let log = backend.paths().claude;
+    let line = |id: &str, n: u64| {
+        serde_json::json!({
+        "type":"assistant","timestamp":"2026-12-13T04:00:00Z","sessionId":id,
+        "cwd":r"C:\dev\测试 路径","message":{"id":id,"model":"claude-sonnet-4-6",
+        "usage":{"input_tokens":n,"output_tokens":10,"cache_read_input_tokens":15,"cache_creation_input_tokens":0}}
+    }).to_string()+"\n"
+    };
+    fs::write(&log, line("s1", 75) + &line("s2", 175)).unwrap();
+    backend.sync(true);
+    finish_sync(&backend, None);
+    let q = Query::default();
+    backend.request_report(ReportTarget::Main, 1, q.clone());
+    let Update::Report {
+        version, report, ..
+    } = receive(&backend)
+    else {
+        panic!("missing report")
+    };
+    assert_eq!(report.totals.total, Some(300));
+    let selection = Selection {
+        dimension: Dimension::Directory,
+        ..Selection::default()
+    };
+    backend.request_analysis(2, q.clone(), version, selection.clone());
+    let Update::Analysis {
+        result: Some(dirs), ..
+    } = receive(&backend)
+    else {
+        panic!("missing directories")
+    };
+    assert_eq!(dirs.matched, report.totals);
+    assert_eq!(dirs.rows.len(), 1);
+    let dir = &dirs.rows[0].key;
+    assert!(dir.matches_directory(r"C:\dev\测试 路径"));
+    assert!(!dir.matches_directory(r"D:\dev\测试 路径"));
+    let Bucket::Known(key) = dir else {
+        panic!("missing directory fingerprint")
+    };
+    backend.set_analysis_label(key.clone(), "本机项目").unwrap();
+    backend.flush_preferences().unwrap();
+    assert!(matches!(receive(&backend), Update::LabelSaved(true)));
+    assert_eq!(backend.analysis_label(key).as_deref(), Some("本机项目"));
+    let settings = fs::read_to_string(directory.path().join(PREFERENCES_NAME)).unwrap();
+    assert!(!settings.contains("测试 路径"));
+    backend.request_analysis(
+        3,
+        q.clone(),
+        version,
+        Selection {
+            directory: Some(dir.clone()),
+            ..Selection::default()
+        },
+    );
+    let Update::Analysis {
+        result: Some(sessions),
+        ..
+    } = receive(&backend)
+    else {
+        panic!("missing sessions")
+    };
+    assert_eq!(sessions.rows.len(), 2);
+    assert_eq!(sessions.rows[0].totals.total, Some(200));
+    backend.request_analysis(
+        4,
+        q.clone(),
+        version,
+        Selection {
+            directory: Some(dir.clone()),
+            session: Some(sessions.rows[0].key.clone()),
+            ..Selection::default()
+        },
+    );
+    let Update::Analysis {
+        result: Some(details),
+        ..
+    } = receive(&backend)
+    else {
+        panic!("missing events")
+    };
+    assert_eq!(details.events.len(), 1);
+    assert_eq!(details.events[0].totals.total, Some(200));
+    let csv = directory.path().join("全量 明细.csv");
+    backend
+        .run_data_job(DataJob::Export {
+            destination: csv.clone(),
+            query: q.clone(),
+            version,
+            unpriced_only: Some(false),
+        })
+        .unwrap();
+    let Update::DataFinished(result) = receive(&backend) else {
+        panic!("missing export")
+    };
+    result.unwrap();
+    let text = fs::read_to_string(csv).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(!text.contains("测试 路径"));
+    backend.set_codex_review_luna(true);
+    backend.flush_preferences().unwrap();
+    assert!(matches!(
+        receive(&backend),
+        Update::CodexReviewPricingChanged
+    ));
+    backend.request_analysis(5, q, version, selection);
+    let Update::Analysis {
+        result: Some(changed),
+        ..
+    } = receive(&backend)
+    else {
+        panic!("missing version check")
+    };
+    assert!(changed.stale);
+}
+
+#[test]
+fn pending_restore_precedes_open_and_preserves_the_local_settings() {
+    use crate::{domain::Cursor, store::backup};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DATABASE_NAME);
+    let copy = dir.path().join("测试 备份.sqlite3");
+    let mut store = Store::open(&db).unwrap();
+    store
+        .apply_batch("test", &Cursor::default(), &[event(Source::Codex, "a", 5)])
+        .unwrap();
+    backup::create(&db, &copy).unwrap();
+    store
+        .apply_batch("test", &Cursor::default(), &[event(Source::Codex, "b", 3)])
+        .unwrap();
+    drop(store);
+    backup::stage_restore(&db, &copy).unwrap();
+    let none = dir.path().join("missing").to_string_lossy().into_owned();
+    let paths = SourcePaths {
+        claude: none.clone(),
+        codex: none.clone(),
+        opencode: none.clone(),
+        gemini: none.clone(),
+        antigravity: none,
+    };
+    save_preferences(
+        dir.path(),
+        &Preferences {
+            theme: Theme::ClassicTeal,
+            paths,
+            ..Preferences::default()
+        },
+    )
+    .unwrap();
+    let backend = Backend::open_in(dir.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    assert!(matches!(backend.restore_status(), Some(Ok(_))));
+    assert!(!backend.restore_pending());
+    assert_eq!(backend.theme(), Theme::ClassicTeal);
+    let q = Query::default();
+    backend.request_report(ReportTarget::Main, 1, q.clone());
+    assert_eq!(await_report(&backend, 1, &q).totals.total, Some(5));
+}
+
 fn finish_sync(backend: &Backend, step: Option<&Sender<()>>) -> SyncSummary {
     loop {
         match receive(backend) {

@@ -58,6 +58,8 @@ pub struct SourceSync {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) analysis_names: BTreeMap<String, String>,
     pub(super) paths: SourcePaths,
     pub(super) theme: Theme,
     pub(super) codex_review_luna: bool,

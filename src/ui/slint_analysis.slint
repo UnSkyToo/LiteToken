@@ -1,0 +1,173 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Appearance, CloseIcon, Label, Choice, SegmentGroup, Panel } from "slint_controls.slint";
+
+export struct AnalysisLine {
+    title: string, description: string, tokens: string, cost: string, enabled: bool,
+}
+export struct AnalysisView {
+    open: bool, busy: bool, failed: bool, events: bool, directory: bool, cost: bool,
+    scope: string, parent-title: string, can-back: bool, can-name: bool, alias: string,
+    total: string, coverage: string, missing: string, notice: string,
+    rows: [AnalysisLine], page: string, can-previous: bool, can-next: bool,
+}
+
+component BrowserRow inherits Rectangle {
+    in property <AnalysisLine> item;
+    callback open();
+    height: 45px;
+    border-radius: 5px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Appearance.accent;
+    background: pointer.has-hover && self.item.enabled ? Appearance.soft : transparent;
+    accessible-role: button;
+    accessible-label: root.item.title + " · " + root.item.tokens + " Token · " + root.item.cost;
+    accessible-description: root.item.description;
+    accessible-action-default => { if root.item.enabled { root.open(); } }
+    HorizontalLayout {
+        padding-left: 5px; padding-right: 5px; spacing: 6px;
+        VerticalLayout {
+            horizontal-stretch: 1; padding-top: 3px; padding-bottom: 3px;
+            Label { text: root.item.title; font-size: 13px; font-weight: 600; }
+            Label { text: root.item.description; font-size: 11px; color: Appearance.muted; }
+        }
+        Label { text: root.item.tokens; width: 94px; font-size: 13px; horizontal-alignment: right; }
+        Label { text: root.item.cost; width: 93px; font-size: 13px; horizontal-alignment: right; }
+        Label { text: root.item.enabled ? "›" : ""; color: Appearance.accent; font-size: 20px; width: 16px; horizontal-alignment: right; }
+    }
+    keys := FocusScope {
+        enabled: root.item.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.open(); accept } else { reject }
+        }
+    }
+    pointer := TouchArea {
+        enabled: root.item.enabled; mouse-cursor: MouseCursor.pointer;
+        clicked => { root.open(); }
+    }
+}
+
+export component AnalysisPanel inherits Panel {
+    in property <AnalysisView> view;
+    callback action(int);
+    callback save-name(string);
+    callback verify-directory(string);
+    property <bool> editing;
+    property <bool> checking;
+    border-radius: 12px;
+    init => { keys.focus(); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.editing || root.checking { root.editing = false; root.checking = false; } else { root.action(2); }
+                accept
+            } else { reject }
+        }
+        TouchArea { }
+        VerticalLayout {
+            padding: 18px; spacing: 8px;
+            HorizontalLayout {
+                height: 32px; spacing: 8px;
+                if root.view.can-back : Button {
+                    text: "‹ 返回"; width: 70px; enabled: !root.view.busy;
+                    clicked => { root.editing = false; root.checking = false; root.action(1); }
+                }
+                Label {
+                    text: root.view.can-back ? root.view.parent-title : "用量归属";
+                    horizontal-stretch: 1; font-size: 18px; font-weight: 600;
+                }
+                if root.view.can-name && !root.view.events : Button {
+                    text: root.checking ? "取消核对" : "核对目录"; width: 82px;
+                    clicked => { root.editing = false; root.checking = !root.checking; }
+                }
+                if root.view.can-name : Button {
+                    text: root.editing ? "取消" : "命名"; width: 58px;
+                    clicked => { root.checking = false; root.editing = !root.editing; }
+                }
+                if !root.view.can-back : SegmentGroup {
+                    width: 166px;
+                    Choice { text: "会话"; selected: !root.view.directory; chosen => { root.action(3); } }
+                    Choice { text: "工作目录"; selected: root.view.directory; chosen => { root.action(4); } }
+                }
+                CloseIcon { width: 30px; accessible-label: "关闭用量归属"; pressed => { root.action(2); } }
+            }
+            if root.checking && root.view.can-name : HorizontalLayout {
+                height: 32px; spacing: 8px;
+                path := LineEdit {
+                    placeholder-text: "粘贴日志中的完整工作目录进行本机核对，路径不会保存";
+                    accessible-label: "核对工作目录";
+                    accepted(text) => { root.verify-directory(text); root.checking = false; }
+                }
+                Button { text: "核对"; clicked => { root.verify-directory(path.text); root.checking = false; } }
+            }
+            if root.editing && root.view.can-name : HorizontalLayout {
+                height: 32px; spacing: 8px;
+                alias := LineEdit {
+                    text: root.view.alias; placeholder-text: "仅保存在本机。留空恢复默认名称";
+                    accessible-label: "自定义名称";
+                    accepted(text) => { root.save-name(text); root.editing = false; }
+                }
+                Button { text: "保存"; clicked => { root.save-name(alias.text); root.editing = false; } }
+            }
+            Label { text: root.view.scope; font-size: 12px; color: Appearance.muted; height: 18px; }
+            Rectangle {
+                height: 55px;
+                border-radius: 7px;
+                background: Appearance.canvas;
+                HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 8px;
+                    VerticalLayout {
+                        padding-top: 6px; padding-bottom: 6px; horizontal-stretch: 1;
+                        Label { text: root.view.total; font-size: 16px; font-weight: 600; }
+                        Label { text: root.view.coverage; font-size: 12px; color: Appearance.muted; }
+                    }
+                    Label { text: root.view.missing; color: Appearance.warning; font-size: 12px; }
+                }
+            }
+            HorizontalLayout {
+                height: 26px; spacing: 6px; padding-right: 27px;
+                Label {
+                    text: root.view.events ? "模型与时间 · 点击查看单条费用" :
+                          root.view.directory ? "工作目录 · 点击查看会话" : "会话 · 点击查看明细";
+                    color: Appearance.muted; font-size: 12px; horizontal-stretch: 1;
+                }
+                if !root.view.events : SegmentGroup {
+                    width: 195px;
+                    Choice { text: "Token ↓"; selected: !root.view.cost; chosen => { root.action(5); } }
+                    Choice { text: "费用 ↓"; selected: root.view.cost; chosen => { root.action(6); } }
+                }
+                if root.view.events : Label { text: "Token"; width: 94px; horizontal-alignment: right; font-size: 12px; }
+                if root.view.events : Label { text: "费用 · USD"; width: 93px; horizontal-alignment: right; font-size: 12px; }
+            }
+            if root.view.busy || root.view.failed || root.view.rows.length == 0 : Rectangle {
+                vertical-stretch: 1;
+                Label {
+                    horizontal-alignment: center; font-size: 13px; color: Appearance.muted;
+                    text: root.view.failed ? "查询失败，请重新加载。" : root.view.busy ? "正在核对归属…" :
+                        root.view.notice != "" ? root.view.notice : "当前范围暂无用量";
+                }
+            }
+            if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : ScrollView {
+                content-width: self.visible-width;
+                VerticalLayout {
+                    for row[i] in root.view.rows : BrowserRow {
+                        item: row;
+                        open => { root.editing = false; root.checking = false; root.action(10 + i); }
+                    }
+                }
+            }
+            Label {
+                text: root.view.notice != "" ? root.view.notice :
+                        root.view.directory ? "工作目录按工具和目录标识区分，名称可自定义。同名目录不会自动合并。" :
+                        "仅统计有明确依据的归属。没有标识的旧记录和已保存的日汇总单独列出。";
+                height: 20px; font-size: 12px; color: Appearance.muted;
+            }
+            HorizontalLayout {
+                height: 30px; spacing: 8px;
+                Label { text: root.view.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
+                if root.view.failed : Button { text: "重新加载"; clicked => { root.action(7); } }
+                Button { text: "上一页"; enabled: !root.view.busy && root.view.can-previous; clicked => { root.action(8); } }
+                Button { text: "下一页"; enabled: !root.view.busy && root.view.can-next; clicked => { root.action(9); } }
+            }
+        }
+    }
+}

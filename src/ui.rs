@@ -1,3 +1,6 @@
+mod analysis;
+mod comparison;
+mod data;
 mod icon;
 mod slint_dialogs;
 mod slint_main;
@@ -168,6 +171,15 @@ impl Main {
         self.report.as_ref().map(|shown| shown.data.as_ref())
     }
 
+    fn set_metric(&mut self, metric: Metric) -> bool {
+        if self.metric == metric {
+            return false;
+        }
+        self.metric = metric;
+        self.rank_page = 0;
+        true
+    }
+
     fn ranking_rows(&self) -> &[Breakdown] {
         self.displayed_report()
             .map_or(&[], |report| match self.rank {
@@ -287,6 +299,9 @@ struct PendingSettings {
 }
 
 struct Ui {
+    analysis: Option<analysis::State>,
+    data: data::State,
+    show_restore_once: bool,
     backend: Backend,
     preview_theme: Option<Theme>,
     pending_settings: Option<PendingSettings>,
@@ -312,6 +327,12 @@ struct Ui {
 impl Ui {
     fn new(backend: Backend, icons: AppIcons, taskbar_created: u32) -> Self {
         Self {
+            analysis: None,
+            data: data::State {
+                active: false,
+                notice: backend.restore_status().cloned(),
+            },
+            show_restore_once: backend.restore_status().is_some(),
             backend,
             preview_theme: None,
             pending_settings: None,
@@ -416,7 +437,7 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
             ui.main.source = None;
             ui.main.model = None;
             ui.main.chart = Chart::Trend;
-            ui.main.metric = metric;
+            ui.main.set_metric(metric);
             ui.main.group = GroupBy::Day;
             ui.main.calendar_month = None;
             ui.main.usage_details.leave();
@@ -518,6 +539,7 @@ fn drain_updates() {
                             && ui.main.surface.load == ReportLoad::Pending(request_id)
                         {
                             ui.main.apply_report(query, report, version);
+                            analysis::reload(ui);
                             main_changed = true;
                             usage_reload = true;
                         } else if ui.is_open(Kind::Quick)
@@ -590,6 +612,23 @@ fn drain_updates() {
                         refresh |= finished;
                         main_changed = true;
                         quick_changed = true;
+                    }
+                    Update::LabelSaved(saved) => {
+                        if let Some(state) = ui.analysis.as_mut() {
+                            state.saved(saved);
+                        }
+                        main_changed = true;
+                    }
+                    Update::Analysis { request_id, result } => {
+                        if let Some(state) = ui.analysis.as_mut() {
+                            refresh |= state.apply(request_id, result) && !ui.sync.busy();
+                            main_changed = true;
+                        }
+                    }
+                    Update::DataFinished(result) => {
+                        ui.data.active = false;
+                        ui.data.notice = Some(result);
+                        main_changed = true;
                     }
                     Update::ReportCacheReleased => released = true,
                     Update::CodexReviewPricingChanged => {
@@ -705,9 +744,7 @@ fn handle_action(kind: Kind, action: Action) {
             change_main_chart(|main| std::mem::replace(&mut main.chart, chart) != chart);
         }
         Action::Metric(metric) => match kind {
-            Kind::Main => {
-                change_main_chart(|main| std::mem::replace(&mut main.metric, metric) != metric)
-            }
+            Kind::Main => change_main_chart(|main| main.set_metric(metric)),
             Kind::Quick => {
                 with_ui(|ui| ui.quick.metric = metric);
                 refresh(kind);

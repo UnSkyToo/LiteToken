@@ -134,6 +134,11 @@ pub(super) fn show_startup_error(message: &str) {
 }
 
 fn hook_controls(window: &Overview) {
+    window.on_data_action(super::data::action);
+    window.on_analysis_action(super::analysis::action);
+    window.on_name_group(super::analysis::label);
+    window.on_verify_directory(super::analysis::verify);
+    window.on_load_data(refresh_data);
     slint_dialogs::hook_controls(window);
     window.on_settings(|| dispatch(Action::Settings));
     window.on_sync_now(|| dispatch(Action::Sync));
@@ -219,18 +224,12 @@ fn hook_controls(window: &Overview) {
             Rank::Sources
         }))
     });
-    window.on_select_rank_row(|index| {
-        let action = with_ui(|ui| {
-            let row = ui.main.ranking_rows().get(index as usize)?;
-            Some(match ui.main.rank {
-                Rank::Models => Action::ToggleRankModel(row.name.clone()),
-                Rank::Sources => Action::Source(Some(row.name.clone())),
-            })
-        })
-        .flatten();
-        if let Some(action) = action {
-            dispatch(action);
-        }
+    window.on_select_rank_row(|by_model, key| {
+        dispatch(if by_model {
+            Action::ToggleRankModel(key.to_string())
+        } else {
+            Action::Source(Some(key.to_string()))
+        });
     });
     let pager = window.as_weak();
     window.on_page_step(move |delta| {
@@ -300,6 +299,10 @@ pub(super) fn show() -> Result<(), String> {
             shown_query: None,
         });
     });
+    if with_ui(|ui| std::mem::take(&mut ui.show_restore_once)) == Some(true) {
+        refresh_data();
+        window.set_manage_open(true);
+    }
     if !attach_native_window(&window) {
         wait_for_native_window(window.as_weak(), 50);
     }
@@ -359,6 +362,7 @@ pub(super) fn close() {
         ui.main.report = None;
         ui.main.usage_details = usage_details::Details::default();
         ui.backend.cancel_report(Kind::Main);
+        ui.analysis = None;
         ui.sync_details = None;
         Some((dashboard, ui.preview_theme.take().is_some()))
     })
@@ -411,6 +415,22 @@ pub(super) fn refresh_usage_details() {
         return;
     };
     window.set_usage_details(view);
+    if window.get_manage_open() {
+        refresh_data();
+    }
+}
+
+pub(super) fn refresh_data() {
+    if let Some((window, data)) = with_ui(|ui| {
+        Some((
+            ui.dashboard.as_ref()?.window.clone_strong(),
+            super::data::view(ui),
+        ))
+    })
+    .flatten()
+    {
+        window.set_file_data(data);
+    }
 }
 
 pub(super) fn refresh() {
@@ -446,6 +466,9 @@ pub(super) fn refresh() {
     let changed = report_changed || old.cost != state.cost || old.calendar != state.calendar;
     window.set_data(state);
     window.set_usage_details(usage);
+    if window.get_manage_open() {
+        refresh_data();
+    }
     if changed && motion_enabled {
         let generation = window.get_plot_generation().wrapping_add(1);
         window.set_plot_generation(generation);
@@ -495,6 +518,8 @@ fn snapshot(
         main.model.as_deref(),
     );
     let mut state = OverviewData {
+        analysis: super::analysis::view(ui),
+        comparison: super::comparison::view(ui),
         period: match main.range {
             Range::Today => 0,
             Range::Week => 1,
@@ -584,10 +609,13 @@ fn fee_view(
     };
     let report = &shown.data;
     let totals = &report.totals;
+    let cache = totals.cache_sample;
     let count = totals.records.saturating_sub(totals.historical_records);
-    let priced = totals
-        .priced_records
-        .saturating_sub(totals.historical_records);
+    // Only individual events have a pricing error classification.
+    let individual_gaps = totals.unpriced.count();
+    let priced = count.saturating_sub(individual_gaps);
+    let unpriced = totals.records.saturating_sub(totals.priced_records);
+    let missing_history = unpriced.saturating_sub(individual_gaps);
     let review_dates = report.fees.review_dates;
     let config_error = matches!(sync, SyncStatus::ConfigError);
     let stale = main.surface.failed();
@@ -605,7 +633,7 @@ fn fee_view(
             date_text((Some(start), Some(end)))
         })
     };
-    let gaps = report
+    let mut gaps: Vec<_> = report
         .fees
         .gaps
         .iter()
@@ -634,6 +662,13 @@ fn fee_view(
             }
         })
         .collect();
+    if missing_history != 0 {
+        gaps.push(FeeGapRow {
+            title: "历史日汇总".into(),
+            reason: "未保存金额，无法核对逐条计价".into(),
+            count: format!("{} 条", format_count(Some(missing_history))).into(),
+        });
+    }
     FeeView {
         available: true,
         scope: format!(
@@ -665,7 +700,18 @@ fn fee_view(
             format_count(Some(count))
         )
         .into(),
-        unpriced: format_count(Some(count.saturating_sub(priced))).into(),
+        cache_ratio: if cache.input == 0 {
+            "不可计算".into()
+        } else {
+            format!("{:.1}%", cache.read as f64 * 100.0 / cache.input as f64).into()
+        },
+        cache_coverage: format!(
+            "有效 {} / {} 条",
+            format_count(Some(cache.records)),
+            format_count(Some(totals.records))
+        )
+        .into(),
+        unpriced: format_count(Some(unpriced)).into(),
         total: usd(totals.estimated_usd).into(),
         recorded: usd(report.fees.recorded_usd).into(),
         reference: usd(report.fees.reference_usd).into(),
@@ -676,7 +722,7 @@ fn fee_view(
         },
         history_note: if totals.historical_records != 0 {
             format!(
-                "{} 条历史日汇总记录单独展示。覆盖率按逐条记录计算。",
+                "{} 条历史日汇总记录单独展示。计价覆盖率按逐条记录计算。",
                 format_count(Some(totals.historical_records))
             )
             .into()
@@ -871,7 +917,13 @@ fn ranking_page(main: &Main, capacity: &RankingCapacity) -> (usize, usize, usize
 }
 
 fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity) {
-    let rows = main.ranking_rows();
+    let mut rows: Vec<_> = main.ranking_rows().iter().collect();
+    rows.sort_unstable_by(|a, b| {
+        main.metric
+            .value(&b.totals)
+            .cmp(&main.metric.value(&a.totals))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let (page, pages, page_size) = ranking_page(main, &capacity);
     let review_luna = main
         .displayed_report()
@@ -882,23 +934,24 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
         state.can_forward = page + 1 < pages;
     }
     let peak = rows
-        .iter()
-        .filter_map(|row| row.totals.total)
-        .max()
+        .first()
+        .and_then(|row| main.metric.value(&row.totals))
         .unwrap_or(0)
         .max(1);
     state.ranks = list(
-        rows.iter()
-            .enumerate()
+        rows.into_iter()
             .skip(page * page_size)
             .take(page_size)
-            .map(|(index, row)| {
+            .map(|row| {
                 let title = if main.rank == Rank::Models {
                     model_name(&row.name)
                 } else {
                     app_label(&row.name)
                 };
-                let note = if main.rank == Rank::Sources {
+                let missing = row.totals.records.saturating_sub(row.totals.priced_records);
+                let note = if missing > 0 && row.totals.priced_records > 0 {
+                    format!("{} 条未计价", format_count(Some(missing)))
+                } else if main.rank == Rank::Sources || row.totals.estimated_usd.is_none() {
                     format!("{} 条记录", format_count(Some(row.totals.records)))
                 } else if row.totals.historical_records > 0 {
                     "含历史估算".into()
@@ -908,7 +961,7 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                     note.into()
                 } else {
                     model_rates(&row.name).map_or_else(
-                        || "未计价".into(),
+                        || format!("{} 条记录", format_count(Some(row.totals.records))),
                         |rates| {
                             format!(
                                 "输入 {} · 输出 {}",
@@ -918,13 +971,23 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                         },
                     )
                 };
+                let usage = token_count(row.totals.total);
+                let cost = row
+                    .totals
+                    .estimated_usd
+                    .map_or_else(|| "未计价".into(), |value| Metric::Cost.tick(value));
+                let (primary, secondary) = match main.metric {
+                    Metric::Tokens => (usage, cost),
+                    Metric::Cost => (cost, usage),
+                };
+                let value = main.metric.value(&row.totals).unwrap_or(0);
                 RankingRow {
+                    key: row.name.as_str().into(),
                     title: title.into(),
                     note: note.into(),
-                    usage: token_count(row.totals.total).into(),
-                    cost: usd(row.totals.estimated_usd).into(),
-                    ratio: row.totals.total.unwrap_or(0) as f32 / peak as f32,
-                    index: index as i32,
+                    primary: primary.into(),
+                    secondary: secondary.into(),
+                    ratio: (value as f64 / peak as f64) as f32,
                 }
             })
             .collect(),
@@ -952,6 +1015,204 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
         }
+    }
+
+    fn ranked(name: &str, tokens: u64, amount: Option<u128>) -> crate::domain::Breakdown {
+        crate::domain::Breakdown {
+            name: name.into(),
+            totals: crate::domain::Totals {
+                total: Some(tokens),
+                estimated_usd: amount,
+                records: 1,
+                priced_records: u64::from(amount.is_some()),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn ranking(main: &Main, size: i32) -> OverviewData {
+        let mut state = OverviewData {
+            by_model: main.rank == Rank::Models,
+            cost: main.metric == Metric::Cost,
+            ..OverviewData::default()
+        };
+        fill_ranking(
+            &mut state,
+            main,
+            RankingCapacity {
+                with_pager: size,
+                without_pager: size,
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn ranking_switches_metric_without_changing_filters_or_rescaling_later_pages() {
+        use crate::pricing::UNITS_PER_USD;
+        use slint::Model;
+
+        let mut main = Main::new();
+        main.range = Range::Month;
+        main.source = Some("codex".into());
+        main.model = Some("A".into());
+        let query = main.query();
+        let mut b = ranked("B", 100_000, Some(8 * UNITS_PER_USD));
+        b.totals.records = 4;
+        let report = crate::domain::Report {
+            models: vec![ranked("A", 1_000_000, Some(2 * UNITS_PER_USD)), b],
+            ..Default::default()
+        };
+        main.apply_report(query.clone(), Box::new(report), Default::default());
+        let first = |main: &Main| ranking(main, 1).ranks.row_data(0).unwrap();
+        let a = first(&main);
+        assert_eq!(a.key, "A");
+        assert_eq!(a.primary, "100.0万");
+        assert_eq!(a.secondary, "$2.00");
+        main.rank_page = 1;
+        assert_eq!(first(&main).ratio, 0.1);
+        assert!(main.set_metric(Metric::Cost));
+        assert_eq!(main.query(), query);
+        let b = first(&main);
+        assert_eq!(b.key, "B");
+        assert_eq!(b.primary, "$8.00");
+        assert_eq!(b.secondary, "10.0万");
+        assert_eq!(b.note, "3 条未计价");
+        assert_eq!(b.ratio, 1.0);
+        main.rank_page = 1;
+        assert!(!main.set_metric(Metric::Cost));
+        assert_eq!(first(&main).key, "A");
+        assert_eq!(first(&main).ratio, 0.25);
+        assert!(main.set_metric(Metric::Tokens));
+        assert_eq!(first(&main).key, "A");
+        assert_eq!(main.query(), query);
+    }
+
+    #[test]
+    fn ranking_orders_exact_amounts_then_names_and_keeps_zero_ahead_of_unknown() {
+        use slint::Model;
+
+        let mut main = Main::new();
+        let report = crate::domain::Report {
+            models: vec![
+                ranked("A", 15, None),
+                ranked("C", 14, Some(1)),
+                ranked("B", 13, Some(1)),
+                ranked("D", 12, Some(2)),
+                ranked("E", 11, Some(0)),
+            ],
+            ..Default::default()
+        };
+        main.apply_report(Query::default(), Box::new(report), Default::default());
+        main.set_metric(Metric::Cost);
+        let rows: Vec<_> = ranking(&main, 5).ranks.iter().collect();
+        let keys: Vec<_> = rows.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(keys, ["D", "B", "C", "E", "A"]);
+        assert_eq!(rows[0].primary, rows[1].primary);
+        assert_eq!(rows[1].ratio, 0.5);
+        assert_eq!(rows[3].primary, "$0.00");
+        assert_eq!(rows[4].primary, "未计价");
+        assert_eq!((rows[3].ratio, rows[4].ratio), (0.0, 0.0));
+    }
+
+    #[test]
+    fn clicking_a_later_cost_page_uses_the_rendered_tool_key() {
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let overview = Overview::new().unwrap();
+        let window = overview.window();
+        window.set_size(PhysicalSize::new(950, 610));
+        let mut main = Main::new();
+        main.rank = Rank::Sources;
+        let report = crate::domain::Report {
+            sources: vec![ranked("codex", 20, Some(1)), ranked("claude", 10, Some(2))],
+            ..Default::default()
+        };
+        main.apply_report(Query::default(), Box::new(report), Default::default());
+        main.set_metric(Metric::Cost);
+        main.rank_page = 1;
+        overview.set_data(ranking(&main, 1));
+        let clicked = Rc::new(Cell::new(false));
+        let result = clicked.clone();
+        overview.on_select_rank_row(move |by_model, key| result.set(!by_model && key == "codex"));
+        window.take_snapshot().unwrap();
+        let position = LogicalPosition::new(760., 326.);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(clicked.get());
+    }
+
+    #[test]
+    fn cache_ratio_uses_paired_counts_and_shows_coverage_of_all_records() {
+        use crate::domain::{CacheSample, Report, Totals};
+
+        let mut main = Main::new();
+        let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
+        let report = Report {
+            totals: Totals {
+                records: 5,
+                historical_records: 1,
+                input: Some(1_000),
+                cache_read: Some(300),
+                cache_sample: CacheSample {
+                    input: 400,
+                    read: 250,
+                    records: 2,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        main.apply_report(Query::default(), Box::new(report), Default::default());
+        let view = fee_view(&main, &sync, None, false);
+        assert_eq!(view.cache_ratio, "62.5%");
+        assert_eq!(view.cache_coverage, "有效 2 / 5 条");
+        main.apply_report(Query::default(), Box::default(), Default::default());
+        let empty = fee_view(&main, &sync, None, false);
+        assert_eq!(empty.cache_ratio, "不可计算");
+        assert_eq!(empty.cache_coverage, "有效 0 / 0 条");
+    }
+
+    #[test]
+    fn missing_history_cost_is_a_separate_gap_from_individual_pricing() {
+        use crate::domain::{FeeDetails, FeeGap, Report, Totals, UnpricedCounts};
+        use slint::Model;
+
+        let mut main = Main::new();
+        let reasons = UnpricedCounts {
+            missing_counts: 1,
+            ..Default::default()
+        };
+        let report = Report {
+            totals: Totals {
+                records: 7,
+                historical_records: 4,
+                priced_records: 3,
+                estimated_usd: Some(0),
+                unpriced: reasons.clone(),
+                ..Default::default()
+            },
+            fees: FeeDetails {
+                gaps: vec![FeeGap {
+                    source: "codex".into(),
+                    model: "gpt-5".into(),
+                    reasons,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        main.apply_report(Query::default(), Box::new(report), Default::default());
+        let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
+        let view = fee_view(&main, &sync, None, false);
+        assert_eq!(view.coverage, "66.7%");
+        assert_eq!(view.priced_note, "2 / 3 条逐条记录");
+        assert_eq!(view.unpriced, "4");
+        assert_eq!(view.gaps.row_count(), 2);
+        assert_eq!(view.gaps.row_data(0).unwrap().count, "1 条");
+        let historical = view.gaps.row_data(1).unwrap();
+        assert_eq!(historical.title, "历史日汇总");
+        assert_eq!(historical.count, "3 条");
     }
 
     #[test]
@@ -1029,6 +1290,136 @@ mod tests {
             assert_eq!(first.ratio, 1.0);
             assert!(state.bars.row_data(57).unwrap().selected);
         }
+    }
+
+    #[test]
+    fn comparison_analysis_and_data_dialogs_support_drill_down_and_keyboard_exit() {
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let app = Overview::new().unwrap();
+        let window = app.window();
+        window.set_size(PhysicalSize::new(950, 610));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let click = |x, y| {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        let escape = || {
+            let text: SharedString = Key::Escape.into();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        let capture = |name: &str| {
+            let rgb = window.take_snapshot().unwrap();
+            assert!(rgb.width() >= 680);
+            if let Some(path) = std::env::var_os("LITETOKEN_UI_FIXTURES") {
+                let mut ppm = format!("P6\n{} {}\n255\n", rgb.width(), rgb.height()).into_bytes();
+                for c in rgb.as_slice() {
+                    ppm.extend([c.r, c.g, c.b]);
+                }
+                std::fs::write(
+                    std::path::PathBuf::from(path).join(format!("{name}.ppm")),
+                    ppm,
+                )
+                .unwrap();
+            }
+        };
+        let entry = ChangeItem {
+            title: "Claude Sonnet".into(),
+            previous: "$4.00".into(),
+            current: "$12.00".into(),
+            change: "+$8.00".into(),
+            increase: true,
+        };
+        let metric = ChangeMetric {
+            summary: "+$6.00  ·  +100.0%".into(),
+            value: "$12.00".into(),
+            baseline: "$6.00".into(),
+            coverage: "计价覆盖  本期 120/120 条  ·  上期 100/100 条".into(),
+            models: list(vec![
+                entry,
+                ChangeItem {
+                    title: "GPT".into(),
+                    previous: "$2.00".into(),
+                    current: "$0.00".into(),
+                    change: "−$2.00".into(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let mut data = OverviewData {
+            total: "100.0万".into(),
+            spent: "$12.00".into(),
+            records: "120 条用量记录".into(),
+            price_note: "按标准 API 单价".into(),
+            range_caption: "2026-12-09  —  2026-12-15".into(),
+            by_model: true,
+            comparison: ChangeView {
+                scope: "全部工具 / 全部模型".into(),
+                current: "2026-12-09 00:00  –  2026-12-15 14:00".into(),
+                previous: "2026-12-02 00:00  –  2026-12-08 14:00".into(),
+                tokens: ChangeMetric {
+                    summary: "+20.0万 Token  ·  +25.0%".into(),
+                    ..Default::default()
+                },
+                cost: metric,
+            },
+            ..Default::default()
+        };
+        app.set_data(data.clone());
+        capture("overview");
+        click(310., 211.);
+        capture("comparison");
+        assert!(app.get_comparison_open());
+        escape();
+        assert!(!app.get_comparison_open());
+        app.set_file_data(DataView {
+            size: "12.45 MiB".into(),
+            summary: "近 7 天 · 全部工具 · 全部模型".into(),
+            details: "近 7 天 · 全部工具 · 全部模型".into(),
+            ..Default::default()
+        });
+        app.set_manage_open(true);
+        let action = Rc::new(Cell::new(-1));
+        let pressed = action.clone();
+        app.on_data_action(move |index| pressed.set(index));
+        capture("files");
+        click(675., 204.);
+        assert_eq!(action.get(), 1);
+        escape();
+        assert!(!app.get_manage_open());
+        let pressed = action.clone();
+        app.on_analysis_action(move |index| pressed.set(index));
+        data.analysis = AnalysisView {
+            open: true,
+            scope: "2026-12-09 — 2026-12-15 · 全部工具 · 全部模型".into(),
+            total: "100.0万 Token · $12.00".into(),
+            coverage: "已归属 72.0% · 72.0万 / 100.0万 Token".into(),
+            rows: list(
+                (1..=7)
+                    .map(|i| AnalysisLine {
+                        title: format!("会话 · 12ab34c{i}").into(),
+                        description: "Claude Code · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35"
+                            .into(),
+                        tokens: "10.0万".into(),
+                        cost: "$1.00".into(),
+                        enabled: true,
+                    })
+                    .collect(),
+            ),
+            page: "第 1 / 1 页 · 7 项".into(),
+            ..Default::default()
+        };
+        app.set_data(data);
+        capture("analysis");
+        click(220., 218.);
+        assert_eq!(action.get(), 10);
+        escape();
+        assert_eq!(action.get(), 2);
+        window.set_size(PhysicalSize::new(680, 520));
+        capture("analysis-narrow");
     }
 
     #[test]
