@@ -1,6 +1,6 @@
 //! Evidence attached to a parsed event until the writer reconciles it with
 //! existing usage. These values are never part of a report or UI request.
-use crate::domain::{Tokens, UsageEvent};
+use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 
 pub(crate) mod gemini;
 
@@ -24,8 +24,41 @@ impl GeminiFormat {
 
 pub(crate) struct IngestEvent {
     pub event: UsageEvent,
+    pub attribution: Attribution,
     pub evidence: Evidence,
     pub prior_event: Option<PriorEvent>,
+}
+
+/// No evidence, exactly one identifier, or a conflict (empty identifier).
+/// Merge the dimensions independently so a disputed directory cannot hide a
+/// known session. Only fingerprints leave the parser.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Attribution {
+    pub session: Option<String>,
+    pub directory: Option<String>,
+}
+
+impl Attribution {
+    pub(crate) fn session(source: Source, id: &str) -> Self {
+        Self {
+            session: (!id.trim().is_empty()).then(|| fingerprint(source, "session", id)),
+            directory: None,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        fn combine(current: &mut Option<String>, incoming: Option<String>) {
+            if let Some(value) = incoming {
+                match current {
+                    None => *current = Some(value),
+                    Some(prior) if *prior != value => prior.clear(),
+                    _ => {}
+                }
+            }
+        }
+        combine(&mut self.session, other.session);
+        combine(&mut self.directory, other.directory);
+    }
 }
 
 /// Source-specific evidence is mutually exclusive. Direct events can be upserted
@@ -67,6 +100,7 @@ impl From<UsageEvent> for IngestEvent {
     fn from(event: UsageEvent) -> Self {
         Self {
             event,
+            attribution: Attribution::default(),
             evidence: Evidence::Direct,
             prior_event: None,
         }

@@ -36,7 +36,8 @@ struct Step<'a> {
     model: String,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
-    cache_read_tokens: u64,
+    #[serde(deserialize_with = "super::cache_read")]
+    cache_read_tokens: Option<u64>,
     cache_write_tokens: u64,
     #[serde(borrow)]
     content: Option<&'a RawValue>,
@@ -101,7 +102,7 @@ pub(super) fn transcript(
         }
         if row.input_tokens.unwrap_or_default() == 0
             && row.output_tokens.unwrap_or_default() == 0
-            && row.cache_read_tokens == 0
+            && row.cache_read_tokens.unwrap_or_default() == 0
             && row.cache_write_tokens == 0
         {
             return Ok(());
@@ -152,6 +153,9 @@ pub(super) fn transcript(
                 &event,
             )?;
         }
+        batch
+            .transaction
+            .record_step_session(&event, &row.session_id)?;
         batch.push(event)
     })
 }

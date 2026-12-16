@@ -189,6 +189,41 @@ fn event(source: Source, key: &str, timestamp: i64, model: Option<&str>, count: 
 }
 
 #[test]
+fn explicit_zero_only_wins_native_ties_with_unchanged_counts() {
+    for source in [Source::OpenCode, Source::Antigravity] {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut row = event(source, "a", 1, None, 20);
+        row.revision = Some(5);
+        row.tokens.cache_read = Some(0);
+        row.tokens.cache_write = Some(0);
+        let mut save = |row: &UsageEvent, expected_changes, expected_records| {
+            let changes = store
+                .apply_batch("file", &Cursor::default(), std::slice::from_ref(row))
+                .unwrap();
+            assert_eq!(changes, expected_changes);
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!(totals.cache_sample.records, expected_records);
+            assert_eq!(totals.total, row.tokens.total);
+            store.refresh_rollups().unwrap();
+            assert_eq!(store.report(&Query::default()).unwrap().totals, totals);
+        };
+        save(&row, 1, 1);
+        row.tokens.cache_read = None;
+        save(&row, 0, 1);
+        row.model = Some("gpt-5.4".into());
+        save(&row, 1, 1);
+        row.revision = Some(6);
+        save(&row, 1, 0);
+        row.tokens.cache_read = Some(0);
+        save(&row, 1, 1);
+        row.tokens.input = Some(7);
+        row.tokens.total = Some(7);
+        row.tokens.cache_read = None;
+        save(&row, 1, 0);
+    }
+}
+
+#[test]
 fn usage_pages_keep_their_order_across_timestamp_ties_and_reject_stale_cursors() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("用量 明细.sqlite3");
@@ -595,6 +630,11 @@ fn replays_refine_a_stable_event_and_the_cursor_survives_reopen() {
     assert_eq!(
         report.totals,
         Totals {
+            cache_sample: crate::domain::CacheSample {
+                input: 8,
+                read: 2,
+                records: 1
+            },
             input: Some(13),
             fresh_input: Some(6),
             output: Some(5),

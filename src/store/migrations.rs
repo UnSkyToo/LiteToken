@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-pub(super) const VERSION: u32 = 8;
+pub(super) const VERSION: u32 = 9;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -47,6 +47,7 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     transaction.execute_batch(SCHEMA)?;
     ensure_event_columns(&transaction)?;
     transaction.execute_batch(super::claude::SCHEMA)?;
+    transaction.execute_batch(super::attribution::SCHEMA)?;
     if version == 0 {
         upgrade_revisions(&transaction)?;
     }
@@ -86,6 +87,30 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     }
     // Run repairs before enabling the generation counter for new databases.
     batch.0.execute_batch(include_str!("report_version.sql"))?;
+    batch.0.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS report_attribution_added AFTER INSERT ON event_attribution
+         BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
+         CREATE TRIGGER IF NOT EXISTS report_attribution_removed AFTER DELETE ON event_attribution
+         BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
+         CREATE TRIGGER IF NOT EXISTS report_attribution_changed AFTER UPDATE ON event_attribution
+         WHEN (OLD.source, OLD.event_key, OLD.session_key, OLD.directory_key) IS NOT
+              (NEW.source, NEW.event_key, NEW.session_key, NEW.directory_key)
+         BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;",
+    )?;
+    if version < 9 {
+        // These adapters used zero for both an absent cache read and an
+        // explicit miss. Exclude unverifiable zeros until a normal reread.
+        // Keep original prices, counts and revision evidence on projection.
+        // The event trigger dirties affected hours in this transaction.
+        batch.0.execute_batch(
+            "UPDATE usage_events SET cache_read_tokens=NULL
+             WHERE source IN ('gemini','opencode','agy') AND source_revision IS NOT NULL
+               AND cache_write_tokens IS NOT NULL AND cache_read_tokens=-9223372036854775808;
+             UPDATE gemini_observations SET cache_read_tokens=NULL
+             WHERE cache_write_tokens IS NOT NULL AND cache_read_tokens=-9223372036854775808;",
+        )?;
+        super::attribution::backfill(&batch)?;
+    }
     if version < VERSION {
         batch.0.pragma_update(None, "user_version", VERSION)?;
     }

@@ -11,7 +11,7 @@ use super::{
     disjoint_tokens, file_key, home, import, metadata, nonempty_env, usable_model, visit_directory,
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
-use crate::ingestion::scoped_key;
+use crate::ingestion::{Attribution, IngestEvent, IngestRecord, scoped_key};
 use crate::store::Store;
 
 const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
@@ -197,6 +197,12 @@ fn scan_database(
     // The source database already supplies a consistent read transaction.
     // Keep committing independent chunks during a long-running live import.
     let mut events = Vec::with_capacity(BATCH_EVENTS);
+    let flush = |store: &mut Store, cursor: &Cursor, events: &[IngestRecord]| {
+        let batch = store.begin_batch()?;
+        let changes = batch.write_ingested(events, None)?;
+        batch.commit(&key, cursor)?;
+        Ok::<_, rusqlite::Error>(changes)
+    };
     let mut previous: Option<(String, String)> = None;
     {
         let mut statement = connection.prepare(&query).map_err(source_error)?;
@@ -224,9 +230,11 @@ fn scan_database(
             };
             if let Some(event) = value.event(kind.as_deref(), &session, &id, created, updated, true)
             {
-                events.push(event);
+                let mut record = IngestEvent::from(event);
+                record.attribution = Attribution::session(Source::OpenCode, &session);
+                events.push(IngestRecord::Usage(record));
                 if events.len() >= BATCH_EVENTS {
-                    stats.changes += store.apply_batch(&key, &Cursor::default(), &events)?;
+                    stats.changes += flush(store, &Cursor::default(), &events)?;
                     events.clear();
                     progress(stats);
                 }
@@ -242,7 +250,7 @@ fn scan_database(
         guard: stamp,
     });
     if cursor.is_some() || !events.is_empty() {
-        stats.changes += store.apply_batch(&key, &cursor.unwrap_or_default(), &events)?;
+        stats.changes += flush(store, &cursor.unwrap_or_default(), &events)?;
         progress(stats);
     }
     Ok(())
@@ -258,7 +266,8 @@ struct Clock {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Cache {
-    read: u64,
+    #[serde(deserialize_with = "super::cache_read")]
+    read: Option<u64>,
     write: u64,
 }
 
@@ -355,7 +364,7 @@ impl Message<'_> {
             usage.input.unwrap_or_default() == 0
                 && usage.output.unwrap_or_default() == 0
                 && usage.reasoning == 0
-                && usage.cache.read == 0
+                && usage.cache.read.unwrap_or_default() == 0
                 && usage.cache.write == 0
         }) && !recorded_cost.is_some_and(|amount| amount > 0)
         {

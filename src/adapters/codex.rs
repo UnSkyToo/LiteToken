@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use super::{
     LogLine, LogPayload, ParseError, Parser, count, decode, event_time, raw_counts, sum_known, text,
 };
-use crate::domain::{Source, Tokens, UsageEvent};
+use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::{
-    CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord, PriorEvent, counter_values,
-    has_usage, monotonic_merge, scoped_key,
+    Attribution, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord, PriorEvent,
+    counter_values, has_usage, monotonic_merge, scoped_key,
 };
 
 const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
@@ -20,6 +20,12 @@ const SNAPSHOT_SOURCE_NAME_LIMIT: usize = 128;
 #[serde(default)]
 pub(super) struct CodexState {
     thread: Option<String>,
+    // Old checkpoints carried only directory_key. Ignore that unscoped hint
+    // without resetting the thread, counters or deduplication baseline.
+    directory: Option<TurnDirectory>,
+    #[serde(default = "unverified_legacy_context")]
+    missing_thread: bool,
+    ambiguous_fork: bool,
     model: Option<String>,
     cumulative: Option<Tokens>,
     modern: Option<RecentResponse>,
@@ -28,6 +34,38 @@ pub(super) struct CodexState {
     inherited_before: Option<u64>,
     inherited_thread: Option<String>,
     needs_baseline: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TurnDirectory {
+    key: String,
+    turn: Option<String>,
+}
+
+// Decode optional turn metadata independently. A duplicate or malformed
+// field invalidates the hint, never the usage record.
+fn turn_key(row: &LogLine) -> Result<Option<String>, ()> {
+    #[derive(Deserialize)]
+    struct Turn {
+        #[serde(alias = "turnId")]
+        turn_id: Option<String>,
+    }
+    let raw = row.payload.ok_or(())?;
+    let turn = serde_json::from_str::<Turn>(raw.get()).map_err(|_| ())?;
+    match turn.turn_id {
+        None => Ok(None),
+        Some(id) if !id.trim().is_empty() => {
+            Ok(Some(fingerprint(Source::Codex, "turn", id.trim())))
+        }
+        _ => Err(()),
+    }
+}
+
+// Older v5 checkpoints did not record missing metadata or contradictory
+// fork boundaries. Keep their counters and keys, but wait for fresh metadata
+// before using the saved thread as attribution evidence.
+fn unverified_legacy_context() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,8 +114,14 @@ impl Parser {
             "session_meta" | "turn_context" | "token_usage_record" | "event_msg" => {}
             _ => return Ok(None),
         }
-        let payload: LogPayload = decode(row.payload)?.ok_or(ParseError::Record)?;
         let state = &mut self.state.codex;
+        if matches!(kind, "session_meta" | "turn_context") {
+            state.directory = None;
+        }
+        if kind == "session_meta" {
+            state.missing_thread = true;
+        }
+        let payload: LogPayload = decode(row.payload)?.ok_or(ParseError::Record)?;
         match kind {
             "session_meta" => {
                 let thread = text(&payload.thread_id).or_else(|| text(&payload.id));
@@ -88,6 +132,7 @@ impl Parser {
                         *state = CodexState::default();
                     }
                     state.thread = Some(thread.to_owned());
+                    state.missing_thread = false;
                 }
                 state.modern = None;
                 let parent = text(&payload.forked_from_id);
@@ -117,12 +162,33 @@ impl Parser {
                         (declared, stored) => declared.or(stored),
                     }
                 });
+                state.ambiguous_fork = (parent.is_some()
+                    || history_thread.is_some()
+                    || history_end.is_some_and(|n| n > 0)
+                    || payload.forked_from_ordinal_exclusive.is_some())
+                    && (state.inherited_before.is_none()
+                        || matches!(
+                            (payload.forked_from_ordinal_exclusive, history_end), (Some(a), Some(b)) if a != b
+                        ));
                 state.needs_baseline =
                     state.cumulative.is_none() && history_end.is_some_and(|end| end > 0);
                 state.update_model(text(&payload.model));
                 Ok(state.fork().map(IngestRecord::Fork))
             }
             "turn_context" => {
+                if state.thread.is_some()
+                    && !state.missing_thread
+                    && !state.ambiguous_fork
+                    && (state.inherited_thread.is_none() || row.ordinal.is_some())
+                    && !state.is_inherited(row)
+                    && text(&payload.thread_id).is_none_or(|id| state.thread.as_deref() == Some(id))
+                    && let Some(key) = row
+                        .payload
+                        .and_then(|raw| super::directory(Source::Codex, raw.get()))
+                    && let Ok(turn) = turn_key(row)
+                {
+                    state.directory = Some(TurnDirectory { key, turn });
+                }
                 state.modern = None;
                 state.update_model(text(&payload.model));
                 Ok(None)
@@ -145,11 +211,39 @@ impl Parser {
                         .update_model(settings.as_ref().and_then(|settings| text(&settings.model)));
                     Ok(None)
                 }
-                Some("token_count") => state
-                    .snapshot(&self.namespace, row, &payload)
-                    .map(|event| event.map(|event| IngestRecord::Usage(event.into()))),
-                Some("task_started" | "turn_started" | "turn_aborted" | "user_message") => {
+                Some("token_count") => {
+                    let event = state.snapshot(&self.namespace, row, &payload)?;
+                    Ok(event.map(|event| {
+                        let mut ingest = IngestEvent::from(event);
+                        if let Some(thread) = &state.thread
+                            && text(&payload.thread_id).is_none_or(|id| id == thread)
+                        {
+                            ingest.attribution = state.attribution(thread, row, false);
+                        }
+                        IngestRecord::Usage(ingest)
+                    }))
+                }
+                Some("task_started" | "turn_started" | "user_message") => {
+                    // A message inside an identified turn is not a boundary.
+                    let same_turn = state.directory.as_ref().is_some_and(|context| {
+                        context.turn.is_some()
+                            && text(&payload.thread_id)
+                                .is_none_or(|id| state.thread.as_deref() == Some(id))
+                            && turn_key(row).is_ok_and(|turn| turn == context.turn)
+                    });
+                    if !same_turn {
+                        state.directory = None;
+                    }
                     state.modern = None;
+                    Ok(None)
+                }
+                Some("turn_aborted") => {
+                    state.directory = None;
+                    state.modern = None;
+                    Ok(None)
+                }
+                Some("task_complete" | "turn_complete" | "turn_completed") => {
+                    state.directory = None;
                     Ok(None)
                 }
                 _ => Ok(None),
@@ -160,6 +254,25 @@ impl Parser {
 }
 
 impl CodexState {
+    fn attribution(&self, thread: &str, row: &LogLine, explicit: bool) -> Attribution {
+        if !explicit
+            && (self.missing_thread
+                || self.ambiguous_fork
+                || (self.inherited_thread.is_some() && row.ordinal.is_none()))
+        {
+            return Attribution::default();
+        }
+        let mut attribution = Attribution::session(Source::Codex, thread);
+        if !self.missing_thread
+            && self.thread.as_deref() == Some(thread)
+            && let Some(context) = &self.directory
+            && turn_key(row).is_ok_and(|turn| turn == context.turn)
+        {
+            attribution.directory = Some(context.key.clone());
+        }
+        attribution
+    }
+
     fn fork(&self) -> Option<CodexFork> {
         Some(CodexFork {
             thread: self.thread.as_ref()?.clone(),
@@ -217,6 +330,11 @@ impl CodexState {
             thread_total: payload.thread_token_usage.and_then(|raw| tokens(raw).ok()),
         });
         Ok(Some(IngestEvent {
+            attribution: if former_thread == namespace {
+                Attribution::default()
+            } else {
+                self.attribution(former_thread, row, text(&payload.thread_id).is_some())
+            },
             event: UsageEvent {
                 source: Source::Codex,
                 key,

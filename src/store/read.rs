@@ -394,11 +394,11 @@ pub(super) fn filter_names<'a>(
     }
 }
 
-pub(super) fn event_tokens(row: &Row<'_>) -> rusqlite::Result<Tokens> {
+pub(super) fn event_tokens(row: &Row<'_>, source: &str) -> rusqlite::Result<(Tokens, bool)> {
     let input = decode_count(row.get(3)?);
     let output = decode_count(row.get(4)?);
     let reported_total = decode_count(row.get(5)?);
-    Ok(Tokens {
+    let mut tokens = Tokens {
         input,
         output,
         // Response fragments can independently supply input and output counts.
@@ -406,7 +406,15 @@ pub(super) fn event_tokens(row: &Row<'_>) -> rusqlite::Result<Tokens> {
         cache_read: decode_count(row.get(6)?),
         cache_write: decode_count(row.get(7)?),
         cache_write_extended: decode_count(row.get(8)?),
-    })
+    };
+    let reported_read = tokens.cache_read.is_some();
+    // Native adapters always supply a cache write count for token objects.
+    // Preserve their original arithmetic and rates, but don't manufacture
+    // a cache hit sample or fill in an OpenCode cost-only record.
+    if tokens.cache_write.is_some() && matches!(source, "gemini" | "agy" | "opencode") {
+        tokens.cache_read.get_or_insert(0);
+    }
+    Ok((tokens, reported_read))
 }
 
 pub(super) fn recorded_cost(row: &Row<'_>) -> rusqlite::Result<Option<u128>> {
@@ -420,10 +428,20 @@ pub(super) fn event_usage(
     model: Option<&str>,
     codex_review_luna: bool,
 ) -> rusqlite::Result<(Totals, Tokens, UsagePrice)> {
-    let tokens = event_tokens(row)?;
+    let (mut tokens, reported_read) = event_tokens(row, source)?;
     let recorded = recorded_cost(row)?;
     let price = usage_price(source, model, tokens, recorded, codex_review_luna);
-    let totals = event_totals(tokens, price.amount, price.basis == PriceBasis::Recorded);
+    let totals = event_totals(
+        tokens,
+        reported_read,
+        price.amount,
+        price.basis == PriceBasis::Recorded,
+    );
+    // The aggregate and price use the source's arithmetic. Keep the event
+    // fields suitable for exporting the original observations separately.
+    if !reported_read {
+        tokens.cache_read = None;
+    }
     Ok((totals, tokens, price))
 }
 

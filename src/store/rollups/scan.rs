@@ -106,7 +106,12 @@ impl Read {
                     return Ok(false);
                 }
                 let hour = row.get(0)?;
-                let basis: i64 = row.get(3)?;
+                let encoded: i64 = row.get(3)?;
+                let basis = if encoded == RAW {
+                    RAW
+                } else {
+                    encoded & !super::CACHE_SAMPLE
+                };
                 if last != Some(hour) {
                     last = Some(hour);
                     day = None;

@@ -188,7 +188,7 @@ impl Parser {
         let row: LogLine = serde_json::from_str(line).map_err(json_error)?;
         let mut record = match self.source {
             Source::Claude if row.kind == "assistant" => {
-                self.claude(offset, &row)?.map(IngestRecord::Usage)
+                self.claude(offset, &row, line)?.map(IngestRecord::Usage)
             }
             Source::Codex => self.codex(offset, &row)?,
             _ => None,
@@ -211,6 +211,30 @@ impl Parser {
         }
         Ok(record)
     }
+}
+
+// Logs can be copied across platforms. Never resolve against the current
+// process, consult the filesystem, or collapse aliases and worktrees.
+fn directory(source: Source, object: &str) -> Option<String> {
+    // An optional, duplicate or malformed cwd must never invalidate usage.
+    #[derive(Deserialize)]
+    struct Context {
+        cwd: Option<String>,
+    }
+    let path = serde_json::from_str::<Context>(object).ok()?.cwd?;
+    let bytes = path.as_bytes();
+    let drive = matches!(bytes, [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+    let unc = path.strip_prefix(r"\\").is_some_and(|tail| {
+        let mut parts = tail.split(['\\', '/']);
+        parts
+            .next()
+            .is_some_and(|host| !matches!(host, "" | "." | "?"))
+            && parts.next().is_some_and(|share| !share.is_empty())
+    });
+    if path.contains(char::is_control) || !(drive || unc || path.starts_with('/')) {
+        return None;
+    }
+    Some(crate::domain::fingerprint(source, "directory", &path))
 }
 
 fn text(field: &Option<String>) -> Option<&str> {

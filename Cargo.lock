@@ -2422,6 +2422,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "siphasher",
  "slint",
  "slint-build",
  "tempfile",

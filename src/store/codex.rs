@@ -4,7 +4,9 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{UsageBatch, encode_count, rollouts::read_rollout_event};
 use crate::domain::{Source, UsageEvent};
-use crate::ingestion::{CodexFork, CodexResponse, PriorEvent, monotonic_merge, scoped_key};
+use crate::ingestion::{
+    Attribution, CodexFork, CodexResponse, PriorEvent, monotonic_merge, scoped_key,
+};
 
 const OBSERVED: &str = "event_key, timestamp, model, input_tokens, output_tokens, total_tokens,
                         cache_read_tokens, cache_write_tokens, cache_write_extended_tokens";
@@ -95,6 +97,7 @@ impl UsageBatch<'_> {
         event: &UsageEvent,
         response: &CodexResponse,
         prior: Option<&PriorEvent>,
+        attribution: &Attribution,
     ) -> rusqlite::Result<usize> {
         let ordinal = response.ordinal as i64;
         let origin = if response.explicit_thread {
@@ -139,6 +142,7 @@ impl UsageBatch<'_> {
         if previous.as_ref() != Some(&normalized) {
             self.record_observation(&observation, &origin, response, false, &normalized)?;
         }
+        self.record_codex_evidence(&observation, attribution)?;
         let mut keys = BTreeSet::new();
         self.assign_codex_slot(&origin, ordinal, &mut keys)?;
         self.rebuild_codex_projections(keys)
@@ -275,16 +279,29 @@ impl UsageBatch<'_> {
         let mut changes = 0;
         for key in keys {
             let mut statement = self.0.prepare_cached(&format!(
-                "SELECT {OBSERVED} FROM codex_response_observations WHERE event_key = ?1",
+                "SELECT {OBSERVED}, origin, session_key, directory_key
+                 FROM codex_response_observations LEFT JOIN codex_attribution USING(observation_key)
+                 WHERE event_key = ?1",
             ))?;
             let mut rows = statement.query([&key])?;
-            let mut next = rows
-                .next()?
-                .map(|row| read_rollout_event(Source::Codex, row))
-                .transpose()?;
-            if let Some(event) = &mut next {
-                while let Some(row) = rows.next()? {
-                    merge_observation(event, &read_rollout_event(Source::Codex, row)?);
+            let mut next = None;
+            let mut attribution = self.codex_evidence(&key)?;
+            while let Some(row) = rows.next()? {
+                let seen = read_rollout_event(Source::Codex, row)?;
+                if let Some(event) = &mut next {
+                    merge_observation(event, &seen);
+                } else {
+                    next = Some(seen);
+                }
+                // Only a verified observation can vouch for the final
+                // thread. A fork can move its usage but not its cwd.
+                if let Some(context) = row.get::<_, Option<String>>(10)? {
+                    let origin: String = row.get(9)?;
+                    let mut proof = Attribution::session(Source::Codex, &origin);
+                    if proof.session.as_ref() == Some(&context) {
+                        proof.directory = row.get(11)?;
+                    }
+                    attribution.merge(proof);
                 }
             }
             let previous = self
@@ -301,9 +318,16 @@ impl UsageBatch<'_> {
                         "DELETE FROM usage_events WHERE source = 'codex' AND event_key = ?1",
                     )?
                     .execute([&key])?;
-                if let Some(event) = next {
-                    changes += self.write(&[event])?;
+                if let Some(event) = &next {
+                    changes += self.write(std::slice::from_ref(event))?;
                 }
+            }
+            if next.is_some() {
+                self.project_attribution(Source::Codex, &key, &attribution)?;
+            } else {
+                self.0
+                    .prepare_cached("DELETE FROM codex_attribution WHERE observation_key=?1")?
+                    .execute([&key])?;
             }
         }
         Ok(changes)

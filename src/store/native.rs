@@ -40,7 +40,8 @@ impl UsageBatch<'_> {
             .prepare_cached(
                 "DELETE FROM usage_events WHERE source = 'agy' AND event_key = ?1
              AND timestamp = ?2 AND input_tokens IS ?3 AND output_tokens IS ?4
-             AND total_tokens IS ?5 AND cache_read_tokens IS ?6 AND cache_write_tokens IS ?7
+             AND total_tokens IS ?5 AND coalesce(cache_read_tokens,?11) IS coalesce(?6,?11)
+             AND cache_write_tokens IS ?7
              AND cache_write_extended_tokens IS NULL AND recorded_cost_units IS NULL
              AND (source_revision = ?8 OR (?10 AND source_revision < ?8))
              AND (model IS NULL OR model IS ?9)",
@@ -56,6 +57,7 @@ impl UsageBatch<'_> {
                 legacy_revision,
                 event.model,
                 incremental,
+                encode_count(Some(0)),
             ])?;
         Ok(())
     }

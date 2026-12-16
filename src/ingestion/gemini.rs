@@ -1,7 +1,16 @@
 //! Gemini has ordered updates inside one file. Across files the message time
 //! identifies usage, not an edit. The format and the observed content change
 //! are our only revision evidence. A digest breaks ties, never dates them.
-use crate::domain::UsageEvent;
+use crate::domain::{Tokens, UsageEvent};
+
+// The original digest and revision policy treated an omitted cached
+// count as zero. Its presence only qualifies a cache hit sample.
+fn revision_tokens(mut tokens: Tokens) -> Tokens {
+    if tokens.cache_write.is_some() {
+        tokens.cache_read.get_or_insert(0);
+    }
+    tokens
+}
 
 // Keep the exact v6 FNV-1a representation for irreversible legacy projections.
 fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
@@ -11,7 +20,7 @@ fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
 }
 pub(crate) fn projection(event: &UsageEvent) -> i64 {
     let mut hash = extend_hash(0xcbf29ce484222325, &event.timestamp.to_le_bytes());
-    let tokens = event.tokens;
+    let tokens = revision_tokens(event.tokens);
     for count in [
         tokens.input,
         tokens.output,
@@ -51,12 +60,13 @@ impl Observation {
             self.model_revision = previous.model_revision;
         }
         if self.raw == previous.raw
-            && self.event.tokens == previous.event.tokens
+            && revision_tokens(self.event.tokens) == revision_tokens(previous.event.tokens)
             && self.event.timestamp == previous.event.timestamp
         {
             self.event.revision = previous.event.revision;
             if self.event.model == previous.event.model {
-                return false;
+                self.model_revision = previous.model_revision;
+                return self.event.tokens.cache_read != previous.event.tokens.cache_read;
             }
         }
         true
@@ -68,7 +78,7 @@ impl Observation {
         (
             self.raw,
             self.event.timestamp,
-            super::counter_values(self.event.tokens),
+            super::counter_values(revision_tokens(self.event.tokens)),
         )
     }
 }
@@ -105,8 +115,14 @@ impl Decision {
                 std::cmp::Ordering::Less => return,
                 std::cmp::Ordering::Equal => {
                     self.usage_conflict |= winner.event.timestamp != candidate.event.timestamp
-                        || winner.event.tokens != candidate.event.tokens;
-                    if candidate.tie_break() <= winner.tie_break() {
+                        || revision_tokens(winner.event.tokens)
+                            != revision_tokens(candidate.event.tokens);
+                    // Identical revisions can corroborate an explicit miss.
+                    if (
+                        candidate.tie_break(),
+                        candidate.event.tokens.cache_read.is_some(),
+                    ) <= (winner.tie_break(), winner.event.tokens.cache_read.is_some())
+                    {
                         return;
                     }
                 }

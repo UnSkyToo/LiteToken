@@ -26,7 +26,8 @@ pub(super) fn roots() -> Vec<PathBuf> {
 struct Usage {
     input: Option<u64>,
     output: Option<u64>,
-    cached: u64,
+    #[serde(deserialize_with = "super::cache_read")]
+    cached: Option<u64>,
     thoughts: u64,
     tool: u64,
 }
@@ -36,7 +37,11 @@ impl Usage {
         // The prompt count includes cache hits. Tool-use prompts and thinking
         // are separate fields in GenerateContent usage metadata.
         let fresh = match self.input {
-            Some(input) => Some(input.checked_sub(self.cached)?.checked_add(self.tool)?),
+            Some(input) => Some(
+                input
+                    .checked_sub(self.cached.unwrap_or_default())?
+                    .checked_add(self.tool)?,
+            ),
             None => None,
         };
         let output = match self.output {
@@ -72,7 +77,7 @@ impl Message {
         }
         if usage.input.unwrap_or_default() == 0
             && usage.output.unwrap_or_default() == 0
-            && usage.cached == 0
+            && usage.cached.unwrap_or_default() == 0
             && usage.thoughts == 0
             && usage.tool == 0
         {

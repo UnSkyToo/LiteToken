@@ -3,8 +3,8 @@
 mod tests;
 
 use crate::domain::{
-    Breakdown, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Report, Tokens, Totals,
-    UnpricedCounts,
+    Breakdown, CacheSample, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Report, Tokens,
+    Totals, UnpricedCounts,
 };
 use crate::pricing::PriceError;
 use chrono::NaiveDate;
@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 pub(crate) fn event_totals(
     tokens: Tokens,
+    reported_read: bool,
     price: Result<u128, PriceError>,
     recorded: bool,
 ) -> Totals {
@@ -31,7 +32,23 @@ pub(crate) fn event_totals(
             .checked_sub(tokens.cache_read?)?
             .checked_sub(tokens.cache_write.unwrap_or(0))
     });
+    let cache_sample = match (tokens.input, tokens.cache_read) {
+        (Some(input), Some(read))
+            if reported_read
+                && input > 0
+                && read <= input
+                && tokens.cache_write.unwrap_or(0) <= input - read =>
+        {
+            CacheSample {
+                input: input.into(),
+                read: read.into(),
+                records: 1,
+            }
+        }
+        _ => CacheSample::default(),
+    };
     Totals {
+        cache_sample,
         input: tokens.input,
         fresh_input,
         output: tokens.output,
@@ -160,6 +177,18 @@ impl ReportBuilder {
 }
 
 pub(crate) fn merge_totals(total: &mut Totals, item: &Totals) {
+    total.cache_sample.input = total
+        .cache_sample
+        .input
+        .saturating_add(item.cache_sample.input);
+    total.cache_sample.read = total
+        .cache_sample
+        .read
+        .saturating_add(item.cache_sample.read);
+    total.cache_sample.records = total
+        .cache_sample
+        .records
+        .saturating_add(item.cache_sample.records);
     total.records = total.records.saturating_add(item.records);
     total.priced_records = total.priced_records.saturating_add(item.priced_records);
     total.recorded_cost_records = total

@@ -7,7 +7,7 @@ use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use super::read::{EVENT_COLUMNS, event_usage};
 use super::{Store, decode_count, encode_count};
-use crate::domain::{PriceBasis, Totals, UnpricedCounts};
+use crate::domain::{CacheSample, PriceBasis, Totals, UnpricedCounts};
 use crate::pricing::PRICE_TABLE_DATE;
 use crate::reporting::merge_totals;
 
@@ -22,11 +22,14 @@ const REFERENCE: i64 = 0;
 const RECORDED: i64 = 1;
 const REVIEW_FREE: i64 = 2;
 const REVIEW_LUNA: i64 = 3;
+// Partition rows with a known cache denominator from incomplete rows so a
+// missing read count never biases the ratio. Older builds reject policy 2.
+const CACHE_SAMPLE: i64 = 4;
 
 // The rate table has a published date. Advance the format tag when changing
 // calculation semantics independently of a rate update.
 fn policy() -> String {
-    format!("1:{PRICE_TABLE_DATE}")
+    format!("2:{PRICE_TABLE_DATE}")
 }
 
 fn current(db: &Connection) -> rusqlite::Result<bool> {
@@ -94,7 +97,13 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
         let source = row.get_ref(1)?.as_str()?;
         let model = row.get_ref(2)?.as_str_or_null()?;
         let (totals, _, price) = event_usage(row, source, model, true)?;
+        let mut oversized = false;
         let mut add = |basis, usage: &Totals| {
+            let basis = if usage.cache_sample.records != 0 {
+                basis | CACHE_SAMPLE
+            } else {
+                basis
+            };
             let key = (
                 source.to_owned(),
                 model.unwrap_or_default().to_owned(),
@@ -105,6 +114,9 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
                 Totals::default()
             });
             merge_totals(group, usage);
+            // The persisted input column is u64. Re-read exceptional hours
+            // from the raw rows rather than losing the exact denominator.
+            oversized |= group.cache_sample.input > u128::from(u64::MAX);
         };
         match price.basis {
             PriceBasis::Reference => add(REFERENCE, &totals),
@@ -116,7 +128,7 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
         }
         // Do not grow a second event table for a log that uses one long or
         // distinct model name per entry. Fall back for this hour only.
-        if groups.len() > 2048 || key_bytes > 512 * 1024 {
+        if oversized || groups.len() > 2048 || key_bytes > 512 * 1024 {
             groups.clear();
             groups.insert((String::new(), String::new(), RAW), Totals::default());
             break;
@@ -163,15 +175,27 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
 fn totals(row: &Row<'_>, basis: i64) -> rusqlite::Result<Totals> {
     let records = row.get::<_, i64>(4)? as u64;
     let cost = row.get_ref(12)?.as_str_or_null()?;
+    let input = decode_count(row.get(6)?);
+    let read = decode_count(row.get(10)?);
+    let cache_sample = if row.get::<_, i64>(3)? & CACHE_SAMPLE != 0 {
+        CacheSample {
+            input: input.unwrap_or_default().into(),
+            read: read.unwrap_or_default().into(),
+            records,
+        }
+    } else {
+        CacheSample::default()
+    };
     Ok(Totals {
+        cache_sample,
         records,
         priced_records: row.get::<_, i64>(5)? as u64,
         recorded_cost_records: if basis == RECORDED { records } else { 0 },
-        input: decode_count(row.get(6)?),
+        input,
         fresh_input: decode_count(row.get(7)?),
         output: decode_count(row.get(8)?),
         total: decode_count(row.get(9)?),
-        cache_read: decode_count(row.get(10)?),
+        cache_read: read,
         cache_write: decode_count(row.get(11)?),
         estimated_usd: cost
             .map(|v| {

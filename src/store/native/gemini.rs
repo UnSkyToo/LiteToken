@@ -318,12 +318,21 @@ impl UsageBatch<'_> {
             db.prepare_cached(
                 "DELETE FROM gemini_observations WHERE cursor_key='legacy' AND event_key=?1
                  AND (revision IS NULL OR revision<?2 OR
-                      (revision=?2 AND (timestamp,input_tokens,output_tokens,total_tokens,cache_read_tokens)
-                         IS (?4,?5,?6,?7,?8)))
+                      (revision=?2 AND (timestamp,input_tokens,output_tokens,total_tokens,
+                         coalesce(cache_read_tokens,?9)) IS (?4,?5,?6,?7,coalesce(?8,?9))))
                  AND (model IS NULL OR model_revision<=?3)",
             )?
-            .execute(params![event.key, event.revision, next.model_revision, event.timestamp,
-                encode_count(t.input),encode_count(t.output),encode_count(t.total),encode_count(t.cache_read)])?;
+            .execute(params![
+                event.key,
+                event.revision,
+                next.model_revision,
+                event.timestamp,
+                encode_count(t.input),
+                encode_count(t.output),
+                encode_count(t.total),
+                encode_count(t.cache_read),
+                encode_count(Some(0))
+            ])?;
             db.prepare_cached("INSERT OR IGNORE INTO temp.gemini_recheck VALUES (?1)")?
                 .execute([&event.key])?;
         }

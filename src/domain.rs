@@ -4,6 +4,19 @@ use serde::{Deserialize, Serialize};
 mod price;
 pub use price::{PriceBasis, PriceError, Rates, UsagePrice};
 
+/// Stable, source-scoped identifiers. No raw directory is retained. This
+/// is pseudonymization, not encryption of a predictable directory name.
+pub(crate) fn fingerprint(source: Source, kind: &str, value: &str) -> String {
+    use siphasher::sip128::{Hasher128, SipHasher24};
+    use std::hash::Hasher;
+    let mut hash = SipHasher24::new();
+    for part in ["LiteToken-v1", source.id(), kind, value] {
+        hash.write(&(part.len() as u64).to_le_bytes());
+        hash.write(part.as_bytes());
+    }
+    format!("{:032x}", hash.finish128().as_u128())
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Source {
     Claude,
@@ -227,8 +240,17 @@ impl ReviewExemption {
     }
 }
 
+/// Sums over the same records. Missing cache information is not a cache miss.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheSample {
+    pub input: u128,
+    pub read: u128,
+    pub records: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
+    pub cache_sample: CacheSample,
     pub input: Option<u64>,
     pub fresh_input: Option<u64>,
     pub output: Option<u64>,

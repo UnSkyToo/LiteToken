@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::{Store, UsageBatch, decode_count, encode_count, write::EventWriter};
 use crate::adapters::claude::{Observation, normalize_claude_usage};
 use crate::domain::{Source, Tokens, UsageEvent};
-use crate::ingestion::{counter_values, has_usage};
+use crate::ingestion::{Attribution, counter_values, has_usage};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS claude_observations (
@@ -86,8 +86,24 @@ enum Evidence {
 }
 
 impl Observation {
+    // Retain a zero placeholder's metadata while assembling fragments in
+    // one log. Only copies with actual usage can claim the published event.
+    fn merge_copy(&mut self, mut other: Self) {
+        if !has_usage(self.usage) {
+            self.attribution = Attribution::default();
+        }
+        if !has_usage(other.usage) {
+            other.attribution = Attribution::default();
+        }
+        self.merge(other);
+    }
+
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
+            attribution: Attribution {
+                session: row.get(9)?,
+                directory: row.get(10)?,
+            },
             usage: Tokens {
                 input: decode_count(row.get(0)?),
                 output: decode_count(row.get(1)?),
@@ -131,10 +147,12 @@ impl UsageBatch<'_> {
         writer: &mut EventWriter<'_>,
         event: &UsageEvent,
         usage: Tokens,
+        attribution: &Attribution,
         origin: &str,
         legacy_key: Option<&str>,
     ) -> rusqlite::Result<usize> {
         let observation = Observation {
+            attribution: attribution.clone(),
             usage,
             model: event.model.clone(),
             timestamp: event.timestamp,
@@ -173,11 +191,14 @@ impl UsageBatch<'_> {
         loop {
             let rows = self.0.prepare_cached(
                 "SELECT input_tokens, output_tokens, reported_total, cache_read_tokens,
-                        cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments, event_key
-                 FROM claude_observations WHERE origin = '' AND event_key > ?1
+                        cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments,
+                        session_key, directory_key, event_key
+                 FROM claude_observations LEFT JOIN
+                    (SELECT * FROM claude_attribution WHERE pending=0) USING(event_key,origin)
+                 WHERE origin = '' AND event_key > ?1
                  ORDER BY event_key LIMIT 256",
             )?.query_map([&after], |row| {
-                Ok((row.get::<_,String>(9)?, Observation::read(row)?))
+                Ok((row.get::<_,String>(11)?, Observation::read(row)?))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             let Some((last, _)) = rows.last() else { break };
             after.clone_from(last);
@@ -207,6 +228,7 @@ impl UsageBatch<'_> {
         scan: Scan,
     ) -> rusqlite::Result<usize> {
         let mut others = Observation {
+            attribution: Attribution::default(),
             usage: Tokens::default(),
             model: None,
             timestamp: i64::MAX,
@@ -218,18 +240,21 @@ impl UsageBatch<'_> {
         {
             let mut statement = self.0.prepare_cached(
                 "SELECT input_tokens, output_tokens, reported_total, cache_read_tokens,
-                        cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments, origin
-                 FROM claude_observations WHERE event_key = ?1 AND (origin = '') = (?2 = '')
+                        cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments,
+                        session_key, directory_key, origin
+                 FROM claude_observations LEFT JOIN
+                    (SELECT * FROM claude_attribution WHERE pending=0) USING(event_key,origin)
+                 WHERE event_key = ?1 AND (origin = '') = (?2 = '')
                  UNION ALL
                  SELECT input_tokens, output_tokens, reported_total, cache_read_tokens,
-                        cache_write_tokens, cache_write_extended_tokens, ?3, model, 0, NULL
+                        cache_write_tokens, cache_write_extended_tokens, ?3, model, 0, NULL, NULL, NULL
                  FROM claude_fragments WHERE event_key = ?1 AND ?2 <> ''",
             )?;
             let mut rows = statement.query(params![key, origin, observation.timestamp])?;
             while let Some(row) = rows.next()? {
                 observed = true;
                 let previous = Observation::read(row)?;
-                let file: Option<String> = row.get(9)?;
+                let file: Option<String> = row.get(11)?;
                 if file.as_deref() == Some(origin) {
                     revised =
                         self.merge_claude_prefix(key, origin, &mut observation, previous, &scan)?;
@@ -249,7 +274,7 @@ impl UsageBatch<'_> {
                         .execute([key])?;
                 } else {
                     legacy |= file.is_none();
-                    others.merge(previous);
+                    others.merge_copy(previous);
                 }
             }
         }
@@ -274,7 +299,7 @@ impl UsageBatch<'_> {
         if origin.is_empty() {
             return Ok(0);
         }
-        observation.merge(others);
+        observation.merge_copy(others);
         let replace = revised && !legacy;
         if !has_usage(observation.usage) {
             return if replace {
@@ -304,7 +329,9 @@ impl UsageBatch<'_> {
         {
             return Ok(changed);
         }
-        writer.save_projection(&event, replace)
+        let changes = writer.save_projection(&event, replace)?;
+        self.project_attribution(Source::Claude, key, &observation.attribution)?;
+        Ok(changes)
     }
 
     // Only merge appended lines with fragments that actually occur in this
@@ -324,8 +351,11 @@ impl UsageBatch<'_> {
             } else {
                 self.0.prepare_cached(
                     "SELECT input_tokens, output_tokens, reported_total, cache_read_tokens,
-                            cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments
-                     FROM claude_pending WHERE event_key=?1 AND origin=?2",
+                            cache_write_tokens, cache_write_extended_tokens, timestamp, model, fragments,
+                            session_key, directory_key
+                     FROM claude_pending LEFT JOIN
+                        (SELECT * FROM claude_attribution WHERE pending=1) USING(event_key,origin)
+                     WHERE event_key=?1 AND origin=?2",
                 )?.query_row(params![key, origin], Observation::read).optional()?
             };
             let Some(prefix) = pending else {
@@ -340,6 +370,9 @@ impl UsageBatch<'_> {
         let revise = current.can_revise(&previous);
         if !revise || current.missing_fields(&previous) {
             self.store_claude_observation(key, origin, current, Evidence::Pending)?;
+            if revise {
+                current.attribution.merge(previous.attribution.clone());
+            }
         } else if matches!(scan, Scan::Append) {
             self.0
                 .prepare_cached("DELETE FROM claude_pending WHERE event_key=?1 AND origin=?2")?
@@ -385,6 +418,25 @@ impl UsageBatch<'_> {
             encode_count(raw.cache_write),
             encode_count(raw.cache_write_extended)
         ])?;
+        let pending = matches!(evidence, Evidence::Pending);
+        let attribution = &observation.attribution;
+        if attribution.session.is_some() || attribution.directory.is_some() {
+            self.0
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO claude_attribution VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![
+                    key,
+                    origin,
+                    pending,
+                    attribution.session,
+                    attribution.directory
+                ])?;
+        } else {
+            self.0.prepare_cached(
+                "DELETE FROM claude_attribution WHERE event_key=?1 AND origin=?2 AND pending=?3"
+            )?.execute(params![key, origin, pending])?;
+        }
         Ok(())
     }
 

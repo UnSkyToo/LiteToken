@@ -134,7 +134,7 @@ fn read_page(
             }
             let source = row.get_ref(1)?.as_str()?;
             let model = row.get_ref(2)?.as_str_or_null()?;
-            let tokens = event_tokens(row)?;
+            let (tokens, reported_read) = event_tokens(row, source)?;
             let price = pricing.price(source, model, tokens, recorded);
             if options.unpriced_only && price.amount.is_ok() {
                 continue;
@@ -184,7 +184,12 @@ fn read_page(
                     version,
                 },
                 model: model.unwrap_or_default().to_owned(),
-                totals: event_totals(tokens, price.amount, price.basis == PriceBasis::Recorded),
+                totals: event_totals(
+                    tokens,
+                    reported_read,
+                    price.amount,
+                    price.basis == PriceBasis::Recorded,
+                ),
                 tokens,
                 price,
             };

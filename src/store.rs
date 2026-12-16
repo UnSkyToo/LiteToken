@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::domain::{Cursor, Query, Report, UsageEvent};
 
+mod attribution;
 mod claude;
 mod codex;
 mod details;

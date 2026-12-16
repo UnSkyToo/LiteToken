@@ -667,14 +667,24 @@ fn usable_model(model: &str) -> Option<&str> {
     (!model.is_empty() && !model.eq_ignore_ascii_case("unknown")).then_some(model)
 }
 
+// Absence is distinct from a measured zero. Keep rejecting malformed
+// present fields (including null) as the former u64 decoder did.
+fn cache_read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 fn disjoint_tokens(
     fresh: Option<u64>,
     output: Option<u64>,
-    read: u64,
+    read: Option<u64>,
     write: u64,
 ) -> Option<Tokens> {
     let input = match fresh {
-        Some(fresh) => Some(fresh.checked_add(read)?.checked_add(write)?),
+        Some(fresh) => Some(
+            fresh
+                .checked_add(read.unwrap_or_default())?
+                .checked_add(write)?,
+        ),
         None => None,
     };
     let total = match (input, output) {
@@ -685,7 +695,7 @@ fn disjoint_tokens(
         input,
         output,
         total,
-        cache_read: Some(read),
+        cache_read: read,
         cache_write: Some(write),
         ..Tokens::default()
     })

@@ -2,7 +2,7 @@
 use rusqlite::{CachedStatement, Connection, params};
 
 use super::{UsageBatch, encode_count};
-use crate::domain::{Cursor, UsageEvent};
+use crate::domain::{Cursor, Source, UsageEvent};
 use crate::ingestion::{Evidence, IngestRecord, PriorEvent};
 
 const UPSERT_EVENT: &str = "
@@ -35,7 +35,16 @@ INSERT INTO usage_events (
     source, event_key, timestamp, model, input_tokens, output_tokens, total_tokens,
     cache_read_tokens, cache_write_tokens, cache_write_extended_tokens, recorded_cost_units,
     source_revision
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+    -- Only corroborate an explicit zero on the same revision and counters.
+    -- Resolve it before the upsert so an unchanged copy remains a no-op.
+    CASE WHEN ?8 IS NULL AND ?1 IN ('opencode','agy') AND ?12 IS NOT NULL THEN
+        (SELECT cache_read_tokens FROM usage_events
+         WHERE source=?1 AND event_key=?2 AND source_revision=?12
+           AND cache_read_tokens=-9223372036854775808
+           AND (timestamp,input_tokens,output_tokens,total_tokens,cache_write_tokens,
+                cache_write_extended_tokens) IS (?3,?5,?6,?7,?9,?10))
+    ELSE ?8 END, ?9, ?10, ?11, ?12)
 ON CONFLICT (source, event_key) DO UPDATE SET
     timestamp = excluded.timestamp,
     model = COALESCE(excluded.model, usage_events.model),
@@ -147,7 +156,8 @@ impl UsageBatch<'_> {
             }
             match &ingest.evidence {
                 Evidence::Codex(response) => {
-                    changed += self.write_codex_response(event, response, prior)?;
+                    changed +=
+                        self.write_codex_response(event, response, prior, &ingest.attribution)?;
                     continue;
                 }
                 Evidence::Claude(usage) => {
@@ -155,7 +165,14 @@ impl UsageBatch<'_> {
                         Some(PriorEvent::File(key)) => ("anonymous", Some(key.as_str())),
                         _ => (claude_origin.unwrap_or("unknown"), None),
                     };
-                    changed += self.observe_claude(&mut writer, event, *usage, origin, legacy)?;
+                    changed += self.observe_claude(
+                        &mut writer,
+                        event,
+                        *usage,
+                        &ingest.attribution,
+                        origin,
+                        legacy,
+                    )?;
                     continue;
                 }
                 Evidence::Direct => {}
@@ -167,6 +184,11 @@ impl UsageBatch<'_> {
                 continue;
             }
             changed += writer.save(event)?;
+            if event.source == Source::Codex {
+                self.attribute_direct_codex(event, &ingest.attribution)?;
+            } else if ingest.attribution.session.is_some() {
+                self.project_attribution(event.source, &event.key, &ingest.attribution)?;
+            }
             if let Some(PriorEvent::Inherited(key)) = prior
                 && key != &event.key
             {

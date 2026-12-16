@@ -5,7 +5,7 @@ use super::{
 };
 use crate::domain::{Source, Tokens, UsageEvent};
 use crate::ingestion::{
-    Evidence, IngestEvent, counter_values, has_usage, monotonic_merge, scoped_key,
+    Attribution, Evidence, IngestEvent, counter_values, has_usage, monotonic_merge, scoped_key,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -20,6 +20,7 @@ impl Parser {
         &mut self,
         offset: u64,
         row: &LogLine,
+        line: &str,
     ) -> Result<Option<IngestEvent>, ParseError> {
         let message: LogPayload = decode(row.message)?.ok_or(ParseError::Record)?;
         let Some(raw) = message.usage else {
@@ -30,12 +31,17 @@ impl Parser {
             return Ok(None);
         }
 
-        let key = if let Some(id) = text(&message.id) {
-            format!("message:{id}")
-        } else if let Some(id) = text(&row.request_id) {
-            format!("request:{id}")
-        } else if let Some(id) = text(&row.uuid) {
-            format!("entry:{id}")
+        let stable_key = text(&message.id)
+            .map(|id| format!("message:{id}"))
+            .or_else(|| text(&row.request_id).map(|id| format!("request:{id}")))
+            .or_else(|| text(&row.uuid).map(|id| format!("entry:{id}")));
+        let mut attribution = Attribution::default();
+        let key = if let Some(key) = stable_key {
+            if let Some(session) = text(&row.session_id) {
+                attribution = Attribution::session(Source::Claude, session);
+            }
+            attribution.directory = super::directory(Source::Claude, line);
+            key
         } else {
             let entry = match text(&row.session_id) {
                 Some(session) => scoped_key("session", session, &offset.to_string()),
@@ -74,6 +80,7 @@ impl Parser {
             usage,
         });
         Ok(Some(IngestEvent {
+            attribution,
             event: UsageEvent {
                 source: Source::Claude,
                 key,
@@ -101,6 +108,7 @@ pub(crate) fn normalize_claude_usage(usage: Tokens) -> Result<Tokens, ParseError
 /// Raw component evidence for one message in one physical log. A partial
 /// fragment may only raise a component. A complete replay can revise it.
 pub(crate) struct Observation {
+    pub attribution: Attribution,
     pub usage: Tokens,
     pub timestamp: i64,
     pub model: Option<String>,
@@ -121,6 +129,7 @@ impl Observation {
     }
 
     pub(crate) fn merge(&mut self, previous: Self) {
+        self.attribution.merge(previous.attribution);
         self.usage = monotonic_merge(previous.usage, self.usage);
         self.model = previous.model.or(self.model.take());
         self.timestamp = previous.timestamp.min(self.timestamp);
