@@ -7,6 +7,7 @@ use crate::domain::{Cursor, Query, Report, UsageEvent};
 
 pub mod analysis;
 mod attribution;
+pub mod backup;
 mod claude;
 mod codex;
 mod comparison;

@@ -11,10 +11,11 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 memchr = "2"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 siphasher = "1"
+tempfile = "3"
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
@@ -45,9 +46,6 @@ windows-sys = { version = "0.61", features = [
 [build-dependencies]
 find-msvc-tools = "0.1"
 slint-build = "=1.19.1"
-
-[dev-dependencies]
-tempfile = "3"
 
 [patch.crates-io]
 # Keep basic Unicode line breaking while omitting the large layout dictionaries.

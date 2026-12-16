@@ -16,6 +16,7 @@ mod native;
 #[cfg(test)]
 mod reconciliation_tests;
 mod rollouts;
+pub(crate) use rollouts::file_id;
 
 use legacy::{
     finish_legacy_prefix, infer_legacy_scope, recognize_unrenamed_legacy_scopes,

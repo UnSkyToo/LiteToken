@@ -605,7 +605,7 @@ fn matches_identity(fingerprint: Fingerprint, identity: &RolloutIdentity) -> boo
 }
 
 #[cfg(windows)]
-pub(super) fn file_id(file: &File) -> Option<String> {
+pub(crate) fn file_id(file: &File) -> Option<String> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -630,13 +630,13 @@ pub(super) fn file_id(file: &File) -> Option<String> {
 }
 
 #[cfg(unix)]
-pub(super) fn file_id(file: &File) -> Option<String> {
+pub(crate) fn file_id(file: &File) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata().ok()?;
     Some(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn file_id(_: &File) -> Option<String> {
+pub(crate) fn file_id(_: &File) -> Option<String> {
     None
 }
