@@ -1502,6 +1502,66 @@ mod gemini_policy;
 pub(super) mod incremental;
 
 #[test]
+fn csv_preserves_cache_absence_and_reconciles_effective_samples() {
+    let d = tempfile::tempdir().unwrap();
+    let usage = d.path().join("usage.sqlite3");
+    let path = d.path().join("log.jsonl");
+    let mut store = Store::open(&usage).unwrap();
+    let row = |id: &str, counts: serde_json::Value| {
+        json!({"type":"gemini","id":id,"model":"gemini-3.8-flash","timestamp":"2026-12-08T20:00:01Z","tokens":counts}).to_string()
+    };
+    let text = format!(
+        "{}\n{}\n{}\n",
+        row("a", json!({"input":100,"output":1,"cached":50})),
+        row("b", json!({"input":900,"output":1})),
+        row("c", json!({"input":10,"output":1,"cached":0}))
+    );
+    write_at(&path, &text, 1);
+    let stats = collect(Source::Gemini, &path, &mut store);
+    assert_eq!(stats.skipped, 0);
+    store.refresh_rollups().unwrap();
+    let q = Query::default();
+    let reader = crate::store::ReportReader::open(&usage).unwrap();
+    let (version, report) = reader
+        .report_interruptible(&q, false, || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.totals.cache_sample.input, 110);
+    let csv = d.path().join("out.csv");
+    crate::store::export::csv(&usage, &csv, &q, version, Some(false)).unwrap();
+    let body = std::fs::read_to_string(csv).unwrap();
+    let mut cells = std::collections::BTreeMap::new();
+    for line in body.lines().skip(1) {
+        let fields = line.split(',').collect::<Vec<_>>();
+        cells.insert(fields[9], fields[13]);
+    }
+    assert_eq!(cells["100"], "50");
+    assert_eq!(cells["10"], "0");
+    assert_eq!(
+        cells["900"], "",
+        "an unreported count must remain distinguishable from explicit zero"
+    );
+    let path = d.path().join("汇总 导出.csv");
+    assert_eq!(
+        crate::store::export::csv(&usage, &path, &q, version, None).unwrap(),
+        1
+    );
+    let summary = std::fs::read_to_string(path).unwrap();
+    let columns = summary
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .collect::<Vec<_>>();
+    // The raw aggregate contains 1,010 input tokens but only 110 have a
+    // measured read count. Both known hits and explicit misses contribute.
+    assert_eq!(columns[9], "1010");
+    assert_eq!(&columns[29..], &["110", "50", "2"]);
+    assert_eq!(report.totals.cache_sample.read, 50);
+    assert_eq!(report.totals.cache_sample.records, 2);
+}
+
+#[test]
 fn opencode_equal_revision_preserves_explicit_misses() {
     check_cache_order(Source::OpenCode);
 }

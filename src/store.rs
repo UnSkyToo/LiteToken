@@ -12,6 +12,7 @@ mod claude;
 mod codex;
 mod comparison;
 mod details;
+pub mod export;
 mod history;
 mod migrations;
 mod native;
