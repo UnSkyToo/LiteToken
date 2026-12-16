@@ -1,4 +1,4 @@
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 mod price;
@@ -354,4 +354,37 @@ pub struct Report {
     pub model_names: Vec<String>,
     pub source_names: Vec<String>,
     pub fees: FeeDetails,
+    pub comparison: Option<Box<PeriodComparison>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeriodComparison {
+    pub current: ComparisonPeriod,
+    pub previous: ComparisonPeriod,
+    pub status: ComparisonStatus,
+}
+
+/// Local wall times, including the start and excluding the end. Bounds are
+/// unavailable for NotApplicable and AmbiguousTime.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ComparisonPeriod {
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub totals: Totals,
+    pub models: Vec<Breakdown>,
+    pub sources: Vec<Breakdown>,
+}
+
+/// Coverage of both time windows. Token and pricing completeness are separate
+/// checks on each period's totals, even when the windows are Ready.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ComparisonStatus {
+    Ready,
+    #[default]
+    NotApplicable,
+    AmbiguousTime,
+    DailyHistory,
+    MissingDays,
+    NoPrevious,
+    NoCurrent,
 }

@@ -164,6 +164,7 @@ impl ReportBuilder {
             .gaps
             .sort_by_key(|gap| std::cmp::Reverse(gap.reasons.count()));
         Report {
+            comparison: None,
             totals: self.totals,
             series,
             daily,

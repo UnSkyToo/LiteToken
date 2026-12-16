@@ -67,8 +67,9 @@ pub(super) fn saved_history(
                     cache_read: decode_count(row.get(8)?),
                     cache_write: decode_count(row.get(9)?),
                     estimated_usd,
-                    // The snapshots retain a saved total rather than per-request prices.
-                    priced_records: records,
+                    // A saved zero is a known amount. A missing daily total
+                    // gives no evidence of pricing for any record in the row.
+                    priced_records: if estimated_usd.is_some() { records } else { 0 },
                     historical_records: records,
                     records,
                     incomplete: row.get(11)?,
@@ -78,4 +79,63 @@ pub(super) fn saved_history(
             })
         })?
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Store, encode_count, read::report_snapshot};
+    use chrono::Utc;
+
+    #[test]
+    fn missing_history_cost_and_saved_zero_have_distinct_coverage() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let db = &store.connection;
+        db.execute_batch(
+            "CREATE TABLE imported_daily_usage (
+                date, app, model, records, input_tokens, fresh_input_tokens, output_tokens,
+                total_tokens, cache_read_tokens, cache_write_tokens, cost_units, incomplete,
+                preferred);",
+        )
+        .unwrap();
+        for (day, count, amount) in [
+            ("2026-06-01", 1, Some("100")),
+            ("2026-06-02", 2, Some("0")),
+            ("2026-06-03", 3, None),
+            ("2026-06-04", 4, Some("0")),
+        ] {
+            db.execute(
+                "INSERT INTO imported_daily_usage
+                    (date,app,model,records,total_tokens,cost_units,incomplete,preferred)
+                 VALUES (?1,'codex','sample',?2,?3,?4,0,1)",
+                params![
+                    day,
+                    encode_count(Some(count)),
+                    encode_count(Some(50)),
+                    amount
+                ],
+            )
+            .unwrap();
+        }
+        let query = Query {
+            start: Some("2026-06-03".parse().unwrap()),
+            end: Some("2026-06-04".parse().unwrap()),
+            ..Default::default()
+        };
+        let now = "2026-06-05T08:00:00".parse().unwrap();
+        let (_, report) = report_snapshot(db, &query, &Utc, false, Some(now), || false)
+            .unwrap()
+            .unwrap();
+        let pair = report.comparison.unwrap();
+        assert_eq!(report.totals.records, 7);
+        assert_eq!(report.totals.priced_records, 4);
+        assert_eq!(report.totals.estimated_usd, Some(0));
+        assert_eq!(report.daily[0].totals.estimated_usd, None);
+        assert_eq!(report.daily[0].totals.priced_records, 0);
+        assert_eq!(report.models[0].totals, report.totals);
+        assert_eq!(report.sources[0].totals, report.totals);
+        assert_eq!(pair.current.totals, report.totals);
+        assert_eq!(pair.previous.totals.priced_records, 3);
+        assert_eq!(pair.previous.totals.estimated_usd, Some(100));
+    }
 }

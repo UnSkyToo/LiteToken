@@ -98,6 +98,50 @@ fn query_latency() {
             a[1]
         });
         if limit == 500_000 {
+            // The new panels are separate from the default dashboard. Report
+            // the full grouping cost rather than hiding it in the overview.
+            let mut week = today.clone();
+            week.start = this_day.checked_sub_days(chrono::Days::new(6));
+            let begin = Instant::now();
+            let (version, compare) = reader
+                .comparison_report_interruptible(&week, false, || false)
+                .unwrap()
+                .unwrap();
+            let elapsed = begin.elapsed().as_micros();
+            assert_eq!(compare.totals, reader.report(&week, false).unwrap().totals);
+            assert!(compare.comparison.is_some());
+            eprintln!("records={limit} week with comparison(us)={elapsed}");
+            store.connection.execute_batch(
+                "INSERT INTO event_attribution(source,event_key,session_key,directory_key)
+                 SELECT source,event_key,printf('%032x',timestamp / 3600),printf('%032x',timestamp / 86400)
+                 FROM usage_events;"
+            ).unwrap();
+            let latest = super::read::snapshot_version(&reader.connection, false).unwrap();
+            assert_ne!(latest, version);
+            use super::analysis::{Dimension, Selection};
+            for dimension in [Dimension::Session, Dimension::Directory] {
+                let begin = Instant::now();
+                let page = reader
+                    .analysis(
+                        &query,
+                        latest,
+                        &Selection {
+                            dimension,
+                            ..Selection::default()
+                        },
+                        || false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let elapsed = begin.elapsed().as_micros();
+                assert_eq!(page.matched, reference.totals);
+                assert_eq!(page.identified, page.matched);
+                assert_eq!(page.rows.len(), super::analysis::PAGE_SIZE);
+                eprintln!(
+                    "records={limit} {dimension:?} groups={} first page(us)={elapsed}",
+                    page.group_count
+                );
+            }
             assert!(
                 medians[0] < 150_000,
                 "Overview exceeded 150ms: {medians:?} us"

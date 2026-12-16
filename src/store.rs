@@ -5,9 +5,11 @@ use std::path::Path;
 
 use crate::domain::{Cursor, Query, Report, UsageEvent};
 
+pub mod analysis;
 mod attribution;
 mod claude;
 mod codex;
+mod comparison;
 mod details;
 mod history;
 mod migrations;

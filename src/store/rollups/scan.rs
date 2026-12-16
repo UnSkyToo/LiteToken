@@ -69,8 +69,9 @@ impl Read {
         db: &Connection,
         query: &Query,
         tz: &impl TimeZone,
+        cutoffs: &[i64],
         mut should_yield: impl FnMut() -> bool,
-        mut emit: impl FnMut(NaiveDate, &str, &str, &Totals, bool),
+        mut emit: impl FnMut(NaiveDate, i64, &str, &str, &Totals, bool),
     ) -> rusqlite::Result<bool> {
         let mut scanned = 0usize;
         let mut interrupted = || {
@@ -86,6 +87,13 @@ impl Read {
             }
         );
         if let Plan::Hourly { bounds, raw } = &mut plan {
+            // An hour can stand in for all its events only when they fall on
+            // the same side of each exclusive cutoff.
+            for &timestamp in cutoffs {
+                if timestamp.rem_euclid(3600) != 0 {
+                    raw.insert(timestamp.div_euclid(3600));
+                }
+            }
             let mut stmt = db.prepare_cached(match self {
                 Self::Coverage => {
                     "SELECT hour,source,model,basis FROM report_hourly
@@ -132,7 +140,7 @@ impl Read {
                     continue;
                 }
                 if matches!(self, Self::Coverage) {
-                    emit(date, source, "", &Totals::default(), false);
+                    emit(date, limits(hour).0, source, "", &Totals::default(), false);
                 } else if !matches!(
                     (basis, review_luna),
                     (REVIEW_FREE, true) | (REVIEW_LUNA, false)
@@ -141,6 +149,7 @@ impl Read {
                     if !self.by_model() || query.model.as_deref().is_none_or(|name| name == model) {
                         emit(
                             date,
+                            limits(hour).0,
                             source,
                             model,
                             &totals(row, basis)?,
@@ -168,17 +177,19 @@ impl Read {
                 if interrupted() {
                     return Ok(false);
                 }
-                let Some(date) = local_date(tz, row.get(0)?).filter(|d| in_range(query, *d)) else {
+                let timestamp = row.get(0)?;
+                let Some(date) = local_date(tz, timestamp).filter(|d| in_range(query, *d)) else {
                     continue;
                 };
                 let source = row.get_ref(1)?.as_str()?;
                 if matches!(self, Self::Coverage) {
-                    emit(date, source, "", &Totals::default(), false);
+                    emit(date, timestamp, source, "", &Totals::default(), false);
                 } else {
                     let model = row.get_ref(2)?.as_str_or_null()?;
                     let (totals, _, price) = event_usage(row, source, model, review_luna)?;
                     emit(
                         date,
+                        timestamp,
                         source,
                         model.unwrap_or(""),
                         &totals,
