@@ -157,6 +157,140 @@ fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policie
 }
 
 #[test]
+fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_switches() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let db = &store.connection;
+    db.execute_batch(
+        "CREATE TABLE imported_daily_usage (
+            date,app,model,records,input_tokens,fresh_input_tokens,output_tokens,total_tokens,
+            cache_read_tokens,cache_write_tokens,cost_units,incomplete,preferred);
+         INSERT INTO imported_daily_usage(date,app,model,records,total_tokens,incomplete,preferred)
+            VALUES ('1970-01-01','codex','legacy',-9223372036854775807,-9223372036854775805,0,1);",
+    )
+    .unwrap();
+    for i in 0..180i64 {
+        let cost = match i % 9 {
+            0 => Some(u128::MAX),
+            1 | 2 => Some(u128::from(u64::MAX) + 1),
+            3 => Some(0),
+            _ => None,
+        };
+        db.execute(
+            "INSERT INTO usage_events (source,event_key,timestamp,model,input_tokens,output_tokens,
+            cache_read_tokens,recorded_cost_units) VALUES (?,?,?,?,?,?,?,?)",
+            params![
+                if i % 4 == 0 { "opencode" } else { "codex" },
+                format!("事件 {i:03}"),
+                (i / 3 - 25) * 3600 - 1,
+                ["unknown", "codex-auto-review", "gpt-5.4", ""][i as usize % 4],
+                encode_count(Some(30)),
+                encode_count(Some(i as u64 % 6)),
+                encode_count(Some(1)),
+                cost.map(|c| c.to_string())
+            ],
+        )
+        .unwrap();
+    }
+    let collect = |db: &Connection| {
+        let mut output = Vec::new();
+        let tz = FixedOffset::east_opt(19800).unwrap();
+        for q in [
+            Query::default(),
+            Query {
+                start: NaiveDate::from_ymd_opt(1970, 1, 1),
+                ..Default::default()
+            },
+        ] {
+            for luna in [false, true] {
+                for unpriced_only in [false, true] {
+                    let read = |pos| {
+                        page(
+                            db,
+                            &q,
+                            &tz,
+                            UsageOptions {
+                                unpriced_only,
+                                ..COST
+                            },
+                            &pos,
+                            luna,
+                        )
+                        .unwrap()
+                    };
+                    let mut position = UsagePosition::First;
+                    let mut previous = Vec::new();
+                    loop {
+                        let result = read(position);
+                        let cursors = result
+                            .rows
+                            .into_iter()
+                            .map(|r| r.cursor)
+                            .collect::<Vec<_>>();
+                        if result.has_previous {
+                            let back = read(UsagePosition::Previous(cursors[0].clone()));
+                            assert!(back.rows.iter().map(|r| &r.cursor).eq(&previous));
+                        }
+                        output.push(cursors.clone());
+                        if !result.has_next {
+                            break;
+                        }
+                        position = UsagePosition::Next(cursors.last().unwrap().clone());
+                        previous = cursors;
+                        assert!(output.len() < 512);
+                    }
+                }
+            }
+        }
+        output
+    };
+    let raw = collect(db);
+    store.refresh_rollups().unwrap();
+    assert_eq!(collect(&store.connection), raw);
+    let db = &store.connection;
+    let old = raw[0][0].clone();
+    db.execute_batch(
+        "UPDATE usage_events SET timestamp=1000000,recorded_cost_units='340282366920938463463374607431768211455'
+           WHERE event_key='事件 008';
+         DELETE FROM usage_events WHERE event_key='事件 000';
+         UPDATE usage_events SET recorded_cost_units=NULL WHERE event_key='事件 001';"
+    ).unwrap();
+    assert!(
+        page(
+            db,
+            &Query::default(),
+            &Utc,
+            COST,
+            &UsagePosition::Next(old),
+            false
+        )
+        .unwrap()
+        .stale
+    );
+    let dirty = collect(db);
+    assert_eq!(dirty[0][0].event_key, "事件 008");
+    db.execute_batch("UPDATE report_policy SET policy='expired'; DELETE FROM report_price_ranges")
+        .unwrap();
+    assert_eq!(collect(db), dirty);
+    store.refresh_rollups().unwrap();
+    assert_eq!(collect(&store.connection), dirty);
+    let mut polls = 0;
+    let page = page_interruptible(
+        &store.connection,
+        &Query::default(),
+        &Utc,
+        COST,
+        &UsagePosition::First,
+        false,
+        || {
+            polls += 1;
+            polls == 3
+        },
+    )
+    .unwrap();
+    assert!(page.is_none());
+}
+
+#[test]
 fn upgrading_a_live_reader_preserves_history_and_filtered_token_totals() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("明细 旧版.sqlite3");

@@ -140,6 +140,12 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
     let actual = schema(db).map_err(db_error)?;
     let missing = expected.difference(&actual).any(|(kind, name, _)| {
         let introduced = match name.as_str() {
+            "codex_directory_gaps"
+            | "report_price_ranges"
+            | "report_owners"
+            | "link_owner"
+            | "unlink_owner"
+            | "revise_owner" => 13,
             "codex_recovery"
             | "codex_review"
             | "retire_codex_recovery"
@@ -445,11 +451,12 @@ fn prepare_snapshot(
         // Readers fall back to events until the writer rebuilds the projection.
         let tx = dest.transaction().map_err(db_error)?;
         tx.execute_batch(
-            "DELETE FROM report_policy; DELETE FROM report_hourly; DELETE FROM report_dirty;",
+            "DELETE FROM report_policy; DELETE FROM report_hourly; DELETE FROM report_dirty;
+             DELETE FROM report_price_ranges; DELETE FROM report_owners;",
         )
         .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
-        let reader = ReportReader { connection: dest };
+        let reader = ReportReader::from_connection(dest);
         check_restore_reports(&reader)?;
         dest = reader.connection;
     }

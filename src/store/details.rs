@@ -11,7 +11,7 @@ use super::read::{
     EVENT_COLUMNS, day_preferences, event_tokens, filter_events, in_range, local_date,
     recorded_cost, small_source_model, snapshot_version, source_model_range, timestamp_bounds,
 };
-use super::{encode_count, history};
+use super::{encode_count, history, migrations, rollups};
 
 #[cfg(test)]
 mod benchmarks;
@@ -114,7 +114,52 @@ fn read_page(
     let mut rows = Vec::<UsageDetail>::with_capacity(PAGE_SIZE + 1);
     let mut pricing = PagePricing::new(codex_review_luna);
     let mut scanned = 0;
-    'page: for &scan in scans {
+    let mut hours =
+        if options.sort == UsageSort::Cost && matches!(scans, [Scan::Ranked] | [Scan::Time]) {
+            price_hours(
+                connection,
+                bounds,
+                codex_review_luna,
+                options.unpriced_only,
+                reverse,
+            )?
+        } else {
+            None
+        };
+    let mut ranges = hours
+        .as_mut()
+        .map(|statement| {
+            statement.query(rusqlite::params![
+                bounds.0.div_euclid(3600),
+                bounds.1.div_euclid(3600),
+                cursor.map(|c| rollups::cost_key(c.value)),
+            ])
+        })
+        .transpose()?;
+    let mut scans = scans.iter();
+    'page: loop {
+        let (scan, bounds) = if let Some(ranges) = &mut ranges {
+            let Some(range) = ranges.next()? else { break };
+            if should_yield() {
+                return Ok(None);
+            }
+            let hour: i64 = range.get(0)?;
+            if let Some(last) = rows.get(PAGE_SIZE) {
+                let edge = range.get_ref(1)?.as_blob()?;
+                let limit = rollups::cost_key(last.cursor.value);
+                let cutoff = (limit.as_slice(), last.cursor.timestamp.div_euclid(3600));
+                // Hours are disjoint. An equal price in a worse hour
+                // cannot win on the timestamp, source or event key.
+                if (reverse && (edge, hour) >= cutoff) || (!reverse && (edge, hour) <= cutoff) {
+                    break;
+                }
+            }
+            (Scan::CostHour, rollups::limits(hour))
+        } else if let Some(&scan) = scans.next() {
+            (scan, bounds)
+        } else {
+            break;
+        };
         // When crossing from known totals to NULLs (or back) the second
         // range starts at its edge, regardless of the first range's cursor.
         let (sql, args, projected) = scan.sql(query, &bounds, cursor.take(), &token, reverse);
@@ -224,12 +269,67 @@ fn read_page(
     }))
 }
 
+// A price bound can only exclude an entire hour. Rank the actual events
+// within all remaining hours, applying the full filters and the exact cursor.
+// Never trust a previous policy or partial maintenance on this snapshot.
+fn price_hours(
+    db: &Connection,
+    bounds: (i64, i64),
+    luna: bool,
+    unpriced: bool,
+    reverse: bool,
+) -> rusqlite::Result<Option<rusqlite::CachedStatement<'_>>> {
+    if migrations::schema_version(db)? < 13
+        || !rollups::current(db)?
+        || db
+            .prepare_cached(
+                "SELECT 1 FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 1 OFFSET 256",
+            )?
+            .exists([bounds.0.div_euclid(3600), bounds.1.div_euclid(3600)])?
+    {
+        return Ok(None);
+    }
+    let (low, high) = if luna {
+        ("luna_low", "luna_high")
+    } else {
+        ("low", "high")
+    };
+    let (edge, condition, order) = if reverse {
+        (low, format!("{high}>=?3"), "ASC")
+    } else {
+        (high, format!("{low}<=?3"), "DESC")
+    };
+    let (edge, filter) = if unpriced {
+        ("x''", format!(" AND {low}=x''"))
+    } else {
+        (edge, String::new())
+    };
+    // Dirty hours are a disjoint part of the same scan. An unbounded
+    // edge forces them to compete even if a correction moved a record
+    // into a new hour or the previous maximum was much lower.
+    let unknown_edge = if unpriced || reverse {
+        "x''"
+    } else {
+        "x'ffffffffffffffffffffffffffffffff'"
+    };
+    db.prepare_cached(&format!(
+        "SELECT hour, {edge} AS edge FROM report_price_ranges
+         WHERE hour BETWEEN ?1 AND ?2 AND (?3 IS NULL OR {condition}){filter}
+         AND hour NOT IN (SELECT hour FROM report_dirty)
+         UNION ALL SELECT hour, {unknown_edge} AS edge FROM report_dirty
+         WHERE hour BETWEEN ?1 AND ?2
+         ORDER BY edge {order},hour {order}"
+    ))
+    .map(Some)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scan {
     Time,
     KnownTokens,
     UnknownTokens,
     Ranked,
+    CostHour,
     SmallTimeRange,
     SmallSourceModel,
 }
@@ -316,7 +416,7 @@ impl Scan {
     fn ranked(self) -> bool {
         matches!(
             self,
-            Self::Ranked | Self::SmallTimeRange | Self::SmallSourceModel
+            Self::Ranked | Self::CostHour | Self::SmallTimeRange | Self::SmallSourceModel
         )
     }
 
@@ -333,6 +433,14 @@ impl Scan {
         reverse: bool,
     ) -> (String, Vec<&'a dyn ToSql>, bool) {
         let mut sql = format!("SELECT {EVENT_COLUMNS}, event_key");
+        if self == Self::CostHour {
+            sql.push_str(
+                " FROM usage_events INDEXED BY usage_by_timestamp WHERE timestamp BETWEEN ? AND ?",
+            );
+            let mut args = vec![&bounds.0 as &dyn ToSql, &bounds.1];
+            super::read::filter_names(&mut sql, query, true, &mut args);
+            return (sql, args, false);
+        }
         if self == Self::SmallSourceModel {
             let args = source_model_range(&mut sql, query);
             // The probe bounded all matching dates together. read_page
@@ -357,7 +465,7 @@ impl Scan {
             Self::UnknownTokens => " INDEXED BY usage_by_tokens WHERE token_order IS NULL",
             Self::Ranked => " WHERE 1",
             Self::SmallTimeRange => " INDEXED BY usage_by_timestamp WHERE 1",
-            Self::SmallSourceModel => unreachable!(),
+            Self::SmallSourceModel | Self::CostHour => unreachable!(),
         });
         if !projected {
             sql.push_str(&filters);

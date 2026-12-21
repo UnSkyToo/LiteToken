@@ -1,6 +1,6 @@
 //! Plan reads inside the caller's WAL snapshot. The query can use just raw
 //! events, just complete hours, or disjoint ranges from both.
-use super::{RAW, REVIEW_FREE, REVIEW_LUNA, current, limits, totals};
+use super::{RAW, current, hour_usage, limits};
 use crate::domain::{Query, Totals};
 use crate::store::{
     migrations,
@@ -114,19 +114,13 @@ impl Read {
                     return Ok(false);
                 }
                 let hour = row.get(0)?;
-                let encoded: i64 = row.get(3)?;
-                let basis = if encoded == RAW {
-                    RAW
-                } else {
-                    encoded & !super::CACHE_SAMPLE
-                };
                 if last != Some(hour) {
                     last = Some(hour);
                     day = None;
                     if raw.contains(&hour) {
                         continue;
                     }
-                    if basis != RAW
+                    if row.get::<_, i64>(3)? != RAW
                         && let Some(date) = whole_day(tz, hour)
                     {
                         day = in_range(query, date).then_some(date);
@@ -141,20 +135,12 @@ impl Read {
                 }
                 if matches!(self, Self::Coverage) {
                     emit(date, limits(hour).0, source, "", &Totals::default(), false);
-                } else if !matches!(
-                    (basis, review_luna),
-                    (REVIEW_FREE, true) | (REVIEW_LUNA, false)
-                ) {
+                } else {
                     let model = row.get_ref(2)?.as_str()?;
-                    if !self.by_model() || query.model.as_deref().is_none_or(|name| name == model) {
-                        emit(
-                            date,
-                            limits(hour).0,
-                            source,
-                            model,
-                            &totals(row, basis)?,
-                            matches!(basis, REVIEW_FREE | REVIEW_LUNA),
-                        );
+                    if (!self.by_model() || query.model.as_deref().is_none_or(|name| name == model))
+                        && let Some((usage, review)) = hour_usage(row, review_luna)?
+                    {
+                        emit(date, limits(hour).0, source, model, &usage, review);
                     }
                 }
             }
@@ -242,7 +228,7 @@ impl Read {
 
 // A clock rollback just after midnight can put both endpoints on one
 // date and a minute in between on the next. Compare the offsets too.
-fn whole_day(tz: &impl TimeZone, hour: i64) -> Option<NaiveDate> {
+pub(in crate::store) fn whole_day(tz: &impl TimeZone, hour: i64) -> Option<NaiveDate> {
     let (first, last) = limits(hour);
     let start = local_date_and_offset(tz, first)?;
     (local_date_and_offset(tz, last)? == start).then_some(start.0)

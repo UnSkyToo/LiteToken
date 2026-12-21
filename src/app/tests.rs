@@ -784,6 +784,94 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
 }
 
 #[test]
+fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
+    assert_eq!(DATABASE_NAME, "usage.sqlite3");
+    assert_eq!(SYNC_STATE_NAME, "sync-state.json");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let log = root.join("中文 合成项目.jsonl");
+    let offline = root.join("offline").display().to_string();
+    let paths = SourcePaths {
+        claude: log.display().to_string(),
+        codex: offline.clone(),
+        opencode: offline.clone(),
+        gemini: offline.clone(),
+        antigravity: offline,
+    };
+    save_preferences(
+        root,
+        &Preferences {
+            paths: paths.clone(),
+            theme: Theme::WarmIndigo,
+            codex_review_luna: true,
+            analysis_names: [("id".to_owned(), "合成别名".to_owned())].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let old = root.join("archive.sqlite3");
+    let mut store = Store::open(&old).unwrap();
+    store
+        .apply_batch(
+            "obsolete",
+            &Cursor {
+                offset: 1000,
+                ..Default::default()
+            },
+            &[event(Source::Claude, "offline", 9999)],
+        )
+        .unwrap();
+    drop(store);
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=12")
+        .unwrap();
+    let files = [
+        "archive.sqlite3-wal",
+        "archive.sqlite3-shm",
+        "archive.sqlite3.restore-pending",
+        "archive-state.json",
+    ];
+    for file in files {
+        fs::write(root.join(file), b"keep").unwrap();
+    }
+    let previous = fs::read(&old).unwrap();
+    let settings = fs::read(root.join(PREFERENCES_NAME)).unwrap();
+    let line = serde_json::json!({
+        "type":"assistant","timestamp":"2026-12-13T04:00:00Z",
+        "message":{"id":"one","model":"test","usage":{"input_tokens":17,"output_tokens":3,
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
+    })
+    .to_string();
+    fs::write(&log, format!("{line}\n{line}")).unwrap();
+    for count in [20, 20] {
+        let backend = Backend::open_in(root.to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+        assert!(!backend.restore_pending());
+        assert!(backend.restore_status().is_none());
+        assert_eq!(backend.settings(), (paths.clone(), Theme::WarmIndigo));
+        assert!(backend.codex_review_luna());
+        backend.sync(true);
+        assert_eq!(finish_sync(&backend, None).io_errors, 0);
+        let query = Query::default();
+        backend.request_report(ReportTarget::Main, 1, query.clone());
+        let totals = await_report(&backend, 1, &query).totals;
+        assert_eq!((totals.total, totals.records), (Some(count), 1));
+        assert!(backend.database_bytes() > 0);
+        assert!(root.join("usage.sqlite3").is_file());
+        assert!(root.join("sync-state.json").is_file());
+        assert_eq!(fs::read(&old).unwrap(), previous);
+        assert_eq!(fs::read(root.join(PREFERENCES_NAME)).unwrap(), settings);
+        for file in files {
+            assert_eq!(fs::read(root.join(file)).unwrap(), b"keep");
+        }
+        drop(backend);
+        writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap()).unwrap();
+    }
+    let store = Store::open(&root.join(DATABASE_NAME)).unwrap();
+    assert_eq!(store.cursor("obsolete").unwrap(), None);
+}
+
+#[test]
 fn pending_restore_precedes_open_and_preserves_the_local_settings() {
     use crate::{domain::Cursor, store::backup};
     let dir = tempfile::tempdir().unwrap();

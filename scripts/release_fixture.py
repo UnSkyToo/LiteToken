@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -60,7 +61,7 @@ def generate(root):
 
 def verify(root):
     database = root / "LiteToken" / "usage.sqlite3"
-    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         # Reverse the sign-bit shift for the small unsigned fixture values.
         results = db.execute(
             "SELECT source, count(*), sum(total_tokens - (-9223372036854775808)) "
@@ -77,29 +78,52 @@ def verify(root):
             raise ValueError(f"Incorrect committed cursors: {cursors}")
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite integrity check failed")
-        if db.execute("PRAGMA user_version").fetchone()[0] >= 8:
-            if db.execute("SELECT 1 FROM report_dirty LIMIT 1").fetchone():
-                raise ValueError("Incomplete hourly maintenance")
-            # Both fixture models use reference pricing, with one policy
-            # per row. Verify the summaries independently of the events.
-            hourly = db.execute(
-                "SELECT source, sum(records), sum(total_tokens - (-9223372036854775808)) "
-                "FROM report_hourly GROUP BY source ORDER BY source"
-            ).fetchall()
-            if hourly != expected:
-                raise ValueError(f"Incorrect hourly totals: {hourly}")
-            # Per event, in 10^-12 USD. Both inputs include their cache
-            # portions after normalization. GPT's 200 includes 30 reads.
-            expected_costs = {
-                "claude": ROWS * (100 * 3_000_000 + 8 * 15_000_000 + 10 * 300_000 + 2 * 3_750_000),
-                "codex": ROWS * (170 * 2_500_000 + 20 * 15_000_000 + 30 * 250_000),
-            }
-            costs = dict(db.execute(
-                "SELECT source, sum(CAST(cost_units AS INTEGER)) FROM report_hourly "
-                "GROUP BY source"
-            ))
-            if costs != expected_costs:
-                raise ValueError(f"Expected costs {expected_costs}, got {costs}")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != 13:
+            raise ValueError(f"Unexpected usage database version {version}")
+        if db.execute("SELECT 1 FROM report_dirty LIMIT 1").fetchone():
+            raise ValueError("Incomplete hourly maintenance")
+        # Both fixture models use reference pricing, with one policy
+        # per row. Verify the summaries independently of the events.
+        hourly = db.execute(
+            "SELECT source, sum(records), sum(total_tokens - (-9223372036854775808)) "
+            "FROM report_hourly GROUP BY source ORDER BY source"
+        ).fetchall()
+        if hourly != expected:
+            raise ValueError(f"Incorrect hourly totals: {hourly}")
+        # Per event, in 10^-12 USD. Both inputs include their cache
+        # portions after normalization. GPT's 200 includes 30 reads.
+        expected_costs = {
+            "claude": ROWS * (100 * 3_000_000 + 8 * 15_000_000 + 10 * 300_000 + 2 * 3_750_000),
+            "codex": ROWS * (170 * 2_500_000 + 20 * 15_000_000 + 30 * 250_000),
+        }
+        costs = dict(db.execute(
+            "SELECT source, sum(CAST(cost_units AS INTEGER)) FROM report_hourly "
+            "GROUP BY source"
+        ))
+        if costs != expected_costs:
+            raise ValueError(f"Expected costs {expected_costs}, got {costs}")
+        ownership = db.execute(
+            "SELECT source, sum(events), sum(linked) FROM report_owners "
+            "GROUP BY source ORDER BY source"
+        ).fetchall()
+        if ownership != [("claude", ROWS, 0), ("codex", ROWS, ROWS)]:
+            raise ValueError(f"Incorrect ownership partitions: {ownership}")
+        # Both tools emit at the same seven instants, with one exact
+        # reference price per event. Neither uses Codex auto-review.
+        bounds = [
+            (amount // ROWS).to_bytes(16, "big")
+            for amount in sorted(expected_costs.values())
+        ]
+        hours = db.execute(
+            "SELECT DISTINCT timestamp / 3600 FROM usage_events ORDER BY 1"
+        ).fetchall()
+        ranges = db.execute(
+            "SELECT hour, low, high, luna_low, luna_high "
+            "FROM report_price_ranges ORDER BY hour"
+        ).fetchall()
+        if ranges != [(hour, *bounds, *bounds) for (hour,) in hours]:
+            raise ValueError("Incorrect per-event hourly price bounds")
     print(results)
 
 

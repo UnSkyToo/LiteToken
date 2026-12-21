@@ -38,7 +38,14 @@ impl ReportReader {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         migrations::schema_version(&connection)?;
-        Ok(Self { connection })
+        Ok(Self::from_connection(connection))
+    }
+
+    pub(super) fn from_connection(connection: Connection) -> Self {
+        Self {
+            connection,
+            analysis_cache: Default::default(),
+        }
     }
 
     pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
@@ -138,6 +145,7 @@ impl ReportReader {
     }
 
     pub(crate) fn release_cache(&self) {
+        self.analysis_cache.take();
         self.connection.flush_prepared_statement_cache();
         let _ = self.connection.release_memory();
     }

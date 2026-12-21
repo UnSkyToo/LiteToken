@@ -34,6 +34,7 @@ pub struct Store {
 
 pub(crate) struct ReportReader {
     connection: Connection,
+    analysis_cache: std::cell::RefCell<Option<analysis::CachedList>>,
 }
 
 pub(crate) struct UsageBatch<'a>(Transaction<'a>);

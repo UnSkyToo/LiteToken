@@ -199,6 +199,8 @@ fn restored_projection_is_rebuilt_from_events_without_touching_the_source() {
     for (i, sql) in [
         "DELETE FROM report_hourly",
         "UPDATE report_hourly SET records=88",
+        "DELETE FROM report_price_ranges",
+        "UPDATE report_owners SET session_key='untrusted',directory_key='invented'",
     ]
     .into_iter()
     .enumerate()
@@ -221,6 +223,14 @@ fn restored_projection_is_rebuilt_from_events_without_touching_the_source() {
         apply_pending(&live).unwrap();
         assert_eq!(fs::read(&save).unwrap(), bytes);
         let mut restored = Store::open(&live).unwrap();
+        assert!(
+            !restored
+                .connection
+                .prepare("SELECT 1 FROM report_owners UNION ALL SELECT 1 FROM report_price_ranges")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
         let check_totals = |store: &Store| {
             let t = store.report(&Query::default()).unwrap().totals;
             assert_eq!(
@@ -232,6 +242,33 @@ fn restored_projection_is_rebuilt_from_events_without_touching_the_source() {
         assert_eq!(restored.refresh_rollups().unwrap(), 1);
         check_totals(&restored);
     }
+}
+
+#[test]
+fn v12_snapshot_can_be_explicitly_restored_without_migrating_the_original() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("格式 12.sqlite3");
+    let live = root.path().join("格式 13.sqlite3");
+    fixture(&old, 31)
+        .connection
+        .execute_batch(
+            "DROP TRIGGER link_owner;
+         DROP TRIGGER unlink_owner;
+         DROP TRIGGER revise_owner;
+         DROP TABLE report_owners;
+         DROP TABLE report_price_ranges;
+         DROP INDEX codex_directory_gaps;
+         PRAGMA user_version=12;",
+        )
+        .unwrap();
+    let original = fs::read(&old).unwrap();
+    stage_restore(&live, &old).unwrap();
+    apply_pending(&live).unwrap();
+    check(&live, 31);
+    assert_eq!(fs::read(&old).unwrap(), original);
+    let mut store = Store::open(&live).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    assert_eq!(version(&store.connection).unwrap(), migrations::VERSION);
 }
 
 #[test]

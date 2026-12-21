@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-pub(super) const VERSION: u32 = 12;
+pub(super) const VERSION: u32 = 13;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -43,9 +43,18 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     schema_version(connection)?;
     connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version = schema_version(&transaction)?;
+    let original = schema_version(&transaction)?;
+    // An empty new file has no old cursors or evidence to repair. Keep
+    // unversioned files with tables on the explicit legacy import path.
+    let fresh = original == 0
+        && !transaction
+            .prepare("SELECT 1 FROM sqlite_schema LIMIT 1")?
+            .exists([])?;
+    let version = if fresh { VERSION } else { original };
     transaction.execute_batch(SCHEMA)?;
-    ensure_event_columns(&transaction)?;
+    if !fresh {
+        ensure_event_columns(&transaction)?;
+    }
     transaction.execute_batch(super::claude::SCHEMA)?;
     transaction.execute_batch(super::attribution::SCHEMA)?;
     transaction.execute_batch(super::codex_inference::SCHEMA)?;
@@ -78,6 +87,15 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     if version < 7 {
         super::native::upgrade_gemini(&batch.0)?;
     }
+    // These use columns introduced by the early upgrades. Install them
+    // once those columns exist, including on the direct creation path.
+    batch.0.execute_batch(
+        "CREATE INDEX IF NOT EXISTS rollout_by_physical_id ON rollout_files (physical_id)
+             WHERE physical_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS retired_rollout_by_name
+             ON retired_rollout_files(name_key) WHERE name_key IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS gemini_location_layer ON gemini_locations(layer_key);",
+    )?;
     if version < 8 {
         super::native::compact_gemini_cursors(&batch.0)?;
         // Replace the v7 generation-only triggers in this same transaction.
@@ -113,7 +131,7 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
         )?;
         super::attribution::backfill(&batch)?;
     }
-    if version < VERSION {
+    if original < VERSION {
         batch.0.pragma_update(None, "user_version", VERSION)?;
     }
     batch.0.commit()
@@ -182,10 +200,6 @@ fn upgrade_rollout_identity(transaction: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     transaction.execute_batch(
-        "CREATE INDEX IF NOT EXISTS rollout_by_physical_id ON rollout_files (physical_id)
-         WHERE physical_id IS NOT NULL;",
-    )?;
-    transaction.execute_batch(
         "INSERT OR IGNORE INTO rollout_replay_evidence SELECT 'codex', * FROM codex_replay_evidence;
          DELETE FROM codex_replay_evidence;
          UPDATE sync_cursors SET byte_offset = 0, state = '', guard = ''
@@ -219,9 +233,7 @@ fn restore_retired_names(transaction: &Connection) -> rusqlite::Result<()> {
              WHERE file.cursor_key = substr(old.namespace, 6, 22) AND file.compressed = 0
                AND (old.namespace = 'file-' || file.cursor_key
                     OR substr(old.namespace, 1, 28) = 'file-' || file.cursor_key || '-')
-         ) WHERE old.name_key IS NULL AND old.namespace GLOB 'file-codex:*';
-         CREATE INDEX IF NOT EXISTS retired_rollout_by_name
-         ON retired_rollout_files(name_key) WHERE name_key IS NOT NULL;",
+         ) WHERE old.name_key IS NULL AND old.namespace GLOB 'file-codex:*';",
     )?;
     Ok(())
 }

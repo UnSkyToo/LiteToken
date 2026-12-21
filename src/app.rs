@@ -26,6 +26,8 @@ pub use settings::{SourceSync, Theme};
 pub use sync::{SyncStatus, SyncSummary};
 
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+// SQLite's user_version carries the schema version. All readers, the writer
+// and pending restores must agree on the same stable filename.
 const DATABASE_NAME: &str = "usage.sqlite3";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -110,7 +112,7 @@ impl Backend {
         fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
         let data = data::Files::open(directory.clone());
         let (preferences, config_error) = load_preferences(&directory);
-        let sync = if data.restored() {
+        let sync = if data.restored() || !directory.join(DATABASE_NAME).is_file() {
             settings::SyncState::default()
         } else {
             load_sync_state(&directory, &preferences.paths)

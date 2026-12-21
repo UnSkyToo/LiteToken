@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS event_attribution (
     directory_key TEXT,
     PRIMARY KEY (source, event_key)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS codex_directory_gaps ON event_attribution(session_key)
+    WHERE source='codex' AND session_key<>'' AND directory_key IS NULL;
 CREATE TRIGGER IF NOT EXISTS retire_attribution AFTER DELETE ON usage_events
 BEGIN
     DELETE FROM event_attribution WHERE source=OLD.source AND event_key=OLD.event_key;

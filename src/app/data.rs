@@ -72,7 +72,7 @@ impl Backend {
         backup::pending(&self.data.directory.join(DATABASE_NAME))
     }
     pub fn database_bytes(&self) -> u64 {
-        [DATABASE_NAME, "usage.sqlite3-wal"]
+        [DATABASE_NAME, &format!("{DATABASE_NAME}-wal")]
             .iter()
             .filter_map(|name| {
                 self.data

@@ -37,6 +37,8 @@ fn sync(root: &Path) {
         .env_clear()
         .env("B0_FIXTURE", root)
         .env("LOCALAPPDATA", root)
+        .env("TEMP", root)
+        .env("TMP", root)
         .output()
         .unwrap();
     assert!(
@@ -590,4 +592,155 @@ fn attribution_study() {
     );
     assert_eq!(totals[0], [(7, 110), (12, 380), (1, 10)]);
     assert_eq!(totals[1], [(12, 250), (6, 220), (2, 30)]);
+}
+
+// The same five logical events arrive in one pass or through four partial
+// lines, a corrected database row, process restarts and duplicate appends.
+// Expected counts and fees are independent of the adapter implementations.
+#[test]
+fn full_and_incremental_import_match_hand_counted_usage_and_fees() {
+    use litetoken::{domain::Query, store::Store};
+    let run = |split: bool| {
+        let dir = tempfile::Builder::new()
+            .prefix("合成 悉数核验 ")
+            .tempdir()
+            .unwrap();
+        let root = dir.path();
+        write(
+            &root.join("LiteToken/settings.json"),
+            &[json!({"paths":paths(root)})],
+        );
+        let logs = [
+            (
+                "claude/project.jsonl",
+                json!({
+                    "type":"assistant","timestamp":TIME,"sessionId":"a","cwd":A,
+                    "message":{"id":"a","model":"claude-sonnet-4-6","usage":{
+                        "input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":1,"output_tokens":3}}
+                }),
+            ),
+            (
+                "codex/sessions/log.jsonl",
+                json!({
+                    "type":"token_usage_record","timestamp":TIME,
+                    "payload":{"thread_id":"b","response_id":"b","model":"gpt-5.4",
+                        "usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":2}}
+                }),
+            ),
+            (
+                "gemini/session-test.jsonl",
+                json!({
+                    "type":"gemini","id":"c","timestamp":TIME,"model":"gemini-2.5-flash-lite",
+                    "tokens":{"input":30,"cached":5,"output":3,"thoughts":4,"tool":2}
+                }),
+            ),
+            (
+                "agy/explicit/transcript_full.jsonl",
+                json!({
+                    "type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"created_at":TIME,
+                    "session_id":"d","model":"gpt-5.4","input_tokens":12,"output_tokens":1
+                }),
+            ),
+        ];
+        for (path, row) in &logs {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let line = format!("{row}\n");
+            fs::write(
+                path,
+                &line.as_bytes()[..if split { line.len() / 2 } else { line.len() }],
+            )
+            .unwrap();
+        }
+        fs::create_dir(root.join("opencode")).unwrap();
+        let db = Connection::open(root.join("opencode/opencode.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+             CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);"
+        ).unwrap();
+        let before =
+            json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":99,"output":0}});
+        db.execute(
+            "INSERT INTO message VALUES('m','e',1000,2000,?1)",
+            [before.to_string()],
+        )
+        .unwrap();
+        if split {
+            sync(root);
+            assert_eq!(
+                usage(&read_only(&root.join(DB)))
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                [99]
+            );
+            for (path, row) in &logs {
+                let line = format!("{row}\n");
+                OpenOptions::new()
+                    .append(true)
+                    .open(root.join(path))
+                    .unwrap()
+                    .write_all(&line.as_bytes()[line.len() / 2..])
+                    .unwrap();
+            }
+        }
+        let after = json!({"role":"assistant","time":{"completed":3000},"cost":0.0001,
+            "tokens":{"input":3,"output":4,"reasoning":1,"cache":{"read":1,"write":2}}});
+        db.execute(
+            "INSERT INTO session_message VALUES('m','e','assistant',1000,3000,?1)",
+            [after.to_string()],
+        )
+        .unwrap();
+        sync(root);
+        let path = root.join(DB);
+        let initial = usage(&read_only(&path));
+        for (path, row) in &logs {
+            writeln!(
+                OpenOptions::new()
+                    .append(true)
+                    .open(root.join(path))
+                    .unwrap(),
+                "{row}"
+            )
+            .unwrap();
+        }
+        sync(root);
+        sync(root);
+        assert_eq!(usage(&read_only(&path)), initial);
+        let store = Store::open(&path).unwrap();
+        for (source, n, cost) in [
+            ("claude", 16, 79_350_000),
+            ("codex", 22, 71_000_000),
+            ("opencode", 11, 100_000_000),
+            ("gemini", 39, 5_550_000),
+            ("agy", 13, 45_000_000),
+        ] {
+            let t = store
+                .report(&Query {
+                    source: Some(source.into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .totals;
+            assert_eq!(
+                (t.records, t.total, t.estimated_usd),
+                (1, Some(n), Some(cost)),
+                "{source}"
+            );
+        }
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!(
+            (totals.records, totals.total, totals.estimated_usd),
+            (5, Some(101), Some(300_900_000))
+        );
+        assert_eq!(
+            (totals.input, totals.output, totals.recorded_cost_records),
+            (Some(83), Some(18), 1)
+        );
+        let sample = totals.cache_sample;
+        assert_eq!((sample.records, sample.input, sample.read), (4, 71, 12));
+        (initial, totals)
+    };
+    assert_eq!(run(false), run(true));
 }

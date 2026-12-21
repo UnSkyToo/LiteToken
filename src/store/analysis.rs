@@ -1,6 +1,6 @@
 //! On-demand, snapshot-bound session and working directory analysis.
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Local;
 use rusqlite::{Connection, ToSql};
@@ -12,6 +12,7 @@ use crate::domain::{
 use crate::pricing::PagePricing;
 use crate::reporting::{event_totals, merge_totals};
 
+mod hourly;
 #[cfg(test)]
 mod tests;
 
@@ -56,7 +57,7 @@ impl Inference {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Bucket {
     /// Opaque selector. The fingerprint comes first for short display labels.
     Known(String),
@@ -130,6 +131,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn value(&self, cost: bool) -> Reverse<Option<u128>> {
+        Reverse(if cost {
+            self.totals.estimated_usd
+        } else {
+            self.totals.total.map(u128::from)
+        })
+    }
+
     fn new(key: Bucket, source: &str) -> Self {
         Self {
             key,
@@ -290,19 +299,36 @@ impl ReportReader {
             db.commit()?;
             return Ok(Some(page));
         }
+        // Proof and history tables can also be edited in an explicitly
+        // supplied library database. Such edits may not have gone through
+        // the desktop writer's generation increment.
+        let changes = (
+            db.total_changes(),
+            db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
+        );
+        let mut cache = self.analysis_cache.borrow_mut();
+        if let Some(list) = cache.as_mut()
+            && list.changes == changes
+            && list.version == version
+            && &list.query == query
+            && list.selection == selection.list_key()
+        {
+            let page = list.page(selection);
+            db.commit()?;
+            return Ok((!should_yield()).then_some(page));
+        }
+        *cache = None;
         let saved = if history::has_saved_history(&db)? {
             history::saved_history(&db, query)?
         } else {
             Vec::new()
         };
-        let scan = Scan {
+        let mut scan = Scan {
             query,
             version,
             selection,
             saved: &saved,
-            attributed: schema >= 9,
-            extended: schema >= 11,
-            recovery: schema >= 12,
+            schema,
             infer: schema >= 10
                 && !selection.confirmed_only
                 && (selection.dimension == Dimension::Directory || selection.directory.is_some())
@@ -311,19 +337,46 @@ impl ReportReader {
                     .as_deref()
                     .is_none_or(|tool| tool == Source::Codex.id()),
         };
-        let mut result = scan.run(&db, &mut should_yield)?;
-        if schema >= 12
-            && selection.dimension == Dimension::Directory
-            && let Some(page) = result.as_mut()
-        {
-            page.pending_reviews = db.query_row(
+        // A missing session with no recovery evidence cannot get a path.
+        // With no eligible gaps, even a large direct-only query needs no
+        // global uniqueness join. This probe runs on the same snapshot.
+        if scan.infer && schema >= 13 {
+            scan.infer = db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM event_attribution INDEXED BY codex_directory_gaps
+                    WHERE source='codex' AND session_key<>'' AND directory_key IS NULL)
+                    OR EXISTS(SELECT 1 FROM codex_recovery)",
+                )?
+                .query_row([], |r| r.get(0))?;
+        }
+        let Some((mut result, complete_list)) = scan.run(&db, &mut should_yield)? else {
+            return Ok(None);
+        };
+        if schema >= 12 && selection.dimension == Dimension::Directory {
+            result.pending_reviews = db.query_row(
                 "SELECT count(*) FROM codex_review WHERE confirmed=0",
                 [],
                 |r| r.get(0),
             )?;
         }
         db.commit()?;
-        Ok(result)
+        if complete_list {
+            let mut list = CachedList {
+                query: query.clone(),
+                version,
+                changes,
+                selection: selection.list_key(),
+                data: result,
+                sorted: None,
+            };
+            let page = list.page(selection);
+            if should_yield() {
+                return Ok(None);
+            }
+            *cache = Some(list);
+            result = page;
+        }
+        Ok(Some(result))
     }
 }
 
@@ -331,6 +384,115 @@ fn markers(length: usize) -> String {
     std::iter::repeat_n("?", length)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+// The SQL envelope adds a day on each end. A further day inside the
+// requested UTC midnights is certainly in range for any local offset.
+fn interior(bounds: (i64, i64)) -> std::ops::RangeInclusive<i64> {
+    (bounds.0 + 2 * 86_400).max(chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp() + 86_400)
+        ..=(bounds.1 - 2 * 86_400)
+            .min(chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp() - 86_400)
+}
+
+// Only one bounded list per reader. Never cache paths, titles, individual
+// events, SQLite cursors or a read transaction between user actions.
+pub(super) struct CachedList {
+    query: Query,
+    version: ReportVersion,
+    changes: (u64, i64),
+    selection: Selection,
+    data: Analysis,
+    sorted: Option<bool>,
+}
+
+impl Selection {
+    fn list_key(&self) -> Self {
+        Self {
+            cost: false,
+            page: 0,
+            ..self.clone()
+        }
+    }
+}
+
+impl CachedList {
+    fn page(&mut self, selection: &Selection) -> Analysis {
+        let list = &mut self.data;
+        let cost = selection.cost;
+        if self.sorted != Some(cost) {
+            list.rows
+                .sort_unstable_by(|a, b| (a.value(cost), &a.key).cmp(&(b.value(cost), &b.key)));
+            self.sorted = Some(cost);
+        }
+        let start = selection
+            .page
+            .saturating_mul(PAGE_SIZE)
+            .min(list.group_count);
+        let end = (start + PAGE_SIZE).min(list.group_count);
+        Analysis {
+            pending_reviews: list.pending_reviews,
+            matched: list.matched.clone(),
+            identified: list.identified.clone(),
+            direct: list.direct.clone(),
+            inferred: list.inferred.clone(),
+            inference_totals: list.inference_totals.clone(),
+            group_count: list.group_count,
+            page: selection.page,
+            has_next: end < list.group_count,
+            rows: list.rows[start..end].to_vec(),
+            ..Analysis::default()
+        }
+    }
+}
+
+const MAX_GROUPS: usize = 12_288;
+const MAX_LABEL_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct Groups {
+    indices: HashMap<Bucket, usize>,
+    bytes: usize,
+    last: usize,
+}
+
+impl Groups {
+    fn finish(result: &mut Analysis) {
+        let rows = std::mem::take(&mut result.rows);
+        for entry in &rows {
+            Ranking::count(entry, result);
+        }
+        result.rows = rows;
+    }
+
+    fn entry<'a>(
+        &mut self,
+        rows: &'a mut Vec<Entry>,
+        key: Option<&str>,
+        source: &str,
+    ) -> Option<&'a mut Entry> {
+        if !rows
+            .get(self.last)
+            .is_some_and(|row| row.key.matches(key, source))
+        {
+            let key = Bucket::from_key(key, source);
+            if let Some(index) = self.indices.get(&key) {
+                self.last = *index;
+            } else {
+                self.bytes += source.len()
+                    + match &key {
+                        Bucket::Known(value) => value.len(),
+                        _ => 0,
+                    };
+                if rows.len() >= MAX_GROUPS || self.bytes > MAX_LABEL_BYTES {
+                    return None;
+                }
+                self.last = rows.len();
+                self.indices.insert(key.clone(), self.last);
+                rows.push(Entry::new(key, source));
+            }
+        }
+        Some(&mut rows[self.last])
+    }
 }
 
 // Rank by the exact amount, including amounts wider than SQLite integers.
@@ -347,18 +509,16 @@ struct Ranking {
 }
 
 impl Ranking {
-    fn include(&mut self, entry: Entry, cost: bool, result: &mut Analysis) {
+    fn count(entry: &Entry, result: &mut Analysis) {
         result.group_count += 1;
         merge_totals(&mut result.matched, &entry.totals);
         if matches!(entry.key, Bucket::Known(_)) {
             merge_totals(&mut result.identified, &entry.totals);
         }
-        let value = if cost {
-            entry.totals.estimated_usd
-        } else {
-            entry.totals.total.map(u128::from)
-        };
-        let rank = (Reverse(value), entry.key.clone());
+    }
+    fn include(&mut self, entry: Entry, cost: bool, result: &mut Analysis) {
+        Self::count(&entry, result);
+        let rank = (entry.value(cost), entry.key.clone());
         if self.after.as_ref().is_some_and(|after| rank <= *after) {
             return;
         }
@@ -381,10 +541,14 @@ struct Scan<'a> {
     version: ReportVersion,
     selection: &'a Selection,
     saved: &'a [history::SavedDay],
-    attributed: bool,
-    extended: bool,
-    recovery: bool,
+    schema: u32,
     infer: bool,
+}
+
+enum Visit {
+    Done,
+    Cancelled,
+    TooManyGroups,
 }
 
 // Evaluate uniqueness over the entire snapshot before date/model filters.
@@ -431,7 +595,7 @@ impl Scan<'_> {
         &self,
         db: &Connection,
         should_yield: &mut impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<Analysis>> {
+    ) -> rusqlite::Result<Option<(Analysis, bool)>> {
         let page = self.selection.page;
         let offset = page.saturating_mul(PAGE_SIZE);
         let mut skip = offset;
@@ -440,26 +604,40 @@ impl Scan<'_> {
             limit: 0,
             best: BTreeMap::new(),
         };
+        let mut grouped = self.selection.session.is_none();
         loop {
             let mut result = Analysis {
                 page,
                 ..Analysis::default()
             };
             ranking.limit = skip.saturating_add(PAGE_SIZE).min(MAX_PREFIX);
-            if should_yield()
-                || !self.visit(db, &mut result, &mut ranking, should_yield)?
-                || should_yield()
-            {
+            if should_yield() {
                 return Ok(None);
+            }
+            match self.visit(db, &mut result, &mut ranking, grouped, should_yield)? {
+                Visit::Cancelled => return Ok(None),
+                Visit::TooManyGroups => {
+                    // Discard the partial pass and stream a disk-sortable
+                    // ordered query from the very same read transaction.
+                    grouped = false;
+                    continue;
+                }
+                Visit::Done => {}
+            }
+            if should_yield() {
+                return Ok(None);
+            }
+            if grouped {
+                return Ok(Some((result, true)));
             }
             let end = offset.saturating_add(PAGE_SIZE);
             result.has_next = end < result.group_count;
             if self.selection.session.is_some() || offset >= result.group_count {
-                return Ok(Some(result));
+                return Ok(Some((result, false)));
             }
             if skip + PAGE_SIZE <= MAX_PREFIX {
                 result.rows = ranking.best.into_values().skip(skip).collect();
-                return Ok(Some(result));
+                return Ok(Some((result, false)));
             }
             ranking.after = ranking.best.pop_last().map(|(last, _)| last);
             ranking.best.clear();
@@ -471,15 +649,17 @@ impl Scan<'_> {
         &'a self,
         bounds: &'a (i64, i64),
         all_models: bool,
+        grouped: bool,
+        ranges: &'a [(i64, i64)],
     ) -> (String, Vec<&'a dyn ToSql>) {
         let selection = self.selection;
         let details = selection.session.is_some();
-        let (directory, inferred) = if self.infer && self.recovery {
+        let (directory, inferred) = if self.infer && self.schema >= 12 {
             (
                 "COALESCE(directory_key,sole_directory,hint_directory,recovered_directory)",
                 "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,recovered_kind,0) END",
             )
-        } else if self.infer && self.extended {
+        } else if self.infer && self.schema >= 11 {
             (
                 "COALESCE(directory_key,sole_directory,hint_directory)",
                 "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,0) END",
@@ -494,32 +674,55 @@ impl Scan<'_> {
         };
         // Only a validated owner in a retained segment can fill a missing
         // session within a directory. Agreement and review are path-only.
-        let session = if self.infer && self.recovery {
+        let session = if self.infer && self.schema >= 12 {
             "COALESCE(session_key,CASE WHEN recovered_kind=4 THEN recovered_session END)"
         } else {
             "session_key"
         };
         let column = match selection.dimension {
             _ if details => "event_key",
-            _ if !self.attributed => "NULL",
+            _ if self.schema < 9 => "NULL",
             Dimension::Directory => directory,
             Dimension::Session => session,
         };
-        let mut sql = format!(
-            "SELECT {}, {column}, {inferred} FROM usage_events",
+        let mut sql = String::new();
+        let mut args: Vec<&dyn ToSql> = Vec::new();
+        if !ranges.is_empty() {
+            sql.push_str("WITH ");
+            if self.infer {
+                sql.push_str(hourly::OWNERS);
+                sql.push(',');
+            }
+            sql.push_str(" intervals(lo,hi) AS (VALUES ");
+            for (i, (lo, hi)) in ranges.iter().enumerate() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str("(?,?)");
+                args.extend([lo as &dyn ToSql, hi]);
+            }
+            sql.push_str(") ");
+        }
+        sql.push_str(&format!(
+            "SELECT {}, {column}, {inferred} FROM ",
             read::EVENT_COLUMNS
-        );
-        if self.attributed {
-            sql.push_str(" LEFT JOIN event_attribution USING(source, event_key)");
+        ));
+        if ranges.is_empty() {
+            sql.push_str("usage_events");
+        } else {
+            sql.push_str("intervals CROSS JOIN usage_events INDEXED BY usage_by_timestamp");
+        }
+        if self.schema >= 9 {
+            sql.push_str(" LEFT JOIN main.event_attribution USING(source, event_key)");
         }
         if self.infer {
             sql.push_str(SINGLE_DIRECTORY);
-            if self.extended {
+            if self.schema >= 11 {
                 sql.push_str(EXTRA_DIRECTORIES);
                 if selection.exclude_agents {
                     sql.push_str(" AND hint_kind=2");
                 }
-                if self.recovery {
+                if self.schema >= 12 {
                     sql.push_str(super::codex_lineage::DIRECTORIES);
                     if selection.exclude_agents {
                         sql.push_str(" AND recovered_kind<>5");
@@ -527,15 +730,20 @@ impl Scan<'_> {
                 }
             }
         }
-        sql.push_str(" WHERE 1");
-        let mut args = read::filter_events(&mut sql, self.query, bounds, !all_models);
+        if ranges.is_empty() {
+            sql.push_str(" WHERE 1");
+            args = read::filter_events(&mut sql, self.query, bounds, !all_models);
+        } else {
+            sql.push_str(" WHERE timestamp BETWEEN lo AND hi");
+            read::filter_names(&mut sql, self.query, !all_models, &mut args);
+        }
         // Filter before sorting so a drill-down doesn't materialize other
         // directories' sessions. Legacy events all lack evidence.
         for (field, filter) in [
             (directory, &selection.directory),
             (session, &selection.session),
         ] {
-            let field = if self.attributed { field } else { "NULL" };
+            let field = if self.schema >= 9 { field } else { "NULL" };
             match filter {
                 None => {}
                 Some(Bucket::Unknown) => sql.push_str(&format!(" AND {field} IS NULL")),
@@ -551,7 +759,7 @@ impl Scan<'_> {
         // it before the first row. Only one group's totals are live at a time.
         if details {
             sql.push_str(" ORDER BY timestamp DESC, source DESC, event_key DESC");
-        } else if self.attributed {
+        } else if self.schema >= 9 && !grouped {
             sql.push_str(&format!(" ORDER BY {column}, source"));
         }
         (sql, args)
@@ -562,8 +770,9 @@ impl Scan<'_> {
         db: &Connection,
         result: &mut Analysis,
         ranking: &mut Ranking,
+        grouped: bool,
         should_yield: &mut impl FnMut() -> bool,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<Visit> {
         let selection = self.selection;
         let details = selection.session.is_some();
         let global = !details && selection.directory.is_none();
@@ -573,7 +782,31 @@ impl Scan<'_> {
         let preferences = read::day_preferences(self.saved);
         let mut local_days = BTreeSet::new();
         let bounds = read::timestamp_bounds(self.query);
-        let (sql, args) = self.event_query(&bounds, all_models);
+        let interior = interior(bounds);
+        let mut groups = Groups::default();
+        let mut ranges = Vec::new();
+        if details && self.schema >= 13 {
+            ranges = self.detail_ranges(db, bounds)?;
+        } else if grouped && self.schema >= 13 && self.saved.is_empty() {
+            match self.hourly(db, result, &mut groups, should_yield)? {
+                hourly::Outcome::Complete(hours) if hours.is_empty() => {
+                    Groups::finish(result);
+                    return Ok(Visit::Done);
+                }
+                hourly::Outcome::Complete(hours) => {
+                    ranges.extend(hours.into_iter().map(super::rollups::limits));
+                }
+                hourly::Outcome::Cancelled => return Ok(Visit::Cancelled),
+                hourly::Outcome::Events => {
+                    groups = Groups::default();
+                    *result = Analysis {
+                        page: selection.page,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        let (sql, args) = self.event_query(&bounds, all_models, grouped, &ranges);
         let mut statement = db.prepare_cached(&sql)?;
         let mut rows = statement.query(args.as_slice())?;
         let mut current: Option<Entry> = None;
@@ -582,25 +815,27 @@ impl Scan<'_> {
         while let Some(row) = rows.next()? {
             scanned += 1;
             if scanned.is_multiple_of(128) && should_yield() {
-                return Ok(false);
+                return Ok(Visit::Cancelled);
             }
             let source = row.get_ref(1)?.as_str()?;
             let timestamp = row.get(0)?;
-            let Some(date) = read::local_date(&Local, timestamp) else {
-                continue;
-            };
-            if !read::in_range(self.query, date) {
-                continue;
-            }
-            if let Some((app, preferred)) = preferences
-                .get(&date)
-                .and_then(|apps| apps.get_key_value(source))
-            {
-                if *preferred {
+            if !preferences.is_empty() || !interior.contains(&timestamp) {
+                let Some(date) = read::local_date(&Local, timestamp) else {
+                    continue;
+                };
+                if !read::in_range(self.query, date) {
                     continue;
                 }
-                if global {
-                    local_days.insert((date, *app));
+                if let Some((app, preferred)) = preferences
+                    .get(&date)
+                    .and_then(|apps| apps.get_key_value(source))
+                {
+                    if *preferred {
+                        continue;
+                    }
+                    if global {
+                        local_days.insert((date, *app));
+                    }
                 }
             }
             let model = row.get_ref(2)?.as_str_or_null()?;
@@ -666,15 +901,21 @@ impl Scan<'_> {
                 continue;
             }
             let key = row.get_ref(10)?.as_str_or_null()?;
-            if current
-                .as_ref()
-                .is_some_and(|entry| !entry.key.matches(key, source))
-                && let Some(entry) = current.take()
-            {
-                ranking.include(entry, selection.cost, result);
-            }
-            let entry =
-                current.get_or_insert_with(|| Entry::new(Bucket::from_key(key, source), source));
+            let entry = if grouped {
+                let Some(entry) = groups.entry(&mut result.rows, key, source) else {
+                    return Ok(Visit::TooManyGroups);
+                };
+                entry
+            } else {
+                if current
+                    .as_ref()
+                    .is_some_and(|entry| !entry.key.matches(key, source))
+                    && let Some(entry) = current.take()
+                {
+                    ranking.include(entry, selection.cost, result);
+                }
+                current.get_or_insert_with(|| Entry::new(Bucket::from_key(key, source), source))
+            };
             entry.include(source, Some(timestamp), &totals);
             if let Some(method) = method {
                 entry.inferred_records += 1;
@@ -688,7 +929,7 @@ impl Scan<'_> {
             let mut history = None;
             for (index, day) in self.saved.iter().enumerate() {
                 if index.is_multiple_of(128) && should_yield() {
-                    return Ok(false);
+                    return Ok(Visit::Cancelled);
                 }
                 if !local_days.contains(&(day.date, day.app.as_str()))
                     && self.query.model.as_ref().is_none_or(|m| m == &day.model)
@@ -699,9 +940,16 @@ impl Scan<'_> {
                 }
             }
             if let Some(history) = history {
-                ranking.include(history, selection.cost, result);
+                if grouped {
+                    result.rows.push(history);
+                } else {
+                    ranking.include(history, selection.cost, result);
+                }
             }
         }
-        Ok(true)
+        if grouped {
+            Groups::finish(result);
+        }
+        Ok(Visit::Done)
     }
 }

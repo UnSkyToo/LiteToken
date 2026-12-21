@@ -13,9 +13,6 @@ pub(in crate::store) fn upgrade_gemini(db: &Connection) -> rusqlite::Result<()> 
              UPDATE gemini_locations SET layer_key=file_key;",
         )?;
     }
-    db.execute_batch(
-        "CREATE INDEX IF NOT EXISTS gemini_location_layer ON gemini_locations(layer_key);",
-    )?;
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gemini_observations') WHERE name='revision')",
         [], |row| row.get::<_, bool>(0),

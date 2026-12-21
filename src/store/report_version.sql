@@ -17,6 +17,55 @@ CREATE TABLE IF NOT EXISTS report_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     policy TEXT NOT NULL
 );
+-- Individual price extrema, not sums. Big-endian u128 sorts exactly and
+-- the empty BLOB (unpriced) sorts before a known zero in either policy.
+CREATE TABLE IF NOT EXISTS report_price_ranges (
+    hour INTEGER PRIMARY KEY,
+    low BLOB NOT NULL, high BLOB NOT NULL,
+    luna_low BLOB NOT NULL, luna_high BLOB NOT NULL
+);
+-- The high bits of report_hourly.basis select one ownership partition.
+-- Partition 0 contains events without a link when the hour was built.
+CREATE TABLE IF NOT EXISTS report_owners (
+    hour INTEGER NOT NULL, source TEXT NOT NULL, model TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    first INTEGER NOT NULL, last INTEGER NOT NULL,
+    events INTEGER NOT NULL, linked INTEGER NOT NULL,
+    session_key TEXT, directory_key TEXT,
+    mixed_session INTEGER NOT NULL, mixed_directory INTEGER NOT NULL,
+    PRIMARY KEY (hour, source, model, part)
+) WITHOUT ROWID;
+-- Evidence can arrive after the usage has been summarized. A first link
+-- consumes exactly one unlinked event from the corresponding slice. Until
+-- every link agrees a reader uses the events. Changes and withdrawals need
+-- a new pass because they can remove the last contradictory observation.
+CREATE TRIGGER IF NOT EXISTS link_owner AFTER INSERT ON event_attribution
+WHEN EXISTS (SELECT 1 FROM report_owners)
+BEGIN
+    UPDATE report_owners SET
+        linked=linked+1,
+        mixed_session=mixed_session OR (linked>0 AND session_key IS NOT NEW.session_key),
+        mixed_directory=mixed_directory OR (linked>0 AND directory_key IS NOT NEW.directory_key),
+        session_key=NEW.session_key, directory_key=NEW.directory_key
+    WHERE part=0 AND (hour,source,model)=(
+        SELECT timestamp/3600-(timestamp%3600<0),source,coalesce(model,'')
+        FROM usage_events WHERE source=NEW.source AND event_key=NEW.event_key);
+END;
+CREATE TRIGGER IF NOT EXISTS unlink_owner AFTER DELETE ON event_attribution
+BEGIN
+    INSERT INTO report_dirty SELECT timestamp/3600-(timestamp%3600<0)
+        FROM usage_events WHERE source=OLD.source AND event_key=OLD.event_key
+        ON CONFLICT DO NOTHING;
+END;
+CREATE TRIGGER IF NOT EXISTS revise_owner AFTER UPDATE ON event_attribution
+WHEN (OLD.source, OLD.event_key, OLD.session_key, OLD.directory_key) IS NOT
+     (NEW.source, NEW.event_key, NEW.session_key, NEW.directory_key)
+BEGIN
+    INSERT INTO report_dirty SELECT timestamp/3600-(timestamp%3600<0)
+        FROM usage_events WHERE (source=OLD.source AND event_key=OLD.event_key)
+                            OR (source=NEW.source AND event_key=NEW.event_key)
+        ON CONFLICT DO NOTHING;
+END;
 CREATE TABLE IF NOT EXISTS report_hourly (
     hour INTEGER NOT NULL, source TEXT NOT NULL, model TEXT NOT NULL,
     basis INTEGER NOT NULL, records INTEGER NOT NULL, priced INTEGER NOT NULL,
