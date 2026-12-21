@@ -48,6 +48,7 @@ pub enum ReportTarget {
 
 pub enum Update {
     LabelSaved(bool),
+    DirectoryReviewed(Result<bool, String>),
     Analysis {
         request_id: u64,
         result: Option<Box<crate::store::analysis::Analysis>>,

@@ -619,6 +619,13 @@ fn drain_updates() {
                         }
                         main_changed = true;
                     }
+                    Update::DirectoryReviewed(result) => {
+                        refresh |= result.is_ok();
+                        if let Some(state) = ui.analysis.as_mut() {
+                            state.reviewed(result);
+                        }
+                        main_changed = true;
+                    }
                     Update::Analysis { request_id, result } => {
                         if let Some(state) = ui.analysis.as_mut() {
                             refresh |= state.apply(request_id, result) && !ui.sync.busy();

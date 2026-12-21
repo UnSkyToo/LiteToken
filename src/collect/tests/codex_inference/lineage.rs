@@ -331,3 +331,96 @@ fn mixed_metadata_uses_only_new_child_turns_and_retracts_on_either_side() {
     assert_eq!(f.load(directories()).identified.records, 0);
     assert_eq!(f.load(directories()).matched, full.matched);
 }
+
+#[test]
+fn missing_parent_needs_explicit_versioned_review_and_can_be_undone() {
+    let (mut f, _) = setup();
+    let mut event = fake_usage(P, 0);
+    f.store
+        .apply_batch("test", &Cursor::default(), &[event.clone()])
+        .unwrap();
+    let mut h = header(S, 0);
+    h["payload"]["parent_thread_id"] = json!(P);
+    h["payload"]["session_id"] = json!(P);
+    h["payload"]["source"] = json!({"subagent":{"other":"synthetic"}});
+    fs::write(register(&f, S, S), lines(&[h])).unwrap();
+    f.sync();
+    let read = |f: &Fixture| {
+        let q = Query::default();
+        let reader = ReportReader::open(&f.db()).unwrap();
+        let v = reader
+            .report_interruptible(&q, false, || false)
+            .unwrap()
+            .unwrap()
+            .0;
+        let choice = Selection {
+            review: true,
+            ..directories()
+        };
+        let mut data = reader.analysis(&q, v, &choice, || false).unwrap().unwrap();
+        titles::load(&reader, &f.paths, &choice, &mut data, || false);
+        assert_eq!(data.reviews.len(), 1);
+        let review = data.reviews.remove(0);
+        assert_eq!(data.directory_paths[&review.directory], A);
+        (v, review)
+    };
+    let (v, review) = read(&f);
+    assert!(!review.confirmed);
+    assert_eq!(f.load(directories()).identified.records, 0);
+    assert!(f.store.review_directory(v, &review).unwrap());
+    assert!(!f.store.review_directory(v, &review).unwrap());
+    f.sync();
+    let approved = f.load(directories());
+    assert_eq!(
+        approved.inference_totals[Inference::Manual as usize].total,
+        Some(10)
+    );
+    assert_eq!(
+        f.load(Selection {
+            confirmed_only: true,
+            ..directories()
+        })
+        .identified
+        .records,
+        0
+    );
+    let (v, review) = read(&f);
+    assert!(review.confirmed);
+    assert!(f.store.review_directory(v, &review).unwrap());
+    assert_eq!(f.load(directories()).identified.records, 0);
+    let (v, review) = read(&f);
+    assert!(f.store.review_directory(v, &review).unwrap());
+    event.key.push('x');
+    f.store
+        .apply_batch("test", &Cursor::default(), &[event])
+        .unwrap();
+    f.sync();
+    let (v, review) = read(&f);
+    assert_eq!(review.records, 2);
+    assert!(!review.confirmed);
+    assert!(f.store.review_directory(v, &review).unwrap());
+    crate::store::backup::create(&f.db(), &f.dir.path().join("checked.sqlite3")).unwrap();
+    f.state.execute("UPDATE threads SET cwd=?1", [B]).unwrap();
+    f.sync();
+    assert_eq!(f.load(directories()).identified.records, 0);
+    f.state.execute("UPDATE threads SET cwd=?1", [A]).unwrap();
+    f.sync();
+    assert!(!read(&f).1.confirmed);
+}
+
+fn fake_usage(parent: &str, n: i64) -> crate::domain::UsageEvent {
+    crate::domain::UsageEvent {
+        source: Source::Codex,
+        key: format!("response:36:{parent}:old-{n}"),
+        timestamp: stamp() + n,
+        model: Some("gpt-5.4".into()),
+        tokens: crate::domain::Tokens {
+            input: Some(9),
+            output: Some(1),
+            total: Some(10),
+            ..Default::default()
+        },
+        recorded_cost: None,
+        revision: None,
+    }
+}

@@ -1442,6 +1442,7 @@ mod tests {
         dirs.analysis.can_infer = true;
         dirs.analysis.include_inferred = true;
         dirs.analysis.include_agents = true;
+        dirs.analysis.review_button = "人工确认 (2)".into();
         dirs.analysis.total = "100.0万 Token   ·   $12.00   ·   Token 覆盖 90.0%".into();
         dirs.analysis.coverage =
             "直接确认 55.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
@@ -1490,6 +1491,63 @@ mod tests {
         dirs.analysis.coverage = "直接确认 45.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
         app.set_data(dirs.clone());
         capture("lineage");
+        click(365., 50.);
+        assert_eq!(action.get(), -3);
+        dirs.analysis = AnalysisView {
+            open: true,
+            reviewing: true,
+            directory: true,
+            can_back: true,
+            parent_title: "人工确认工作目录".into(),
+            scope: "Codex · 全部历史和模型 · 按父会话核对，不受主窗口筛选影响".into(),
+            total: "2 个会话待确认 · 共 3 个会话".into(),
+            coverage: "原始日志缺失。子代理启动目录仅供参考，请确认父会话全程使用了此目录。".into(),
+            rows: list(
+                [long, r"C:\开发 目录\客户端", r"D:\项目归档\工具箱"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, path)| AnalysisLine {
+                        title: (*path).into(),
+                        description: format!(
+                            "会话 · abcdef0{i}  ·  2026-12-02 15:00 至 2026-12-03 12:00"
+                        )
+                        .into(),
+                        tokens: "12 条".into(),
+                        cost: "2 个子代理".into(),
+                        enabled: true,
+                        evidence: if i == 2 { "已确认" } else { "待核对" }.into(),
+                        inferred: i != 2,
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            page: "第 1 / 1 页 · 3 项".into(),
+            ..Default::default()
+        };
+        app.set_data(dirs.clone());
+        capture("review-list");
+        click(180., 218.);
+        assert_eq!(action.get(), 10);
+        dirs.analysis.deciding = true;
+        dirs.analysis.decision = "确认此目录".into();
+        dirs.analysis.directory_path = long.into();
+        dirs.analysis.total = "12 条历史用量  ·  2 个子代理提供线索".into();
+        dirs.analysis.page = "核对后再确认，操作可以撤销。".into();
+        dirs.analysis.rows = list(vec![AnalysisLine {
+            title: long.into(),
+            description: "会话 · abcdef00  ·  2026-12-02 15:00 至 2026-12-03 12:00".into(),
+            tokens: "12 条".into(),
+            cost: "2 个子代理".into(),
+            evidence: "待核对".into(),
+            inferred: true,
+            ..Default::default()
+        }]);
+        app.set_data(dirs);
+        capture("review-detail");
+        click(605., 471.);
+        assert_eq!(action.get(), -4);
+        click(510., 471.);
+        assert_eq!(action.get(), -5);
         data.analysis.can_back = true;
         data.analysis.can_name = true;
         data.analysis.parent_title = "客户端".into();

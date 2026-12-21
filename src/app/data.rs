@@ -8,6 +8,10 @@ use std::{
 };
 
 pub enum DataJob {
+    ReviewDirectory {
+        version: ReportVersion,
+        review: crate::store::analysis::DirectoryReview,
+    },
     Backup(PathBuf),
     Restore(PathBuf),
     CancelRestore,
@@ -97,6 +101,13 @@ impl Backend {
                 .name("litetoken-files".to_owned())
                 .spawn(move || {
                     let result = match job {
+                        DataJob::ReviewDirectory { version, review } => {
+                            let result = crate::store::Store::open(&db)
+                                .and_then(|mut store| store.review_directory(version, &review))
+                                .map_err(|_| "无法保存目录确认，请稍后重试。".to_owned());
+                            updates.publish(Update::DirectoryReviewed(result));
+                            return;
+                        }
                         DataJob::Backup(path) => backup::create(&db, &path)
                             .map(|()| format!("备份已保存至 {}", path.display())),
                         DataJob::Restore(path) => backup::stage_restore(&db, &path).map(|()| {

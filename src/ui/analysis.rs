@@ -21,9 +21,26 @@ pub(super) struct State {
     result: Option<Box<Analysis>>,
     message: String,
     error: bool,
+    selected_review: Option<usize>,
+    saving_review: bool,
 }
 
 impl State {
+    pub(super) fn reviewed(&mut self, result: Result<bool, String>) {
+        if !self.saving_review {
+            return;
+        }
+        self.saving_review = false;
+        self.selected_review = None;
+        if result.is_ok() {
+            self.version = None;
+        }
+        self.message = match result {
+            Ok(true) => "已更新目录归属。可以在此处撤销确认。".into(),
+            Ok(false) => "记录或目录证据已改变，未保存。请重新核对。".into(),
+            Err(message) => message,
+        };
+    }
     pub(super) fn apply(&mut self, id: u64, result: Option<Box<Analysis>>) -> bool {
         if self.pending != Some(id) {
             return false;
@@ -78,6 +95,7 @@ pub(super) fn reload(ui: &mut Ui) {
         state.message = "用量或计价已更新，返回首页。".into();
     }
     state.version = Some(shown.version);
+    state.selected_review = None;
     ui.next_request = ui.next_request.wrapping_add(1);
     state.result = None;
     state.error = false;
@@ -150,11 +168,42 @@ pub(super) fn action(code: i32) {
         let Some(state) = ui.analysis.as_mut() else {
             return;
         };
-        if ui.main.surface.pending() || ui.main.surface.failed() {
+        if ui.main.surface.pending() || ui.main.surface.failed() || state.saving_review {
             return;
         }
         state.message.clear();
         match code {
+            -5 if state.selection.review => {
+                state.selected_review = None;
+                return;
+            }
+            -4 if state.selection.review => {
+                let (Some(data), Some(index), Some(version)) =
+                    (&state.result, state.selected_review, state.version)
+                else {
+                    return;
+                };
+                let Some(review) = data.reviews.get(index) else {
+                    return;
+                };
+                if !review.confirmed && !data.directory_paths.contains_key(&review.directory) {
+                    return;
+                }
+                let job = litetoken::app::DataJob::ReviewDirectory {
+                    version,
+                    review: review.clone(),
+                };
+                match ui.backend.run_data_job(job) {
+                    Ok(()) => state.saving_review = true,
+                    Err(message) => state.message = message,
+                }
+                return;
+            }
+            -3 if state.selection.dimension == Dimension::Directory && !state.selection.review => {
+                state.parents.push(state.selection.clone());
+                state.selection.review = true;
+                state.selection.page = 0;
+            }
             -2 if state.selection.dimension == Dimension::Directory
                 && !state.selection.confirmed_only =>
             {
@@ -166,6 +215,9 @@ pub(super) fn action(code: i32) {
                 state.selection.page = 0;
             }
             1 => {
+                if state.selected_review.take().is_some() {
+                    return;
+                }
                 if let Some(previous) = state.parents.pop() {
                     state.selection = previous;
                 } else {
@@ -195,6 +247,12 @@ pub(super) fn action(code: i32) {
             10.. => {
                 let Some(data) = &state.result else { return };
                 let i = (code - 10) as usize;
+                if state.selection.review {
+                    if data.reviews.get(i).is_some() {
+                        state.selected_review = Some(i)
+                    }
+                    return;
+                }
                 if state.selection.session.is_some() {
                     fee = data.events.get(i).map(usage_details::record_fee);
                     return;
@@ -389,6 +447,84 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
     }
 }
 
+fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> AnalysisView {
+    let selected = state.selected_review.and_then(|i| data.reviews.get(i));
+    view.scope = "Codex · 全部历史和模型 · 按父会话核对，不受主窗口筛选影响".into();
+    view.total = format!(
+        "{} 个会话待确认 · 共 {} 个会话",
+        data.pending_reviews, data.group_count
+    )
+    .into();
+    view.coverage = "原始日志缺失。子代理启动目录仅供参考，请确认父会话全程使用了此目录。".into();
+    if let Some(review) = selected {
+        view.directory_path = data
+            .directory_paths
+            .get(&review.directory)
+            .map(String::as_str)
+            .unwrap_or("")
+            .into();
+        view.total = format!(
+            "{} 条历史用量  ·  {} 个子代理提供线索",
+            review.records, review.children
+        )
+        .into();
+        view.decision = if review.confirmed {
+            "撤销确认"
+        } else if !view.directory_path.is_empty() {
+            "确认此目录"
+        } else {
+            ""
+        }
+        .into();
+        if review.confirmed {
+            view.coverage = "撤销后，这批记录将恢复为未归属。Token 和费用保持不变。".into();
+        } else if view.directory_path.is_empty() {
+            view.coverage =
+                "未能读到完整路径，暂时无法确认。请检查 Codex 数据源后重新同步。".into();
+        }
+        view.can_previous = false;
+        view.can_next = false;
+        view.page = "核对后再确认，操作可以撤销。".into();
+    }
+    view.rows = list(
+        data.reviews
+            .iter()
+            .filter(|r| selected.is_none_or(|s| s == *r))
+            .map(|r| {
+                let (name, short) = display_title(&r.session, Dimension::Session, None, None);
+                AnalysisLine {
+                    title: data
+                        .directory_paths
+                        .get(&r.directory)
+                        .map_or("路径暂不可用", String::as_str)
+                        .into(),
+                    short_id: short.into(),
+                    description: format!(
+                        "{name}  ·  {} 至 {}",
+                        when(Some(r.first)),
+                        when(Some(r.last))
+                    )
+                    .into(),
+                    tokens: format!("{} 条", r.records).into(),
+                    cost: format!("{} 个子代理", r.children).into(),
+                    evidence: if r.confirmed {
+                        "已确认"
+                    } else {
+                        "待核对"
+                    }
+                    .into(),
+                    inferred: !r.confirmed,
+                    enabled: selected.is_none(),
+                }
+            })
+            .collect(),
+    );
+    if data.reviews.is_empty() {
+        view.notice = "没有符合条件的待核对会话。".into()
+    }
+    view
+}
+
 pub(super) fn view(ui: &Ui) -> AnalysisView {
     let Some(state) = ui.analysis.as_ref() else {
         return AnalysisView::default();
@@ -405,17 +541,22 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     let mut view = AnalysisView {
         open: true,
         directory,
-        can_infer: directory && codex,
+        can_infer: directory && codex && !choice.review,
+        reviewing: choice.review,
+        deciding: state.selected_review.is_some(),
         include_inferred: !choice.confirmed_only,
         include_agents: !choice.confirmed_only && !choice.exclude_agents,
         events,
         cost: choice.cost,
         can_back: !state.parents.is_empty(),
-        busy: state.pending.is_some() || ui.main.surface.pending(),
+        busy: state.pending.is_some() || ui.main.surface.pending() || state.saving_review,
         failed: state.error || ui.main.surface.failed(),
         notice: state.message.as_str().into(),
         ..Default::default()
     };
+    if choice.review {
+        view.parent_title = "人工确认工作目录".into()
+    }
     if let Some(shown) = ui.main.report.as_ref() {
         let q = &shown.query;
         view.scope = format!(
@@ -474,6 +615,14 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     .into();
     view.can_next = result.has_next;
     view.can_previous = result.page > 0;
+    if choice.review {
+        return review_view(view, state, result);
+    }
+    view.review_button = if result.pending_reviews > 0 {
+        format!("人工确认 ({})", result.pending_reviews).into()
+    } else {
+        "人工确认".into()
+    };
     let sum = &result.matched;
     let mut total = format!("{} Token   ·   {}", token_count(sum.total), amount(sum));
     if directory

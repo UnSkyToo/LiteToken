@@ -3,11 +3,12 @@
 use super::{
     Store,
     analysis::{Analysis, Bucket, DirectoryReview, EXTRA_DIRECTORIES, PAGE_SIZE, SINGLE_DIRECTORY},
+    read,
     rollouts::read_rollout_event,
 };
 use crate::adapters::codex::lineage::{Gaps, Recovery, session_scope};
-use crate::domain::{Source, fingerprint};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::domain::{ReportVersion, Source, fingerprint};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS codex_recovery (
@@ -153,6 +154,39 @@ impl Store {
         }
         tx.execute_batch("DROP TABLE temp.next_recovery; DROP TABLE temp.next_reviews;")?;
         batch.commit_inference(None, changed)
+    }
+
+    pub(crate) fn review_directory(
+        &mut self,
+        version: ReportVersion,
+        review: &DirectoryReview,
+    ) -> rusqlite::Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read::snapshot_version(&tx, version.review_luna)? != version {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE codex_review SET confirmed=1-confirmed WHERE session_key=?1
+             AND directory_key=?2 AND proof=?3 AND confirmed=?4 AND children=?5",
+            params![
+                review.session.key_for(Source::Codex),
+                review.directory.key_for(Source::Codex),
+                review.proof,
+                review.confirmed,
+                review.children
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE report_version SET generation=generation+1 WHERE singleton=1",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 }
 
