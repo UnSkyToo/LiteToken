@@ -21,8 +21,14 @@ pub(super) fn format_count(value: Option<u64>) -> String {
 }
 
 pub(super) fn token_count(value: Option<u64>) -> String {
+    let (mut number, unit) = token_parts(value);
+    number.push_str(unit);
+    number
+}
+
+pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
     let Some(count) = value.filter(|&count| count >= 10_000) else {
-        return format_count(value);
+        return (format_count(value), "");
     };
     for (unit, factor) in [
         ("万", 10_000),
@@ -31,7 +37,7 @@ pub(super) fn token_count(value: Option<u64>) -> String {
     ] {
         let tenths = (u128::from(count) * 10 + factor / 2) / factor;
         if tenths < 100_000 || unit == "万亿" {
-            return format!("{}.{}{unit}", tenths / 10, tenths % 10);
+            return (format!("{}.{}", tenths / 10, tenths % 10), unit);
         }
     }
     unreachable!("the largest Token unit has no upper bound")

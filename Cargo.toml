@@ -1,6 +1,6 @@
 [package]
 name = "litetoken"
-version = "0.9.7"
+version = "0.9.9"
 edition = "2024"
 autobins = false
 
@@ -58,3 +58,8 @@ lto = "fat"
 opt-level = "s"
 panic = "abort"
 strip = "symbols"
+
+# Favor smaller generated dashboard and application code. Keep the existing
+# optimization level for dependencies such as SQLite and the software renderer.
+[profile.release.package.litetoken]
+opt-level = "z"

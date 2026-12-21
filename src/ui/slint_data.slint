@@ -1,5 +1,5 @@
-import { Button } from "std-widgets.slint";
-import { Appearance, CloseIcon, Label, Panel } from "slint_controls.slint";
+import { Appearance, Label } from "slint_controls.slint";
+import { ActionButton, Caption, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export struct DataView {
     size: string, summary: string, details: string, message: string,
@@ -15,81 +15,69 @@ component DataLine inherits HorizontalLayout {
     spacing: 12px;
     height: 54px;
     VerticalLayout {
-        horizontal-stretch: 1;
-        padding-top: 5px;
-        padding-bottom: 5px;
-        spacing: 3px;
-        Label { text: root.title; font-weight: 600; font-size: 14px; }
-        Label { text: root.subtitle; color: Appearance.muted; font-size: 12px; }
+        horizontal-stretch: 1; alignment: center; spacing: 2px;
+        Label { text: root.title; font-weight: 600; font-size: 13px; height: 20px; }
+        Caption { text: root.subtitle; wrap: char-wrap; height: min(self.preferred-height, 32px); }
     }
-    Button {
-        width: 112px; height: 30px;
+    ActionButton {
+        width: 124px; height: 32px; cross-axis-self-alignment: center;
         text: root.action; accessible-label: root.title + " · " + root.action;
-        enabled: root.enabled;
-        clicked => { root.invoked(); }
+        accessible-description: root.subtitle;
+        available: root.enabled;
+        activate => { root.invoked(); }
     }
 }
 
-export component DataPanel inherits Panel {
+export component DataPanel inherits Sheet {
     in property <DataView> view;
-    callback close();
     callback run(int);
-    border-radius: 12px;
-    init => { keys.focus(); }
-    keys := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape { root.close(); accept } else { reject }
+    title: "数据管理";
+    subtitle: "所有操作均保留来源日志";
+    SummaryBand {
+        height: 68px;
+        SummaryValue { caption: "本地用量库"; value: root.view.size; }
+        ActionButton { text: "打开目录"; width: 110px; height: 32px; cross-axis-self-alignment: center; activate => { root.run(0); } }
+    }
+    VerticalLayout {
+        spacing: 1px;
+        Caption { text: "导出报表"; height: 19px; color: Appearance.accent; font-weight: 600; }
+        DataLine {
+            title: "每日汇总";
+            subtitle: root.view.summary == "" ? "请等待概览加载完成" : root.view.summary;
+            action: "导出汇总 CSV"; enabled: !root.view.busy && root.view.summary != "";
+            invoked => { root.run(1); }
         }
-        TouchArea { }
-        VerticalLayout {
-            padding: 20px; spacing: 8px;
-            HorizontalLayout {
-                height: 30px;
-                Label { text: "数据管理"; font-size: 19px; font-weight: 600; horizontal-stretch: 1; }
-                CloseIcon { width: 30px; accessible-label: "关闭数据管理"; pressed => { root.close(); } }
-            }
-            DataLine {
-                title: "本地用量库   " + root.view.size;
-                subtitle: "含已提交用量和同步记录。所有操作都保留来源日志。";
-                action: "打开目录"; enabled: true; invoked => { root.run(0); }
-            }
-            Rectangle { height: 1px; background: Appearance.border; }
-            DataLine {
-                title: "每日汇总";
-                subtitle: root.view.summary == "" ? "请等待概览加载完成" : root.view.summary;
-                action: "导出汇总 CSV"; enabled: !root.view.busy && root.view.summary != "";
-                invoked => { root.run(1); }
-            }
-            DataLine {
-                title: "全部匹配明细 · 按时间倒序";
-                subtitle: root.view.details == "" ? "请等待明细加载完成" : root.view.details;
-                action: "导出明细 CSV"; enabled: !root.view.busy && root.view.details != "";
-                invoked => { root.run(2); }
-            }
-            Rectangle { height: 1px; background: Appearance.border; }
-            DataLine {
-                title: "备份用量库";
-                subtitle: "包含历史和游标。设置及来源路径保留在本机。";
-                action: "新建备份"; enabled: !root.view.busy; invoked => { root.run(3); }
-            }
-            DataLine {
-                title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
-                subtitle: root.view.pending ? "从托盘退出并重启后生效。生效前可以取消。" : "仅选择可信备份。恢复之前会为当前用量库保留副本。";
-                action: root.view.pending ? "取消恢复" : "选择备份…";
-                enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }
-            }
-            Rectangle {
-                vertical-stretch: 1;
-                background: Appearance.soft;
-                border-radius: 6px;
-                Label {
-                    x: 11px; width: parent.width - 22px;
-                    text: root.view.busy ? "正在处理…  可以关闭此面板，任务会继续执行。" :
-                        root.view.message != "" ? root.view.message : "导出和备份请使用新文件名。历史日汇总仅包含在汇总 CSV 中。";
-                    wrap: char-wrap; font-size: 12px;
-                    color: root.view.error ? Appearance.warning : Appearance.ink;
-                }
-            }
+        DataLine {
+            title: "全部匹配明细 · 按时间倒序";
+            subtitle: root.view.details == "" ? "请等待明细加载完成" : root.view.details;
+            action: "导出明细 CSV"; enabled: !root.view.busy && root.view.details != "";
+            invoked => { root.run(2); }
+        }
+    }
+    Rule { }
+    VerticalLayout {
+        spacing: 1px;
+        Caption { text: "备份与恢复"; height: 19px; color: Appearance.accent; font-weight: 600; }
+        DataLine {
+            title: "备份用量库";
+            subtitle: "包含历史和游标。设置及来源路径保留在本机。";
+            action: "新建备份"; enabled: !root.view.busy; invoked => { root.run(3); }
+        }
+        DataLine {
+            title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
+            subtitle: root.view.pending ? "从托盘退出并重启后生效，生效前可以取消。" : "仅选择可信备份，恢复前会保留当前用量库的副本。";
+            action: root.view.pending ? "取消恢复" : "选择备份…";
+            enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }
+        }
+    }
+    Rectangle {
+        vertical-stretch: 1; border-radius: 7px; background: Appearance.canvas;
+        Caption {
+            x: 12px; width: parent.width - 24px;
+            text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
+                root.view.message != "" ? root.view.message : "请使用新文件名。历史日汇总仅包含在汇总 CSV 中。";
+            wrap: char-wrap;
+            color: root.view.error ? Appearance.warning : root.view.busy ? Appearance.accent : Appearance.muted;
         }
     }
 }

@@ -122,8 +122,14 @@ pub(super) fn first_page() {
     request(UsagePosition::First, 1);
 }
 
-pub(super) fn open() {
-    with_ui(|ui| ui.main.usage_details.open_at(None));
+pub(super) fn open(unpriced_only: bool) {
+    with_ui(|ui| {
+        let details = &mut ui.main.usage_details;
+        details.open_at(None);
+        if unpriced_only {
+            details.options.unpriced_only = true;
+        }
+    });
     first_page();
 }
 

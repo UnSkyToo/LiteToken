@@ -1,5 +1,6 @@
-import { Button, CheckBox, ScrollView } from "std-widgets.slint";
-import { Appearance, Label, Panel } from "slint_controls.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Appearance, Label } from "slint_controls.slint";
+import { ActionButton, Caption, Divider, OptionCheck, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export component FeeDetailsButton inherits Rectangle {
     callback clicked();
@@ -50,6 +51,7 @@ export struct FeeView {
     cache-ratio: string,
     cache-coverage: string,
     unpriced: string,
+    has-unpriced-details: bool,
     total: string,
     recorded: string,
     reference: string,
@@ -64,105 +66,94 @@ export struct FeeView {
     error: string,
 }
 
-component FeeMetric inherits VerticalLayout {
-    in property <string> title;
-    in property <string> value;
-    in property <string> note;
-    horizontal-stretch: 1;
-    spacing: 1px;
-    Label { height: 17px; text: root.title; color: Appearance.muted; font-size: 12px; }
-    Label { height: 29px; text: root.value; font-size: 22px; font-weight: 600; }
-    if root.note != "" : Label { height: 16px; text: root.note; color: Appearance.muted; font-size: 11px; }
-}
-
 component FeeLine inherits HorizontalLayout {
     in property <string> title;
     in property <string> value;
-    height: 22px;
-    spacing: 8px;
-    Label { text: root.title; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
+    height: 25px; spacing: 12px;
+    Caption { text: root.title; horizontal-stretch: 1; font-size: 13px; }
     Label { text: root.value; font-size: 13px; font-weight: 600; horizontal-alignment: right; }
 }
 
-export component FeeDetailsPanel inherits Panel {
+export component FeeDetailsPanel inherits Sheet {
     in property <FeeView> data;
-    callback close();
+    in property <bool> pending;
     callback set-review-luna(bool);
-
-    VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        HorizontalLayout {
-            height: 31px;
+    callback view-unpriced();
+    title: "费用详情";
+    subtitle: root.data.scope;
+    if !root.data.available : Caption {
+        text: "暂时没有可查看的费用统计"; horizontal-alignment: center; vertical-stretch: 1;
+    }
+    if root.data.available : SummaryBand {
+        height: 88px;
+        SummaryValue { caption: "预估费用 · USD"; value: root.data.total; emphasize: true; note: "以实际账单为准"; }
+        Divider { }
+        SummaryValue { caption: "计价覆盖率"; value: root.data.coverage; note: root.data.priced-note; }
+        Divider { }
+        SummaryValue {
+            caption: "未计价记录"; value: root.data.unpriced;
+            note: root.data.has-unpriced-details ? "下方可查看明细" : "";
+            warn: root.data.gaps.length > 0;
+        }
+    }
+    if root.data.available : scroll := ScrollView {
+        content-width: self.visible-width;
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: scroll.visible-width;
+            padding-right: 10px; padding-left: 2px; padding-bottom: 5px;
             spacing: 10px;
-            Label { text: "费用详情"; font-size: 18px; font-weight: 600; horizontal-stretch: 1; }
-            Button { text: "关闭"; width: 54px; clicked => { root.close(); } }
-        }
-        Label { height: 20px; text: root.data.scope; color: Appearance.muted; font-size: 12px; }
-        if root.data.data-range != "" : Label { height: 18px; text: root.data.data-range; color: Appearance.muted; font-size: 12px; }
-        if !root.data.available : Label {
-            text: "暂时没有可查看的费用统计";
-            color: Appearance.muted;
-            horizontal-alignment: center;
-            vertical-stretch: 1;
-        }
-        if root.data.available : scroll := ScrollView {
-            vertical-stretch: 1;
-            content-width: self.visible-width;
+            HorizontalLayout {
+                height: 24px; spacing: 12px;
+                Label { text: "费用来源"; font-weight: 600; horizontal-stretch: 1; }
+                Caption { text: root.data.data-range; }
+            }
             VerticalLayout {
-                width: scroll.visible-width;
-                padding-right: 10px;
-                spacing: 12px;
+                spacing: 2px;
+                FeeLine { title: "日志金额"; value: root.data.recorded; }
+                FeeLine { title: "公开 API 单价估算"; value: root.data.reference; }
+                if root.data.historical != "" : FeeLine { title: "历史日汇总"; value: root.data.historical; }
+                if root.data.history-note != "" : Caption { text: root.data.history-note; wrap: word-wrap; }
+                if root.data.review-amount != "" : FeeLine { title: "Codex 自动审查估算"; value: root.data.review-amount; }
+            }
+            Rule { }
+            FeeLine { title: "缓存读取占总输入比例 · " + root.data.cache-coverage; value: root.data.cache-ratio; }
+            Rule { }
+            VerticalLayout {
+                spacing: 4px;
                 HorizontalLayout {
-                    spacing: 12px;
-                    FeeMetric { title: "计价覆盖率"; value: root.data.coverage; note: root.data.priced-note; }
-                    FeeMetric { title: "未计价记录"; value: root.data.unpriced; }
-                    FeeMetric { title: "预估费用 · USD"; value: root.data.total; }
-                }
-                Rectangle { height: 1px; background: Appearance.border; }
-                VerticalLayout {
-                    spacing: 2px;
-                    FeeLine { title: "缓存读取占总输入比例 · " + root.data.cache-coverage; value: root.data.cache-ratio; }
-                    FeeLine { title: "日志金额"; value: root.data.recorded; }
-                    FeeLine { title: "公开 API 单价估算"; value: root.data.reference; }
-                    if root.data.historical != "" : FeeLine { title: "历史日汇总"; value: root.data.historical; }
-                    if root.data.history-note != "" : Label { text: root.data.history-note; height: 19px; font-size: 11px; color: Appearance.muted; }
-                    if root.data.review-amount != "" : FeeLine { title: "Codex 自动审查估算"; value: root.data.review-amount; }
-                }
-                VerticalLayout {
-                    spacing: 5px;
-                    Rectangle { height: 1px; background: Appearance.border; }
-                    HorizontalLayout {
-                        height: 29px;
-                        spacing: 8px;
-                        Label { text: "Codex 自动审查"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
-                        CheckBox {
-                            text: "按 GPT-5.6 Luna 估算";
-                            enabled: root.data.review-enabled;
-                            checked: root.data.review-luna;
-                            toggled => { root.set-review-luna(self.checked); }
-                        }
-                    }
-                    if root.data.review-range != "" : Label { text: "当前记录 · " + root.data.review-range; font-size: 12px; color: Appearance.muted; height: 19px; }
-                    if root.data.error != "" : Label { text: root.data.error; color: Appearance.warning; font-size: 12px; height: 20px; }
-                    if root.data.review-updating : Label { text: "正在更新估算…"; font-size: 12px; color: Appearance.accent; height: 18px; }
-                }
-                VerticalLayout {
-                    spacing: 5px;
-                    Rectangle { height: 1px; background: Appearance.border; }
-                    Label { text: "未计价原因"; font-size: 13px; font-weight: 600; height: 24px; }
-                    if root.data.gaps.length == 0 : Label { text: "当前筛选没有未计价记录"; color: Appearance.muted; font-size: 12px; height: 24px; }
-                    for gap in root.data.gaps : VerticalLayout {
-                        spacing: 0px;
-                        HorizontalLayout {
-                            height: 23px;
-                            spacing: 8px;
-                            Label { text: gap.title; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
-                            Label { text: gap.count; font-size: 12px; font-weight: 600; }
-                        }
-                        Label { text: gap.reason; font-size: 11px; color: Appearance.muted; height: 20px; }
+                    height: 29px; spacing: 8px;
+                    Label { text: "Codex 自动审查"; font-weight: 600; horizontal-stretch: 1; }
+                    OptionCheck {
+                        text: "按 GPT-5.6 Luna 估算";
+                        available: root.data.review-enabled;
+                        checked: root.data.review-luna;
+                        toggled(on) => { root.set-review-luna(on); }
                     }
                 }
+                if root.data.review-range != "" : Caption { text: "当前记录 · " + root.data.review-range; height: 19px; }
+                if root.data.error != "" : Caption { text: root.data.error; color: Appearance.warning; wrap: word-wrap; }
+                if root.data.review-updating : Caption { text: "正在更新估算…"; color: Appearance.accent; height: 18px; }
+            }
+            Rule { }
+            HorizontalLayout {
+                height: 30px;
+                Label { text: "未计价原因"; font-weight: 600; horizontal-stretch: 1; }
+                if root.data.has-unpriced-details : ActionButton {
+                    text: "查看未计价明细  ›"; width: 144px;
+                    available: !root.pending;
+                    activate => { root.view-unpriced(); }
+                }
+            }
+            if root.data.gaps.length == 0 : Caption { text: "当前筛选没有未计价记录"; height: 20px; }
+            for gap in root.data.gaps : VerticalLayout {
+                spacing: 3px;
+                HorizontalLayout {
+                    height: 20px; spacing: 12px;
+                    Label { text: gap.title; font-size: 13px; font-weight: 500; horizontal-stretch: 1; }
+                    Label { text: gap.count; font-size: 12px; font-weight: 600; color: Appearance.warning; }
+                }
+                Caption { text: gap.reason; wrap: word-wrap; height: self.preferred-height; }
             }
         }
     }

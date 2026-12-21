@@ -23,8 +23,8 @@ use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
-    TrendBar, date_text, empty_trend, format_count, model_name, period_label, review_price_note,
-    token_count,
+    TrendBar, date_text, empty_trend, format_count, model_name, period_label, price_note,
+    review_price_note, token_count, token_parts,
 };
 use super::win32::{
     WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
@@ -136,6 +136,7 @@ pub(super) fn show_startup_error(message: &str) {
 fn hook_controls(window: &Overview) {
     window.on_data_action(super::data::action);
     window.on_analysis_action(super::analysis::action);
+    window.on_browse_change(super::analysis::open_change);
     window.on_name_group(super::analysis::label);
     window.on_verify_directory(super::analysis::verify);
     window.on_load_data(refresh_data);
@@ -259,15 +260,11 @@ fn hook_controls(window: &Overview) {
     });
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
-        if let Some(window) = weak.upgrade() {
-            if window.get_editor_open() {
-                window.invoke_close_editor();
-                return CloseRequestResponse::KeepWindowShown;
-            }
-            if window.get_record_fee_open() {
-                window.invoke_close_record_fee();
-                return CloseRequestResponse::KeepWindowShown;
-            }
+        if weak
+            .upgrade()
+            .is_some_and(|window| window.invoke_dismiss_dialog())
+        {
+            return CloseRequestResponse::KeepWindowShown;
         }
         if let Some(owner) = with_ui(|ui| ui.owner) {
             unsafe { PostMessageW(owner, WM_CLOSE_OVERVIEW, 0, 0) };
@@ -562,26 +559,17 @@ fn snapshot(
         state.range_caption = format!("{} · 上次结果", state.range_caption).into();
     }
     let totals = report.map(|report| &report.totals);
-    state.total = token_count(totals.and_then(|totals| totals.total)).into();
+    let (number, unit) = token_parts(totals.and_then(|totals| totals.total));
+    state.total = number.into();
+    state.total_unit = unit.into();
     state.spent = usd(totals.and_then(|totals| totals.estimated_usd)).into();
     state.input = token_count(totals.and_then(|totals| totals.fresh_input)).into();
     state.output = token_count(totals.and_then(|totals| totals.output)).into();
     state.cache_read = token_count(totals.and_then(|totals| totals.cache_read)).into();
     state.cache_write = token_count(totals.and_then(|totals| totals.cache_write)).into();
+    state.price_note = price_note(totals).into();
     if let Some(totals) = totals {
         state.records = format!("{} 条用量记录", format_count(Some(totals.records))).into();
-        let unpriced = totals.records.saturating_sub(totals.priced_records);
-        state.price_note = if unpriced != 0 {
-            format!("{} 条未计价", format_count(Some(unpriced))).into()
-        } else if totals.historical_records > 0 {
-            "含已保存的历史估算".into()
-        } else if totals.recorded_cost_records > 0 {
-            "含日志记录费用".into()
-        } else if totals.estimated_usd.is_some() {
-            "按标准 API 单价".into()
-        } else {
-            SharedString::default()
-        };
     }
     if state.calendar {
         fill_calendar(&mut state, main);
@@ -712,6 +700,7 @@ fn fee_view(
         )
         .into(),
         unpriced: format_count(Some(unpriced)).into(),
+        has_unpriced_details: individual_gaps > 0,
         total: usd(totals.estimated_usd).into(),
         recorded: usd(report.fees.recorded_usd).into(),
         reference: usd(report.fees.reference_usd).into(),
@@ -785,7 +774,7 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         bucket
             .as_ref()
             .and_then(|bucket| main.metric.value(&bucket.totals))
-            .is_some_and(|value| value > 0)
+            .is_some_and(|value| value == peak && peak > 0)
     });
     state.axis_peak = main.metric.tick(peak).into();
     state.axis_middle = main.metric.tick(peak / 2).into();
@@ -995,6 +984,10 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
 }
 
 #[cfg(test)]
+#[path = "slint_surface_tests.rs"]
+mod surface_tests;
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1009,10 +1002,10 @@ mod tests {
 
     use super::*;
 
-    struct OffscreenPlatform;
+    pub(super) struct OffscreenPlatform;
 
     thread_local! {
-        static COPIED: Cell<String> = const { Cell::new(String::new()) };
+        pub(super) static COPIED: Cell<String> = const { Cell::new(String::new()) };
     }
 
     impl Platform for OffscreenPlatform {
@@ -1218,6 +1211,7 @@ mod tests {
         assert_eq!(view.coverage, "66.7%");
         assert_eq!(view.priced_note, "2 / 3 条逐条记录");
         assert_eq!(view.unpriced, "4");
+        assert!(view.has_unpriced_details);
         assert_eq!(view.gaps.row_count(), 2);
         assert_eq!(view.gaps.row_data(0).unwrap().count, "1 条");
         let historical = view.gaps.row_data(1).unwrap();
@@ -1298,8 +1292,204 @@ mod tests {
                 format!("2026-10-10 至 2026-10-11 · {value}")
             );
             assert_eq!(first.ratio, 1.0);
-            assert!(state.bars.row_data(57).unwrap().selected);
+            assert!(first.selected);
+            assert!(!state.bars.row_data(57).unwrap().selected);
         }
+    }
+
+    pub(super) fn capture_window(window: &slint::Window, name: &str) {
+        let rgb = window.take_snapshot().unwrap();
+        assert_eq!(rgb.width(), window.size().width);
+        if let Some(path) = std::env::var_os("LITETOKEN_UI_FIXTURES") {
+            let mut ppm = format!("P6\n{} {}\n255\n", rgb.width(), rgb.height()).into_bytes();
+            for c in rgb.as_slice() {
+                ppm.extend([c.r, c.g, c.b]);
+            }
+            std::fs::write(
+                std::path::PathBuf::from(path).join(format!("{name}.ppm")),
+                ppm,
+            )
+            .unwrap();
+        }
+    }
+
+    pub(super) fn press(window: &slint::Window, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    #[test]
+    fn dashboard_and_tray_share_metrics_and_keep_navigation_actions() {
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let app = Overview::new().unwrap();
+        let tray = QuickPanel::new().unwrap();
+        let window = app.window();
+        window.set_size(PhysicalSize::new(1120, 664));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let volumes = [148, 205, 127, 316, 174, 96, 182];
+        let start = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let mut main = Main::new();
+        let report = crate::domain::Report {
+            series: volumes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| crate::domain::Period {
+                    date: start + Days::new(i as u64),
+                    totals: crate::domain::Totals {
+                        total: Some(n * 1_000),
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            models: [
+                ("gpt-5.4", 532, 420),
+                ("claude-sonnet-4-6", 382, 660),
+                ("gemini-3-pro", 226, 170),
+                ("deepseek-v3.2", 108, 30),
+            ]
+            .map(|(model, tokens, cents)| {
+                ranked(
+                    model,
+                    tokens * 1000,
+                    Some(cents * crate::pricing::UNITS_PER_USD / 100),
+                )
+            })
+            .to_vec(),
+            ..Default::default()
+        };
+        main.apply_report(
+            Query {
+                start: Some(start),
+                end: Some(start + Days::new(6)),
+                ..Default::default()
+            },
+            Box::new(report),
+            Default::default(),
+        );
+        let mut data = OverviewData {
+            by_model: true,
+            period: 1,
+            range_caption: "2026-12-15  —  2026-12-21".into(),
+            total: "124.8".into(),
+            total_unit: "万".into(),
+            spent: "$12.80".into(),
+            unit: "Token".into(),
+            status: "最近检查 12-21 14:32 · 数据覆盖 2026-12-15  —  2026-12-21".into(),
+            records: "28 条用量记录".into(),
+            price_note: "按标准 API 单价".into(),
+            input: "36.2万".into(),
+            output: "18.7万".into(),
+            cache_read: "63.6万".into(),
+            cache_write: "6.2万".into(),
+            sources: list(vec!["全部工具".into()]),
+            models: list(vec!["全部模型".into()]),
+            comparison: ChangeView {
+                tokens: ChangeMetric {
+                    summary: "+20.8万  ·  +20.0%".into(),
+                    models: list(vec![ChangeItem {
+                        title: "gpt-5.4".into(),
+                        brief: "+16.4万".into(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                cost: ChangeMetric {
+                    summary: "+$2.40  ·  +23.1%".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fill_plot(&mut data, &main);
+        fill_ranking(&mut data, &main, app.get_rank_capacity());
+        app.set_data(data.clone());
+        let metric = Rc::new(Cell::new(false));
+        let target = metric.clone();
+        app.on_select_metric(move |cost| target.set(cost));
+        let target = metric.clone();
+        tray.on_select_cost(move |cost| target.set(cost));
+        capture_window(window, "dashboard");
+        press(window, 475., 160.);
+        assert!(metric.get());
+        press(window, 78., 169.);
+        assert!(!metric.get());
+        press(window, 928., 645.);
+        assert!(app.get_counters_open());
+        capture_window(window, "composition");
+        app.set_counters_open(false);
+        press(window, 880., 184.);
+        assert!(app.get_comparison_open());
+        app.set_comparison_open(false);
+        let navigated = Rc::new(Cell::new(-1));
+        let target = navigated.clone();
+        app.on_analysis_action(move |action| target.set(action));
+        let target = navigated.clone();
+        app.on_show_usage(move |only| target.set(if only { 2 } else { 1 }));
+        press(window, 290., 26.);
+        assert_eq!(navigated.get(), 0);
+        press(window, 370., 26.);
+        assert_eq!(navigated.get(), 1);
+        window.dispatch_event(WindowEvent::PointerExited);
+        app.global::<Appearance>().set_dark(true);
+        capture_window(window, "dashboard-dark");
+        window.set_size(PhysicalSize::new(680, 520));
+        capture_window(window, "dashboard-narrow");
+        data.comparison.tokens.reason = "部分日期没有记录，无法确认数据覆盖".into();
+        data.comparison.tokens.summary = "暂无法比较".into();
+        data.cost = true;
+        data.comparison.cost.reason = "部分记录未计价，仅列已计价小计".into();
+        data.comparison.cost.summary = "暂无法比较".into();
+        data.calendar = true;
+        data.unit = "USD".into();
+        main.set_metric(Metric::Cost);
+        main.calendar_month = Some(start);
+        fill_calendar(&mut data, &main);
+        app.set_data(data.clone());
+        capture_window(window, "calendar-narrow");
+
+        let quick = tray.window();
+        quick.set_size(PhysicalSize::new(344, 414));
+        quick.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        tray.set_data(QuickData {
+            period: 1,
+            activity: "14:32 已检查".into(),
+            total: data.total,
+            total_unit: data.total_unit,
+            spent: data.spent,
+            input: data.input,
+            output: data.output,
+            cache_read: data.cache_read,
+            cache_write: data.cache_write,
+            records: "28 条记录".into(),
+            price_note: data.price_note,
+            peak: data.axis_peak,
+            zero: data.axis_zero,
+            start: "12/15".into(),
+            end: "12/21".into(),
+            bars: list(
+                volumes
+                    .map(|n| QuickBar {
+                        ratio: n as f32 / 316.,
+                        present: true,
+                        ..Default::default()
+                    })
+                    .to_vec(),
+            ),
+            ..Default::default()
+        });
+        capture_window(quick, "tray");
+        press(quick, 247., 121.);
+        assert!(metric.get());
+        press(quick, 80., 125.);
+        assert!(!metric.get());
+        quick.dispatch_event(WindowEvent::PointerExited);
+        tray.global::<Appearance>().set_dark(true);
+        capture_window(quick, "tray-dark");
+        quick.set_size(PhysicalSize::new(250, 250));
+        capture_window(quick, "tray-small");
     }
 
     #[test]
@@ -1320,23 +1510,12 @@ mod tests {
             window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             window.dispatch_event(WindowEvent::KeyReleased { text });
         };
-        let capture = |name: &str| {
-            let rgb = window.take_snapshot().unwrap();
-            assert!(rgb.width() >= 680);
-            if let Some(path) = std::env::var_os("LITETOKEN_UI_FIXTURES") {
-                let mut ppm = format!("P6\n{} {}\n255\n", rgb.width(), rgb.height()).into_bytes();
-                for c in rgb.as_slice() {
-                    ppm.extend([c.r, c.g, c.b]);
-                }
-                std::fs::write(
-                    std::path::PathBuf::from(path).join(format!("{name}.ppm")),
-                    ppm,
-                )
-                .unwrap();
-            }
-        };
+        let capture = |name: &str| capture_window(window, name);
         let entry = ChangeItem {
             title: "Claude Sonnet".into(),
+            key: "claude-sonnet-4-6".into(),
+            can_browse: true,
+            brief: "+$8.00".into(),
             previous: "$4.00".into(),
             current: "$12.00".into(),
             change: "+$8.00".into(),
@@ -1380,9 +1559,18 @@ mod tests {
         };
         app.set_data(data.clone());
         capture("overview");
-        click(310., 211.);
+        click(418., 211.);
         capture("comparison");
         assert!(app.get_comparison_open());
+        let browsed = Rc::new(Cell::new(false));
+        let target = browsed.clone();
+        app.on_browse_change(move |model, key, cost| {
+            target.set(model && key == "claude-sonnet-4-6" && cost);
+        });
+        click(210., 383.);
+        capture("change-expanded");
+        click(420., 492.);
+        assert!(browsed.get());
         escape();
         assert!(!app.get_comparison_open());
         app.set_file_data(DataView {
@@ -1396,7 +1584,7 @@ mod tests {
         let pressed = action.clone();
         app.on_data_action(move |index| pressed.set(index));
         capture("files");
-        click(675., 204.);
+        click(695., 227.);
         assert_eq!(action.get(), 1);
         escape();
         assert!(!app.get_manage_open());
@@ -1405,8 +1593,10 @@ mod tests {
         data.analysis = AnalysisView {
             open: true,
             scope: "2026-12-09 — 2026-12-15 · 全部工具 · 全部模型".into(),
-            total: "100.0万 Token · $12.00".into(),
-            coverage: "已归属 72.0% · 72.0万 / 100.0万 Token".into(),
+            total: "100.0万".into(),
+            amount: "$12.00".into(),
+            share: "72.0%".into(),
+            share_note: "72.0万 / 100.0万".into(),
             rows: list(
                 (1..=7)
                     .map(|i| AnalysisLine {
@@ -1430,7 +1620,7 @@ mod tests {
         };
         app.set_data(data.clone());
         capture("analysis");
-        click(220., 218.);
+        click(220., 280.);
         assert_eq!(action.get(), 10);
         escape();
         assert_eq!(action.get(), 2);
@@ -1443,7 +1633,8 @@ mod tests {
         dirs.analysis.include_inferred = true;
         dirs.analysis.include_agents = true;
         dirs.analysis.review_button = "人工确认 (2)".into();
-        dirs.analysis.total = "100.0万 Token   ·   $12.00   ·   Token 覆盖 90.0%".into();
+        dirs.analysis.share = "90.0%".into();
+        dirs.analysis.share_note = "90.0万 / 100.0万".into();
         dirs.analysis.coverage =
             "直接确认 55.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
         dirs.analysis.rows = list(
@@ -1479,19 +1670,19 @@ mod tests {
         dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
         app.set_data(dirs.clone());
         capture("directories");
-        click(336., 176.);
+        click(319., 257.);
         assert_eq!(action.get(), -2);
         action.set(0);
-        click(245., 176.);
+        click(244., 257.);
         assert_eq!(action.get(), -1);
-        click(180., 218.);
+        click(180., 301.);
         assert_eq!(action.get(), 10);
         dirs.analysis.extra_coverage =
             "历史继承推断 6.0万  ·  父子目录一致推断 2.0万  ·  人工确认 2.0万 Token".into();
         dirs.analysis.coverage = "直接确认 45.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
         app.set_data(dirs.clone());
         capture("lineage");
-        click(365., 50.);
+        click(530., 100.);
         assert_eq!(action.get(), -3);
         dirs.analysis = AnalysisView {
             open: true,
@@ -1526,7 +1717,7 @@ mod tests {
         };
         app.set_data(dirs.clone());
         capture("review-list");
-        click(180., 218.);
+        click(180., 272.);
         assert_eq!(action.get(), 10);
         dirs.analysis.deciding = true;
         dirs.analysis.decision = "确认此目录".into();
@@ -1544,15 +1735,18 @@ mod tests {
         }]);
         app.set_data(dirs);
         capture("review-detail");
-        click(605., 471.);
+        click(605., 437.);
         assert_eq!(action.get(), -4);
-        click(510., 471.);
+        click(510., 437.);
         assert_eq!(action.get(), -5);
         data.analysis.can_back = true;
         data.analysis.can_name = true;
         data.analysis.parent_title = "客户端".into();
         data.analysis.directory_path = long.into();
-        data.analysis.total = "15.0万 Token   ·   $1.80".into();
+        data.analysis.total = "15.0万".into();
+        data.analysis.amount = "$1.80".into();
+        data.analysis.share = "1".into();
+        data.analysis.share_note = "".into();
         data.analysis.coverage = "直接确认 0  ·  按轮次推断 15.0万 Token".into();
         data.analysis.rows = list(vec![AnalysisLine {
             title: "核对导入结果".into(),
@@ -1567,9 +1761,9 @@ mod tests {
         data.analysis.page = "第 1 / 1 页 · 1 项".into();
         app.set_data(data);
         capture("directory-sessions");
-        click(605., 89.);
+        click(605., 165.);
         assert_eq!(COPIED.take(), long);
-        click(68., 50.);
+        click(68., 100.);
         assert_eq!(action.get(), 1);
     }
 
@@ -1674,8 +1868,8 @@ mod tests {
             ..QuickData::default()
         });
         for (dark, theme, canvas, bar) in [
-            (false, Theme::NeutralBlue, (245, 246, 248), (63, 109, 200)),
-            (true, Theme::NeutralBlue, (23, 26, 33), (120, 155, 237)),
+            (false, Theme::NeutralBlue, (245, 247, 251), (55, 104, 220)),
+            (true, Theme::NeutralBlue, (23, 27, 34), (147, 176, 255)),
             (false, Theme::WarmIndigo, (246, 244, 241), (110, 92, 184)),
             (true, Theme::WarmIndigo, (28, 26, 30), (170, 149, 227)),
             (false, Theme::ClassicTeal, (241, 245, 246), (20, 129, 139)),
@@ -1746,7 +1940,8 @@ mod tests {
         };
         overview.invoke_open_editor(true);
         window.take_snapshot().unwrap();
-        click(505., 134.);
+        capture_window(window, "settings");
+        click(644., 178.);
         assert!(overview.get_editor_open());
         assert_eq!(
             overview.global::<Appearance>().get_canvas(),
@@ -1758,7 +1953,7 @@ mod tests {
         assert!(!overview.get_editor_open());
         assert_eq!(
             overview.global::<Appearance>().get_canvas(),
-            Color::from_rgb_u8(245, 246, 248)
+            Color::from_rgb_u8(245, 247, 251)
         );
         assert!(!saved.get());
     }

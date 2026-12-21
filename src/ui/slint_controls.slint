@@ -1,3 +1,5 @@
+import { Palette } from "std-widgets.slint";
+
 export struct SystemPalette { canvas: color, ink: color, selection: color, selected-ink: color }
 
 struct PaletteColors {
@@ -8,6 +10,7 @@ struct PaletteColors {
 
 export global Appearance {
     in property <bool> dark;
+    changed dark => { Palette.color-scheme = Appearance.dark ? ColorScheme.dark : ColorScheme.light; }
     in property <int> palette-index;
     in property <bool> motion-enabled;
     in property <bool> high-contrast;
@@ -33,14 +36,14 @@ export global Appearance {
         bar: #6e5cb8, heat-low: #ece3fa, heat-mid: #c8b6e9, heat-high: #a48dda,
         heat-peak: #5b48a3, on-heat-peak: #ffffff,
     }) : (dark ? {
-        canvas: #171a21, panel: #20242d, border: #393f4e, grid: #303643,
-        ink: #e8ecf3, muted: #afb8cb, accent: #b5caff, selection: #293a64, soft: #2a303b,
-        bar: #789bed, heat-low: #2a385c, heat-mid: #37508a, heat-high: #4566a7,
+        canvas: #171b22, panel: #20252f, border: #384253, grid: #333c4c,
+        ink: #edf2fd, muted: #b6c2d8, accent: #9ebaff, selection: #293a64, soft: #2a303b,
+        bar: #93b0ff, heat-low: #2a385c, heat-mid: #37508a, heat-high: #4566a7,
         heat-peak: #83a9f4, on-heat-peak: #15203a,
     } : {
-        canvas: #f5f6f8, panel: #ffffff, border: #d9dee7, grid: #e6eaf1,
-        ink: #202936, muted: #536074, accent: #2b53ab, selection: #e6edfc, soft: #eef1f5,
-        bar: #3f6dc8, heat-low: #dde8fc, heat-mid: #a8c1f3, heat-high: #7197dd,
+        canvas: #f5f7fb, panel: #ffffff, border: #dce3ed, grid: #e9eef5,
+        ink: #172137, muted: #58677e, accent: #315bcc, selection: #e6edfc, soft: #eaf0f7,
+        bar: #3768dc, heat-low: #dde8fc, heat-mid: #a8c1f3, heat-high: #7197dd,
         heat-peak: #2d56ac, on-heat-peak: #ffffff,
     });
     out property <color> canvas: high-contrast ? system-palette.canvas : colors.canvas;
@@ -55,6 +58,9 @@ export global Appearance {
     out property <color> soft: high-contrast ? canvas : colors.soft;
     out property <color> warning: high-contrast ? ink : dark ? #ffbea7 : #923d29;
     out property <color> bar: high-contrast ? selection : colors.bar;
+    out property <color> column: high-contrast ? ink : bar.with-alpha(0.58);
+    out property <color> active: high-contrast ? selection : panel;
+    out property <color> active-ink: high-contrast ? selected-ink : ink;
     out property <color> heat-low: high-contrast ? ink.with-alpha(0.20) : colors.heat-low;
     out property <color> heat-mid: high-contrast ? ink.with-alpha(0.38) : colors.heat-mid;
     out property <color> heat-high: high-contrast ? ink.with-alpha(0.55) : colors.heat-high;
@@ -71,14 +77,14 @@ export component Label inherits Text {
 }
 
 export component Panel inherits Rectangle {
-    border-radius: 8px;
+    border-radius: 11px;
     border-width: 1px;
     border-color: Appearance.border;
     background: Appearance.panel;
 }
 
 export component SegmentGroup inherits Rectangle {
-    border-radius: 6px;
+    border-radius: 8px;
     background: Appearance.soft;
     HorizontalLayout {
         padding: 2px;
@@ -94,10 +100,10 @@ export component Choice inherits Rectangle {
     min-height: 24px;
     min-width: 32px;
     horizontal-stretch: 1;
-    border-radius: 4px;
+    border-radius: 6px;
     border-width: focus.has-focus ? 1px : 0px;
     border-color: Appearance.accent;
-    background: root.selected ? Appearance.selection : pointer.has-hover ? Appearance.panel : transparent;
+    background: root.selected ? Appearance.active : pointer.has-hover ? Appearance.canvas : transparent;
     animate background { duration: 110ms; easing: ease-out; enabled: Appearance.motion-enabled; }
     accessible-role: button;
     accessible-label: root.text;
@@ -106,7 +112,7 @@ export component Choice inherits Rectangle {
         text: root.text;
         font-size: 12px;
         font-weight: root.selected ? 600 : 400;
-        color: root.selected ? Appearance.selected-ink : Appearance.ink;
+        color: root.selected ? Appearance.active-ink : pointer.has-hover ? Appearance.accent : Appearance.muted;
         horizontal-alignment: center;
     }
     focus := FocusScope {

@@ -225,7 +225,7 @@ fn contributors(
     for r in current {
         let v = metric.value(&r.totals)?;
         check.0 = check.0.checked_add(v)?;
-        values.insert(r.name.as_str(), (v, 0u128));
+        values.insert(r.name.as_str(), (v, 0u128, true));
     }
     for r in previous {
         let v = metric.value(&r.totals)?;
@@ -237,9 +237,9 @@ fn contributors(
     }
     let mut rows = values
         .into_iter()
-        .filter(|(_, (a, b))| a != b)
+        .filter(|(_, (a, b, _))| a != b)
         .collect::<Vec<_>>();
-    rows.sort_unstable_by_key(|(name, (a, b))| (std::cmp::Reverse(a.abs_diff(*b)), *name));
+    rows.sort_unstable_by_key(|(name, (a, b, _))| (std::cmp::Reverse(a.abs_diff(*b)), *name));
     let mut result = Vec::new();
     let item = |title: &str, a: u128, b: u128| {
         let sign = if a > b {
@@ -249,16 +249,19 @@ fn contributors(
         } else {
             ""
         };
+        let diff = a.abs_diff(b);
         ChangeItem {
             title: title.into(),
             current: exact(metric, a).into(),
             previous: exact(metric, b).into(),
-            change: format!("{sign}{}", exact(metric, a.abs_diff(b))).into(),
+            change: format!("{sign}{}", exact(metric, diff)).into(),
+            brief: format!("{sign}{}", metric.tick(diff)).into(),
             increase: a > b,
+            ..Default::default()
         }
     };
-    for &(name, (a, b)) in rows.iter().take(5) {
-        result.push(item(
+    for &(name, (a, b, present)) in rows.iter().take(5) {
+        let mut row = item(
             if model {
                 model_name(name)
             } else {
@@ -266,12 +269,15 @@ fn contributors(
             },
             a,
             b,
-        ));
+        );
+        row.key = name.into();
+        row.can_browse = present;
+        result.push(row);
     }
     if rows.len() > 5 {
         let (a, b) = rows[5..]
             .iter()
-            .fold((0, 0), |(a, b), (_, (x, y))| (a + x, b + y));
+            .fold((0, 0), |(a, b), (_, (x, y, _))| (a + x, b + y));
         result.push(item("其他变化项", a, b));
     }
     Some(result)
@@ -361,7 +367,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows[0].change.as_str(), "+$8.00");
+        assert_eq!(rows[0].brief, "+$8.00");
+        assert_eq!(rows[0].key, "A");
+        assert!(rows[0].can_browse);
         assert_eq!(rows[1].change.as_str(), "−$2.00");
+        assert!(!rows[1].can_browse);
+        let many = ["A", "B", "C", "D", "E", "F"].map(|name| row(name, 1));
+        let top = contributors(Metric::Cost, &many, &[], (6 * usd, 0), true).unwrap();
+        assert_eq!(top.len(), 6);
+        assert!(top[4].can_browse);
+        assert!(!top[5].can_browse);
         assert!(contributors(Metric::Cost, &[row("A", 12)], &[], (0, 0), true).is_none());
     }
 }

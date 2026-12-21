@@ -1,3 +1,4 @@
+import { Wordmark, Tab, MetricButton, Composition } from "slint_dashboard.slint";
 import { Appearance, Choice, Label, Panel, SegmentGroup } from "slint_controls.slint";
 
 export struct QuickBar {
@@ -13,6 +14,7 @@ export struct QuickData {
     activity: string,
     busy: bool,
     total: string,
+    total-unit: string,
     records: string,
     spent: string,
     price-note: string,
@@ -26,35 +28,6 @@ export struct QuickData {
     start: string,
     end: string,
     bars: [QuickBar],
-}
-
-component SummaryAmount inherits VerticalLayout {
-    in property <string> caption;
-    in property <string> amount;
-    in property <string> note;
-    padding-left: 12px;
-    padding-right: 12px;
-    padding-top: 5px;
-    padding-bottom: 5px;
-    spacing: 1px;
-    Label { text: root.caption; color: Appearance.muted; font-size: 11px; height: 16px; }
-    Label { text: root.amount; font-size: 22px; font-weight: 600; height: 27px; }
-    Label { text: root.note; color: Appearance.muted; font-size: 11px; height: 15px; }
-}
-
-component CountLine inherits HorizontalLayout {
-    in property <string> caption;
-    in property <string> amount;
-    spacing: 6px;
-    height: 18px;
-    Label { text: root.caption; color: Appearance.muted; font-size: 11px; }
-    Label {
-        text: root.amount;
-        font-size: 12px;
-        font-weight: 600;
-        horizontal-stretch: 1;
-        horizontal-alignment: right;
-    }
 }
 
 export component QuickPanel inherits Window {
@@ -81,12 +54,12 @@ export component QuickPanel inherits Window {
         y: 0px;
         width: root.width;
         height: root.height;
-        padding: 12px;
-        spacing: 8px;
+        padding: root.height < 280px ? 7px : 12px;
+        spacing: root.height < 280px ? 4px : 8px;
         HorizontalLayout {
             height: 27px;
             spacing: 10px;
-            Label { text: "LiteToken"; font-size: 17px; font-weight: 600; }
+            Wordmark { }
             Label {
                 text: root.data.activity;
                 color: Appearance.muted;
@@ -97,67 +70,47 @@ export component QuickPanel inherits Window {
         }
         SegmentGroup {
             height: 30px;
-            for label[index] in ["今天", "近7天", "近30天", "全部"] : Choice {
+            for label[index] in ["今天", "近 7 天", "近 30 天", "全部"] : Choice {
                 text: label;
                 selected: root.data.period == index;
                 chosen => { root.select-range(index); }
             }
         }
         Panel {
-            height: 116px;
-            SummaryAmount {
-                x: 0px;
-                y: 0px;
-                width: parent.width / 2;
-                height: 70px;
-                caption: "总 Token";
-                amount: root.data.total;
-                note: root.data.records;
+            height: 126px;
+            MetricButton {
+                x: 1px; y: 1px; width: parent.width / 2 - 1px; height: 77px;
+                compact: true; caption: "总 Token"; selected: !root.data.cost;
+                value: root.data.total; unit: root.data.total-unit; note: root.data.records;
+                activate => { root.select-cost(false); }
             }
-            SummaryAmount {
-                x: parent.width / 2;
-                y: 0px;
-                width: parent.width / 2;
-                height: 70px;
-                caption: "预估费用 · USD";
-                amount: root.data.spent;
-                note: root.data.price-note;
+            MetricButton {
+                x: parent.width / 2; y: 1px; width: parent.width / 2 - 1px; height: 77px;
+                compact: true; caption: "预估费用 · USD"; selected: root.data.cost;
+                value: root.data.spent; note: root.data.price-note;
+                activate => { root.select-cost(true); }
             }
-            Rectangle { x: parent.width / 2; y: 10px; width: 1px; height: parent.height - 20px; background: Appearance.border; }
-            Rectangle { x: 1px; y: 70px; width: parent.width - 2px; height: 1px; background: Appearance.border; }
-            VerticalLayout {
-                x: 12px;
-                y: 74px;
-                width: parent.width / 2 - 24px;
-                height: 38px;
-                spacing: 2px;
-                CountLine { caption: "新增输入"; amount: root.data.input; }
-                CountLine { caption: "输出"; amount: root.data.output; }
-            }
-            VerticalLayout {
-                x: parent.width / 2 + 12px;
-                y: 74px;
-                width: parent.width / 2 - 24px;
-                height: 38px;
-                spacing: 2px;
-                CountLine { caption: "缓存读取"; amount: root.data.cache-read; }
-                CountLine { caption: "缓存写入"; amount: root.data.cache-write; }
+            Rectangle { x: parent.width / 2; y: 10px; width: 1px; height: 58px; background: Appearance.grid; }
+            Rectangle { x: 1px; y: 78px; width: parent.width - 2px; height: 1px; background: Appearance.grid; }
+            Composition {
+                x: 3px; y: 81px; height: 41px; width: parent.width - 6px; compact: true;
+                values: [root.data.input, root.data.output, root.data.cache-read, root.data.cache-write];
             }
         }
         if root.height >= 350px : Panel {
             vertical-stretch: 1;
-            Label { x: 12px; y: 8px; height: 26px; text: "用量趋势"; font-size: 13px; font-weight: 600; }
-            SegmentGroup {
-                x: parent.width - self.width - 11px;
-                y: 7px;
-                width: 104px;
-                height: 28px;
-                Choice { text: "Token"; selected: !root.data.cost; chosen => { root.select-cost(false); } }
-                Choice { text: "费用"; selected: root.data.cost; chosen => { root.select-cost(true); } }
+            Label {
+                x: 12px; y: 6px; height: 26px; font-size: 14px; font-weight: 600;
+                text: root.data.cost ? "费用趋势" : "用量趋势";
+            }
+            Label {
+                x: parent.width - 88px; width: 76px; y: 6px; height: 26px;
+                text: root.data.cost ? "USD" : "Token"; color: Appearance.muted;
+                font-size: 11px; horizontal-alignment: right;
             }
             if root.data.empty != "" : Label {
-                y: 40px;
-                height: parent.height - 48px;
+                y: 35px;
+                height: parent.height - 41px;
                 text: root.data.empty;
                 color: Appearance.muted;
                 font-size: 12px;
@@ -165,9 +118,9 @@ export component QuickPanel inherits Window {
             }
             if root.data.empty == "" : Rectangle {
                 x: 10px;
-                y: 42px;
+                y: 35px;
                 width: parent.width - 20px;
-                height: parent.height - 48px;
+                height: parent.height - 41px;
                 Label { x: 0px; y: 0px; width: 46px; height: 16px; text: root.data.peak; color: Appearance.muted; font-size: 10px; horizontal-alignment: right; }
                 Label { x: 0px; y: grid.y + grid.height - 14px; width: 46px; height: 16px; text: root.data.zero; color: Appearance.muted; font-size: 10px; horizontal-alignment: right; }
                 grid := Rectangle {
@@ -186,10 +139,10 @@ export component QuickPanel inherits Window {
                         Rectangle {
                             x: (parent.width - self.width) / 2;
                             y: parent.height - self.height;
-                            width: min(20px, max(2px, parent.width * 0.68));
+                            width: min(24px, max(2px, parent.width * 0.62));
                             height: !bar.present ? 0px : max(2px, bar.ratio * parent.height);
                             border-radius: 3px;
-                            background: root.hovered == index ? Appearance.accent : Appearance.bar;
+                            background: root.hovered == index ? Appearance.accent : bar.ratio >= 1 ? Appearance.bar : Appearance.column;
                         }
                         TouchArea {
                             enabled: bar.present;
@@ -245,9 +198,9 @@ export component QuickPanel inherits Window {
                 y: 4px;
                 height: 30px;
                 spacing: 4px;
-                Choice { text: "打开主界面"; min-width: 80px; chosen => { root.open-main(); } }
-                Choice { text: root.data.busy ? "同步中…" : "立即同步"; min-width: 72px; chosen => { if !root.data.busy { root.sync-now(); } } }
-                Choice { text: "退出"; min-width: 42px; chosen => { root.quit(); } }
+                Tab { text: "打开主界面  ›"; min-width: 88px; emphasis: true; activate => { root.open-main(); } }
+                Tab { text: root.data.busy ? "同步中…" : "立即同步"; min-width: 72px; available: !root.data.busy; activate => { root.sync-now(); } }
+                Tab { text: "退出"; width: 46px; activate => { root.quit(); } }
             }
         }
     }

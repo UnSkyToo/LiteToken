@@ -1,0 +1,137 @@
+import { Appearance, Label } from "slint_controls.slint";
+
+export component Wordmark inherits Rectangle {
+    width: 118px;
+    for step[i] in [0.46, 0.72, 1.0] : Rectangle {
+        x: i * 8px;
+        y: parent.height / 2 + 10px - self.height;
+        width: 6px;
+        height: 21px * step;
+        border-radius: 2px;
+        background: Appearance.high-contrast ? Appearance.ink : Appearance.bar.with-alpha(step);
+    }
+    Label {
+        x: 31px; width: parent.width - self.x;
+        text: "LiteToken"; font-size: 18px; font-weight: 700;
+    }
+}
+
+// Shared pointer, keyboard and accessible actions for the two report surfaces.
+export component PressTarget inherits Rectangle {
+    in property <bool> available: true;
+    out property <bool> hovered: hit.has-hover;
+    out property <bool> focused: keys.has-focus;
+    out property <bool> down: hit.pressed;
+    callback activate();
+    public function regain-focus() { keys.focus(); }
+    accessible-role: button;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.activate(); } }
+    border-radius: 6px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Appearance.accent;
+    background: hit.pressed && !Appearance.high-contrast ? Appearance.selection : hit.has-hover ? Appearance.soft : transparent;
+    animate background { duration: 95ms; enabled: Appearance.motion-enabled; }
+    keys := FocusScope {
+        enabled: root.available;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.activate(); accept }
+            else { reject }
+        }
+    }
+    hit := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.activate(); } }
+}
+
+export component Tab inherits PressTarget {
+    in property <string> text;
+    in property <bool> selected;
+    in property <bool> primary;
+    in property <bool> emphasis;
+    accessible-label: root.text;
+    Label {
+        text: root.text;
+        horizontal-alignment: center;
+        font-size: root.primary ? 14px : 13px;
+        font-weight: root.selected || root.emphasis ? 600 : 400;
+        color: root.selected || root.emphasis ? (root.primary ? Appearance.ink : Appearance.accent)
+            : root.hovered ? Appearance.accent : Appearance.muted;
+    }
+    if root.selected : Rectangle {
+        x: 6px; width: parent.width - 12px;
+        y: parent.height - self.height;
+        height: root.primary ? 3px : 2px;
+        border-radius: 1px;
+        background: Appearance.bar;
+    }
+}
+
+export component MetricButton inherits PressTarget {
+    in property <bool> selected;
+    in property <bool> compact;
+    in property <string> caption;
+    in property <string> value;
+    in property <string> unit;
+    in property <string> note;
+    private property <length> inset: compact ? (self.width < 140px ? 7px : 12px) : (self.width < 245px ? 12px : 20px);
+    accessible-label: root.caption + " · " + root.value + root.unit;
+    accessible-description: root.note + (root.selected ? "，当前指标" : "，点击切换指标");
+    border-radius: 9px;
+    Label {
+        x: root.inset; y: root.compact ? 6px : 10px;
+        height: 19px; width: parent.width - 2 * self.x;
+        text: root.caption;
+        color: root.selected ? Appearance.accent : Appearance.muted;
+        font-size: root.compact ? 12px : 13px;
+        font-weight: root.selected ? 600 : 400;
+    }
+    number := Label {
+        x: root.inset; y: root.compact ? 24px : 31px;
+        width: parent.width - 2 * self.x - suffix.preferred-width - (root.unit == "" ? 0px : 4px);
+        height: root.compact ? 29px : 39px;
+        text: root.value; font-weight: 600;
+        font-size: root.compact ? (parent.width < 140px ? 18px : 22px)
+            : parent.width < 245px ? 26px : 32px;
+    }
+    suffix := Label {
+        x: number.x + min(number.width, number.preferred-width) + 4px;
+        y: number.y + (root.compact ? 3px : 5px);
+        height: number.height; width: self.preferred-width;
+        text: root.unit; font-size: root.compact ? 13px : 18px; font-weight: 500;
+    }
+    Label {
+        x: root.inset; y: root.compact ? 53px : 70px;
+        width: parent.width - 2 * self.x; height: 17px;
+        text: root.note; color: Appearance.muted; font-size: root.compact ? 11px : 12px;
+    }
+    if root.selected : Rectangle {
+        x: root.inset; y: parent.height - self.height;
+        width: parent.width - 2 * self.x; height: 3px;
+        border-radius: 1.5px;
+        background: Appearance.bar;
+    }
+}
+
+export component Composition inherits Rectangle {
+    in property <[string]> values;
+    in property <bool> compact;
+    for label[i] in ["新增输入", "输出", "缓存读取", "缓存写入"] : Rectangle {
+        width: parent.width / (root.compact ? 2 : 4);
+        height: parent.height / (root.compact ? 2 : 1);
+        x: (root.compact ? mod(i, 2) : i) * self.width;
+        y: root.compact && i >= 2 ? self.height : 0px;
+        Label {
+            x: root.compact ? 7px : 16px;
+            y: root.compact ? 0px : 4px;
+            height: root.compact ? parent.height : 18px;
+            text: label; font-size: root.compact ? 11px : 12px; color: Appearance.muted;
+        }
+        Label {
+            x: root.compact ? 53px : 16px;
+            y: root.compact ? 0px : 22px;
+            width: parent.width - self.x - 7px;
+            height: root.compact ? parent.height : 24px;
+            text: root.values[i]; horizontal-alignment: root.compact ? right : left;
+            font-size: root.compact ? 12px : 16px; font-weight: 600;
+        }
+    }
+}

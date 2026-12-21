@@ -28,7 +28,9 @@ use crate::{domain::Period, pricing::usd};
 use super::slint_main::{
     Appearance, QuickBar, QuickData, QuickPanel, apply_appearance, list, native_handle,
 };
-use super::view::{TrendBar, empty_trend, format_count, price_note, short_date, token_count};
+use super::view::{
+    TrendBar, empty_trend, format_count, price_note, short_date, token_count, token_parts,
+};
 use super::win32::{WM_CLOSE_QUICK, close_quick_on_blur, dpi, quick_window_rect, work_area};
 use super::{
     Action, DateBounds, Kind, Metric, Range, Surface, Ui, handle_action, request, sync_status,
@@ -249,6 +251,7 @@ fn snapshot(ui: &Ui) -> QuickData {
     let quick = &ui.quick;
     let report = quick.displayed_report();
     let totals = report.map(|report| &report.totals);
+    let (number, unit) = token_parts(totals.and_then(|total| total.total));
     let mut data = QuickData {
         period: RANGES
             .iter()
@@ -257,7 +260,8 @@ fn snapshot(ui: &Ui) -> QuickData {
         cost: quick.metric == Metric::Cost,
         activity: sync_status::activity(&ui.sync, ui.settings_error, &quick.surface).into(),
         busy: ui.sync.busy(),
-        total: token_count(totals.and_then(|total| total.total)).into(),
+        total: number.into(),
+        total_unit: unit.into(),
         records: totals
             .map_or_else(String::new, |total| {
                 format!("{} 条记录", format_count(Some(total.records)))

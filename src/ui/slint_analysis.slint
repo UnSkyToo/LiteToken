@@ -1,5 +1,7 @@
-import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { Appearance, CloseIcon, Label, Choice, SegmentGroup, Panel } from "slint_controls.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Appearance, CloseIcon, Label, Panel } from "slint_controls.slint";
+import { PressTarget, Tab } from "slint_dashboard.slint";
+import { ActionButton, Caption, Divider, OptionCheck, Pager, Rule, SortHeading, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export struct AnalysisLine {
     title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
@@ -11,228 +13,277 @@ export struct AnalysisView {
     directory-path: string,
     can-infer: bool, include-inferred: bool, include-agents: bool,
     reviewing: bool, deciding: bool, decision: string, review-button: string, extra-coverage: string,
-    total: string, coverage: string, missing: string, notice: string,
+    total: string, amount: string, share: string, share-note: string, coverage: string, missing: string, notice: string,
     rows: [AnalysisLine], page: string, can-previous: bool, can-next: bool,
 }
 
-component BrowserRow inherits Rectangle {
+component BrowserRow inherits PressTarget {
     in property <AnalysisLine> item;
-    callback open();
-    height: 45px;
-    border-radius: 5px;
-    border-width: keys.has-focus ? 1px : 0px;
-    border-color: Appearance.accent;
-    background: pointer.has-hover && self.item.enabled ? Appearance.soft : transparent;
-    accessible-role: button;
+    in property <bool> cost;
+    in property <bool> sorted;
+    in property <bool> compact;
+    in property <length> figure-width;
+    height: root.compact ? 50px : 55px;
+    available: root.item.enabled;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
         + " · " + root.item.tokens + (root.item.tokens.ends-with("条") ? " · " : " Token · ") + root.item.cost;
     accessible-description: root.item.evidence + " " + root.item.description;
-    accessible-action-default => { if root.item.enabled { root.open(); } }
     HorizontalLayout {
-        padding-left: 5px; padding-right: 5px; spacing: 6px;
+        padding-left: 10px; padding-right: 10px; spacing: 8px;
         VerticalLayout {
-            horizontal-stretch: 1; padding-top: 3px; padding-bottom: 3px;
+            horizontal-stretch: 1; alignment: center; spacing: 2px;
             HorizontalLayout {
-                spacing: 8px;
-                Label { text: root.item.title; horizontal-stretch: 1; font-size: 13px; font-weight: 600; }
-                if root.item.short-id != "" : Label {
-                    text: root.item.short-id; font-size: 11px; color: Appearance.muted;
-                    width: 66px; horizontal-alignment: right;
+                height: 21px; spacing: 7px;
+                Label { text: root.item.title; horizontal-stretch: 1; font-size: root.compact ? 13px : 14px; font-weight: 600; }
+                if root.item.short-id != "" : Caption {
+                    text: root.item.short-id; font-size: 11px; width: 64px; horizontal-alignment: right;
                 }
                 if root.item.evidence != "" : Rectangle {
                     background: root.item.inferred ? Appearance.selection : Appearance.canvas;
-                    border-radius: 4px; width: badge.preferred-width + 12px;
-                    height: 18px;
-                    badge := Label {
+                    border-radius: 5px; width: min(badge.preferred-width + 14px, root.compact ? 138px : 196px);
+                    height: 20px;
+                    badge := Caption {
                         text: root.item.evidence; font-size: 11px;
                         color: root.item.inferred ? Appearance.selected-ink : Appearance.muted;
                         horizontal-alignment: center;
                     }
                 }
             }
-            Label { text: root.item.description; font-size: 11px; color: Appearance.muted; }
+            Caption { text: root.item.description; height: 18px; font-size: root.compact ? 11px : 12px; }
         }
-        Label { text: root.item.tokens; width: 94px; font-size: 13px; horizontal-alignment: right; }
-        Label { text: root.item.cost; width: 93px; font-size: 13px; horizontal-alignment: right; }
-        Label { text: root.item.enabled ? "›" : ""; color: Appearance.accent; font-size: 20px; width: 16px; horizontal-alignment: right; }
-    }
-    keys := FocusScope {
-        enabled: root.item.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " { root.open(); accept } else { reject }
+        for value[i] in [root.item.tokens, root.item.cost] : Label {
+            property <bool> active: root.sorted && (root.cost == (i == 1));
+            text: value; width: root.figure-width; horizontal-alignment: right;
+            font-size: 13px; font-weight: self.active ? 600 : 400;
+            color: self.active ? Appearance.accent : Appearance.ink;
         }
+        Label { text: root.item.enabled ? "›" : ""; color: Appearance.muted; font-size: 18px; width: 12px; horizontal-alignment: center; }
     }
-    pointer := TouchArea {
-        enabled: root.item.enabled; mouse-cursor: MouseCursor.pointer;
-        clicked => { root.open(); }
-    }
+    Rule { y: parent.height - 1px; }
 }
 
 export component AnalysisPanel inherits Panel {
+    in property <bool> covered;
+    changed covered => { if !root.covered { keys.focus(); } }
     in property <AnalysisView> view;
+    in property <bool> from-comparison;
     callback action(int);
     callback save-name(string);
     callback verify-directory(string);
-    property <bool> editing;
-    property <bool> checking;
-    border-radius: 12px;
+    private property <bool> editing;
+    private property <bool> checking;
+    private property <bool> copied;
+    private property <bool> compact: self.width < 810px;
+    private property <length> figure-width: root.compact ? 88px : 114px;
+    private property <bool> sorted: !root.view.events && !root.view.reviewing;
+    private property <bool> show-evidence: root.height >= 490px;
+    private property <bool> has-evidence: !root.view.reviewing && root.view.coverage != "";
+    private property <string> path-value: root.view.directory-path;
+    changed path-value => { root.copied = false; }
+    Timer { interval: 1400ms; running: root.copied; triggered => { root.copied = false; } }
     init => { keys.focus(); }
+    function leave-editor() {
+        root.editing = false;
+        root.checking = false;
+        keys.focus();
+    }
+    function navigate(code: int) {
+        root.leave-editor();
+        root.action(code);
+    }
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
-                if root.editing || root.checking { root.editing = false; root.checking = false; } else { root.action(2); }
+                if root.editing || root.checking { root.leave-editor(); }
+                else if root.view.can-back && !root.view.busy { root.action(1); }
+                else { root.action(2); }
                 accept
             } else { reject }
         }
-        TouchArea { }
         VerticalLayout {
-            padding: 18px; spacing: 8px;
+            padding: 16px; spacing: 8px;
             HorizontalLayout {
                 height: 32px; spacing: 8px;
-                if root.view.can-back : Button {
-                    text: "‹ 返回"; width: 70px; enabled: !root.view.busy;
-                    clicked => { root.editing = false; root.checking = false; root.action(1); }
+                if root.view.can-back : ActionButton {
+                    text: "‹  返回"; width: 74px; available: !root.view.busy;
+                    activate => { root.navigate(1); }
                 }
-                Label {
-                    text: root.view.can-back ? root.view.parent-title : "用量归属";
-                    horizontal-stretch: 1; font-size: 18px; font-weight: 600;
+                if !root.view.can-back && root.from-comparison : ActionButton {
+                    text: "‹  返回对比"; width: 94px;
+                    activate => { root.navigate(2); }
                 }
-                if root.view.parent-id != "" : Label {
-                    text: root.view.parent-id; font-size: 12px; color: Appearance.muted;
-                    width: 72px; horizontal-alignment: right;
+                if root.view.can-back : Label {
+                    text: root.view.parent-title; horizontal-stretch: 1; font-size: 18px; font-weight: 600;
                 }
-                if root.view.can-name && !root.view.events && root.view.directory-path == "" : Button {
-                    text: root.checking ? "取消核对" : "核对目录"; width: 82px;
-                    clicked => { root.editing = false; root.checking = !root.checking; }
+                if !root.view.can-back : HorizontalLayout {
+                    width: 149px; spacing: 12px;
+                    Tab { text: "会话"; width: 53px; primary: true; selected: !root.view.directory;
+                        activate => { if root.view.directory { root.navigate(3); } } }
+                    Tab { text: "工作目录"; primary: true; selected: root.view.directory;
+                        activate => { if !root.view.directory { root.navigate(4); } } }
                 }
-                if root.view.can-name : Button {
-                    text: root.editing ? "取消" : "命名"; width: 58px;
-                    clicked => { root.checking = false; root.editing = !root.editing; }
+                if !root.view.can-back && !root.compact : Caption {
+                    text: root.view.scope; horizontal-stretch: 1;
                 }
-                if root.view.can-infer && root.view.review-button != "" : Button {
-                    text: root.view.review-button; width: 116px; enabled: !root.view.busy;
-                    clicked => { root.action(-3); }
+                if !root.view.can-back && root.compact : Rectangle { horizontal-stretch: 1; }
+                if root.view.parent-id != "" : Caption { text: root.view.parent-id; width: 74px; }
+                if root.view.can-name && !root.view.events && root.view.directory-path == "" : ActionButton {
+                    text: root.checking ? "取消核对" : "核对目录"; width: 84px;
+                    activate => { root.editing = false; root.checking = !root.checking; }
                 }
-                if !root.view.can-back : SegmentGroup {
-                    width: 166px;
-                    Choice { text: "会话"; selected: !root.view.directory; chosen => { root.action(3); } }
-                    Choice { text: "工作目录"; selected: root.view.directory; chosen => { root.action(4); } }
+                if root.view.can-name : ActionButton {
+                    text: root.editing ? "取消" : "命名"; width: 60px;
+                    activate => { root.checking = false; root.editing = !root.editing; }
                 }
-                CloseIcon { width: 30px; accessible-label: "关闭用量归属"; pressed => { root.action(2); } }
+                if root.has-evidence && !root.editing && !root.checking : Tab {
+                    text: root.show-evidence ? "收起依据" : "归属依据"; width: 78px; emphasis: true;
+                    activate => { root.show-evidence = !root.show-evidence; }
+                }
+                if root.view.can-infer && root.view.review-button != "" : ActionButton {
+                    text: root.view.review-button; width: 126px; available: !root.view.busy;
+                    activate => { root.navigate(-3); }
+                }
+                CloseIcon {
+                    width: 32px; accessible-label: root.from-comparison ? "返回对比" : "返回概览";
+                    pressed => { root.navigate(2); }
+                }
             }
+            if root.view.can-back || root.compact : Caption { text: root.view.scope; height: 18px; }
             if root.view.directory-path != "" : HorizontalLayout {
-                height: 30px; spacing: 8px;
+                height: 32px; spacing: 8px;
                 address := LineEdit {
                     text: root.view.directory-path; read-only: true; font-size: 12px;
                     horizontal-stretch: 1; accessible-label: "完整工作目录";
                 }
-                Button {
-                    text: "复制路径"; width: 82px;
-                    clicked => { address.select-all(); address.copy(); }
+                ActionButton {
+                    text: root.copied ? "已复制" : "复制路径"; width: 86px;
+                    activate => { address.select-all(); address.copy(); root.copied = true; }
                 }
             }
             if root.checking && root.view.can-name && root.view.directory-path == "" : HorizontalLayout {
                 height: 32px; spacing: 8px;
                 path := LineEdit {
-                    placeholder-text: "粘贴日志中的完整工作目录进行本机核对，路径不会保存";
+                    init => { self.focus(); }
+                    placeholder-text: "粘贴完整路径进行本机核对，路径不会保存";
                     accessible-label: "核对工作目录";
-                    accepted(text) => { root.verify-directory(text); root.checking = false; }
+                    accepted(text) => { root.verify-directory(text); root.leave-editor(); }
                 }
-                Button { text: "核对"; clicked => { root.verify-directory(path.text); root.checking = false; } }
+                ActionButton {
+                    text: "核对"; width: 86px; primary: true;
+                    activate => { root.verify-directory(path.text); root.leave-editor(); }
+                }
             }
             if root.editing && root.view.can-name : HorizontalLayout {
                 height: 32px; spacing: 8px;
                 alias := LineEdit {
-                    text: root.view.alias; placeholder-text: root.view.events ?
-                        "仅保存在本机。留空恢复会话标题或短标识" : "仅保存在本机。留空恢复默认名称";
+                    init => { self.focus(); self.select-all(); }
+                    text: root.view.alias;
+                    placeholder-text: root.view.events ? "仅保存在本机，留空恢复会话标题或短标识" : "仅保存在本机，留空恢复默认名称";
                     accessible-label: "自定义名称";
-                    accepted(text) => { root.save-name(text); root.editing = false; }
+                    accepted(text) => { root.save-name(text); root.leave-editor(); }
                 }
-                Button { text: "保存"; clicked => { root.save-name(alias.text); root.editing = false; } }
+                ActionButton {
+                    text: "保存"; width: 86px; primary: true;
+                    activate => { root.save-name(alias.text); root.leave-editor(); }
+                }
             }
-            Label { text: root.view.scope; font-size: 12px; color: Appearance.muted; height: 18px; }
+            if root.view.reviewing : SummaryBand {
+                height: 66px;
+                VerticalLayout {
+                    Label { text: root.view.total; font-size: 16px; font-weight: 600; }
+                    Caption { text: root.view.coverage; wrap: word-wrap; }
+                }
+            }
+            if !root.view.reviewing && root.view.total != "" && !(root.height < 490px && (root.editing || root.checking)) : SummaryBand {
+                height: root.view.share-note != "" || root.view.missing != "" ? 84px : 66px;
+                SummaryValue { caption: "总 Token"; value: root.view.total; emphasize: !root.view.cost; }
+                Divider { }
+                SummaryValue {
+                    caption: "预估费用 · USD"; value: root.view.amount; emphasize: root.view.cost;
+                    note: root.view.missing; warn: root.view.missing != "";
+                }
+                Divider { }
+                SummaryValue {
+                    caption: root.view.events ? "明细记录" : root.view.share-note == "" ? "会话分组" : "Token 归属覆盖";
+                    value: root.view.share;
+                    note: root.view.share-note;
+                }
+            }
+            if root.has-evidence && root.show-evidence && !root.editing && !root.checking : Caption {
+                text: root.view.coverage + (root.view.extra-coverage == "" ? "" : "\n" + root.view.extra-coverage);
+                wrap: word-wrap; height: self.preferred-height;
+            }
             Rectangle {
-                height: root.view.extra-coverage == "" ? 55px : 75px;
-                border-radius: 7px;
-                background: Appearance.canvas;
+                height: 34px; background: Appearance.canvas; border-radius: 7px;
                 HorizontalLayout {
-                    padding-left: 12px; padding-right: 12px; spacing: 8px;
-                    VerticalLayout {
-                        padding-top: 6px; padding-bottom: 6px; horizontal-stretch: 1;
-                        HorizontalLayout {
-                            Label { text: root.view.total; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
-                            Label { text: root.view.missing; color: Appearance.warning; font-size: 12px; }
-                        }
-                        Label { text: root.view.coverage; font-size: 12px; color: Appearance.muted; }
-                        if root.view.extra-coverage != "" : Label {
-                            text: root.view.extra-coverage; font-size: 12px; color: Appearance.muted;
-                        }
+                    padding-left: 10px; padding-right: 30px; spacing: 8px;
+                    Caption {
+                        text: root.view.reviewing ? (root.view.deciding ? "待核对会话" : "候选目录与父会话") :
+                            root.view.events ? "模型 · 时间倒序" : root.view.directory ? "工作目录" : "会话";
+                        horizontal-stretch: 1;
                     }
+                    if root.view.can-infer : OptionCheck {
+                        text: "含推断"; checked: root.view.include-inferred;
+                        available: !root.view.busy; toggled => { root.action(-1); }
+                    }
+                    if root.view.can-infer : OptionCheck {
+                        text: "子代理相关推断"; checked: root.view.include-agents;
+                        available: !root.view.busy && root.view.include-inferred; toggled => { root.action(-2); }
+                    }
+                    if root.sorted : SortHeading {
+                        text: "Token"; selected: !root.view.cost; width: root.figure-width;
+                        available: !root.view.busy; activate => { root.navigate(5); }
+                    }
+                    if root.sorted : SortHeading {
+                        text: "费用 · USD"; selected: root.view.cost; width: root.figure-width;
+                        available: !root.view.busy; activate => { root.navigate(6); }
+                    }
+                    if !root.sorted : Caption { text: root.view.reviewing ? "用量记录" : "Token"; width: root.figure-width; horizontal-alignment: right; }
+                    if !root.sorted : Caption { text: root.view.reviewing ? "线索" : "费用 · USD"; width: root.figure-width; horizontal-alignment: right; }
                 }
             }
-            HorizontalLayout {
-                height: 26px; spacing: 6px; padding-right: 27px;
-                Label {
-                    text: root.view.reviewing ? (root.view.deciding ? "本次操作覆盖的会话" : "候选目录与父会话 · 点击核对或撤销") :
-                          root.view.events ? "模型与时间 · 点击查看单条费用" :
-                          root.view.directory ? "工作目录 · 点击查看会话" : "会话 · 点击查看明细";
-                    color: Appearance.muted; font-size: 12px; horizontal-stretch: 1;
-                }
-                if root.view.can-infer : CheckBox {
-                    text: "含推断"; checked: root.view.include-inferred;
-                    enabled: !root.view.busy;
-                    toggled => { root.action(-1); }
-                }
-                if root.view.can-infer : CheckBox {
-                    text: "子代理相关推断"; checked: root.view.include-agents;
-                    enabled: !root.view.busy && root.view.include-inferred;
-                    toggled => { root.action(-2); }
-                }
-                if !root.view.events && !root.view.reviewing : SegmentGroup {
-                    width: 195px;
-                    Choice { text: "Token ↓"; selected: !root.view.cost; chosen => { root.action(5); } }
-                    Choice { text: "费用 ↓"; selected: root.view.cost; chosen => { root.action(6); } }
-                }
-                if root.view.events : Label { text: "Token"; width: 94px; horizontal-alignment: right; font-size: 12px; }
-                if root.view.events : Label { text: "费用 · USD"; width: 93px; horizontal-alignment: right; font-size: 12px; }
-            }
-            if root.view.busy || root.view.failed || root.view.rows.length == 0 : Rectangle {
+            if root.view.busy || root.view.failed || root.view.rows.length == 0 : Label {
+                horizontal-alignment: center; font-size: 13px;
+                color: root.view.failed ? Appearance.warning : Appearance.muted;
                 vertical-stretch: 1;
-                Label {
-                    horizontal-alignment: center; font-size: 13px; color: Appearance.muted;
-                    text: root.view.failed ? "查询失败，请重新加载。" : root.view.busy ? "正在核对归属…" :
-                        root.view.notice != "" ? root.view.notice : "当前范围暂无用量";
-                }
+                text: root.view.failed ? "查询失败，请重新加载。" : root.view.busy ? "正在核对归属…" :
+                    root.view.notice != "" ? root.view.notice : "当前范围暂无用量";
             }
-            if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : ScrollView {
+            if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : list := ScrollView {
                 content-width: self.visible-width;
                 VerticalLayout {
+                    width: list.visible-width;
                     for row[i] in root.view.rows : BrowserRow {
-                        item: row;
-                        open => { root.editing = false; root.checking = false; root.action(10 + i); }
+                        item: row; cost: root.view.cost; sorted: root.sorted;
+                        compact: root.compact; figure-width: root.figure-width;
+                        activate => { root.navigate(10 + i); }
+                        changed focused => {
+                            if self.focused { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
+                        }
                     }
                 }
             }
-            Label {
+            if root.view.notice != "" || root.view.reviewing || (root.view.can-infer && root.show-evidence) : Caption {
                 text: root.view.notice != "" ? root.view.notice :
-                        root.view.reviewing ? "确认只改变工作目录分组。证据变化时会撤回，关闭「含推断」可只看直接确认。" :
-                        root.view.can-infer && root.view.include-inferred ? "明细标明归属来源。证据冲突时自动撤回，关闭「含推断」可只看直接确认。" :
-                        root.view.directory ? "仅显示直接确认的目录。点进目录可复制完整路径，无法核实路径时显示短标识。" :
-                        root.view.directory-path != "" || (root.view.can-name && !root.view.events) ?
-                            "每条用量只计一次，归属方式标在记录旁。返回工作目录列表可关闭推断。" :
-                        "仅统计有明确依据的归属。没有标识的旧记录和已保存的日汇总单独列出。";
-                height: 20px; font-size: 12px; color: Appearance.muted;
+                    root.view.reviewing ? "仅改变工作目录分组。证据变化时会撤回，关闭「含推断」可只看直接确认。" :
+                    root.view.include-inferred ? "证据冲突时自动撤回推断。关闭「含推断」可只看直接确认。" :
+                    "仅显示直接确认的目录，关闭推断不影响总量和费用。";
+                height: 18px; color: root.view.notice != "" ? Appearance.accent : Appearance.muted;
             }
-            HorizontalLayout {
-                height: 30px; spacing: 8px;
-                Label { text: root.view.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; }
-                if root.view.failed : Button { text: "重新加载"; clicked => { root.action(7); } }
-                if root.view.deciding : Button { text: "取消"; enabled: !root.view.busy; clicked => { root.action(-5); } }
-                if root.view.deciding && root.view.decision != "" : Button {
-                    text: root.view.decision; enabled: !root.view.busy; clicked => { root.action(-4); }
+            if !root.view.deciding && !root.view.failed : Pager {
+                text: root.view.page; context: "归属";
+                can-previous: root.view.can-previous; can-next: root.view.can-next; busy: root.view.busy;
+                step(direction) => { root.navigate(direction < 0 ? 8 : 9); }
+            }
+            if root.view.deciding || root.view.failed : HorizontalLayout {
+                height: 32px; spacing: 8px;
+                Caption { text: root.view.page; horizontal-stretch: 1; }
+                if root.view.failed : ActionButton { text: "重新加载"; width: 102px; activate => { root.action(7); } }
+                if root.view.deciding : ActionButton { text: "取消"; width: 72px; available: !root.view.busy; activate => { root.action(-5); } }
+                if root.view.deciding && root.view.decision != "" : ActionButton {
+                    text: root.view.decision; primary: true; width: 110px; available: !root.view.busy;
+                    activate => { root.action(-4); }
                 }
-                if !root.view.deciding : Button { text: "上一页"; enabled: !root.view.busy && root.view.can-previous; clicked => { root.action(8); } }
-                if !root.view.deciding : Button { text: "下一页"; enabled: !root.view.busy && root.view.can-next; clicked => { root.action(9); } }
             }
         }
     }

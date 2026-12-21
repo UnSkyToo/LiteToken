@@ -15,6 +15,7 @@ use litetoken::store::analysis::{Analysis, Bucket, Dimension, Inference, PAGE_SI
 #[derive(Default)]
 pub(super) struct State {
     selection: Selection,
+    filter: Option<ChangeFilter>,
     parents: Vec<Selection>,
     pending: Option<u64>,
     version: Option<ReportVersion>,
@@ -25,7 +26,24 @@ pub(super) struct State {
     saving_review: bool,
 }
 
+enum ChangeFilter {
+    Model(String),
+    Source(String),
+}
+
 impl State {
+    // A comparison drill-down only narrows this browser. Leave the dashboard's
+    // dates, filters and ranking page intact for the return trip.
+    fn query(&self, displayed: &super::Query) -> super::Query {
+        let mut query = displayed.clone();
+        match &self.filter {
+            Some(ChangeFilter::Model(name)) => query.model = Some(name.clone()),
+            Some(ChangeFilter::Source(name)) => query.source = Some(name.clone()),
+            None => {}
+        }
+        query
+    }
+
     pub(super) fn reviewed(&mut self, result: Result<bool, String>) {
         if !self.saving_review {
             return;
@@ -102,7 +120,7 @@ pub(super) fn reload(ui: &mut Ui) {
     state.pending = Some(ui.next_request);
     ui.backend.request_analysis(
         ui.next_request,
-        shown.query.clone(),
+        state.query(&shown.query),
         shown.version,
         state.selection.clone(),
     );
@@ -138,6 +156,26 @@ pub(super) fn label(value: slint::SharedString) {
             Ok(()) => "正在保存名称…".into(),
             Err(message) => message,
         };
+    });
+    slint_main::refresh();
+}
+
+pub(super) fn open_change(by_model: bool, key: slint::SharedString, cost: bool) {
+    with_ui(|ui| {
+        let filter = if by_model {
+            ChangeFilter::Model(key.to_string())
+        } else {
+            ChangeFilter::Source(key.to_string())
+        };
+        ui.analysis = Some(State {
+            filter: Some(filter),
+            selection: Selection {
+                cost,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        reload(ui);
     });
     slint_main::refresh();
 }
@@ -306,6 +344,16 @@ fn title(key: &Bucket, dimension: Dimension, ui: &Ui, state: &State) -> (String,
     )
 }
 
+fn directory_title(path: &str, alias: Option<&str>) -> String {
+    // Make the last component visible even when the renderer elides a long path.
+    let prefix = alias.or_else(|| {
+        path.chars().nth(32)?;
+        path.rsplit(['/', '\\'])
+            .find(|part| !part.is_empty() && *part != path)
+    });
+    prefix.map_or_else(|| path.to_owned(), |name| format!("{name} · {path}"))
+}
+
 fn display_title(
     key: &Bucket,
     dimension: Dimension,
@@ -321,7 +369,7 @@ fn display_title(
                 }
                 format!("会话 · {short}")
             } else if let Some(path) = upstream {
-                alias.map_or_else(|| path.to_owned(), |alias| format!("{alias} · {path}"))
+                directory_title(path, alias)
             } else {
                 format!("{} · {short}", alias.unwrap_or("工作目录"))
             }
@@ -341,21 +389,19 @@ fn amount(t: &Totals) -> String {
     }
 }
 
-fn coverage(known: &Totals, total: &Totals) -> String {
+fn coverage(known: &Totals, total: &Totals) -> (String, String) {
     let known = known.total.unwrap_or(0);
     if let Some(all) = total.total.filter(|v| *v > 0)
         && !total.incomplete
     {
-        format!(
-            "已归属 {:.1}% · {} / {} Token",
-            100.0 * known as f64 / all as f64,
-            token_count(Some(known)),
-            token_count(Some(all))
+        (
+            format!("{:.1}%", 100.0 * known as f64 / all as f64),
+            format!("{} / {}", token_count(Some(known)), token_count(Some(all))),
         )
     } else {
-        format!(
-            "已识别 {} Token · 总量不完整或为零",
-            token_count(Some(known))
+        (
+            "—".into(),
+            format!("已识别 {}，总量不完整或为零", token_count(Some(known))),
         )
     }
 }
@@ -496,7 +542,7 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
                     title: data
                         .directory_paths
                         .get(&r.directory)
-                        .map_or("路径暂不可用", String::as_str)
+                        .map_or_else(|| "路径暂不可用".into(), |path| directory_title(path, None))
                         .into(),
                     short_id: short.into(),
                     description: format!(
@@ -533,11 +579,14 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     let events = choice.session.is_some();
     let directory = choice.dimension == Dimension::Directory;
     let in_directory = matches!(choice.directory, Some(Bucket::Known(_)));
-    let codex = ui
+    let scope = ui
         .main
         .report
         .as_ref()
-        .is_some_and(|shown| shown.query.source.as_deref().is_none_or(|s| s == "codex"));
+        .map(|shown| state.query(&shown.query));
+    let codex = scope
+        .as_ref()
+        .is_some_and(|q| q.source.as_deref().is_none_or(|s| s == "codex"));
     let mut view = AnalysisView {
         open: true,
         directory,
@@ -557,8 +606,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     if choice.review {
         view.parent_title = "人工确认工作目录".into()
     }
-    if let Some(shown) = ui.main.report.as_ref() {
-        let q = &shown.query;
+    if let Some(q) = scope {
         view.scope = format!(
             "{}  ·  {}  ·  {}",
             date_text((q.start, q.end)),
@@ -624,27 +672,20 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         "人工确认".into()
     };
     let sum = &result.matched;
-    let mut total = format!("{} Token   ·   {}", token_count(sum.total), amount(sum));
-    if directory
-        && let Some(all) = sum.total.filter(|n| *n > 0)
-        && !sum.incomplete
-    {
-        total.push_str(&format!(
-            "   ·   Token 覆盖 {:.1}%",
-            100.0 * result.identified.total.unwrap_or(0) as f64 / all as f64
-        ));
-    }
-    view.total = total.into();
-    view.coverage = if directory || in_directory {
-        let (first, second) = directory_summary(result, choice.cost);
-        view.extra_coverage = second.into();
-        first
-    } else if events {
-        format!("{} 条明细 · 按时间倒序", result.group_count)
+    view.total = token_count(sum.total).into();
+    view.amount = amount(sum).into();
+    if !events && !in_directory {
+        let (percent, counts) = coverage(&result.identified, sum);
+        view.share = percent.into();
+        view.share_note = counts.into();
     } else {
-        coverage(&result.identified, sum)
+        view.share = result.group_count.to_string().into();
     }
-    .into();
+    if directory || in_directory {
+        let (first, second) = directory_summary(result, choice.cost);
+        view.coverage = first.into();
+        view.extra_coverage = second.into();
+    }
     view.missing = if sum.priced_records < sum.records {
         format!("* {} 条未计价", sum.records - sum.priced_records).into()
     } else {
@@ -722,6 +763,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn change_filter_preserves_the_other_dimension_and_original_query() {
+        let query = super::super::Query {
+            start: chrono::NaiveDate::from_ymd_opt(2026, 12, 11),
+            end: chrono::NaiveDate::from_ymd_opt(2026, 12, 17),
+            source: Some("codex".into()),
+            ..Default::default()
+        };
+        let mut state = State {
+            filter: Some(ChangeFilter::Model(String::new())),
+            ..Default::default()
+        };
+        let model = state.query(&query);
+        assert_eq!(model.model.as_deref(), Some(""));
+        assert_eq!(model.source, query.source);
+        assert_eq!((model.start, model.end), (query.start, query.end));
+        assert!(query.model.is_none());
+        let by_model = super::super::Query {
+            model: Some("gpt-5.4".into()),
+            source: None,
+            ..query
+        };
+        state.filter = Some(ChangeFilter::Source("codex".into()));
+        let tool = state.query(&by_model);
+        assert_eq!(tool.source.as_deref(), Some("codex"));
+        assert_eq!(tool.model, by_model.model);
+        assert!(by_model.source.is_none());
+    }
+
+    #[test]
     fn local_alias_overrides_upstream_title_but_preserves_the_short_id() {
         let key = Bucket::Known("abcd1234ef:codex".into());
         let session = |alias, title| display_title(&key, Dimension::Session, alias, title);
@@ -745,6 +815,12 @@ mod tests {
         let directory = |alias, path| display_title(&key, Dimension::Directory, alias, path);
         let path = r"C:\开发 目录\api";
         assert_eq!(directory(None, Some(path)), (path.into(), String::new()));
+        let deep = r"C:\开发 目录\desktop\sources\workspace\日志分析\客户端";
+        assert_eq!(directory(None, Some(deep)).0, format!("客户端 · {deep}"));
+        assert_eq!(
+            directory(Some("项目"), Some(deep)).0,
+            format!("项目 · {deep}")
+        );
         assert_eq!(
             directory(Some("后端"), Some(path)).0,
             format!("后端 · {path}")

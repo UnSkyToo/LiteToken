@@ -431,6 +431,12 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
     if slint_dialogs::focus_open() {
         return Ok(());
     }
+    if selection.is_some()
+        && let Some(window) = slint_main::main_window()
+    {
+        window.set_comparison_open(false);
+        window.invoke_close_record_fee();
+    }
     let (open, hwnd) = with_ui(|ui| {
         if let Some((range, metric)) = selection {
             ui.main.range = range;
@@ -441,6 +447,9 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
             ui.main.group = GroupBy::Day;
             ui.main.calendar_month = None;
             ui.main.usage_details.leave();
+            if ui.analysis.take().is_some() {
+                ui.backend.cancel_analysis();
+            }
         }
         (ui.is_open(Kind::Main), ui.main.surface.hwnd)
     })

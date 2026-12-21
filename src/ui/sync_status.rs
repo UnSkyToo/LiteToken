@@ -105,6 +105,13 @@ pub(super) fn activity(
         ""
     };
     match (status, read) {
+        ("", "") if let SyncStatus::Finished(summary) = sync => Local
+            .timestamp_opt(summary.checked_at, 0)
+            .single()
+            .map_or_else(
+                || "已检查".into(),
+                |time| format!("{} 已检查", time.format("%H:%M")),
+            ),
         ("", read) => read.into(),
         (status, "") => status.into(),
         _ => format!("{status} · {read}"),

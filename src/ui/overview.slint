@@ -1,5 +1,7 @@
 import { AboutSlint, Button, ComboBox, ScrollView } from "std-widgets.slint";
 import { Appearance, Choice, Label, Panel, SegmentGroup, SystemPalette } from "slint_controls.slint";
+import { ActionButton, Caption, Rule, Sheet } from "slint_surfaces.slint";
+import { Composition, MetricButton, PressTarget, Tab, Wordmark } from "slint_dashboard.slint";
 import { ChangeItem, ChangeMetric, ChangeView, CompareLink, ComparisonPanel } from "slint_comparison.slint";
 export { ChangeItem, ChangeMetric, ChangeView }
 import { DataPanel, DataView } from "slint_data.slint";
@@ -23,7 +25,7 @@ export struct CalendarCell { column: int, row: int, label: string, detail: strin
 export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float }
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
-    sources: [string], models: [string], total: string, spent: string, records: string, price-note: string,
+    sources: [string], models: [string], total: string, total-unit: string, spent: string, records: string, price-note: string,
     input: string, output: string, cache-read: string, cache-write: string,
     pending: bool, busy: bool, status: string,
     cost: bool, calendar: bool, group: int, unit: string,
@@ -34,44 +36,6 @@ export struct OverviewData {
     fees: FeeView,
     comparison: ChangeView,
     analysis: AnalysisView,
-}
-
-component HeadlineStat inherits VerticalLayout {
-    in property <string> caption;
-    in property <string> amount;
-    in property <string> note;
-    horizontal-stretch: 1;
-    padding-left: 16px;
-    padding-right: 16px;
-    padding-top: 6px;
-    padding-bottom: 6px;
-    spacing: 1px;
-    Label { text: root.caption; font-size: 12px; color: Appearance.muted; height: 19px; }
-    Label { text: root.amount; font-size: 26px; font-weight: 600; height: 30px; }
-    Label { text: root.note; font-size: 11px; color: Appearance.muted; height: 15px; }
-}
-
-component CounterLine inherits HorizontalLayout {
-    in property <string> caption;
-    in property <string> amount;
-    height: 20px;
-    spacing: 8px;
-    Label { text: root.caption; font-size: 12px; color: Appearance.muted; }
-    Label {
-        text: root.amount;
-        font-size: 14px;
-        font-weight: 600;
-        horizontal-stretch: 1;
-        horizontal-alignment: right;
-    }
-}
-
-component CounterGroup inherits VerticalLayout {
-    height: 44px;
-    padding-left: 16px;
-    padding-right: 16px;
-    spacing: 4px;
-    @children
 }
 
 export component Overview inherits Window {
@@ -98,28 +62,33 @@ export component Overview inherits Window {
     in property <int> settings-theme;
     in property <string> start-date;
     in property <string> end-date;
-    in property <string> date-error;
+    in-out property <string> date-error;
     in property <DateCalendar> editor-calendar;
     out property <bool> editor-open: editor.is-open;
     in property <float> plot-opacity: 1;
     in property <bool> animate-plot: false;
     in property <int> plot-generation;
-    property <bool> narrow: root.width < 870px;
-    property <bool> inline-range: root.width >= 1000px;
+    property <bool> narrow: root.width < 810px;
+    property <bool> overview-open: !root.details-open && !root.data.analysis.open;
+    in-out property <bool> counters-open: false;
+    property <bool> inline-range: root.width >= 920px;
     property <length> report-height: clamp(
-        scroll.height - filters.height - metrics.height
-            - content.padding-top - content.padding-bottom - 2 * content.spacing,
-        326px,
-        408px
+        scroll.height - filters.height - metrics.height - content.padding-top
+            - content.padding-bottom - 2 * content.spacing,
+        root.data.calendar ? 312px : root.narrow ? 208px : 288px,
+        root.narrow ? 340px : 620px
     );
     property <string> hover-detail;
-    property <bool> about-open: false;
-    property <bool> fees-open: false;
+    out property <bool> about-open: false;
+    out property <bool> fees-open: false;
     in-out property <bool> comparison-open: false;
     property <bool> compare-cost: false;
     property <bool> compare-model: true;
     property <bool> from-cost: false;
+    property <bool> from-highlight: false;
+    callback browse-change(bool, string, bool);
     function compare(cost: bool) {
+        root.from-highlight = false;
         root.compare-cost = cost;
         root.from-cost = cost;
         root.compare-model = root.data.by-model;
@@ -159,7 +128,7 @@ export component Overview inherits Window {
     callback select-calendar(bool);
     callback select-group(int);
     callback calendar-step(int);
-    callback show-usage();
+    callback show-usage(bool);
     callback drill-usage(int, int);
     callback close-usage();
     callback select-ranking(bool);
@@ -179,9 +148,9 @@ export component Overview inherits Window {
         source-filter.current-index = root.data.source-index;
         model-filter.current-index = root.data.model-index;
     }
-    changed details-open => {
+    changed overview-open => {
         root.hover-detail = "";
-        if !root.details-open {
+        if root.overview-open {
             scroll.content-y = clamp(root.overview-position, min(0px, scroll.visible-height - scroll.content-height), 0px);
         }
     }
@@ -206,6 +175,19 @@ export component Overview inherits Window {
 
     public function close-record-fee() { root.record-fee-open = false; }
 
+    // Treat a native close request like the dialog's own close control.
+    public function dismiss-dialog() -> bool {
+        if root.editor-open { root.close-editor(); }
+        else if root.record-fee-open { root.close-record-fee(); }
+        else if root.sync-details-view.open { root.dismiss-sync-details(false); }
+        else if root.about-open { root.about-open = false; }
+        else if root.fees-open { root.fees-open = false; }
+        else if root.manage-open { root.manage-open = false; }
+        else if root.comparison-open && !root.data.analysis.open { root.comparison-open = false; }
+        else { return false; }
+        return true;
+    }
+
     function open-sync-details(from-keyboard: bool) {
         root.sync-opened-with-keyboard = from-keyboard;
         root.sync-details();
@@ -225,46 +207,63 @@ export component Overview inherits Window {
         }
     }
 
+    function go-home() {
+        root.comparison-open = false;
+        if root.data.analysis.open { root.analysis-action(2); }
+        if root.details-open { root.close-usage(); }
+    }
+
     toolbar := Rectangle {
-        x: 0px;
-        y: 0px;
-        height: 44px;
+        x: 0px; y: 0px; height: 54px;
         background: Appearance.panel;
         Rectangle { y: parent.height - 1px; height: 1px; background: Appearance.border; }
         HorizontalLayout {
-            y: 7px;
-            height: 30px;
-            padding-left: 20px;
-            padding-right: 20px;
-            spacing: 8px;
-            if root.details-open : Button {
-                text: "‹ 返回概览";
-                accessible-label: "返回概览";
-                width: 96px;
-                clicked => { root.close-usage(); }
+            padding-left: 20px; padding-right: 20px;
+            spacing: root.narrow ? 4px : 10px;
+            Wordmark { }
+            Rectangle { width: root.narrow ? 0px : 12px; }
+            Tab {
+                text: root.overview-open ? "概览" : "‹ 概览";
+                accessible-label: root.overview-open ? "概览" : "返回概览";
+                width: 60px; primary: true; selected: root.overview-open;
+                activate => { root.go-home(); }
             }
-            Label { text: root.details-open ? "用量明细" : "用量概览"; font-size: 19px; font-weight: 600; }
-            Rectangle { horizontal-stretch: 1; }
-            if !root.details-open : Button {
-                text: "用量归属"; width: 82px;
-                accessible-label: "按会话和工作目录分析";
-                enabled: !root.data.pending;
-                clicked => { root.analysis-action(0); }
-            }
-            if !root.details-open : Button {
-                text: "明细";
-                width: 52px;
-                accessible-label: "查看用量明细";
-                clicked => {
-                    root.overview-position = scroll.content-y;
-                    root.show-usage();
+            Tab {
+                text: "会话与目录"; primary: true; width: 96px;
+                selected: root.data.analysis.open;
+                available: !root.data.pending;
+                activate => {
+                    if !root.data.analysis.open {
+                        if root.overview-open { root.overview-position = scroll.content-y; }
+                        if root.details-open { root.close-usage(); }
+                        root.analysis-action(0);
+                    }
                 }
             }
-            Button {
-                text: "数据管理"; width: 82px;
-                clicked => { root.load-data(); root.manage-open = true; }
+            Tab {
+                text: "明细"; primary: true; width: 52px; selected: root.details-open;
+                activate => {
+                    if !root.details-open {
+                        if root.overview-open { root.overview-position = scroll.content-y; }
+                        root.go-home();
+                        root.show-usage(false);
+                    }
+                }
             }
-            Button { text: "设置"; width: 52px; clicked => { root.settings(); } }
+            Rectangle { horizontal-stretch: 1; }
+            HorizontalLayout {
+                padding-top: 11px; padding-bottom: 11px; spacing: 2px;
+                Tab {
+                    text: root.data.busy ? "同步中…" : "立即同步"; width: 76px;
+                    available: !root.data.busy;
+                    activate => { root.sync-now(); }
+                }
+                Tab {
+                    text: "数据管理"; width: 76px;
+                    activate => { root.load-data(); root.manage-open = true; }
+                }
+                Tab { text: "设置"; width: 48px; activate => { root.settings(); } }
+            }
         }
     }
 
@@ -272,7 +271,7 @@ export component Overview inherits Window {
         y: toolbar.height;
         height: root.height - self.y - footer.height;
         width: root.width;
-        visible: !root.details-open;
+        visible: root.overview-open;
         content-width: self.visible-width;
         content := VerticalLayout {
             width: scroll.visible-width;
@@ -282,129 +281,127 @@ export component Overview inherits Window {
             padding-bottom: 14px;
             spacing: 12px;
             filters := Rectangle {
-                height: root.inline-range ? 32px : 54px;
+                height: root.inline-range ? 34px : 56px;
+                dates := SegmentGroup {
+                    x: 0px; y: 0px; height: 34px;
+                    width: root.narrow ? 302px : 344px;
+                    for label[index] in ["今天", "近 7 天", "近 30 天", "全部"] : Choice {
+                        text: label;
+                        selected: root.data.period == index;
+                        chosen => { root.select-range(index); }
+                    }
+                    Choice {
+                        text: "自选日期"; min-width: 66px; selected: root.data.period < 0;
+                        chosen => { root.custom-range(); }
+                    }
+                }
                 filter-controls := HorizontalLayout {
-                    x: 0px;
-                    y: 0px;
-                    height: 32px;
-                    width: root.narrow ? 618px : 688px;
-                    spacing: 8px;
-                    Label {
-                        text: "日期范围";
-                        width: 52px;
-                        font-size: 12px;
-                        color: Appearance.muted;
-                    }
-                    SegmentGroup {
-                        width: 296px;
-                        for label[index] in ["今天", "近7天", "近30天", "全部"] : Choice {
-                            text: label;
-                            selected: root.data.period == index;
-                            chosen => { root.select-range(index); }
-                        }
-                        Choice {
-                            text: "自选日期";
-                            min-width: 66px;
-                            selected: root.data.period < 0;
-                            chosen => { root.custom-range(); }
-                        }
-                    }
+                    x: parent.width - self.width; y: 0px;
+                    width: root.narrow ? 292px : 340px; height: 34px; spacing: 8px;
                     source-filter := ComboBox {
-                        width: root.narrow ? 104px : 120px;
+                        width: root.narrow ? 116px : 132px;
                         model: root.data.sources;
                         accessible-label: "工具筛选";
                         selected(_) => { root.select-source(self.current-index); }
                     }
                     model-filter := ComboBox {
-                        width: root.narrow ? 142px : 196px;
                         model: root.data.models;
                         accessible-label: "模型筛选";
                         selected(_) => { root.select-model(self.current-index); }
                     }
                 }
                 Label {
-                    x: root.inline-range ? filter-controls.width + 12px : 0px;
-                    y: root.inline-range ? 0px : 36px;
-                    width: parent.width - self.x;
-                    height: root.inline-range ? 32px : 18px;
+                    x: root.inline-range ? dates.width + 14px : 0px;
+                    y: root.inline-range ? 0px : 38px;
+                    width: root.inline-range ? filter-controls.x - self.x - 6px : parent.width;
+                    height: root.inline-range ? 34px : 18px;
                     text: root.data.range-caption;
                     font-size: 12px;
                     color: root.data.pending ? Appearance.accent : Appearance.muted;
-                    horizontal-alignment: root.inline-range ? right : left;
                 }
             }
             metrics := Panel {
-                height: root.narrow ? 156px : 108px;
-                property <length> headline-width: root.narrow ? self.width / 2 : self.width / 4;
-                HeadlineStat {
-                    x: 0px;
-                    y: root.narrow ? 1px : 3px;
-                    width: metrics.headline-width;
-                    height: 78px;
-                    caption: "总 Token";
-                    amount: root.data.total;
-                    note: root.data.records;
+                height: 120px;
+                property <length> headline-width: self.width * 0.31;
+                property <length> link-inset: self.headline-width < 245px ? 9px : 17px;
+                MetricButton {
+                    x: 1px; y: 1px;
+                    width: metrics.headline-width - 1px; height: parent.height - 2px;
+                    caption: "总 Token"; value: root.data.total; unit: root.data.total-unit; note: root.data.records;
+                    selected: !root.data.cost;
+                    activate => { root.select-metric(false); }
                 }
-                HeadlineStat {
-                    x: metrics.headline-width;
-                    y: root.narrow ? 1px : 3px;
-                    width: metrics.headline-width;
-                    height: 78px;
-                    caption: "预估费用 · USD";
-                    amount: root.data.spent;
-                    note: root.data.price-note;
+                MetricButton {
+                    x: metrics.headline-width; y: 1px;
+                    width: metrics.headline-width; height: parent.height - 2px;
+                    caption: "预估费用 · USD"; value: root.data.spent; note: root.data.price-note;
+                    selected: root.data.cost;
+                    activate => { root.select-metric(true); }
                 }
                 FeeDetailsButton {
-                    x: metrics.headline-width * 2 - self.width - 12px;
-                    y: 8px;
-                    width: 29px;
-                    height: 27px;
+                    x: metrics.headline-width * 2 - self.width - 10px;
+                    y: 7px; width: 27px; height: 25px;
                     clicked => { root.fees-open = true; }
                 }
                 token-comparison := CompareLink {
-                    x: 13px; y: 78px;
-                    width: metrics.headline-width - 26px;
+                    x: metrics.link-inset; y: 90px;
+                    width: metrics.headline-width - 2 * metrics.link-inset;
                     title: "Token"; metric: root.data.comparison.tokens;
                     visible: self.metric.summary != "";
                     description: root.compare-detail(self.metric);
                     pressed => { root.compare(false); }
                 }
                 cost-comparison := CompareLink {
-                    x: metrics.headline-width + 13px; y: 78px;
-                    width: metrics.headline-width - 26px;
+                    x: metrics.headline-width + metrics.link-inset; y: 90px;
+                    width: metrics.headline-width - 2 * metrics.link-inset;
                     title: "费用"; metric: root.data.comparison.cost;
                     visible: self.metric.summary != "";
                     description: root.compare-detail(self.metric);
                     pressed => { root.compare(true); }
                 }
-                for divider in [1, 2, 3] : Rectangle {
-                    visible: !root.narrow || divider == 2;
-                    x: parent.width * divider / 4;
-                    y: 14px;
-                    width: 1px;
-                    height: parent.height - 28px;
-                    background: Appearance.border;
+                highlight := PressTarget {
+                    x: metrics.headline-width * 2; y: 1px;
+                    width: parent.width - self.x - 1px; height: parent.height - 2px;
+                    border-radius: 10px;
+                    property <ChangeMetric> metric: root.data.cost ? root.data.comparison.cost : root.data.comparison.tokens;
+                    property <[ChangeItem]> rows: root.data.by-model ? self.metric.models : self.metric.sources;
+                    property <bool> comparable: self.metric.reason == "" && self.metric.summary != "";
+                    property <bool> changed-usage: self.comparable && self.rows.length > 0;
+                    property <length> inset: root.narrow ? 14px : 20px;
+                    available: self.metric.summary != "";
+                    accessible-label: link.text;
+                    accessible-description: heading.text + " · " + change.text + " " + delta.text;
+                    activate => { root.compare(root.data.cost); root.from-highlight = true; }
+                    heading := Label {
+                        x: highlight.inset; y: 12px; width: parent.width - 2 * self.x; height: 20px;
+                        color: Appearance.muted; font-size: 13px;
+                        text: highlight.changed-usage ? (root.data.cost ? "预估费用变化最大" : "用量变化最大")
+                            : highlight.available ? "周期对比" : "用量分析";
+                    }
+                    change := Label {
+                        x: highlight.inset; y: 34px; height: 47px;
+                        width: min(self.preferred-width, parent.width - 2 * self.x - delta.preferred-width - 8px);
+                        font-size: highlight.changed-usage ? (root.narrow ? 15px : 18px) : 14px;
+                        font-weight: highlight.changed-usage ? 600 : 500;
+                        wrap: highlight.changed-usage ? no-wrap : word-wrap;
+                        text: highlight.changed-usage ? highlight.rows[0].title
+                            : !highlight.available ? (root.data.pending ? "正在读取用量…" : "暂无对比数据")
+                            : highlight.comparable ? "各项与上期持平" : highlight.metric.reason;
+                    }
+                    delta := Label {
+                        x: change.x + change.width + 8px; y: change.y; height: change.height;
+                        width: self.preferred-width; font-size: change.font-size; font-weight: 600;
+                        text: highlight.changed-usage ? highlight.rows[0].brief : "";
+                    }
+                    link := Label {
+                        x: highlight.inset; y: 87px; height: 22px; width: parent.width - 2 * self.x;
+                        text: !highlight.available ? "" : highlight.comparable ? "查看变化来源  ›" : "查看对比详情  ›";
+                        font-size: 13px; font-weight: 600; color: Appearance.accent;
+                    }
                 }
-                if root.narrow : Rectangle {
-                    x: 1px;
-                    y: 103px;
-                    width: parent.width - 2px;
-                    height: 1px;
-                    background: Appearance.border;
-                }
-                CounterGroup {
-                    x: root.narrow ? 0px : metrics.headline-width * 2;
-                    y: root.narrow ? 107px : (parent.height - self.height) / 2;
-                    width: metrics.headline-width;
-                    CounterLine { caption: "新增输入"; amount: root.data.input; }
-                    CounterLine { caption: "输出"; amount: root.data.output; }
-                }
-                CounterGroup {
-                    x: root.narrow ? metrics.headline-width : metrics.headline-width * 3;
-                    y: root.narrow ? 107px : (parent.height - self.height) / 2;
-                    width: metrics.headline-width;
-                    CounterLine { caption: "缓存读取"; amount: root.data.cache-read; }
-                    CounterLine { caption: "缓存写入"; amount: root.data.cache-write; }
+                for divider in [1, 2] : Rectangle {
+                    x: metrics.headline-width * divider; y: 17px;
+                    width: 1px; height: parent.height - 34px; background: Appearance.grid;
                 }
             }
 
@@ -414,32 +411,24 @@ export component Overview inherits Window {
                     x: 0px;
                     y: 0px;
                     width: root.narrow ? parent.width : parent.width - ranking.width - 1px;
-                    height: root.narrow ? 340px : root.report-height;
-                    Label { x: 16px; y: 10px; height: 30px; text: "用量分布"; font-size: 16px; font-weight: 600; }
+                    height: root.report-height;
+                    Label { x: 16px; y: 10px; height: 30px; text: root.data.calendar ? (root.data.cost ? "费用日历" : "用量日历") : (root.data.cost ? "费用趋势" : "用量趋势"); font-size: 16px; font-weight: 600; }
                     HorizontalLayout {
                         x: parent.width - self.width - 14px;
                         y: 10px;
-                        width: root.data.calendar ? 222px : 348px;
+                        width: root.data.calendar ? 110px : 251px;
                         height: 30px;
                         spacing: 8px;
                         if !root.data.calendar : SegmentGroup {
-                            width: 118px;
+                            width: 133px;
                             for title[index] in ["按日", "按周", "按月"] : Choice {
                                 text: title;
                                 selected: root.data.group == index;
                                 chosen => { root.hover-detail = ""; root.select-group(index); }
                             }
                         }
-                        SegmentGroup {
-                            width: 110px;
-                            Choice { text: "Token"; selected: !root.data.cost; chosen => { root.hover-detail = ""; root.select-metric(false); } }
-                            Choice { text: "费用"; selected: root.data.cost; chosen => { root.hover-detail = ""; root.select-metric(true); } }
-                        }
-                        SegmentGroup {
-                            width: 104px;
-                            Choice { text: "趋势"; selected: !root.data.calendar; chosen => { root.hover-detail = ""; root.select-calendar(false); } }
-                            Choice { text: "日历"; selected: root.data.calendar; chosen => { root.hover-detail = ""; root.select-calendar(true); } }
-                        }
+                        Tab { width: 47px; text: "趋势"; selected: !root.data.calendar; activate => { root.hover-detail = ""; root.select-calendar(false); } }
+                        Tab { width: 47px; text: "日历"; selected: root.data.calendar; activate => { root.hover-detail = ""; root.select-calendar(true); } }
                     }
                     plot := Rectangle {
                         x: 16px;
@@ -448,9 +437,9 @@ export component Overview inherits Window {
                         height: parent.height - 63px;
                         opacity: root.plot-opacity;
                         animate opacity { duration: 180ms; easing: ease-out; enabled: root.animate-plot; }
-                        Label { x: parent.width - 62px; y: 0px; width: 62px; height: 29px; text: root.data.unit; color: Appearance.muted; font-size: 12px; horizontal-alignment: right; }
+                        Label { x: root.data.calendar ? parent.width - 62px : 0px; y: 0px; width: 62px; height: 29px; text: root.data.unit; color: Appearance.muted; font-size: 12px; horizontal-alignment: right; }
                         if !root.data.calendar : Rectangle {
-                            Label { x: 0px; y: 0px; width: parent.width - 68px; height: 29px; text: root.hover-detail; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
+                            Label { x: 68px; y: 0px; width: parent.width - 68px; height: 29px; text: root.hover-detail; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
                             if root.data.plot-empty != "" : Label {
                                 y: 44px;
                                 height: parent.height - 62px;
@@ -488,13 +477,20 @@ export component Overview inherits Window {
                                         accessible-action-default => { if bar.present { root.drill-to-usage(bar.start-day, bar.end-day); } }
                                         Rectangle {
                                             x: (parent.width - self.width) / 2;
-                                            width: min(34px, max(2px, parent.width * 0.66));
+                                            width: min(38px, max(2px, parent.width * 0.62));
                                             height: bar.present ? max(2px, (parent.height - 1px) * bar.ratio) : 1px;
                                             y: parent.height - self.height;
                                             border-radius: 3px;
-                                            background: !bar.present ? Appearance.grid : bar.selected || hit.has-hover ? Appearance.accent : Appearance.bar;
+                                            background: !bar.present ? Appearance.grid : hit.has-hover ? Appearance.accent : bar.selected ? Appearance.bar : Appearance.column;
                                             animate height { duration: 180ms; easing: ease-out; enabled: Appearance.motion-enabled; }
                                             animate background { duration: 95ms; enabled: Appearance.motion-enabled; }
+                                        }
+                                        if bar.selected && root.hover-detail == "" : Label {
+                                            x: clamp((parent.width - self.width) / 2, -parent.x, grid.width - parent.x - self.width);
+                                            width: 94px; y: -25px; height: 21px;
+                                            text: root.data.axis-peak; color: Appearance.accent;
+                                            font-size: 12px; font-weight: 600;
+                                            horizontal-alignment: center;
                                         }
                                         if root.data.bars.length <= 7 : Label {
                                             y: parent.height + 5px;
@@ -587,20 +583,18 @@ export component Overview inherits Window {
                 ranking := Rectangle {
                     x: root.narrow ? 0px : graph.width + 1px;
                     y: root.narrow ? graph.height + 1px : 0px;
-                    width: root.narrow ? parent.width : min(372px, max(280px, parent.width * 0.32));
+                    width: root.narrow ? parent.width : min(438px, max(286px, parent.width * 0.35));
                     height: root.narrow ? 316px : graph.height;
                     property <length> rows-top: 61px;
-                    property <length> rows-step: 46px;
+                    property <length> rows-step: self.height >= 355px ? 55px : 49px;
                     property <length> pager-top: self.height - 42px;
                     property <bool> has-pages: root.data.page != "";
                     Label { x: 16px; y: 10px; height: 30px; text: root.data.cost ? "费用排行" : "Token 排行"; font-size: 16px; font-weight: 600; }
-                    SegmentGroup {
-                        x: parent.width - self.width - 14px;
-                        y: 10px;
-                        width: 104px;
-                        height: 30px;
-                        Choice { text: "模型"; selected: root.data.by-model; chosen => { root.select-ranking(true); } }
-                        Choice { text: "工具"; selected: !root.data.by-model; chosen => { root.select-ranking(false); } }
+                    HorizontalLayout {
+                        x: parent.width - self.width - 14px; y: 10px;
+                        width: 102px; height: 30px; spacing: 6px;
+                        Tab { text: "模型"; selected: root.data.by-model; activate => { root.select-ranking(true); } }
+                        Tab { text: "工具"; selected: !root.data.by-model; activate => { root.select-ranking(false); } }
                     }
                     Label {
                         x: 16px; y: 39px; height: 20px; font-size: 12px; color: Appearance.muted;
@@ -636,10 +630,10 @@ export component Overview inherits Window {
                             Label { x: parent.width - 94px; y: 20px; width: 90px; height: 17px; text: row.secondary; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
                             Rectangle {
                                 x: 4px;
-                                y: 39px;
+                                y: ranking.rows-step - 11px;
                                 width: parent.width - 8px;
-                                height: 3px;
-                                border-radius: 1.5px;
+                                height: 4px;
+                                border-radius: 2px;
                                 background: Appearance.grid;
                                 Rectangle {
                                     x: 0px;
@@ -652,7 +646,7 @@ export component Overview inherits Window {
                             }
                             rank-focus := FocusScope {
                                 enabled: !root.fees-open && !root.about-open && !root.sync-details-view.open
-                                    && !root.details-open && !root.comparison-open && !root.editor-open;
+                                    && root.overview-open && !root.manage-open && !root.comparison-open && !root.editor-open;
                                 key-pressed(event) => {
                                     if event.text == Key.Return || event.text == " " {
                                         root.select-rank-row(root.data.by-model, row.key);
@@ -679,42 +673,31 @@ export component Overview inherits Window {
         }
     }
 
-    if root.details-open : details-scroll := ScrollView {
-        y: toolbar.height;
-        width: root.width;
-        height: scroll.height;
-        content-width: self.visible-width;
-        changed content-height => {
-            self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
-        }
-        VerticalLayout {
-            width: details-scroll.visible-width;
-            padding-left: 20px;
-            padding-right: 20px;
-            padding-top: 12px;
-            padding-bottom: 14px;
-            UsageDetailsPanel {
-                data: root.usage-details;
-                report-pending: root.data.pending;
-                page-step(direction) => { root.usage-page-step(direction); }
-                retry => { root.reload-usage-details(); }
-                clear-period => { root.clear-usage-period(); }
-                select-sort(index) => { root.sort-usage(index); }
-                filter-unpriced(enabled) => { root.filter-unpriced(enabled); }
-                open-record(index) => { root.open-record-fee(index); }
-            }
-        }
+    if root.details-open : UsageDetailsPanel {
+        x: 20px; y: toolbar.height + 12px;
+        width: parent.width - 40px; height: scroll.height - 24px;
+        back => { root.close-usage(); }
+        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open;
+        data: root.usage-details;
+        report-pending: root.data.pending;
+        page-step(direction) => { root.usage-page-step(direction); }
+        retry => { root.reload-usage-details(); }
+        clear-period => { root.clear-usage-period(); }
+        select-sort(index) => { root.sort-usage(index); }
+        filter-unpriced(enabled) => { root.filter-unpriced(enabled); }
+        open-record(index) => { root.open-record-fee(index); }
     }
 
     footer := Rectangle {
         x: 0px;
         y: root.height - self.height;
-        height: 34px;
+        property <bool> expanded: root.counters-open && root.overview-open;
+        height: self.expanded ? 96px : 38px;
         background: Appearance.canvas;
         Rectangle { y: 0px; height: 1px; background: Appearance.border; }
         HorizontalLayout {
             x: 20px;
-            y: 4px;
+            y: 8px;
             width: parent.width - 40px;
             height: 26px;
             spacing: 8px;
@@ -746,25 +729,27 @@ export component Overview inherits Window {
                 }
                 sync-link := TouchArea { mouse-cursor: pointer; clicked => { root.open-sync-details(false); } }
             }
-            Button {
-                text: root.data.busy ? "正在同步…" : "立即同步";
-                width: 90px;
-                min-height: 26px;
-                enabled: !root.data.busy;
-                clicked => { root.sync-now(); }
+            if root.overview-open : Tab {
+                text: root.counters-open ? "收起构成" : "用量构成"; width: 72px;
+                selected: root.counters-open;
+                activate => { root.counters-open = !root.counters-open; }
             }
-            Button {
-                text: "关于";
-                width: 52px;
-                min-height: 26px;
-                clicked => { root.about-open = true; }
+            if root.overview-open : Tab {
+                text: "费用详情"; width: 72px; activate => { root.fees-open = true; }
+            }
+            Tab { text: "关于"; width: 42px; activate => { root.about-open = true; } }
+        }
+        if footer.expanded : Panel {
+            x: 20px; y: 38px; width: parent.width - 40px; height: 51px;
+            Composition {
+                values: [root.data.input, root.data.output, root.data.cache-read, root.data.cache-write];
             }
         }
     }
 
-    if !root.comparison-open && !root.details-open && (token-comparison.active || cost-comparison.active) : Panel {
+    if !root.comparison-open && root.overview-open && (token-comparison.active || cost-comparison.active) : Panel {
         x: 20px;
-        y: toolbar.height + content.padding-top + filters.height + content.spacing + 102px + scroll.content-y;
+        y: toolbar.height + content.padding-top + filters.height + content.spacing + metrics.height + scroll.content-y;
         width: min(parent.width - 40px, 670px);
         height: 52px;
         Label {
@@ -773,7 +758,7 @@ export component Overview inherits Window {
                 + (root.data.comparison.current == "" ? "" : "\n本期 " + root.data.comparison.current + "    ·    点击查看变化");
         }
     }
-    if root.comparison-open : Rectangle {
+    if root.comparison-open && !root.data.analysis.open : Rectangle {
         background: Appearance.scrim;
         TouchArea { clicked => { root.comparison-open = false; } }
         ComparisonPanel {
@@ -784,27 +769,26 @@ export component Overview inherits Window {
             view: root.data.comparison;
             cost <=> root.compare-cost;
             by-model <=> root.compare-model;
+            browse(key) => { root.browse-change(root.compare-model, key, root.compare-cost); }
             close(keyboard) => {
                 root.comparison-open = false;
                 if keyboard {
-                    if root.from-cost { cost-comparison.regain-focus(); } else { token-comparison.regain-focus(); }
+                    if root.from-highlight { highlight.regain-focus(); }
+                    else if root.from-cost { cost-comparison.regain-focus(); }
+                    else { token-comparison.regain-focus(); }
                 }
             }
         }
     }
-    if root.data.analysis.open : Rectangle {
-        background: Appearance.scrim;
-        TouchArea { clicked => { root.analysis-action(2); } }
-        AnalysisPanel {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(762px, parent.width - 32px);
-            height: min(600px, parent.height - 32px);
-            view: root.data.analysis;
-            action(i) => { root.analysis-action(i); }
-            save-name(value) => { root.name-group(value); }
-            verify-directory(value) => { root.verify-directory(value); }
-        }
+    if root.data.analysis.open : AnalysisPanel {
+        x: 20px; y: toolbar.height + 12px;
+        width: parent.width - 40px; height: scroll.height - 24px;
+        view: root.data.analysis;
+        from-comparison: root.comparison-open;
+        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open;
+        action(i) => { root.analysis-action(i); }
+        save-name(value) => { root.name-group(value); }
+        verify-directory(value) => { root.verify-directory(value); }
     }
     if root.manage-open : Rectangle {
         background: Appearance.scrim;
@@ -812,8 +796,8 @@ export component Overview inherits Window {
         DataPanel {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(598px, parent.width - 28px);
-            height: min(490px, parent.height - 28px);
+            width: min(650px, parent.width - 32px);
+            height: min(508px, parent.height - 28px);
             view: root.file-data;
             close => { root.manage-open = false; }
             run(i) => { root.data-action(i); }
@@ -823,11 +807,17 @@ export component Overview inherits Window {
         background: Appearance.scrim;
         TouchArea { clicked => { root.fees-open = false; } }
         FeeDetailsPanel {
-            width: min(parent.width - 32px, 642px);
+            width: min(parent.width - 32px, 680px);
             height: min(parent.height - 30px, 590px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             data: root.data.fees;
+            pending: root.data.pending;
+            view-unpriced => {
+                root.fees-open = false;
+                root.overview-position = scroll.content-y;
+                root.show-usage(true);
+            }
             close => { root.fees-open = false; }
             set-review-luna(enabled) => { root.set-codex-review-luna(enabled); }
         }
@@ -836,18 +826,25 @@ export component Overview inherits Window {
     if root.about-open : Rectangle {
         background: Appearance.scrim;
         TouchArea { clicked => { root.about-open = false; } }
-        Panel {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: 420px;
-            height: 258px;
-            VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-                Label { text: "关于 LiteToken"; font-size: 21px; font-weight: 600; height: 30px; }
-                Label { text: "应用版本 v" + root.app-version; font-size: 14px; height: 20px; }
-                AboutSlint { }
-                Button { text: "关闭"; clicked => { root.about-open = false; } }
+        Sheet {
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            width: 440px; height: 356px;
+            title: "关于";
+            close => { root.about-open = false; }
+            Rectangle {
+                height: 64px; border-radius: 9px; background: Appearance.canvas;
+                HorizontalLayout {
+                    padding-left: 14px; padding-right: 14px;
+                    Wordmark { }
+                    Caption { text: "版本  " + root.app-version; horizontal-stretch: 1; horizontal-alignment: right; }
+                }
+            }
+            Caption { text: "在本机查看 AI 编程工具的用量与预估费用。"; height: 20px; }
+            Rule { }
+            AboutSlint { }
+            HorizontalLayout {
+                height: 32px; alignment: end;
+                ActionButton { text: "关闭"; width: 84px; primary: true; activate => { root.about-open = false; } }
             }
         }
     }
@@ -871,7 +868,7 @@ export component Overview inherits Window {
         background: Appearance.scrim;
         TouchArea { clicked => { root.close-record-fee(); } }
         RecordFeePanel {
-            width: min(parent.width - 32px, 570px);
+            width: min(parent.width - 32px, 640px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             data: root.record-fee;
@@ -890,26 +887,26 @@ export component Overview inherits Window {
             background: Appearance.scrim;
             TouchArea { clicked => { root.close-editor(); } }
             if root.editor-open && root.edit-settings : SettingsEditor {
-                width: min(parent.width - 32px, 524px);
-                height: 482px;
+                width: min(parent.width - 32px, 610px);
+                height: 476px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 initial-paths: root.source-inputs;
                 initial-theme: root.settings-theme;
-                dismiss => { root.close-editor(); }
+                close => { root.close-editor(); }
                 preview-theme(index) => { root.preview-theme(index); }
                 apply(paths, theme) => { root.save-settings(paths, theme); root.close-editor(); }
             }
             if root.editor-open && !root.edit-settings : DateEditor {
-                width: min(parent.width - 32px, 504px);
+                width: min(parent.width - 32px, 530px);
                 height: self.panel-height;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 initial-start: root.start-date;
                 initial-end: root.end-date;
-                error: root.date-error;
+                error <=> root.date-error;
                 calendar: root.editor-calendar;
-                dismiss => { root.close-editor(); }
+                close => { root.close-editor(); }
                 apply(start, end) => { root.apply-date-range(start, end); }
                 open-calendar(value) => { root.open-editor-calendar(value); }
                 calendar-step(direction, value) => { root.editor-calendar-step(direction, value); }
