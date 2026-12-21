@@ -12,6 +12,8 @@ use crate::ingestion::{
     PriorEvent, counter_values, has_usage, monotonic_merge, scoped_key,
 };
 
+pub(crate) mod inference;
+
 const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
 const SNAPSHOT_SOURCE_LIMIT: usize = 8;
 const SNAPSHOT_SOURCE_NAME_LIMIT: usize = 128;

@@ -140,6 +140,12 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
     let actual = schema(db).map_err(db_error)?;
     let missing = expected.difference(&actual).any(|(kind, name, _)| {
         let introduced = match name.as_str() {
+            "codex_inference_files"
+            | "codex_inference_events"
+            | "codex_turn_context"
+            | "codex_inference_by_event"
+            | "retire_codex_hint"
+            | "revise_codex_hint" => 11,
             "codex_directory_context" => 10,
             "event_attribution" | "claude_attribution" | "codex_attribution" => 9,
             "claude_pending"
@@ -260,7 +266,22 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
          UNION ALL
          SELECT session_key,directory_key,
                 typeof(session_key)='text' AND session_key<>'' AND typeof(directory_key)='text'
-         FROM codex_directory_context",
+         FROM codex_directory_context
+         UNION ALL
+         SELECT session_key,directory_key,session_key<>'' AND typeof(turn_key)='text'
+             AND length(turn_key)=32 AND turn_key NOT GLOB '*[^0-9a-f]*'
+         FROM codex_turn_context
+         UNION ALL
+         SELECT session_key,directory_key,session_key<>'' AND typeof(link_key)='text'
+             AND length(link_key)=32 AND link_key NOT GLOB '*[^0-9a-f]*'
+             AND ((kind=2 AND event_key GLOB 'snapshot:*') OR (kind=3 AND event_key GLOB 'response:*'))
+             AND EXISTS(SELECT 1 FROM codex_inference_files f WHERE f.cursor_key=h.cursor_key)
+             AND EXISTS(SELECT 1 FROM usage_events u WHERE u.source='codex' AND u.event_key=h.event_key)
+         FROM codex_inference_events h
+         UNION ALL
+         SELECT stamp,NULL,stamp<>'' AND cursor_key GLOB 'codex:*'
+             AND EXISTS(SELECT 1 FROM sync_cursors c WHERE c.cursor_key=f.cursor_key)
+         FROM codex_inference_files f",
         )
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;

@@ -1,13 +1,16 @@
-import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, Label, Choice, SegmentGroup, Panel } from "slint_controls.slint";
 
 export struct AnalysisLine {
     title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
+    evidence: string, inferred: bool,
 }
 export struct AnalysisView {
     open: bool, busy: bool, failed: bool, events: bool, directory: bool, cost: bool,
     scope: string, parent-title: string, parent-id: string, can-back: bool, can-name: bool, alias: string,
     directory-path: string,
+    can-infer: bool, include-inferred: bool, include-agents: bool,
+    extra-coverage: string,
     total: string, coverage: string, missing: string, notice: string,
     rows: [AnalysisLine], page: string, can-previous: bool, can-next: bool,
 }
@@ -23,7 +26,7 @@ component BrowserRow inherits Rectangle {
     accessible-role: button;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
         + " · " + root.item.tokens + " Token · " + root.item.cost;
-    accessible-description: root.item.description;
+    accessible-description: root.item.evidence + " " + root.item.description;
     accessible-action-default => { if root.item.enabled { root.open(); } }
     HorizontalLayout {
         padding-left: 5px; padding-right: 5px; spacing: 6px;
@@ -35,6 +38,16 @@ component BrowserRow inherits Rectangle {
                 if root.item.short-id != "" : Label {
                     text: root.item.short-id; font-size: 11px; color: Appearance.muted;
                     width: 66px; horizontal-alignment: right;
+                }
+                if root.item.evidence != "" : Rectangle {
+                    background: root.item.inferred ? Appearance.selection : Appearance.canvas;
+                    border-radius: 4px; width: badge.preferred-width + 12px;
+                    height: 18px;
+                    badge := Label {
+                        text: root.item.evidence; font-size: 11px;
+                        color: root.item.inferred ? Appearance.selected-ink : Appearance.muted;
+                        horizontal-alignment: center;
+                    }
                 }
             }
             Label { text: root.item.description; font-size: 11px; color: Appearance.muted; }
@@ -135,17 +148,22 @@ export component AnalysisPanel inherits Panel {
             }
             Label { text: root.view.scope; font-size: 12px; color: Appearance.muted; height: 18px; }
             Rectangle {
-                height: 55px;
+                height: root.view.extra-coverage == "" ? 55px : 75px;
                 border-radius: 7px;
                 background: Appearance.canvas;
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; spacing: 8px;
                     VerticalLayout {
                         padding-top: 6px; padding-bottom: 6px; horizontal-stretch: 1;
-                        Label { text: root.view.total; font-size: 16px; font-weight: 600; }
+                        HorizontalLayout {
+                            Label { text: root.view.total; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
+                            Label { text: root.view.missing; color: Appearance.warning; font-size: 12px; }
+                        }
                         Label { text: root.view.coverage; font-size: 12px; color: Appearance.muted; }
+                        if root.view.extra-coverage != "" : Label {
+                            text: root.view.extra-coverage; font-size: 12px; color: Appearance.muted;
+                        }
                     }
-                    Label { text: root.view.missing; color: Appearance.warning; font-size: 12px; }
                 }
             }
             HorizontalLayout {
@@ -154,6 +172,16 @@ export component AnalysisPanel inherits Panel {
                     text: root.view.events ? "模型与时间 · 点击查看单条费用" :
                           root.view.directory ? "工作目录 · 点击查看会话" : "会话 · 点击查看明细";
                     color: Appearance.muted; font-size: 12px; horizontal-stretch: 1;
+                }
+                if root.view.can-infer : CheckBox {
+                    text: "含推断"; checked: root.view.include-inferred;
+                    enabled: !root.view.busy;
+                    toggled => { root.action(-1); }
+                }
+                if root.view.can-infer : CheckBox {
+                    text: "子代理相关推断"; checked: root.view.include-agents;
+                    enabled: !root.view.busy && root.view.include-inferred;
+                    toggled => { root.action(-2); }
                 }
                 if !root.view.events : SegmentGroup {
                     width: 195px;
@@ -182,7 +210,10 @@ export component AnalysisPanel inherits Panel {
             }
             Label {
                 text: root.view.notice != "" ? root.view.notice :
+                        root.view.can-infer && root.view.include-inferred ? "明细标明归属来源。证据冲突时自动撤回，关闭「含推断」可只看直接确认。" :
                         root.view.directory ? "仅显示直接确认的目录。点进目录可复制完整路径，无法核实路径时显示短标识。" :
+                        root.view.directory-path != "" || (root.view.can-name && !root.view.events) ?
+                            "每条用量只计一次，归属方式标在记录旁。返回工作目录列表可关闭推断。" :
                         "仅统计有明确依据的归属。没有标识的旧记录和已保存的日汇总单独列出。";
                 height: 20px; font-size: 12px; color: Appearance.muted;
             }

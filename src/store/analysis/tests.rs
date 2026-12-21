@@ -30,6 +30,197 @@ const HISTORY: &str = "
     );";
 
 #[test]
+fn single_directory_inference_is_global_reversible_and_uses_the_same_drilldown() {
+    let reader = reader();
+    let db = &reader.connection;
+    let add = |id: &str, at: i64, model: &str, tokens: u64, directory: Option<&str>| {
+        db.execute("INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
+                    VALUES ('codex',?1,?2,?3,?4,?5)",params![id,at,model,encode_count(Some(tokens)),tokens.to_string()]).unwrap();
+        db.execute(
+            "INSERT INTO event_attribution VALUES('codex',?1,'s',?2)",
+            params![id, directory],
+        )
+        .unwrap();
+    };
+    add("confirmed", 1, "A", 10, Some("first"));
+    for i in 1..=8 {
+        add(&format!("unknown-{i}"), i + 1, "A", 5, None);
+    }
+    let query = Query {
+        model: Some("A".into()),
+        end: read::local_date(&Local, 1),
+        ..Default::default()
+    };
+    let dirs = Selection {
+        dimension: Dimension::Directory,
+        cost: true,
+        ..Default::default()
+    };
+    let initial = load(&reader, &query, &dirs, false);
+    assert_eq!(initial.group_count, 1);
+    assert_eq!(initial.direct.total, Some(10));
+    assert_eq!(initial.inferred.total, Some(40));
+    assert_eq!(initial.inferred.estimated_usd, Some(40));
+    assert_eq!(initial.identified, initial.matched);
+    assert_eq!(initial.rows[0].inferred_records, 8);
+    let directory = Some(initial.rows[0].key.clone());
+    let sessions = load(
+        &reader,
+        &query,
+        &Selection {
+            directory: directory.clone(),
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(sessions.inferred, initial.inferred);
+    assert_eq!(sessions.rows[0].totals, initial.matched);
+    let details = Selection {
+        directory: directory.clone(),
+        session: Some(sessions.rows[0].key.clone()),
+        ..Default::default()
+    };
+    let first = load(&reader, &query, &details, false);
+    assert_eq!(first.inferred_events.len(), PAGE_SIZE);
+    let second = load(
+        &reader,
+        &query,
+        &Selection {
+            page: 1,
+            ..details.clone()
+        },
+        false,
+    );
+    assert_eq!(
+        second.inferred_events,
+        BTreeMap::from([(0, Inference::Session)])
+    );
+    assert_eq!(second.events[1].cursor.event_key, "confirmed");
+    assert_eq!(second.inferred, initial.inferred);
+    let strict = load(
+        &reader,
+        &query,
+        &Selection {
+            confirmed_only: true,
+            ..dirs.clone()
+        },
+        false,
+    );
+    assert_eq!(strict.matched, initial.matched);
+    assert_eq!(strict.identified, initial.direct);
+    assert_eq!(strict.inferred.records, 0);
+    let unknown = Selection {
+        directory: Some(Bucket::Unknown),
+        ..Default::default()
+    };
+    assert_eq!(load(&reader, &query, &unknown, false).matched.records, 0);
+    assert_eq!(
+        load(
+            &reader,
+            &query,
+            &Selection {
+                confirmed_only: true,
+                ..unknown.clone()
+            },
+            false
+        )
+        .matched
+        .total,
+        Some(40)
+    );
+    let version = read::snapshot_version(db, false).unwrap();
+    // Changing model *and* date must still revoke every older inference.
+    add("next day", 86401, "B", 77, Some("second"));
+    assert!(
+        reader
+            .analysis(&query, version, &dirs, || false)
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    let after = load(&reader, &query, &dirs, false);
+    assert_eq!(after.matched, initial.matched);
+    assert_eq!(after.identified, initial.direct);
+    assert_eq!(after.inferred.records, 0);
+    assert_eq!(load(&reader, &query, &details, false).matched.records, 1);
+    assert_eq!(
+        load(&reader, &query, &unknown, false).matched.total,
+        Some(40)
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM event_attribution WHERE directory_key IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        8
+    );
+}
+
+#[test]
+fn inference_needs_confirmed_event_evidence_and_never_crosses_tools_or_conflicts() {
+    let reader = reader();
+    reader
+        .connection
+        .execute_batch(
+            "INSERT INTO event_attribution VALUES
+         ('codex','a','same','a'),('codex','b','same',NULL),('claude','c','same','b'),
+         ('claude','d','same',NULL),('codex','e','conflict','c'),('codex','f','conflict',''),
+         ('codex','g','conflict',NULL),('codex','h','context',NULL),('codex','i','',NULL),
+         ('codex','j',NULL,NULL),('codex','k','none',NULL),('codex','l','same','a');
+         INSERT INTO usage_events(source,event_key,timestamp,total_tokens)
+            SELECT source,event_key,1,-9223372036854775807 FROM event_attribution;
+         INSERT INTO codex_directory_context VALUES ('context','z');",
+        )
+        .unwrap();
+    let dirs = Selection {
+        dimension: Dimension::Directory,
+        ..Default::default()
+    };
+    let all = load(&reader, &Query::default(), &dirs, false);
+    assert_eq!(
+        (
+            all.matched.records,
+            all.direct.records,
+            all.inferred.records
+        ),
+        (12, 4, 1)
+    );
+    assert_eq!(
+        all.rows
+            .iter()
+            .find(|r| r.key == Bucket::Conflict)
+            .unwrap()
+            .totals
+            .records,
+        1
+    );
+    assert_eq!(
+        all.rows
+            .iter()
+            .find(|r| r.key == Bucket::Unknown)
+            .unwrap()
+            .totals
+            .records,
+        6
+    );
+    let scoped = load(
+        &reader,
+        &Query {
+            source: Some("claude".into()),
+            ..Default::default()
+        },
+        &dirs,
+        false,
+    );
+    assert_eq!((scoped.matched.records, scoped.inferred.records), (2, 0));
+    let session = load(&reader, &Query::default(), &Selection::default(), false);
+    assert_eq!(session.inferred.records, 0);
+    assert_eq!(session.matched, all.matched);
+}
+
+#[test]
 fn directory_coverage_and_split_session_reconcile_to_global_totals() {
     let reader = reader();
     let db = &reader.connection;

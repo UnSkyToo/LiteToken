@@ -1421,6 +1421,7 @@ mod tests {
                         tokens: "10.0万".into(),
                         cost: "$1.00".into(),
                         enabled: true,
+                        ..Default::default()
                     })
                     .collect(),
             ),
@@ -1436,6 +1437,54 @@ mod tests {
         window.set_size(PhysicalSize::new(680, 520));
         capture("analysis-narrow");
         let long = r"C:\开发工作区\桌面应用\内部工具\统计与计费\带有空格的 Windows 路径\历史数据\导入测试\示例项目\客户端";
+        let mut dirs = data.clone();
+        dirs.analysis.directory = true;
+        dirs.analysis.can_infer = true;
+        dirs.analysis.include_inferred = true;
+        dirs.analysis.include_agents = true;
+        dirs.analysis.total = "100.0万 Token   ·   $12.00   ·   Token 覆盖 90.0%".into();
+        dirs.analysis.coverage =
+            "直接确认 55.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
+        dirs.analysis.rows = list(
+            [
+                r"C:\开发工作区\工具箱",
+                r"D:\项目归档\工具箱",
+                long,
+                r"\\storage\开发\服务端",
+                "工作目录 · 81735c41",
+                "未归属",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| AnalysisLine {
+                title: name.into(),
+                inferred: matches!(i, 0 | 2 | 3),
+                evidence: match i {
+                    0 => "推断 · 会话 3",
+                    2 => "按轮次推断",
+                    3 => "子代理启动目录推断",
+                    5 => "",
+                    _ => "直接确认",
+                }
+                .into(),
+                description: "Codex CLI · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35".into(),
+                tokens: ["40.0万", "20.0万", "15.0万", "10.0万", "5.0万", "10.0万"][i].into(),
+                cost: ["$4.80", "$2.40", "$1.80", "$1.20", "$0.60", "$1.20"][i].into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .collect(),
+        );
+        dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
+        app.set_data(dirs);
+        capture("directories");
+        click(336., 176.);
+        assert_eq!(action.get(), -2);
+        action.set(0);
+        click(245., 176.);
+        assert_eq!(action.get(), -1);
+        click(180., 218.);
+        assert_eq!(action.get(), 10);
         data.analysis.can_back = true;
         data.analysis.can_name = true;
         data.analysis.parent_title = "客户端".into();
@@ -1447,6 +1496,8 @@ mod tests {
             description: "Codex CLI · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35".into(),
             tokens: "15.0万".into(),
             cost: "$1.80".into(),
+            evidence: "按轮次推断".into(),
+            inferred: true,
             enabled: true,
             short_id: "12ab34c1".into(),
         }]);

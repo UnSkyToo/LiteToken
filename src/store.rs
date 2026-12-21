@@ -10,6 +10,7 @@ mod attribution;
 pub mod backup;
 mod claude;
 mod codex;
+mod codex_inference;
 mod comparison;
 mod details;
 pub mod export;

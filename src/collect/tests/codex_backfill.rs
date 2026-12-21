@@ -52,6 +52,124 @@ fn generation(db: &Connection) -> i64 {
 }
 
 #[test]
+fn v6_restores_session_only_and_a_later_context_retracts_inference_without_new_usage() {
+    use crate::store::{
+        ReportReader,
+        analysis::{Dimension, Selection},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("旧版 Codex");
+    fs::create_dir(&home).unwrap();
+    let path = temp.path().join("usage.sqlite3");
+    let log = home.join("session.jsonl");
+    let archived = home.join("压缩 记录.jsonl.zst");
+    let paths = SourcePaths {
+        codex: home.display().to_string(),
+        ..absent_sources(temp.path())
+    };
+    let snapshot = json!({"type":"event_msg","timestamp":TIME,"payload":{
+        "type":"token_count","info":{"last_token_usage":{"input_tokens":25,"output_tokens":3}}}});
+    fs::write(&log, lines(&[meta("t"), context(A), response("direct", 1)])).unwrap();
+    fs::write(
+        &archived,
+        archive(lines(&[meta("t"), context(A), snapshot]).as_bytes()),
+    )
+    .unwrap();
+    let mut store = Store::open(&path).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let before = store.report(&Query::default()).unwrap().totals;
+    assert_eq!(before.total, Some(40));
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DELETE FROM event_attribution WHERE event_key GLOB 'snapshot:*';
+         UPDATE sync_cursors SET state=replace(state,'rollout-v7:','rollout-v6:');
+         DROP TABLE codex_directory_context;
+         PRAGMA user_version=9;",
+    )
+    .unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let reader = ReportReader::open(&path).unwrap();
+    let query = Query::default();
+    let dirs = Selection {
+        dimension: Dimension::Directory,
+        ..Default::default()
+    };
+    let version = || {
+        reader
+            .report_interruptible(&query, false, || false)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let groups = || {
+        reader
+            .analysis(&query, version(), &dirs, || false)
+            .unwrap()
+            .unwrap()
+    };
+    let old = store
+        .cursor(&file_key(Source::Codex, &archived))
+        .unwrap()
+        .unwrap();
+    assert_eq!(groups().inferred.records, 0);
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let new = store
+        .cursor(&file_key(Source::Codex, &archived))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        new.state,
+        old.state.replacen("rollout-v6:", "rollout-v7:", 1)
+    );
+    assert_eq!((new.guard, new.offset), (old.guard, old.offset));
+    let result = groups();
+    assert_eq!(result.matched, before);
+    assert_eq!(result.direct.total, Some(12));
+    assert_eq!(result.inferred.total, Some(28));
+    let session = fingerprint(Source::Codex, "session", "t");
+    let saved = || {
+        db.query_row(
+            "SELECT session_key,directory_key FROM event_attribution
+        WHERE event_key GLOB 'snapshot:*'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(saved(), (session.clone(), None));
+    let initial = version();
+    let mut writer = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let row = lines(&[context(B)]);
+    writer.write_all(&row.as_bytes()[..30]).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    assert_eq!(version(), initial);
+    writer.write_all(&row.as_bytes()[30..]).unwrap();
+    let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    assert_eq!(stats[1].changes, 0);
+    assert!(
+        reader
+            .analysis(&query, initial, &dirs, || false)
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    let revised = groups();
+    assert_eq!(revised.matched, before);
+    assert_eq!(revised.direct, result.direct);
+    assert_eq!(revised.inferred.records, 0);
+    assert_eq!(saved(), (session, None));
+    let final_version = version();
+    writer.write_all(lines(&[context(A)]).as_bytes()).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    assert_eq!(version(), final_version);
+    assert_eq!(groups().inferred.records, 0);
+    assert_eq!(groups().matched, before);
+}
+
+#[test]
 fn codex_v5_backfill_is_atomic_preserves_counters_and_resumes_a_live_append() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("历史 Codex.jsonl");

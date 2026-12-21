@@ -10,7 +10,7 @@ use super::{
 use crate::domain::{ReportVersion, Totals, app_label};
 use crate::pricing::usd;
 use chrono::{Local, TimeZone};
-use litetoken::store::analysis::{Analysis, Bucket, Dimension, PAGE_SIZE, Selection};
+use litetoken::store::analysis::{Analysis, Bucket, Dimension, Inference, PAGE_SIZE, Selection};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -155,6 +155,16 @@ pub(super) fn action(code: i32) {
         }
         state.message.clear();
         match code {
+            -2 if state.selection.dimension == Dimension::Directory
+                && !state.selection.confirmed_only =>
+            {
+                state.selection.exclude_agents = !state.selection.exclude_agents;
+                state.selection.page = 0;
+            }
+            -1 if state.selection.dimension == Dimension::Directory => {
+                state.selection.confirmed_only = !state.selection.confirmed_only;
+                state.selection.page = 0;
+            }
             1 => {
                 if let Some(previous) = state.parents.pop() {
                     state.selection = previous;
@@ -171,6 +181,8 @@ pub(super) fn action(code: i32) {
                         Dimension::Directory
                     },
                     cost: state.selection.cost,
+                    confirmed_only: state.selection.confirmed_only,
+                    exclude_agents: state.selection.exclude_agents,
                     ..Default::default()
                 };
             }
@@ -290,6 +302,73 @@ fn coverage(known: &Totals, total: &Totals) -> String {
     }
 }
 
+fn directory_summary(result: &Analysis, cost: bool) -> String {
+    let value = |totals: &Totals| {
+        if cost {
+            if totals.records == 0 {
+                "$0".to_owned()
+            } else {
+                amount(totals)
+            }
+        } else {
+            token_count(if totals.records == 0 {
+                Some(0)
+            } else {
+                totals.total
+            })
+        }
+    };
+    let mut line = format!("直接确认 {}", value(&result.direct));
+    for method in Inference::ALL {
+        let totals = &result.inference_totals[method as usize];
+        if totals.records > 0 {
+            let item = format!("{} {}", method_name(method), value(totals));
+            line.push_str(&format!("  ·  {item}"));
+        }
+    }
+    if !cost {
+        line.push_str(" Token");
+    }
+    line
+}
+
+fn method_name(method: Inference) -> &'static str {
+    match method {
+        Inference::Session => "按会话推断",
+        Inference::Turn => "按轮次推断",
+        Inference::Agent => "子代理启动目录推断",
+    }
+}
+
+fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()]) -> String {
+    if !scoped {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for method in Inference::ALL {
+        let n = counts[method as usize];
+        if n == 0 {
+            continue;
+        }
+        if n == records {
+            return method_name(method).into();
+        }
+        let label = match method {
+            Inference::Session => "会话",
+            Inference::Turn => "轮次",
+            Inference::Agent => "子代理",
+        };
+        parts.push(format!("{label} {n}"));
+    }
+    if parts.is_empty() {
+        "直接确认".into()
+    } else if parts.len() > 2 {
+        format!("{} 种来源 · {} 条", parts.len(), counts.iter().sum::<u64>())
+    } else {
+        format!("推断 · {}", parts.join(" / "))
+    }
+}
+
 pub(super) fn view(ui: &Ui) -> AnalysisView {
     let Some(state) = ui.analysis.as_ref() else {
         return AnalysisView::default();
@@ -297,9 +376,18 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     let choice = &state.selection;
     let events = choice.session.is_some();
     let directory = choice.dimension == Dimension::Directory;
+    let in_directory = matches!(choice.directory, Some(Bucket::Known(_)));
+    let codex = ui
+        .main
+        .report
+        .as_ref()
+        .is_some_and(|shown| shown.query.source.as_deref().is_none_or(|s| s == "codex"));
     let mut view = AnalysisView {
         open: true,
         directory,
+        can_infer: directory && codex,
+        include_inferred: !choice.confirmed_only,
+        include_agents: !choice.confirmed_only && !choice.exclude_agents,
         events,
         cost: choice.cost,
         can_back: !state.parents.is_empty(),
@@ -367,8 +455,20 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     view.can_next = result.has_next;
     view.can_previous = result.page > 0;
     let sum = &result.matched;
-    view.total = format!("{} Token   ·   {}", token_count(sum.total), amount(sum)).into();
-    view.coverage = if events {
+    let mut total = format!("{} Token   ·   {}", token_count(sum.total), amount(sum));
+    if directory
+        && let Some(all) = sum.total.filter(|n| *n > 0)
+        && !sum.incomplete
+    {
+        total.push_str(&format!(
+            "   ·   Token 覆盖 {:.1}%",
+            100.0 * result.identified.total.unwrap_or(0) as f64 / all as f64
+        ));
+    }
+    view.total = total.into();
+    view.coverage = if directory || in_directory {
+        directory_summary(result, choice.cost)
+    } else if events {
         format!("{} 条明细 · 按时间倒序", result.group_count)
     } else {
         coverage(&result.identified, sum)
@@ -383,9 +483,21 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         result
             .events
             .iter()
-            .map(|item| AnalysisLine {
+            .enumerate()
+            .map(|(index, item)| AnalysisLine {
                 title: model_name(&item.model).into(),
                 short_id: Default::default(),
+                evidence: if in_directory {
+                    result
+                        .inferred_events
+                        .get(&index)
+                        .copied()
+                        .map_or("直接确认", method_name)
+                        .into()
+                } else {
+                    Default::default()
+                },
+                inferred: result.inferred_events.contains_key(&index),
                 description: format!(
                     "{}  ·  {}",
                     app_label(&item.cursor.source),
@@ -414,6 +526,13 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                 AnalysisLine {
                     title: name.into(),
                     short_id: short.into(),
+                    evidence: evidence_label(
+                        in_directory || (directory && matches!(item.key, Bucket::Known(_))),
+                        item.totals.records,
+                        item.inference_counts,
+                    )
+                    .into(),
+                    inferred: item.inferred_records != 0,
                     description: format!("{source}  ·  {} 条  ·  {span}", item.totals.records)
                         .into(),
                     tokens: token_count(item.totals.total).into(),

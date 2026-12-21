@@ -12,6 +12,7 @@ use crate::store::Store;
 mod change;
 mod claude;
 mod codex;
+mod codex_inference;
 mod legacy;
 mod native;
 #[cfg(test)]
@@ -126,6 +127,8 @@ pub(crate) fn synchronize_with_verification(
         }
         if source == Source::Claude {
             stats.conflicts = store.claude_conflicts()?;
+        } else if source == Source::Codex {
+            codex_inference::sync(store, &paths.codex, &files, stats, &mut report)?;
         }
     }
     Ok(result)

@@ -24,6 +24,25 @@ pub enum Dimension {
     Directory,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Inference {
+    Session,
+    Turn,
+    Agent,
+}
+
+impl Inference {
+    pub const ALL: [Self; 3] = [Self::Session, Self::Turn, Self::Agent];
+    fn from_code(code: i64) -> Option<Self> {
+        match code {
+            1 => Some(Self::Session),
+            2 => Some(Self::Turn),
+            3 => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Bucket {
     /// Opaque selector. The fingerprint comes first for short display labels.
@@ -55,7 +74,7 @@ impl Bucket {
             .any(|source| source.id() == tool && fingerprint(source, "directory", value) == key)
     }
 
-    fn from_key(key: Option<&str>, source: &str) -> Self {
+    pub(super) fn from_key(key: Option<&str>, source: &str) -> Self {
         match key {
             None => Self::Unknown,
             Some("") => Self::Conflict,
@@ -79,6 +98,9 @@ pub struct Selection {
     pub directory: Option<Bucket>,
     pub session: Option<Bucket>,
     pub cost: bool,
+    /// Exclude directory inferences without dropping usage.
+    pub confirmed_only: bool,
+    pub exclude_agents: bool,
     pub page: usize,
 }
 
@@ -89,6 +111,8 @@ pub struct Entry {
     pub first: Option<i64>,
     pub last: Option<i64>,
     pub totals: Totals,
+    pub inferred_records: u64,
+    pub inference_counts: [u64; Inference::ALL.len()],
 }
 
 impl Entry {
@@ -99,6 +123,8 @@ impl Entry {
             first: None,
             last: None,
             totals: Totals::default(),
+            inferred_records: 0,
+            inference_counts: [0; Inference::ALL.len()],
         }
     }
 
@@ -122,6 +148,12 @@ pub struct Analysis {
     pub directory_paths: BTreeMap<Bucket, String>,
     pub matched: Totals,
     pub identified: Totals,
+    /// Disjoint directory subtotals, also populated inside a directory.
+    pub direct: Totals,
+    pub inferred: Totals,
+    pub inference_totals: [Totals; Inference::ALL.len()],
+    /// Indices in this page's events, not persisted event attributes.
+    pub inferred_events: BTreeMap<usize, Inference>,
     /// Number of list rows across all pages, including separate gap rows.
     pub group_count: usize,
     pub page: usize,
@@ -170,6 +202,19 @@ impl ReportReader {
             .query_map(rusqlite::params_from_iter(directories), |row| row.get(0))?
             .collect::<rusqlite::Result<BTreeSet<String>>>()?;
         let mut files = BTreeSet::new();
+        // A historical turn can be the only evidence for a directory that
+        // no longer appears in threads.cwd or any directly attributed row.
+        if migrations::schema_version(&self.connection)? >= 11 {
+            let mut hints = self.connection.prepare_cached(&format!(
+                "SELECT DISTINCT cursor_key FROM codex_inference_events WHERE directory_key IN ({})",
+                markers(directories.len())
+            ))?;
+            for file in
+                hints.query_map(rusqlite::params_from_iter(directories), |row| row.get(0))?
+            {
+                files.insert(file?);
+            }
+        }
         if sessions.is_empty() {
             return Ok(files);
         }
@@ -208,6 +253,7 @@ impl ReportReader {
                 ..Analysis::default()
             }));
         }
+        let schema = migrations::schema_version(&db)?;
         let saved = if history::has_saved_history(&db)? {
             history::saved_history(&db, query)?
         } else {
@@ -218,7 +264,15 @@ impl ReportReader {
             version,
             selection,
             saved: &saved,
-            attributed: migrations::schema_version(&db)? >= 9,
+            attributed: schema >= 9,
+            extended: schema >= 11,
+            infer: schema >= 10
+                && !selection.confirmed_only
+                && (selection.dimension == Dimension::Directory || selection.directory.is_some())
+                && query
+                    .source
+                    .as_deref()
+                    .is_none_or(|tool| tool == Source::Codex.id()),
         };
         let result = scan.run(&db, &mut should_yield)?;
         db.commit()?;
@@ -281,7 +335,48 @@ struct Scan<'a> {
     selection: &'a Selection,
     saved: &'a [history::SavedDay],
     attributed: bool,
+    extended: bool,
+    infer: bool,
 }
+
+// Evaluate uniqueness over the entire snapshot before date/model filters.
+// Empty directory keys signal conflicts. Context can veto a match but can
+// never supply one without a directly confirmed event. One row per session
+// keeps the join from multiplying counts, including across pages.
+pub(super) const SINGLE_DIRECTORY: &str = "
+ LEFT JOIN (
+    SELECT a.session_key AS sole_session, min(a.directory_key) AS sole_directory
+    FROM event_attribution a
+    LEFT JOIN codex_directory_context c ON c.session_key=a.session_key
+    WHERE a.source='codex' AND a.session_key<>'' AND a.directory_key IS NOT NULL
+    GROUP BY a.session_key
+    HAVING min(a.directory_key)<>'' AND min(a.directory_key)=max(a.directory_key)
+       AND (max(c.directory_key) IS NULL OR max(c.directory_key)=min(a.directory_key))
+ ) only_dir ON source='codex' AND directory_key IS NULL AND session_key=sole_session";
+
+// Require agreement across log copies. Multiple directories in one session
+// can be legitimate for distinct turns, but never for the same turn. An
+// agent's launch directory must remain consistent on both sides of its edge.
+pub(super) const EXTRA_DIRECTORIES: &str = "
+ LEFT JOIN (
+   SELECT h.event_key AS hint_event,min(h.session_key) AS hint_session,
+          min(h.directory_key) AS hint_directory,min(h.kind) AS hint_kind
+   FROM codex_inference_events h
+   LEFT JOIN codex_turn_context t ON h.kind=2 AND t.session_key=h.session_key AND t.turn_key=h.link_key
+   LEFT JOIN codex_directory_context child ON h.kind=3 AND child.session_key=h.session_key
+   LEFT JOIN codex_directory_context parent ON h.kind=3 AND parent.session_key=h.link_key
+   GROUP BY h.event_key
+   HAVING min(h.session_key)=max(h.session_key) AND min(h.kind)=max(h.kind)
+      AND min(h.link_key)=max(h.link_key)
+      AND min(h.directory_key)<>'' AND min(h.directory_key)=max(h.directory_key)
+      AND min(CASE WHEN h.kind=2 AND t.directory_key=h.directory_key THEN 1
+                   WHEN h.kind=3 AND child.directory_key=h.directory_key AND parent.directory_key=h.directory_key
+                     AND NOT EXISTS (SELECT 1 FROM codex_turn_context v
+                         WHERE v.session_key IN (h.session_key,h.link_key) AND v.directory_key<>h.directory_key)
+                     THEN 1
+                   ELSE 0 END)=1
+ ) hints ON source='codex' AND directory_key IS NULL AND sole_directory IS NULL
+       AND event_key=hint_event AND session_key=hint_session";
 
 impl Scan<'_> {
     fn run(
@@ -331,22 +426,47 @@ impl Scan<'_> {
     ) -> (String, Vec<&'a dyn ToSql>) {
         let selection = self.selection;
         let details = selection.session.is_some();
+        let (directory, inferred) = if self.infer && self.extended {
+            (
+                "COALESCE(directory_key,sole_directory,hint_directory)",
+                "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,0) END",
+            )
+        } else if self.infer {
+            (
+                "COALESCE(directory_key, sole_directory)",
+                "sole_directory IS NOT NULL",
+            )
+        } else {
+            ("directory_key", "0")
+        };
         let column = match selection.dimension {
             _ if details => "event_key",
             _ if !self.attributed => "NULL",
-            Dimension::Directory => "directory_key",
+            Dimension::Directory => directory,
             Dimension::Session => "session_key",
         };
-        let mut sql = format!("SELECT {}, {column} FROM usage_events", read::EVENT_COLUMNS);
+        let mut sql = format!(
+            "SELECT {}, {column}, {inferred} FROM usage_events",
+            read::EVENT_COLUMNS
+        );
         if self.attributed {
             sql.push_str(" LEFT JOIN event_attribution USING(source, event_key)");
+        }
+        if self.infer {
+            sql.push_str(SINGLE_DIRECTORY);
+            if self.extended {
+                sql.push_str(EXTRA_DIRECTORIES);
+                if selection.exclude_agents {
+                    sql.push_str(" AND hint_kind=2");
+                }
+            }
         }
         sql.push_str(" WHERE 1");
         let mut args = read::filter_events(&mut sql, self.query, bounds, !all_models);
         // Filter before sorting so a drill-down doesn't materialize other
         // directories' sessions. Legacy events all lack evidence.
         for (field, filter) in [
-            ("directory_key", &selection.directory),
+            (directory, &selection.directory),
             ("session_key", &selection.session),
         ] {
             let field = if self.attributed { field } else { "NULL" };
@@ -435,6 +555,20 @@ impl Scan<'_> {
                 price.amount,
                 price.basis == PriceBasis::Recorded,
             );
+            let method = Inference::from_code(row.get(11)?);
+            if let Some(source) = method {
+                merge_totals(&mut result.inferred, &totals);
+                merge_totals(&mut result.inference_totals[source as usize], &totals);
+            } else if matches!(selection.directory, Some(Bucket::Known(_)))
+                || (!details
+                    && selection.dimension == Dimension::Directory
+                    && row
+                        .get_ref(10)?
+                        .as_str_or_null()?
+                        .is_some_and(|key| !key.is_empty()))
+            {
+                merge_totals(&mut result.direct, &totals);
+            }
             if details {
                 merge_totals(&mut result.matched, &totals);
                 if matches!(selection.session, Some(Bucket::Known(_))) {
@@ -443,6 +577,9 @@ impl Scan<'_> {
                 let index = result.group_count;
                 result.group_count += 1;
                 if index / PAGE_SIZE == selection.page {
+                    if let Some(method) = method {
+                        result.inferred_events.insert(result.events.len(), method);
+                    }
                     result.events.push(UsageDetail {
                         cursor: UsageCursor {
                             timestamp,
@@ -467,9 +604,13 @@ impl Scan<'_> {
             {
                 ranking.include(entry, selection.cost, result);
             }
-            current
-                .get_or_insert_with(|| Entry::new(Bucket::from_key(key, source), source))
-                .include(source, Some(timestamp), &totals);
+            let entry =
+                current.get_or_insert_with(|| Entry::new(Bucket::from_key(key, source), source));
+            entry.include(source, Some(timestamp), &totals);
+            if let Some(method) = method {
+                entry.inferred_records += 1;
+                entry.inference_counts[method as usize] += 1;
+            }
         }
         if let Some(entry) = current {
             ranking.include(entry, selection.cost, result);
