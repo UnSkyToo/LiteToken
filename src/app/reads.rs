@@ -321,10 +321,28 @@ pub(super) fn run_reports(
                 reports.lock().unwrap().interrupt = Some(opened.interrupt_handle());
                 reader = Some(opened);
             }
+            let reader = reader.as_ref().unwrap();
             let review_luna = settings.lock().unwrap().preferences.codex_review_luna;
-            request.execute(reader.as_ref().unwrap(), review_luna, || {
-                reports.lock().unwrap().should_yield()
-            })
+            let should_yield = || reports.lock().unwrap().should_yield();
+            let mut update = request.execute(reader, review_luna, should_yield)?;
+            if let ReadTarget::Analysis(_, selection) = &request.target
+                && let Some(Update::Analysis {
+                    result: Some(page), ..
+                }) = &mut update
+            {
+                let (paths, generation) = {
+                    let state = settings.lock().unwrap();
+                    if state.config_error {
+                        return Ok(update);
+                    }
+                    (state.preferences.paths.clone(), state.paths_generation)
+                };
+                crate::collect::titles::load(reader, &paths, selection, page, should_yield);
+                if should_yield() || settings.lock().unwrap().paths_generation != generation {
+                    return Ok(None);
+                }
+            }
+            Ok(update)
         })();
         if result.is_err() {
             // Reopen after SQLite errors, including a forcibly interrupted

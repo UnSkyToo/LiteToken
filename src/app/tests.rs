@@ -661,7 +661,12 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
         "usage":{"input_tokens":n,"output_tokens":10,"cache_read_input_tokens":15,"cache_creation_input_tokens":0}}
     }).to_string()+"\n"
     };
-    fs::write(&log, line("s1", 75) + &line("s2", 175)).unwrap();
+    let title = serde_json::json!({"type":"ai-title","sessionId":"s2","aiTitle":"归属测试标题"});
+    fs::write(
+        &log,
+        line("s1", 75) + &line("s2", 175) + &format!("{title}\n"),
+    )
+    .unwrap();
     backend.sync(true);
     finish_sync(&backend, None);
     let q = Query::default();
@@ -687,6 +692,7 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
     assert_eq!(dirs.matched, report.totals);
     assert_eq!(dirs.rows.len(), 1);
     let dir = &dirs.rows[0].key;
+    assert_eq!(dirs.directory_paths[dir], r"C:\dev\测试 路径");
     assert!(dir.matches_directory(r"C:\dev\测试 路径"));
     assert!(!dir.matches_directory(r"D:\dev\测试 路径"));
     let Bucket::Known(key) = dir else {
@@ -715,7 +721,12 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
         panic!("missing sessions")
     };
     assert_eq!(sessions.rows.len(), 2);
+    assert_eq!(sessions.directory_paths, dirs.directory_paths);
     assert_eq!(sessions.rows[0].totals.total, Some(200));
+    assert_eq!(
+        sessions.session_names[&sessions.rows[0].key],
+        "归属测试标题"
+    );
     backend.request_analysis(
         4,
         q.clone(),
@@ -735,6 +746,8 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
     };
     assert_eq!(details.events.len(), 1);
     assert_eq!(details.events[0].totals.total, Some(200));
+    assert_eq!(details.session_names, sessions.session_names);
+    assert_eq!(details.directory_paths, dirs.directory_paths);
     let csv = directory.path().join("全量 明细.csv");
     backend
         .run_data_job(DataJob::Export {
@@ -751,6 +764,8 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
     let text = fs::read_to_string(csv).unwrap();
     assert_eq!(text.lines().count(), 3);
     assert!(!text.contains("测试 路径"));
+    assert!(!text.contains("归属测试标题"));
+    assert!(!settings.contains("归属测试标题"));
     backend.set_codex_review_luna(true);
     backend.flush_preferences().unwrap();
     assert!(matches!(

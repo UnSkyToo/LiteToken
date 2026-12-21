@@ -1,5 +1,5 @@
 pub(crate) mod claude;
-mod codex;
+pub(crate) mod codex;
 
 use claude::ClaudeFragment;
 use codex::CodexState;
@@ -216,6 +216,24 @@ impl Parser {
 // Logs can be copied across platforms. Never resolve against the current
 // process, consult the filesystem, or collapse aliases and worktrees.
 fn directory(source: Source, object: &str) -> Option<String> {
+    let path = directory_path(object)?;
+    Some(crate::domain::fingerprint(source, "directory", &path))
+}
+
+/// Display candidates only. The caller must match a previously attributed
+/// full directory key before exposing any path to the view.
+pub(crate) fn logged_directory(source: Source, line: &[u8]) -> Option<String> {
+    memchr::memmem::find(line, b"\"cwd\"")?;
+    let line = std::str::from_utf8(line).ok()?;
+    let record: LogLine = serde_json::from_str(line).ok()?;
+    match (source, record.kind.as_str()) {
+        (Source::Claude, "assistant") => directory_path(line),
+        (Source::Codex, "turn_context" | "session_meta") => directory_path(record.payload?.get()),
+        _ => None,
+    }
+}
+
+fn directory_path(object: &str) -> Option<String> {
     // An optional, duplicate or malformed cwd must never invalidate usage.
     #[derive(Deserialize)]
     struct Context {
@@ -234,7 +252,7 @@ fn directory(source: Source, object: &str) -> Option<String> {
     if path.contains(char::is_control) || !(drive || unc || path.starts_with('/')) {
         return None;
     }
-    Some(crate::domain::fingerprint(source, "directory", &path))
+    Some(path)
 }
 
 fn text(field: &Option<String>) -> Option<&str> {

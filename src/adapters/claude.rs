@@ -8,6 +8,58 @@ use crate::ingestion::{
     Attribution, Evidence, IngestEvent, counter_values, has_usage, monotonic_merge, scoped_key,
 };
 
+#[derive(Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+enum TitleRecord {
+    CustomTitle {
+        session_id: String,
+        custom_title: String,
+    },
+    AiTitle {
+        session_id: String,
+        ai_title: String,
+    },
+}
+
+pub(crate) fn session_title(line: &[u8]) -> Option<(String, String, bool)> {
+    // Avoid deserializing messages, tool output, summaries and prompts.
+    if memchr::memmem::find(line, b"\"aiTitle\"").is_none()
+        && memchr::memmem::find(line, b"\"customTitle\"").is_none()
+    {
+        return None;
+    }
+    Some(match serde_json::from_slice(line).ok()? {
+        TitleRecord::CustomTitle {
+            session_id,
+            custom_title,
+        } => (session_id, custom_title, true),
+        TitleRecord::AiTitle {
+            session_id,
+            ai_title,
+        } => (session_id, ai_title, false),
+    })
+}
+
+// Some Claude Code versions use <sessionId>/custom-title.json for renames.
+pub(crate) fn custom_title(id: &str, data: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CustomTitle {
+        session_id: Option<String>,
+        custom_title: String,
+    }
+    let record: CustomTitle = serde_json::from_slice(data).ok()?;
+    record
+        .session_id
+        .as_deref()
+        .is_none_or(|s| s == id)
+        .then_some(record.custom_title)
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct ClaudeFragment {
     key: String,

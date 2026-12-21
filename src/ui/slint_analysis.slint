@@ -2,11 +2,12 @@ import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, Label, Choice, SegmentGroup, Panel } from "slint_controls.slint";
 
 export struct AnalysisLine {
-    title: string, description: string, tokens: string, cost: string, enabled: bool,
+    title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
 }
 export struct AnalysisView {
     open: bool, busy: bool, failed: bool, events: bool, directory: bool, cost: bool,
-    scope: string, parent-title: string, can-back: bool, can-name: bool, alias: string,
+    scope: string, parent-title: string, parent-id: string, can-back: bool, can-name: bool, alias: string,
+    directory-path: string,
     total: string, coverage: string, missing: string, notice: string,
     rows: [AnalysisLine], page: string, can-previous: bool, can-next: bool,
 }
@@ -20,14 +21,22 @@ component BrowserRow inherits Rectangle {
     border-color: Appearance.accent;
     background: pointer.has-hover && self.item.enabled ? Appearance.soft : transparent;
     accessible-role: button;
-    accessible-label: root.item.title + " · " + root.item.tokens + " Token · " + root.item.cost;
+    accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
+        + " · " + root.item.tokens + " Token · " + root.item.cost;
     accessible-description: root.item.description;
     accessible-action-default => { if root.item.enabled { root.open(); } }
     HorizontalLayout {
         padding-left: 5px; padding-right: 5px; spacing: 6px;
         VerticalLayout {
             horizontal-stretch: 1; padding-top: 3px; padding-bottom: 3px;
-            Label { text: root.item.title; font-size: 13px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: root.item.title; horizontal-stretch: 1; font-size: 13px; font-weight: 600; }
+                if root.item.short-id != "" : Label {
+                    text: root.item.short-id; font-size: 11px; color: Appearance.muted;
+                    width: 66px; horizontal-alignment: right;
+                }
+            }
             Label { text: root.item.description; font-size: 11px; color: Appearance.muted; }
         }
         Label { text: root.item.tokens; width: 94px; font-size: 13px; horizontal-alignment: right; }
@@ -75,7 +84,11 @@ export component AnalysisPanel inherits Panel {
                     text: root.view.can-back ? root.view.parent-title : "用量归属";
                     horizontal-stretch: 1; font-size: 18px; font-weight: 600;
                 }
-                if root.view.can-name && !root.view.events : Button {
+                if root.view.parent-id != "" : Label {
+                    text: root.view.parent-id; font-size: 12px; color: Appearance.muted;
+                    width: 72px; horizontal-alignment: right;
+                }
+                if root.view.can-name && !root.view.events && root.view.directory-path == "" : Button {
                     text: root.checking ? "取消核对" : "核对目录"; width: 82px;
                     clicked => { root.editing = false; root.checking = !root.checking; }
                 }
@@ -90,7 +103,18 @@ export component AnalysisPanel inherits Panel {
                 }
                 CloseIcon { width: 30px; accessible-label: "关闭用量归属"; pressed => { root.action(2); } }
             }
-            if root.checking && root.view.can-name : HorizontalLayout {
+            if root.view.directory-path != "" : HorizontalLayout {
+                height: 30px; spacing: 8px;
+                address := LineEdit {
+                    text: root.view.directory-path; read-only: true; font-size: 12px;
+                    horizontal-stretch: 1; accessible-label: "完整工作目录";
+                }
+                Button {
+                    text: "复制路径"; width: 82px;
+                    clicked => { address.select-all(); address.copy(); }
+                }
+            }
+            if root.checking && root.view.can-name && root.view.directory-path == "" : HorizontalLayout {
                 height: 32px; spacing: 8px;
                 path := LineEdit {
                     placeholder-text: "粘贴日志中的完整工作目录进行本机核对，路径不会保存";
@@ -102,7 +126,8 @@ export component AnalysisPanel inherits Panel {
             if root.editing && root.view.can-name : HorizontalLayout {
                 height: 32px; spacing: 8px;
                 alias := LineEdit {
-                    text: root.view.alias; placeholder-text: "仅保存在本机。留空恢复默认名称";
+                    text: root.view.alias; placeholder-text: root.view.events ?
+                        "仅保存在本机。留空恢复会话标题或短标识" : "仅保存在本机。留空恢复默认名称";
                     accessible-label: "自定义名称";
                     accepted(text) => { root.save-name(text); root.editing = false; }
                 }
@@ -157,7 +182,7 @@ export component AnalysisPanel inherits Panel {
             }
             Label {
                 text: root.view.notice != "" ? root.view.notice :
-                        root.view.directory ? "工作目录按工具和目录标识区分，名称可自定义。同名目录不会自动合并。" :
+                        root.view.directory ? "仅显示直接确认的目录。点进目录可复制完整路径，无法核实路径时显示短标识。" :
                         "仅统计有明确依据的归属。没有标识的旧记录和已保存的日汇总单独列出。";
                 height: 20px; font-size: 12px; color: Appearance.muted;
             }

@@ -219,24 +219,48 @@ fn when(stamp: Option<i64>) -> String {
         .map_or_else(|| "—".into(), |t| t.format("%Y-%m-%d %H:%M").to_string())
 }
 
-fn title(key: &Bucket, dimension: Dimension, ui: &Ui) -> String {
-    match key {
+fn title(key: &Bucket, dimension: Dimension, ui: &Ui, state: &State) -> (String, String) {
+    let alias = match key {
+        Bucket::Known(id) => ui.backend.analysis_label(id),
+        _ => None,
+    };
+    let upstream = state.result.as_ref().and_then(|data| match dimension {
+        Dimension::Session => data.session_names.get(key),
+        Dimension::Directory => data.directory_paths.get(key),
+    });
+    display_title(
+        key,
+        dimension,
+        alias.as_deref(),
+        upstream.map(String::as_str),
+    )
+}
+
+fn display_title(
+    key: &Bucket,
+    dimension: Dimension,
+    alias: Option<&str>,
+    upstream: Option<&str>,
+) -> (String, String) {
+    let title = match key {
         Bucket::Known(key) => {
             let short = key.chars().take(8).collect::<String>();
-            let kind = if dimension == Dimension::Directory {
-                "工作目录"
+            if dimension == Dimension::Session {
+                if let Some(name) = alias.or(upstream) {
+                    return (name.to_owned(), short);
+                }
+                format!("会话 · {short}")
+            } else if let Some(path) = upstream {
+                alias.map_or_else(|| path.to_owned(), |alias| format!("{alias} · {path}"))
             } else {
-                "会话"
-            };
-            format!(
-                "{} · {short}",
-                ui.backend.analysis_label(key).as_deref().unwrap_or(kind)
-            )
+                format!("{} · {short}", alias.unwrap_or("工作目录"))
+            }
         }
         Bucket::History => "仅历史汇总".into(),
         Bucket::Unknown => "未归属".into(),
         Bucket::Conflict => "归属冲突".into(),
-    }
+    };
+    (title, String::new())
 }
 
 fn amount(t: &Totals) -> String {
@@ -300,10 +324,30 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         } else {
             Dimension::Directory
         };
-        view.parent_title = title(key, layer, ui).into();
+        let (name, short) = title(key, layer, ui, state);
+        view.parent_title = name.into();
+        view.parent_id = short.into();
         if let Bucket::Known(id) = key {
             view.can_name = true;
             view.alias = ui.backend.analysis_label(id).unwrap_or_default().into();
+        }
+    }
+    if let Some(key) = &choice.directory
+        && let Some(path) = state
+            .result
+            .as_ref()
+            .and_then(|data| data.directory_paths.get(key))
+    {
+        view.directory_path = path.as_str().into();
+        if !events {
+            view.parent_title = if view.alias.is_empty() {
+                path.rsplit(['/', '\\'])
+                    .find(|part| !part.is_empty())
+                    .unwrap_or(path)
+                    .into()
+            } else {
+                view.alias.clone()
+            };
         }
     }
     if view.failed {
@@ -341,6 +385,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
             .iter()
             .map(|item| AnalysisLine {
                 title: model_name(&item.model).into(),
+                short_id: Default::default(),
                 description: format!(
                     "{}  ·  {}",
                     app_label(&item.cursor.source),
@@ -365,8 +410,10 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                 } else {
                     format!("{} 至 {}", when(item.first), when(item.last))
                 };
+                let (name, short) = title(&item.key, choice.dimension, ui, state);
                 AnalysisLine {
-                    title: title(&item.key, choice.dimension, ui).into(),
+                    title: name.into(),
+                    short_id: short.into(),
                     description: format!("{source}  ·  {} 条  ·  {span}", item.totals.records)
                         .into(),
                     tokens: token_count(item.totals.total).into(),
@@ -378,4 +425,45 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     };
     view.rows = list(rows);
     view
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_alias_overrides_upstream_title_but_preserves_the_short_id() {
+        let key = Bucket::Known("abcd1234ef:codex".into());
+        let session = |alias, title| display_title(&key, Dimension::Session, alias, title);
+        assert_eq!(
+            session(Some("别名"), Some("标题")),
+            ("别名".into(), "abcd1234".into())
+        );
+        assert_eq!(
+            session(None, Some("标题")),
+            ("标题".into(), "abcd1234".into())
+        );
+        assert_eq!(
+            session(None, None),
+            ("会话 · abcd1234".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn directory_path_replaces_id_and_remains_visible_with_alias() {
+        let key = Bucket::Known("abcd1234ef:codex".into());
+        let directory = |alias, path| display_title(&key, Dimension::Directory, alias, path);
+        let path = r"C:\开发 目录\api";
+        assert_eq!(directory(None, Some(path)), (path.into(), String::new()));
+        assert_eq!(
+            directory(Some("后端"), Some(path)).0,
+            format!("后端 · {path}")
+        );
+        assert_eq!(directory(None, None).0, "工作目录 · abcd1234");
+        assert_eq!(directory(Some("后端"), None).0, "后端 · abcd1234");
+        assert_eq!(
+            display_title(&Bucket::Unknown, Dimension::Directory, None, Some(path)).0,
+            "未归属"
+        );
+    }
 }

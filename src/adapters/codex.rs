@@ -16,6 +16,93 @@ const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
 const SNAPSHOT_SOURCE_LIMIT: usize = 8;
 const SNAPSHOT_SOURCE_NAME_LIMIT: usize = 128;
 
+pub(crate) fn index_name(line: &[u8]) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+        thread_name: String,
+    }
+    let entry: Entry = serde_json::from_slice(line).ok()?;
+    Some((entry.id, entry.thread_name))
+}
+
+fn open_state(path: &std::path::Path) -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
+    )?;
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-512;")?;
+    Ok(db)
+}
+
+// Only "name" is an explicit thread label. Both "title" and "preview"
+// can contain the original user message.
+pub(crate) fn state_names(
+    path: &std::path::Path,
+    mut visit: impl FnMut(&str, &str) -> bool,
+) -> rusqlite::Result<()> {
+    let db = open_state(path)?;
+    let mut query = db.prepare(
+        "SELECT id,name FROM threads
+         WHERE typeof(id)='text' AND typeof(name)='text' AND name<>''",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if let (Ok(id), Ok(name)) = (row.get_ref(0)?.as_str(), row.get_ref(1)?.as_str())
+            && !visit(id, name)
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// threads.cwd can change between turns. It supplies possible spellings,
+/// never a reason to assign any event to a directory.
+pub(crate) fn state_directories(
+    path: &std::path::Path,
+    mut visit: impl FnMut(&str) -> bool,
+) -> rusqlite::Result<()> {
+    let db = open_state(path)?;
+    let mut query = db.prepare("SELECT cwd FROM threads WHERE typeof(cwd)='text' AND cwd<>''")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(path) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        if !visit(path) {
+            break;
+        }
+        // Windows may store a verbatim drive or UNC prefix in the state DB.
+        // No path lookup, canonicalization, case folding or trimming.
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            if let Some(share) = rest.strip_prefix(r"UNC\") {
+                if !visit(&format!(r"\\{share}")) {
+                    break;
+                }
+            } else if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+                && !visit(rest)
+            {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn checkpoint_session(state: &str) -> Option<String> {
+    let (_, json) = state.split_once(':')?;
+    let saved: super::State = serde_json::from_str(json).ok()?;
+    Some(fingerprint(
+        Source::Codex,
+        "session",
+        saved.codex.thread.as_deref()?,
+    ))
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct CodexState {

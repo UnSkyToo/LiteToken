@@ -16,6 +16,7 @@ mod native;
 #[cfg(test)]
 mod reconciliation_tests;
 mod rollouts;
+pub(crate) mod titles;
 pub(crate) use rollouts::file_id;
 
 use legacy::{
@@ -263,7 +264,10 @@ fn rollout_kind(source: Source, path: &Path) -> Option<RolloutKind> {
     } else {
         return None;
     };
-    (source != Source::Codex || !plain_name.eq_ignore_ascii_case("history.jsonl")).then_some(kind)
+    (source != Source::Codex
+        || !(plain_name.eq_ignore_ascii_case("history.jsonl")
+            || plain_name.eq_ignore_ascii_case("session_index.jsonl")))
+    .then_some(kind)
 }
 
 fn rollout_name(path: &Path, kind: RolloutKind) -> std::ffi::OsString {

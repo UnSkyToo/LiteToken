@@ -34,6 +34,14 @@ pub enum Bucket {
 }
 
 impl Bucket {
+    pub(crate) fn key_for(&self, source: Source) -> Option<&str> {
+        let Self::Known(selector) = self else {
+            return None;
+        };
+        let (key, tool) = selector.rsplit_once(':')?;
+        (tool == source.id()).then_some(key)
+    }
+
     /// Compare the exact logged path, without resolving or retaining the user's input.
     pub fn matches_directory(&self, value: &str) -> bool {
         let Self::Known(selector) = self else {
@@ -109,6 +117,9 @@ impl Entry {
 #[derive(Debug, Default)]
 pub struct Analysis {
     pub rows: Vec<Entry>,
+    /// Populated by the desktop reader only, after the usage snapshot closes.
+    pub session_names: BTreeMap<Bucket, String>,
+    pub directory_paths: BTreeMap<Bucket, String>,
     pub matched: Totals,
     pub identified: Totals,
     /// Number of list rows across all pages, including separate gap rows.
@@ -120,6 +131,66 @@ pub struct Analysis {
 }
 
 impl ReportReader {
+    // File names are just a way to avoid rereading unrelated logs. This
+    // includes renamed files and sessions spanning more than one log.
+    pub(crate) fn claude_label_files(
+        &self,
+        sessions: &[&str],
+        directories: &[&str],
+    ) -> rusqlite::Result<BTreeSet<String>> {
+        let session_markers = markers(sessions.len());
+        let directory_markers = markers(directories.len());
+        let mut query = self.connection.prepare_cached(&format!(
+            "SELECT name_key FROM rollout_files WHERE cursor_key GLOB 'claude:*'
+             AND COALESCE(physical_id, cursor_key) IN
+                (SELECT origin FROM claude_attribution WHERE pending=0 AND
+                    (session_key IN ({session_markers}) OR directory_key IN ({directory_markers})))"
+        ))?;
+        query
+            .query_map(
+                rusqlite::params_from_iter(sessions.iter().chain(directories)),
+                |row| row.get(0),
+            )?
+            .collect()
+    }
+
+    /// Narrow the fallback scan to rollouts for sessions with usage in the
+    /// requested directories. The cursor is only a hint for locating a log.
+    pub(crate) fn codex_directory_files(
+        &self,
+        directories: &[&str],
+        should_yield: &mut impl FnMut() -> bool,
+    ) -> rusqlite::Result<BTreeSet<String>> {
+        let mut query = self.connection.prepare_cached(&format!(
+            "SELECT DISTINCT session_key FROM event_attribution
+             WHERE source='codex' AND session_key<>'' AND directory_key IN ({})",
+            markers(directories.len())
+        ))?;
+        let sessions = query
+            .query_map(rusqlite::params_from_iter(directories), |row| row.get(0))?
+            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+        let mut files = BTreeSet::new();
+        if sessions.is_empty() {
+            return Ok(files);
+        }
+        let mut query = self.connection.prepare_cached(
+            "SELECT cursor_key,state FROM sync_cursors WHERE cursor_key GLOB 'codex:*'",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            if should_yield() {
+                break;
+            }
+            if let Some(session) =
+                crate::adapters::codex::checkpoint_session(row.get_ref(1)?.as_str()?)
+                && sessions.contains(&session)
+            {
+                files.insert(row.get(0)?);
+            }
+        }
+        Ok(files)
+    }
+
     pub(crate) fn analysis(
         &self,
         query: &Query,
@@ -153,6 +224,12 @@ impl ReportReader {
         db.commit()?;
         Ok(result)
     }
+}
+
+fn markers(length: usize) -> String {
+    std::iter::repeat_n("?", length)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // Rank by the exact amount, including amounts wider than SQLite integers.

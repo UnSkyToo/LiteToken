@@ -1011,9 +1011,19 @@ mod tests {
 
     struct OffscreenPlatform;
 
+    thread_local! {
+        static COPIED: Cell<String> = const { Cell::new(String::new()) };
+    }
+
     impl Platform for OffscreenPlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+
+        fn set_clipboard_text(&self, text: &str, clipboard: slint::platform::Clipboard) {
+            if matches!(clipboard, slint::platform::Clipboard::DefaultClipboard) {
+                COPIED.set(text.to_owned());
+            }
         }
     }
 
@@ -1400,7 +1410,12 @@ mod tests {
             rows: list(
                 (1..=7)
                     .map(|i| AnalysisLine {
-                        title: format!("会话 · 12ab34c{i}").into(),
+                        title: match i {
+                            1 => "优化 Token 统计性能和 Windows 含中文路径下的会话导入与历史用量归属核对".into(),
+                            2 | 3 => "按周对比费用".into(),
+                            _ => format!("会话 · 12ab34c{i}").into(),
+                        },
+                        short_id: if i <= 3 { format!("12ab34c{i}").into() } else { Default::default() },
                         description: "Claude Code · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35"
                             .into(),
                         tokens: "10.0万".into(),
@@ -1412,7 +1427,7 @@ mod tests {
             page: "第 1 / 1 页 · 7 项".into(),
             ..Default::default()
         };
-        app.set_data(data);
+        app.set_data(data.clone());
         capture("analysis");
         click(220., 218.);
         assert_eq!(action.get(), 10);
@@ -1420,6 +1435,28 @@ mod tests {
         assert_eq!(action.get(), 2);
         window.set_size(PhysicalSize::new(680, 520));
         capture("analysis-narrow");
+        let long = r"C:\开发工作区\桌面应用\内部工具\统计与计费\带有空格的 Windows 路径\历史数据\导入测试\示例项目\客户端";
+        data.analysis.can_back = true;
+        data.analysis.can_name = true;
+        data.analysis.parent_title = "客户端".into();
+        data.analysis.directory_path = long.into();
+        data.analysis.total = "15.0万 Token   ·   $1.80".into();
+        data.analysis.coverage = "直接确认 0  ·  按轮次推断 15.0万 Token".into();
+        data.analysis.rows = list(vec![AnalysisLine {
+            title: "核对导入结果".into(),
+            description: "Codex CLI · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35".into(),
+            tokens: "15.0万".into(),
+            cost: "$1.80".into(),
+            enabled: true,
+            short_id: "12ab34c1".into(),
+        }]);
+        data.analysis.page = "第 1 / 1 页 · 1 项".into();
+        app.set_data(data);
+        capture("directory-sessions");
+        click(605., 89.);
+        assert_eq!(COPIED.take(), long);
+        click(68., 50.);
+        assert_eq!(action.get(), 1);
     }
 
     #[test]

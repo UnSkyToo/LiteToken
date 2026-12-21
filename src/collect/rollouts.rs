@@ -164,6 +164,17 @@ pub(super) struct RolloutFile {
 }
 
 impl RolloutFile {
+    pub(super) fn name_key(source: &str, path: &Path, kind: RolloutKind) -> String {
+        let mut name = format!(
+            "{:016x}",
+            hash_bytes(rollout_name(path, kind).as_encoded_bytes())
+        );
+        if source == "claude" {
+            name.insert_str(0, "claude:");
+        }
+        name
+    }
+
     pub(super) fn open(
         store: &Store,
         file: &File,
@@ -171,17 +182,10 @@ impl RolloutFile {
         path: &Path,
         kind: RolloutKind,
     ) -> Result<Self, ScanError> {
-        let mut name = format!(
-            "{:016x}",
-            hash_bytes(rollout_name(path, kind).as_encoded_bytes())
-        );
         let source = key.split_once(':').map_or(key, |(source, _)| source);
-        if source == "claude" {
-            name.insert_str(0, "claude:");
-        }
         Ok(Self {
             namespace: format!("file-{key}"),
-            name,
+            name: Self::name_key(source, path, kind),
             stored: store.rollout_identity(key)?,
             compressed: matches!(kind, RolloutKind::Compressed),
             physical_id: file_id(file).map(|id| format!("{source}:{id}")),
