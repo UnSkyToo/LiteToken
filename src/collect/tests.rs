@@ -1129,8 +1129,8 @@ fn claude_v6_history_requires_matching_raw_and_published_counts_for_a_decrease()
         .unwrap();
         connection
             .execute(
-                "UPDATE sync_cursors SET state=replace(state,'rollout-v4:','rollout-v3:'),guard=?1",
-                [old_guard],
+                "UPDATE sync_cursors SET state=replace(state,?2,'rollout-v3:'),guard=?1",
+                rusqlite::params![old_guard, rollout_cursor_prefix(Source::Claude)],
             )
             .unwrap();
         connection.execute_batch(

@@ -1,10 +1,62 @@
 //! Claude messages can span many checkpoints. A changed prefix is reassembled
 //! in one transaction, while verified appends keep the normal batch limits.
+use super::rollouts::DigestReader;
 use super::{
-    BufRead, BufReader, Cursor, File, Fingerprint, Parser, RolloutFile, ScanError, Source,
-    SourceStats, Store, change, io, scan_lines, versioned_checkpoint,
+    BufReader, Cursor, File, Fingerprint, Parser, RolloutFile, ScanError, Source, SourceStats,
+    Store, change, io, scan_lines, versioned_checkpoint,
 };
 use crate::store::UsageBatch;
+
+/// V4 cursors can lack both keys, V5 can lack directories. Reconstruct the
+/// exact saved prefix in the normal scratch origin. A changed file falls
+/// through to ordinary replay, including truncation and rotation handling.
+pub(super) fn backfill_attribution(
+    store: &mut Store,
+    reader: &mut BufReader<File>,
+    rollout: &RolloutFile,
+    file_key: &str,
+    cursor: &mut Cursor,
+    stats: &mut SourceStats,
+    progress: &mut impl FnMut(&SourceStats),
+) -> Result<Fingerprint, ScanError> {
+    use std::io::Seek;
+
+    reader.rewind()?;
+    let mut reader = DigestReader {
+        inner: reader,
+        digest: Fingerprint::default(),
+    };
+    let batch = store.begin_batch()?;
+    let (end, _) = scan_lines(
+        &mut reader,
+        cursor.offset,
+        Parser::new(Source::Claude, "", None),
+        0,
+        |_, _, _, events, _| {
+            batch.write_ingested(events, Some(""))?;
+            progress(stats);
+            Ok(())
+        },
+    )?;
+    #[cfg(test)]
+    {
+        stats.claude_parsed_bytes += end;
+    }
+    if rollout.matches_saved_prefix(reader.digest) {
+        if end != cursor.offset {
+            return Err(ScanError::File);
+        }
+        batch.backfill_claude_attribution(rollout.physical_id().unwrap_or(file_key))?;
+        // Keep the original parser accumulator, namespace and byte offset.
+        cursor.state = format!(
+            "{}{}",
+            super::rollout_cursor_prefix(Source::Claude),
+            super::parser_state(Source::Claude, cursor),
+        );
+        batch.commit(file_key, cursor)?;
+    }
+    Ok(reader.digest)
+}
 
 // A missing stamp never authorizes the fast path, even when the saved guard
 // is empty (an unsupported filesystem or a partially committed scan).
@@ -145,31 +197,5 @@ impl Log<'_> {
             stats.claude_parsed_bytes += reader.digest.length() - start;
         }
         Ok(())
-    }
-}
-
-// Hash exactly what the parser consumed, including skipped and oversized lines.
-// Validation reads go directly to the inner reader so they don't extend the hash.
-struct DigestReader<'a> {
-    inner: &'a mut BufReader<File>,
-    digest: Fingerprint,
-}
-
-impl io::Read for DigestReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let count = self.inner.read(buf)?;
-        self.digest.include(&buf[..count]);
-        Ok(count)
-    }
-}
-
-impl BufRead for DigestReader<'_> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.inner.fill_buf()
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.digest.include(&self.inner.buffer()[..amount]);
-        self.inner.consume(amount);
     }
 }

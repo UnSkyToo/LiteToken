@@ -12,6 +12,18 @@ fn message(id: &str, session: &str, input: u64) -> String {
     format!("{line}\n")
 }
 
+fn legacy(db: &Connection) {
+    db.execute_batch(
+        "DELETE FROM event_attribution WHERE source='claude';
+         DELETE FROM claude_attribution;",
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE sync_cursors SET state=replace(state, ?1, 'rollout-v4:') WHERE cursor_key GLOB 'claude:*'",
+        [rollout_cursor_prefix(Source::Claude)],
+    ).unwrap();
+}
+
 fn page(db: &Path, paths: &SourcePaths, selection: Selection) -> Analysis {
     let reader = ReportReader::open(db).unwrap();
     let query = Query::default();
@@ -48,6 +60,120 @@ fn directory(source: Source, path: &str) -> Bucket {
         fingerprint(source, "directory", path),
         source.id()
     ))
+}
+
+#[test]
+fn both_claude_cursor_versions_backfill_only_verified_directories() {
+    for old in ["rollout-v4:", "claude-v5:"] {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("usage.sqlite3");
+        let logs = root.path().join("旧版 Claude");
+        fs::create_dir(&logs).unwrap();
+        let paths = SourcePaths {
+            claude: logs.display().to_string(),
+            ..absent_sources(root.path())
+        };
+        let mut store = Store::open(&db).unwrap();
+        let a = r"C:\样本 甲\工作区";
+        let b = r"D:\样本 乙\工作区";
+        let usage = |id: &str, cwd: &str| {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&message(id, "same", 10)).unwrap();
+            line["cwd"] = json!(cwd);
+            format!("{line}\n")
+        };
+        let log = logs.join("一.jsonl");
+        fs::write(
+            &log,
+            usage("one", a)
+                + &usage("one", a)
+                + &usage("two", b)
+                + &usage("shared", a)
+                + &usage("changed", a)
+                + &usage("relative", "./工作区")
+                + "{bad}\n",
+        )
+        .unwrap();
+        fs::write(logs.join("二.jsonl"), usage("shared", b)).unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let before = store.report(&Query::default()).unwrap().totals;
+        assert_eq!(before.total, Some(135));
+        let conn = Connection::open(&db).unwrap();
+        if old == "rollout-v4:" {
+            legacy(&conn);
+        } else {
+            conn.execute_batch(
+                "UPDATE claude_attribution SET directory_key=NULL;
+                UPDATE event_attribution SET directory_key=NULL;",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sync_cursors SET state=replace(state, ?1, ?2)",
+                [rollout_cursor_prefix(Source::Claude), old],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE claude_observations SET fragments=7 WHERE event_key='message:changed';
+             CREATE TRIGGER no_changes BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT,'rewrite'); END;"
+        ).unwrap();
+        let mut writer = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let tail = usage("new", a);
+        writer.write_all(&tail.as_bytes()[..12]).unwrap();
+        let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        assert_eq!(stats[0].changes, 0);
+        let result = page(&db, &paths, directories());
+        assert_eq!(result.matched, before);
+        assert_eq!(result.identified.total, Some(54));
+        assert_eq!(result.directory_paths.len(), 2);
+        for path in [a, b] {
+            assert_eq!(
+                result.directory_paths[&directory(Source::Claude, path)],
+                path
+            );
+        }
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .find(|e| e.key == Bucket::Conflict)
+                .unwrap()
+                .totals
+                .total,
+            Some(27)
+        );
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .find(|e| e.key == Bucket::Unknown)
+                .unwrap()
+                .totals
+                .total,
+            Some(54)
+        );
+        let sessions = page(&db, &paths, Selection::default());
+        assert_eq!(
+            sessions.group_count,
+            if old == "rollout-v4:" { 2 } else { 1 }
+        );
+        assert!(sessions.directory_paths.is_empty());
+        let unknown = page(&db, &absent_sources(root.path()), directories());
+        assert!(unknown.directory_paths.is_empty());
+        assert_eq!(unknown.matched, before);
+        let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        assert_eq!(stats[0].claude_parsed_bytes, 0);
+        writer.write_all(&tail.as_bytes()[12..]).unwrap();
+        let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        assert_eq!(stats[0].claude_parsed_bytes, tail.len() as u64);
+        let result = page(&db, &paths, directories());
+        assert_eq!(result.identified.total, Some(81));
+        assert_eq!(result.matched.total, Some(162));
+        drop(store);
+        drop(conn);
+        let data = fs::read(db).unwrap();
+        assert!(memchr::memmem::find(&data, "样本 甲".as_bytes()).is_none());
+    }
 }
 
 #[test]
@@ -126,6 +252,142 @@ fn codex_matches_full_paths_from_state_or_the_original_turn_in_plain_and_archive
     assert_eq!(details.directory_paths.len(), 1);
     assert_eq!(details.directory_paths[&directory(Source::Codex, b)], b);
     assert_eq!(details.matched.total, Some(60));
+}
+
+#[test]
+fn backfill_is_atomic_preserves_usage_and_resumes_at_the_old_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("旧 会话.jsonl");
+    let path = temp.path().join("history.sqlite3");
+    let paths = SourcePaths {
+        claude: log.display().to_string(),
+        ..absent_sources(temp.path())
+    };
+    let mut store = Store::open(&path).unwrap();
+    let body = message("a", "s", 1)
+        + &message("a", "s", 20)
+        + &message("b", "s", 10)
+        + "{bad}\n"
+        + &claude("unknown", 2)
+        + "\n";
+    fs::write(&log, &body).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let key = file_key(Source::Claude, &log);
+    let before = store.report(&Query::default()).unwrap().totals;
+    assert_eq!((before.records, before.total), (3, Some(83)));
+    assert!(before.estimated_usd.is_some());
+    let db = Connection::open(&path).unwrap();
+    legacy(&db);
+    let old = store.cursor(&key).unwrap().unwrap();
+    let generation = || {
+        db.query_row("SELECT generation FROM report_version", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let start = generation();
+    db.execute_batch(
+        "CREATE TRIGGER no_rewrite BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT,'rewrite'); END;
+         CREATE TRIGGER no_insert BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT,'insert'); END;
+         CREATE TRIGGER no_delete BEFORE DELETE ON usage_events BEGIN SELECT RAISE(ABORT,'delete'); END;
+         CREATE TRIGGER fail BEFORE UPDATE ON sync_cursors BEGIN SELECT RAISE(ABORT,'stop'); END;"
+    ).unwrap();
+    assert!(synchronize(&mut store, &paths, |_, _| {}).is_err());
+    assert_eq!(generation(), start);
+    assert_eq!(store.cursor(&key).unwrap().unwrap().state, old.state);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM claude_attribution", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER fail;").unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let tail = message("c", "s", 3);
+    writer.write_all(&tail.as_bytes()[..32]).unwrap();
+    let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    assert_eq!(
+        (stats[0].changes, stats[0].claude_parsed_bytes),
+        (0, old.offset)
+    );
+    let cursor = store.cursor(&key).unwrap().unwrap();
+    assert_eq!(cursor.offset, old.offset);
+    assert_eq!(
+        parser_state(Source::Claude, &cursor),
+        parser_state(Source::Claude, &old)
+    );
+    assert_eq!(store.report(&Query::default()).unwrap().totals, before);
+    let after = generation();
+    assert!(after > start);
+    let result = page(&path, &paths, Selection::default());
+    assert_eq!(
+        (result.identified.records, result.identified.total),
+        (2, Some(64))
+    );
+    assert_eq!(result.rows[0].key, bucket(Source::Claude, "s"));
+    let stats = synchronize_with_verification(&mut store, &paths, true, |_, _| {}).unwrap();
+    assert_eq!(stats[0].claude_parsed_bytes, 0);
+    assert_eq!(generation(), after);
+    db.execute_batch("DROP TRIGGER no_rewrite; DROP TRIGGER no_delete; DROP TRIGGER no_insert;")
+        .unwrap();
+    writer.write_all(&tail.as_bytes()[32..]).unwrap();
+    let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    assert_eq!(stats[0].claude_parsed_bytes, tail.len() as u64);
+    let result = page(&path, &paths, Selection::default());
+    assert_eq!(
+        (result.identified.records, result.matched.total),
+        (3, Some(103))
+    );
+}
+
+#[test]
+fn old_claude_files_need_matching_evidence_and_conflicting_copies_stay_separate() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("history.sqlite3");
+    let logs = temp.path().join("历史 目录");
+    fs::create_dir(&logs).unwrap();
+    let paths = SourcePaths {
+        claude: logs.display().to_string(),
+        ..absent_sources(temp.path())
+    };
+    let mut store = Store::open(&path).unwrap();
+    let one = logs.join("one.jsonl");
+    let two = logs.join("two.jsonl");
+    fs::write(
+        &one,
+        message("shared", "aa", 100) + &message("solo", "aa", 25) + &message("stale", "aa", 3),
+    )
+    .unwrap();
+    fs::write(&two, message("shared", "bb", 100)).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let before = store.report(&Query::default()).unwrap().totals;
+    let db = Connection::open(&path).unwrap();
+    legacy(&db);
+    db.execute_batch("UPDATE claude_observations SET fragments=2 WHERE event_key='message:stale'")
+        .unwrap();
+    let offline = temp.path().join("offline");
+    fs::rename(&two, &offline).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let partial = page(&path, &paths, Selection::default());
+    assert_eq!(partial.identified.records, 2);
+    fs::rename(&offline, &two).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let result = page(&path, &paths, Selection::default());
+    assert_eq!(result.matched, before);
+    assert_eq!(result.identified.total, Some(42));
+    assert_eq!(result.rows[0].key, Bucket::Conflict);
+    assert_eq!(result.rows[2].key, Bucket::Unknown);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM claude_observations WHERE origin=''",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]

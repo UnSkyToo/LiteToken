@@ -365,7 +365,8 @@ fn scan_file(
     let mut reuse_stable_scope = false;
     if source == Source::Claude {
         let origin = rollout.physical_id().unwrap_or(file_key);
-        if !current_format
+        let old_prefix = old_claude_state(&cursor.state).is_some();
+        if !(current_format || old_prefix)
             || cursor.offset == 0
             || !rollout.cursor_matches_handle()
             || !rollout.has_prefix_at(cursor.offset)
@@ -376,8 +377,20 @@ fn scan_file(
             // Older databases and stale paths of a moved file lack evidence
             // that the physical file's fragments belong to this checkpoint.
             if store.claude_prefix_matches(origin, file_key)? {
-                let reusable = claude_stamp.as_deref().filter(|_| cursor.offset == size);
-                checked_prefix = claude::verify_prefix(&mut reader, &cursor, reusable, stats)?;
+                checked_prefix = if old_prefix {
+                    Some(claude::backfill_attribution(
+                        store,
+                        &mut reader,
+                        &rollout,
+                        file_key,
+                        &mut cursor,
+                        stats,
+                        progress,
+                    )?)
+                } else {
+                    let reusable = claude_stamp.as_deref().filter(|_| cursor.offset == size);
+                    claude::verify_prefix(&mut reader, &cursor, reusable, stats)?
+                };
                 if checked_prefix.is_none() {
                     return Ok(());
                 }
@@ -743,11 +756,17 @@ fn checkpoint(parser: &Parser, offset: u64) -> Cursor {
     }
 }
 
+fn old_claude_state(state: &str) -> Option<&str> {
+    state
+        .strip_prefix("rollout-v4:")
+        .or_else(|| state.strip_prefix("claude-v5:"))
+}
+
 fn rollout_cursor_prefix(source: Source) -> &'static str {
     if source == Source::Codex {
         "rollout-v5:"
     } else {
-        "rollout-v4:"
+        "claude-v6:"
     }
 }
 
@@ -761,6 +780,7 @@ fn parser_state(source: Source, cursor: &Cursor) -> &str {
     cursor
         .state
         .strip_prefix(rollout_cursor_prefix(source))
+        .or_else(|| old_claude_state(&cursor.state))
         .unwrap_or(&cursor.state)
 }
 

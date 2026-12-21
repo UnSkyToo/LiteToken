@@ -130,6 +130,53 @@ impl Observation {
 }
 
 impl UsageBatch<'_> {
+    /// Only add missing evidence. Do not run the revision writer for an
+    /// unchanged prefix: retained historical counters may exceed that prefix.
+    pub(crate) fn backfill_claude_attribution(&self, origin: &str) -> rusqlite::Result<()> {
+        self.0.execute(
+            "INSERT INTO claude_attribution(event_key, origin, pending, session_key, directory_key)
+             SELECT s.event_key, ?1, 0, a.session_key, a.directory_key
+             FROM claude_observations s
+             JOIN claude_attribution a ON a.event_key=s.event_key AND a.origin='' AND a.pending=0
+             JOIN claude_observations old ON old.event_key=s.event_key AND old.origin=?1
+             WHERE s.origin='' AND (a.session_key IS NOT NULL OR a.directory_key IS NOT NULL)
+               AND (s.fragments,s.timestamp,s.model,s.input_tokens,s.output_tokens,s.reported_total,
+                    s.cache_read_tokens,s.cache_write_tokens,s.cache_write_extended_tokens)
+                IS (old.fragments,old.timestamp,old.model,old.input_tokens,old.output_tokens,old.reported_total,
+                    old.cache_read_tokens,old.cache_write_tokens,old.cache_write_extended_tokens)
+               AND NOT EXISTS (SELECT 1 FROM claude_pending p WHERE p.origin=?1 AND p.event_key=s.event_key)
+               AND NOT EXISTS (SELECT 1 FROM claude_unverified u WHERE u.event_key=s.event_key)
+             ON CONFLICT(event_key,origin,pending) DO UPDATE SET
+                session_key=COALESCE(session_key, excluded.session_key),
+                directory_key=COALESCE(directory_key, excluded.directory_key)
+             WHERE session_key IS NULL OR directory_key IS NULL",
+            [origin],
+        )?;
+        // As in merge_copy, a zero-only copy cannot claim someone else's
+        // published counters. Merge sessions and directories independently.
+        self.0.execute(
+            "INSERT INTO event_attribution(source,event_key,session_key,directory_key)
+             SELECT 'claude', s.event_key, a.session_key, a.directory_key
+             FROM claude_observations s
+             JOIN claude_attribution a ON a.event_key=s.event_key AND a.origin=?1 AND a.pending=0
+             JOIN usage_events u ON u.source='claude' AND u.event_key=s.event_key
+             WHERE s.origin=?1 AND (a.session_key IS NOT NULL OR a.directory_key IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM claude_observations staged
+                           WHERE staged.origin='' AND staged.event_key=s.event_key)
+               AND (s.input_tokens>?2 OR s.output_tokens>?2 OR s.reported_total>?2
+                    OR s.cache_read_tokens>?2 OR s.cache_write_tokens>?2 OR s.cache_write_extended_tokens>?2)
+             ON CONFLICT(source,event_key) DO UPDATE SET
+                session_key=CASE WHEN session_key<>excluded.session_key THEN ''
+                                 ELSE COALESCE(session_key,excluded.session_key) END,
+                directory_key=CASE WHEN directory_key<>excluded.directory_key THEN ''
+                                   ELSE COALESCE(directory_key,excluded.directory_key) END",
+            params![origin, encode_count(Some(0))],
+        )?;
+        self.0
+            .execute("DELETE FROM claude_observations WHERE origin=''", [])?;
+        Ok(())
+    }
+
     pub(crate) fn record_claude_prefix(&self, origin: &str, key: &str) -> rusqlite::Result<()> {
         self.0
             .prepare_cached(

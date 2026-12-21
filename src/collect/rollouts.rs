@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,32 @@ impl Fingerprint {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         Ok(fingerprint)
+    }
+}
+
+// Hash exactly what the parser consumed, including skipped and oversized lines.
+// Validation reads go directly to the inner reader so they don't extend the hash.
+pub(super) struct DigestReader<'a, R = File> {
+    pub inner: &'a mut BufReader<R>,
+    pub digest: Fingerprint,
+}
+
+impl<R: Read> Read for DigestReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.digest.include(&buf[..count]);
+        Ok(count)
+    }
+}
+
+impl<R: Read> BufRead for DigestReader<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.digest.include(&self.inner.buffer()[..amount]);
+        self.inner.consume(amount);
     }
 }
 
