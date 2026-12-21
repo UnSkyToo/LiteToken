@@ -93,6 +93,7 @@ pub(crate) struct CodexFork {
     pub cutoff: u64,
 }
 
+#[derive(Clone)]
 pub(crate) struct CodexResponse {
     pub thread: String,
     pub ordinal: u64,

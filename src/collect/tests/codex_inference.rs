@@ -7,6 +7,8 @@ use crate::store::{
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+mod lineage;
+
 const A: &str = r"C:\开发 项目\客户端";
 const B: &str = r"D:\开发 项目\客户端";
 
@@ -260,9 +262,9 @@ fn disabled_and_mixed_inferences_reconcile_across_drilldown_and_archive_upgrade(
     assert_eq!(before.direct.total, Some(10));
     assert_eq!(
         before.inference_totals.each_ref().map(|t| t.total),
-        [Some(4), Some(4), Some(12)]
+        [Some(4), Some(4), Some(12), None, None, None]
     );
-    assert_eq!(before.rows[0].inference_counts, [1, 1, 1]);
+    assert_eq!(before.rows[0].inference_counts, [1, 1, 1, 0, 0, 0]);
     let without_agents = f.load(Selection {
         exclude_agents: true,
         ..directories()

@@ -140,6 +140,10 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
     let actual = schema(db).map_err(db_error)?;
     let missing = expected.difference(&actual).any(|(kind, name, _)| {
         let introduced = match name.as_str() {
+            "codex_recovery"
+            | "codex_review"
+            | "retire_codex_recovery"
+            | "revise_codex_recovery" => 12,
             "codex_inference_files"
             | "codex_inference_events"
             | "codex_turn_context"
@@ -281,7 +285,20 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
          UNION ALL
          SELECT stamp,NULL,stamp<>'' AND cursor_key GLOB 'codex:*'
              AND EXISTS(SELECT 1 FROM sync_cursors c WHERE c.cursor_key=f.cursor_key)
-         FROM codex_inference_files f",
+         FROM codex_inference_files f
+         UNION ALL
+         SELECT session_key,directory_key,session_key<>'' AND directory_key<>'' AND
+             ((kind=4 AND (event_key GLOB 'response:36:*' OR event_key GLOB 'snapshot:36:*'))
+              OR (kind=5 AND event_key GLOB 'snapshot:36:*')
+              OR (kind=6 AND (event_key GLOB 'response:36:*' OR event_key GLOB 'snapshot:36:*')))
+             AND EXISTS(SELECT 1 FROM usage_events u WHERE u.source='codex' AND u.event_key=h.event_key)
+         FROM codex_recovery h
+         UNION ALL
+         SELECT session_key,directory_key,session_key<>'' AND directory_key<>''
+            AND typeof(proof)='text' AND length(proof)=32 AND proof NOT GLOB '*[^0-9a-f]*'
+            AND typeof(children)='integer' AND children>0 AND confirmed IN (0,1)
+            AND EXISTS(SELECT 1 FROM codex_recovery h WHERE h.kind=6 AND h.session_key=r.session_key AND h.directory_key=r.directory_key)
+         FROM codex_review r",
         )
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;

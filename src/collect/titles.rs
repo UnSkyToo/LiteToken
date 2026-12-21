@@ -38,6 +38,12 @@ pub(crate) fn load(
                         .filter(|_| selection.dimension == dimension)
                         .map(|row| &row.key),
                 )
+                .chain(
+                    page.reviews
+                        .iter()
+                        .filter(|_| dimension == Dimension::Directory)
+                        .map(|r| &r.directory),
+                )
                 .filter_map(|bucket| Some((bucket.key_for(source)?, bucket)))
                 .collect::<BTreeMap<_, _>>()
         };

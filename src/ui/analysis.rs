@@ -302,7 +302,7 @@ fn coverage(known: &Totals, total: &Totals) -> String {
     }
 }
 
-fn directory_summary(result: &Analysis, cost: bool) -> String {
+fn directory_summary(result: &Analysis, cost: bool) -> (String, String) {
     let value = |totals: &Totals| {
         if cost {
             if totals.records == 0 {
@@ -319,17 +319,29 @@ fn directory_summary(result: &Analysis, cost: bool) -> String {
         }
     };
     let mut line = format!("直接确认 {}", value(&result.direct));
+    let mut extra = Vec::new();
     for method in Inference::ALL {
         let totals = &result.inference_totals[method as usize];
         if totals.records > 0 {
             let item = format!("{} {}", method_name(method), value(totals));
-            line.push_str(&format!("  ·  {item}"));
+            if matches!(
+                method,
+                Inference::History | Inference::Agreement | Inference::Manual
+            ) {
+                extra.push(item);
+            } else {
+                line.push_str(&format!("  ·  {item}"));
+            }
         }
     }
     if !cost {
         line.push_str(" Token");
     }
-    line
+    let mut extra = extra.join("  ·  ");
+    if !cost && !extra.is_empty() {
+        extra.push_str(" Token")
+    }
+    (line, extra)
 }
 
 fn method_name(method: Inference) -> &'static str {
@@ -337,6 +349,9 @@ fn method_name(method: Inference) -> &'static str {
         Inference::Session => "按会话推断",
         Inference::Turn => "按轮次推断",
         Inference::Agent => "子代理启动目录推断",
+        Inference::History => "历史继承推断",
+        Inference::Agreement => "父子目录一致推断",
+        Inference::Manual => "人工确认",
     }
 }
 
@@ -357,6 +372,9 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
             Inference::Session => "会话",
             Inference::Turn => "轮次",
             Inference::Agent => "子代理",
+            Inference::History => "继承",
+            Inference::Agreement => "父子一致",
+            Inference::Manual => "人工确认",
         };
         parts.push(format!("{label} {n}"));
     }
@@ -364,6 +382,8 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
         "直接确认".into()
     } else if parts.len() > 2 {
         format!("{} 种来源 · {} 条", parts.len(), counts.iter().sum::<u64>())
+    } else if counts[Inference::Manual as usize] != 0 {
+        parts.join(" / ")
     } else {
         format!("推断 · {}", parts.join(" / "))
     }
@@ -467,7 +487,9 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     }
     view.total = total.into();
     view.coverage = if directory || in_directory {
-        directory_summary(result, choice.cost)
+        let (first, second) = directory_summary(result, choice.cost);
+        view.extra_coverage = second.into();
+        first
     } else if events {
         format!("{} 条明细 · 按时间倒序", result.group_count)
     } else {

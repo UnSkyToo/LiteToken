@@ -1,0 +1,333 @@
+use super::*;
+
+const P: &str = "10000000-0000-4000-8000-000000000001";
+const S: &str = "20000000-0000-4000-8000-000000000002";
+const R: &str = "30000000-0000-4000-8000-000000000003";
+const T: &str = "40000000-0000-4000-8000-000000000004";
+const AT: &str = "2026-12-02T03:00:00Z";
+fn stamp() -> i64 {
+    chrono::DateTime::parse_from_rfc3339(AT)
+        .unwrap()
+        .timestamp()
+}
+
+fn cached(f: &mut Fixture, cache: &mut LineageCache) {
+    let stats = synchronize_cached(&mut f.store, &f.paths, false, cache, |_, _| {}).unwrap();
+    assert_eq!(stats[1].io_errors, 0);
+}
+
+fn setup() -> (Fixture, Connection) {
+    let f = Fixture::new();
+    f.state
+        .execute_batch("ALTER TABLE threads ADD COLUMN source TEXT")
+        .unwrap();
+    let db = Connection::open(Path::new(&f.paths.codex).join("thread_history_1.sqlite")).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL;
+        CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY,next_rollout_ordinal INTEGER,next_rollout_byte_offset INTEGER);
+        CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,rollout_ordinal INTEGER,rollout_end_ordinal INTEGER,
+            rollout_byte_offset INTEGER,rollout_end_byte_offset INTEGER,started_at INTEGER,completed_at INTEGER);").unwrap();
+    (f, db)
+}
+
+fn header(id: &str, n: u64) -> Value {
+    json!({"type":"session_meta","timestamp":AT,"ordinal":n,"payload":{
+        "id":id,"session_id":id,"history_mode":"paginated","timestamp":AT,"cwd":A}})
+}
+fn continuation(id: &str, base: &str, n: u64, end: usize) -> Value {
+    let mut h = header(id, n);
+    h["payload"]["history_base"] =
+        json!({"thread_id":base,"end_ordinal_exclusive":n,"end_byte_offset":end});
+    h
+}
+fn register(f: &Fixture, s: &str, r: &str) -> PathBuf {
+    let tail = if r == s { s.into() } else { format!("{s}_{r}") };
+    let p = f
+        .logs
+        .join(format!("rollout-2026-12-02T03-00-00-{tail}.jsonl"));
+    f.state
+        .execute(
+            "INSERT OR REPLACE INTO threads VALUES(?1,?2,?3,?4,?5)",
+            params![
+                s,
+                p.to_string_lossy(),
+                stamp(),
+                format!(r"\\?\{A}"),
+                r#"{"subagent":{"other":"synthetic"}}"#
+            ],
+        )
+        .unwrap();
+    p
+}
+fn project(db: &Connection, r: &str, rows: &[Value], begin: Option<usize>) {
+    let n = rows[0]["ordinal"].as_i64().unwrap();
+    let end = n + rows.len() as i64;
+    let size = lines(rows).len() as i64;
+    db.execute(
+        "INSERT OR REPLACE INTO thread_history_projection_state VALUES(?1,?2,?3)",
+        params![r, end, size],
+    )
+    .unwrap();
+    if let Some(i) = begin {
+        db.execute(
+            "INSERT INTO thread_turns VALUES(?1,'turn',?2,?3,?4,?5,?6,?7)",
+            params![
+                r,
+                n + i as i64,
+                end - 1,
+                lines(&rows[..i]).len() as i64,
+                size,
+                stamp(),
+                stamp() + 59
+            ],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() {
+    let (mut f, db) = setup();
+    let root = [header(S, 0)];
+    let prefix = lines(&root);
+    let path = register(&f, S, S).with_extension("jsonl.zst");
+    fs::write(&path, archive(prefix.as_bytes())).unwrap();
+    project(&db, S, &root, None);
+    let mut close = snapshot(5);
+    close["payload"]["info"]["total_token_usage"] = json!({"input_tokens":30,"output_tokens":5});
+    let rows = [
+        continuation(S, S, 1, prefix.len()),
+        edge("task_started", "turn", 2),
+        ctx("turn", A, 3),
+        json!({"type":"token_usage_record","ordinal":4,"timestamp":"2026-12-02T03:00:05Z",
+            "payload":{"response_id":"r","thread_id":S,"turn_id":"turn","model":"gpt-5.4",
+            "usage":{"input_tokens":5,"output_tokens":1},"thread_token_usage":{"input_tokens":20,"output_tokens":1}}}),
+        close,
+        edge("task_complete", "turn", 6),
+    ];
+    let p = register(&f, S, R);
+    let text = lines(&rows);
+    fs::write(&p, &text[..text.len() - 1]).unwrap();
+    project(&db, R, &rows, Some(1));
+    f.sync();
+    assert_eq!(f.load(directories()).inferred.records, 0);
+    writeln!(fs::OpenOptions::new().append(true).open(&p).unwrap()).unwrap();
+    let mut cache = LineageCache::default();
+    cached(&mut f, &mut cache);
+    let full = f.load(directories());
+    assert_eq!((full.matched.records, full.matched.total), (2, Some(12)));
+    assert_eq!(
+        full.inference_totals[Inference::History as usize],
+        full.matched
+    );
+    assert_eq!(full.direct.records, 0);
+    assert_eq!(
+        f.load(Selection {
+            confirmed_only: true,
+            ..directories()
+        })
+        .identified
+        .records,
+        0
+    );
+    let directory = Some(full.rows[0].key.clone());
+    let sessions = f.load(Selection {
+        directory: directory.clone(),
+        ..Default::default()
+    });
+    assert_eq!(sessions.identified, full.matched);
+    let page = f.load(Selection {
+        directory,
+        session: Some(sessions.rows[0].key.clone()),
+        ..Default::default()
+    });
+    assert_eq!(
+        page.inferred_events.values().copied().collect::<Vec<_>>(),
+        [Inference::History; 2]
+    );
+    let reader = ReportReader::open(&f.db()).unwrap();
+    let version = || {
+        reader
+            .report_interruptible(&Query::default(), false, || false)
+            .unwrap()
+            .unwrap()
+            .0
+    };
+    let old = version();
+    cached(&mut f, &mut cache);
+    assert_eq!(old, version());
+    assert_eq!(f.load(directories()).inferred, full.matched);
+    db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset+1")
+        .unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).inferred.records, 0);
+    db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset-1")
+        .unwrap();
+    let next = [continuation(S, R, 7, text.len())];
+    fs::write(register(&f, S, T), lines(&next)).unwrap();
+    project(&db, T, &next, None);
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).inferred, full.matched);
+    // A new head cuts the previous turn before its last row, reusing the ordinal.
+    let next = [continuation(S, R, 6, lines(&rows[..5]).len())];
+    fs::write(register(&f, S, T), lines(&next)).unwrap();
+    project(&db, T, &next, None);
+    cached(&mut f, &mut cache);
+    let truncated = f.load(directories());
+    assert_eq!(truncated.identified.records, 0);
+    assert_eq!(truncated.matched, full.matched);
+}
+
+#[test]
+fn changing_an_index_or_losing_a_source_invalidates_warm_hints() {
+    let (mut f, db) = setup();
+    let prefix = [header(S, 0)];
+    let file = register(&f, S, S);
+    fs::write(&file, lines(&prefix)).unwrap();
+    project(&db, S, &prefix, None);
+    let rows = [
+        continuation(S, S, 1, lines(&prefix).len()),
+        edge("turn_started", "turn", 2),
+        ctx("turn", A, 3),
+        snapshot(4),
+        edge("turn_completed", "turn", 5),
+    ];
+    let path = register(&f, S, R);
+    fs::write(&path, lines(&rows)).unwrap();
+    project(&db, R, &rows, Some(1));
+    let mut cache = LineageCache::default();
+    cached(&mut f, &mut cache);
+    let full = f.load(directories());
+    assert_eq!(full.identified.total, Some(5));
+    db.execute(
+        "UPDATE thread_history_projection_state SET next_rollout_ordinal=5 WHERE thread_id=?1",
+        [R],
+    )
+    .unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified.records, 0);
+    project(&db, R, &rows, None);
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified, full.matched);
+    db.execute("INSERT INTO thread_turns SELECT ?1,turn_id,rollout_ordinal,rollout_end_ordinal,rollout_byte_offset,rollout_end_byte_offset,started_at,completed_at FROM thread_turns",[T]).unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified.records, 0);
+    db.execute("DELETE FROM thread_turns WHERE thread_id=?1", [T])
+        .unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified, full.matched);
+    fs::rename(&file, file.with_extension("away")).unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified.records, 0);
+    fs::rename(file.with_extension("away"), &file).unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified, full.matched);
+    fs::write(&path, lines(&rows).replace("\"turn_context\"", "{bad}")).unwrap();
+    cached(&mut f, &mut cache);
+    let bad = f.load(directories());
+    assert_eq!(bad.identified.records, 0);
+    assert_eq!(bad.matched, full.matched);
+}
+
+#[test]
+fn fork_uses_physical_prefix_and_logical_parent_and_rejects_bad_boundaries() {
+    let (mut f, db) = setup();
+    let root = [header(P, 0)];
+    let mid = [continuation(P, P, 1, lines(&root).len())];
+    fs::write(register(&f, P, P), lines(&root)).unwrap();
+    fs::write(register(&f, P, R), lines(&mid)).unwrap();
+    project(&db, P, &root, None);
+    project(&db, R, &mid, None);
+    let mut h = continuation(S, R, 2, lines(&mid).len());
+    h["payload"]["forked_from_id"] = json!(P);
+    h["payload"]["forked_from_ordinal_exclusive"] = json!(2);
+    let mut rows = [
+        h,
+        edge("task_started", "turn", 3),
+        ctx("turn", A, 4),
+        snapshot(5),
+        edge("turn_completed", "turn", 6),
+    ];
+    let path = register(&f, S, S);
+    fs::write(&path, lines(&rows)).unwrap();
+    project(&db, S, &rows, Some(1));
+    f.sync();
+    let full = f.load(directories());
+    assert_eq!(
+        full.inference_totals[Inference::History as usize].total,
+        Some(6)
+    );
+    rows[0]["payload"]["history_base"]["end_byte_offset"] = json!(lines(&mid).len() - 1);
+    fs::write(&path, lines(&rows)).unwrap();
+    f.sync();
+    let bad = f.load(directories());
+    assert_eq!(bad.matched, full.matched);
+    assert_eq!(bad.identified.records, 0);
+}
+
+#[test]
+fn mixed_metadata_uses_only_new_child_turns_and_retracts_on_either_side() {
+    let (mut f, db) = setup();
+    register(&f, P, P);
+    f.state
+        .execute("INSERT INTO thread_spawn_edges VALUES(?1,?2)", [S, P])
+        .unwrap();
+    let mut h = header(S, 0);
+    for (key, value) in [
+        ("session_id", json!(P)),
+        ("parent_thread_id", json!(P)),
+        ("forked_from_id", json!(P)),
+        ("subagent_history_start_ordinal", json!(3)),
+        (
+            "source",
+            json!({"subagent":{"thread_spawn":{"parent_thread_id":P}}}),
+        ),
+    ] {
+        h["payload"][key] = value
+    }
+    let rows = [
+        h,
+        header(P, 1),
+        snapshot(2),
+        edge("turn_started", "turn", 3),
+        ctx("turn", A, 4),
+        snapshot(5),
+        edge("turn_aborted", "turn", 6),
+    ];
+    fs::write(register(&f, S, S), lines(&rows)).unwrap();
+    project(&db, S, &rows, Some(3));
+    f.sync();
+    let full = f.load(directories());
+    assert_eq!(full.matched.total, Some(9));
+    assert_eq!(
+        full.inference_totals[Inference::Agreement as usize].total,
+        Some(6)
+    );
+    assert_eq!(full.identified.total, Some(6));
+    assert_eq!(
+        f.load(Selection {
+            exclude_agents: true,
+            ..directories()
+        })
+        .identified
+        .records,
+        0
+    );
+    for id in [S, P] {
+        f.state
+            .execute("UPDATE threads SET cwd=?1 WHERE id=?2", [B, id])
+            .unwrap();
+        f.sync();
+        assert_eq!(f.load(directories()).identified.records, 0);
+        f.state
+            .execute("UPDATE threads SET cwd=?1 WHERE id=?2", [A, id])
+            .unwrap();
+        f.sync();
+        assert_eq!(f.load(directories()).identified.total, Some(6));
+    }
+    f.state
+        .execute("DELETE FROM thread_spawn_edges", [])
+        .unwrap();
+    f.sync();
+    assert_eq!(f.load(directories()).identified.records, 0);
+    assert_eq!(f.load(directories()).matched, full.matched);
+}

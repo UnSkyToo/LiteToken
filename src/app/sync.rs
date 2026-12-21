@@ -78,6 +78,7 @@ pub(super) struct SyncWorker {
     directory: PathBuf,
     settings: Arc<Mutex<SettingsState>>,
     store: Option<Store>,
+    lineage: collect::LineageCache,
     updates: UpdateSender,
     pending: Arc<Mutex<Option<bool>>>,
     requests: Receiver<()>,
@@ -105,6 +106,7 @@ impl SyncWorker {
                 requests,
                 last_sync: None,
                 store: None,
+                lineage: Default::default(),
             },
         )
     }
@@ -206,8 +208,12 @@ impl SyncWorker {
             return;
         }
         let result = self.store.as_mut().and_then(|store| {
-            let result =
-                collect::synchronize_with_verification(store, &paths, forced, |source, stats| {
+            let result = collect::synchronize_cached(
+                store,
+                &paths,
+                forced,
+                &mut self.lineage,
+                |source, stats| {
                     self.updates.publish_sync(
                         &self.settings,
                         generation,
@@ -217,7 +223,8 @@ impl SyncWorker {
                             changes: stats.changes,
                         },
                     );
-                });
+                },
+            );
             // Coalesce all batches for the same hour. Dirty hours remain
             // readable from their events if maintenance is interrupted.
             let result = result.and_then(|stats| {

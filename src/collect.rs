@@ -13,12 +13,14 @@ mod change;
 mod claude;
 mod codex;
 mod codex_inference;
+mod codex_lineage;
 mod legacy;
 mod native;
 #[cfg(test)]
 mod reconciliation_tests;
 mod rollouts;
 pub(crate) mod titles;
+pub(crate) use codex_lineage::LineageCache;
 pub(crate) use rollouts::file_id;
 
 use legacy::{
@@ -74,10 +76,27 @@ pub(crate) fn synchronize(
     synchronize_with_verification(store, paths, false, progress)
 }
 
+#[cfg(test)]
 pub(crate) fn synchronize_with_verification(
     store: &mut Store,
     paths: &SourcePaths,
     verify_contents: bool,
+    progress: impl FnMut(Source, &SourceStats),
+) -> rusqlite::Result<SyncStats> {
+    synchronize_cached(
+        store,
+        paths,
+        verify_contents,
+        &mut LineageCache::default(),
+        progress,
+    )
+}
+
+pub(crate) fn synchronize_cached(
+    store: &mut Store,
+    paths: &SourcePaths,
+    verify_contents: bool,
+    lineage: &mut LineageCache,
     mut progress: impl FnMut(Source, &SourceStats),
 ) -> rusqlite::Result<SyncStats> {
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
@@ -129,6 +148,10 @@ pub(crate) fn synchronize_with_verification(
             stats.conflicts = store.claude_conflicts()?;
         } else if source == Source::Codex {
             codex_inference::sync(store, &paths.codex, &files, stats, &mut report)?;
+            if verify_contents {
+                lineage.clear()
+            }
+            codex_lineage::sync(store, &paths.codex, &files, lineage, || report(stats))?;
         }
     }
     Ok(result)

@@ -29,15 +29,28 @@ pub enum Inference {
     Session,
     Turn,
     Agent,
+    History,
+    Agreement,
+    Manual,
 }
 
 impl Inference {
-    pub const ALL: [Self; 3] = [Self::Session, Self::Turn, Self::Agent];
+    pub const ALL: [Self; 6] = [
+        Self::Session,
+        Self::Turn,
+        Self::Agent,
+        Self::History,
+        Self::Agreement,
+        Self::Manual,
+    ];
     fn from_code(code: i64) -> Option<Self> {
         match code {
             1 => Some(Self::Session),
             2 => Some(Self::Turn),
             3 => Some(Self::Agent),
+            4 => Some(Self::History),
+            5 => Some(Self::Agreement),
+            6 => Some(Self::Manual),
             _ => None,
         }
     }
@@ -101,6 +114,7 @@ pub struct Selection {
     /// Exclude directory inferences without dropping usage.
     pub confirmed_only: bool,
     pub exclude_agents: bool,
+    pub review: bool,
     pub page: usize,
 }
 
@@ -140,8 +154,22 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DirectoryReview {
+    pub session: Bucket,
+    pub directory: Bucket,
+    pub first: i64,
+    pub last: i64,
+    pub records: i64,
+    pub children: i64,
+    pub confirmed: bool,
+    pub(super) proof: String,
+}
+
 #[derive(Debug, Default)]
 pub struct Analysis {
+    pub reviews: Vec<DirectoryReview>,
+    pub pending_reviews: i64,
     pub rows: Vec<Entry>,
     /// Populated by the desktop reader only, after the usage snapshot closes.
     pub session_names: BTreeMap<Bucket, String>,
@@ -254,6 +282,14 @@ impl ReportReader {
             }));
         }
         let schema = migrations::schema_version(&db)?;
+        if selection.review {
+            let mut page = Analysis::default();
+            if schema >= 12 {
+                super::codex_lineage::reviews(&db, selection.page, &mut page)?;
+            }
+            db.commit()?;
+            return Ok(Some(page));
+        }
         let saved = if history::has_saved_history(&db)? {
             history::saved_history(&db, query)?
         } else {
@@ -266,6 +302,7 @@ impl ReportReader {
             saved: &saved,
             attributed: schema >= 9,
             extended: schema >= 11,
+            recovery: schema >= 12,
             infer: schema >= 10
                 && !selection.confirmed_only
                 && (selection.dimension == Dimension::Directory || selection.directory.is_some())
@@ -274,7 +311,17 @@ impl ReportReader {
                     .as_deref()
                     .is_none_or(|tool| tool == Source::Codex.id()),
         };
-        let result = scan.run(&db, &mut should_yield)?;
+        let mut result = scan.run(&db, &mut should_yield)?;
+        if schema >= 12
+            && selection.dimension == Dimension::Directory
+            && let Some(page) = result.as_mut()
+        {
+            page.pending_reviews = db.query_row(
+                "SELECT count(*) FROM codex_review WHERE confirmed=0",
+                [],
+                |r| r.get(0),
+            )?;
+        }
         db.commit()?;
         Ok(result)
     }
@@ -336,6 +383,7 @@ struct Scan<'a> {
     saved: &'a [history::SavedDay],
     attributed: bool,
     extended: bool,
+    recovery: bool,
     infer: bool,
 }
 
@@ -426,7 +474,12 @@ impl Scan<'_> {
     ) -> (String, Vec<&'a dyn ToSql>) {
         let selection = self.selection;
         let details = selection.session.is_some();
-        let (directory, inferred) = if self.infer && self.extended {
+        let (directory, inferred) = if self.infer && self.recovery {
+            (
+                "COALESCE(directory_key,sole_directory,hint_directory,recovered_directory)",
+                "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,recovered_kind,0) END",
+            )
+        } else if self.infer && self.extended {
             (
                 "COALESCE(directory_key,sole_directory,hint_directory)",
                 "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,0) END",
@@ -439,11 +492,18 @@ impl Scan<'_> {
         } else {
             ("directory_key", "0")
         };
+        // Only a validated owner in a retained segment can fill a missing
+        // session within a directory. Agreement and review are path-only.
+        let session = if self.infer && self.recovery {
+            "COALESCE(session_key,CASE WHEN recovered_kind=4 THEN recovered_session END)"
+        } else {
+            "session_key"
+        };
         let column = match selection.dimension {
             _ if details => "event_key",
             _ if !self.attributed => "NULL",
             Dimension::Directory => directory,
-            Dimension::Session => "session_key",
+            Dimension::Session => session,
         };
         let mut sql = format!(
             "SELECT {}, {column}, {inferred} FROM usage_events",
@@ -459,6 +519,12 @@ impl Scan<'_> {
                 if selection.exclude_agents {
                     sql.push_str(" AND hint_kind=2");
                 }
+                if self.recovery {
+                    sql.push_str(super::codex_lineage::DIRECTORIES);
+                    if selection.exclude_agents {
+                        sql.push_str(" AND recovered_kind<>5");
+                    }
+                }
             }
         }
         sql.push_str(" WHERE 1");
@@ -467,7 +533,7 @@ impl Scan<'_> {
         // directories' sessions. Legacy events all lack evidence.
         for (field, filter) in [
             (directory, &selection.directory),
-            ("session_key", &selection.session),
+            (session, &selection.session),
         ] {
             let field = if self.attributed { field } else { "NULL" };
             match filter {

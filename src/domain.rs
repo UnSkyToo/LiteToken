@@ -78,7 +78,7 @@ impl SourcePaths {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Tokens {
     pub input: Option<u64>,
     pub output: Option<u64>,
@@ -88,7 +88,7 @@ pub struct Tokens {
     pub cache_write_extended: Option<u64>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct UsageEvent {
     pub source: Source,
     pub key: String,

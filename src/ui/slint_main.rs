@@ -1476,7 +1476,7 @@ mod tests {
             .collect(),
         );
         dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
-        app.set_data(dirs);
+        app.set_data(dirs.clone());
         capture("directories");
         click(336., 176.);
         assert_eq!(action.get(), -2);
@@ -1485,6 +1485,11 @@ mod tests {
         assert_eq!(action.get(), -1);
         click(180., 218.);
         assert_eq!(action.get(), 10);
+        dirs.analysis.extra_coverage =
+            "历史继承推断 6.0万  ·  父子目录一致推断 2.0万  ·  人工确认 2.0万 Token".into();
+        dirs.analysis.coverage = "直接确认 45.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
+        app.set_data(dirs.clone());
+        capture("lineage");
         data.analysis.can_back = true;
         data.analysis.can_name = true;
         data.analysis.parent_title = "客户端".into();
