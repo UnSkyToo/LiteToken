@@ -8,7 +8,7 @@ export struct AnalysisLine {
     evidence: string, inferred: bool,
 }
 export struct AnalysisView {
-    open: bool, busy: bool, failed: bool, events: bool, directory: bool, cost: bool,
+    open: bool, busy: bool, saving: bool, failed: bool, events: bool, directory: bool, cost: bool,
     scope: string, parent-title: string, parent-id: string, can-back: bool, can-name: bool, alias: string,
     directory-path: string,
     can-infer: bool, include-inferred: bool, include-agents: bool,
@@ -95,7 +95,7 @@ export component AnalysisPanel inherits Panel {
         key-pressed(event) => {
             if event.text == Key.Escape {
                 if root.editing || root.checking { root.leave-editor(); }
-                else if root.view.can-back && !root.view.busy { root.action(1); }
+                else if root.view.can-back { root.action(1); }
                 else { root.action(2); }
                 accept
             } else { reject }
@@ -105,7 +105,7 @@ export component AnalysisPanel inherits Panel {
             HorizontalLayout {
                 height: 32px; spacing: 8px;
                 if root.view.can-back : ActionButton {
-                    text: "‹  返回"; width: 74px; available: !root.view.busy;
+                    text: "‹  返回"; width: 74px; available: !root.view.saving;
                     activate => { root.navigate(1); }
                 }
                 if !root.view.can-back && root.from-comparison : ActionButton {

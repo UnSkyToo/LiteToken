@@ -162,7 +162,7 @@ fn metric_view(
     }
     let issue = if !problem.is_empty() {
         problem
-    } else if metric.value(shown) != now {
+    } else if shown.records != a.records || metric.value(shown) != now {
         "本期有截止时间以后的记录"
     } else if metric == Metric::Tokens && (a.incomplete || b.incomplete) {
         "部分记录的 Token 计数不完整"
@@ -348,6 +348,35 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn zero_cost_future_event_still_prevents_drill_into_a_different_period() {
+        let totals = Totals {
+            records: 1,
+            priced_records: 1,
+            estimated_usd: Some(0),
+            ..Totals::default()
+        };
+        let period = ComparisonPeriod {
+            totals: totals.clone(),
+            ..Default::default()
+        };
+        let pair = PeriodComparison {
+            current: period.clone(),
+            previous: period,
+            status: ComparisonStatus::Ready,
+        };
+        let shown = Totals {
+            records: 2,
+            priced_records: 2,
+            ..totals
+        };
+        assert!(
+            metric_view(&pair, Metric::Cost, "", &shown)
+                .reason
+                .contains("截止时间")
+        );
+    }
+
     #[test]
     fn signed_changes_use_union_and_exact_units() {
         let row = |name: &str, v: u64| Breakdown {

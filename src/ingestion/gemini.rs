@@ -59,12 +59,13 @@ impl Observation {
         if !explicit_model && self.event.model == previous.event.model {
             self.model_revision = previous.model_revision;
         }
-        if self.raw == previous.raw
-            && revision_tokens(self.event.tokens) == revision_tokens(previous.event.tokens)
+        // The legacy projection also hashes the raw model. Correcting just
+        // that name must not promote stale counts over another file's edit.
+        if revision_tokens(self.event.tokens) == revision_tokens(previous.event.tokens)
             && self.event.timestamp == previous.event.timestamp
         {
             self.event.revision = previous.event.revision;
-            if self.event.model == previous.event.model {
+            if self.raw == previous.raw && self.event.model == previous.event.model {
                 self.model_revision = previous.model_revision;
                 return self.event.tokens.cache_read != previous.event.tokens.cache_read;
             }

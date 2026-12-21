@@ -264,6 +264,40 @@ mod tests {
     }
 
     #[test]
+    fn empty_claude_copy_cannot_move_or_reprice_a_live_response() {
+        for zero_first in [false, true] {
+            let mut store = Store::open(":memory:".as_ref()).unwrap();
+            let mut live = claude("a", "s1", A, 10);
+            live["message"]["model"] = json!("claude-sonnet-4-6");
+            let mut empty = claude("a", "s2", B, 0);
+            empty["message"]["model"] = json!("placeholder");
+            empty["message"]["usage"]["total_tokens"] = json!(0);
+            empty["timestamp"] = json!("2026-11-28T10:00:00Z");
+            let mut entries = [("one", live), ("two", empty)];
+            if zero_first {
+                entries.reverse();
+            }
+            for (origin, row) in entries {
+                save(&mut store, Source::Claude, origin, &[row]);
+            }
+            let report = store.report(&Default::default()).unwrap();
+            assert_eq!(report.models[0].name, "claude-sonnet-4-6");
+            assert_eq!(report.totals.total, Some(10));
+            assert_eq!(report.totals.estimated_usd, Some(30_000_000));
+            let timestamp: i64 = store
+                .connection
+                .query_row("SELECT timestamp FROM usage_events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                timestamp,
+                chrono::DateTime::parse_from_rfc3339(TIME)
+                    .unwrap()
+                    .timestamp()
+            );
+        }
+    }
+
+    #[test]
     fn zero_copy_never_disputes_live_usage_but_its_fragments_can_later_supply_usage() {
         let source = Source::Claude;
         for zero_first in [false, true] {

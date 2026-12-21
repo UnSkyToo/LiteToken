@@ -12,7 +12,12 @@ export component Sheet inherits Panel {
     init => { if root.take-focus { keys.focus(); } }
     keys := FocusScope {
         key-pressed(event) => {
-            if event.text == Key.Escape { root.close(true); accept } else { reject }
+            if event.text == Key.Escape { root.close(true); accept }
+            else if keys.has-focus && (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                // Continue reverse traversal from the end of this sheet.
+                end.focus();
+                reject
+            } else { reject }
         }
         TouchArea { }
         VerticalLayout {
@@ -25,6 +30,13 @@ export component Sheet inherits Panel {
                 CloseIcon { width: 32px; accessible-label: "关闭" + root.title; pressed(keyboard) => { root.close(keyboard); } }
             }
             @children
+        }
+        // Inline sheets share the window's tab chain with the dashboard.
+        end := FocusScope {
+            focus-on-click: false;
+            focus-gained(reason) => {
+                if reason == FocusReason.tab-navigation { keys.focus(); }
+            }
         }
     }
 }

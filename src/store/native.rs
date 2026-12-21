@@ -19,6 +19,36 @@ impl Store {
 }
 
 impl UsageBatch<'_> {
+    // A missing model normally leaves other copies' evidence intact. Only
+    // withdraw an old file-wide switch on a verified, matching observation.
+    pub(crate) fn clear_unscoped_model(
+        &self,
+        event: &UsageEvent,
+        revision: i64,
+        model: &str,
+    ) -> rusqlite::Result<usize> {
+        let t = event.tokens;
+        self.0
+            .prepare_cached(
+                "UPDATE usage_events SET model=NULL WHERE source='agy' AND event_key=?1
+             AND source_revision=?2 AND model=?3 AND timestamp=?4
+             AND (input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens)
+                 IS (?5,?6,?7,?8,?9)
+             AND cache_write_extended_tokens IS NULL AND recorded_cost_units IS NULL",
+            )?
+            .execute(params![
+                event.key,
+                revision,
+                model,
+                event.timestamp,
+                encode_count(t.input),
+                encode_count(t.output),
+                encode_count(t.total),
+                encode_count(t.cache_read),
+                encode_count(t.cache_write)
+            ])
+    }
+
     // A stable cursor supersedes the old path cursor in the same transaction.
     pub(crate) fn retire_path_cursor(&self, old: &str) -> rusqlite::Result<()> {
         self.0

@@ -167,6 +167,8 @@ fn invalid_or_newer_databases_never_replace_live_usage() {
         "DROP TABLE rollout_audits",
         "CREATE TRIGGER unwanted AFTER DELETE ON sync_cursors BEGIN DELETE FROM usage_events; END;",
         "UPDATE usage_events SET input_tokens='invalid'",
+        "UPDATE usage_events SET timestamp=9223372036854775807",
+        "INSERT INTO gemini_parents VALUES ('a','b'),('b','a')",
         "UPDATE usage_events SET recorded_cost_units=x'44'",
         "UPDATE usage_events SET recorded_cost_units='12.3'",
         "UPDATE usage_events SET recorded_cost_units='340282366920938463463374607431768211456'",

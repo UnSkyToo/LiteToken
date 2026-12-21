@@ -19,6 +19,7 @@ pub(super) struct State {
     parents: Vec<Selection>,
     pending: Option<u64>,
     version: Option<ReportVersion>,
+    dates: Option<super::DateBounds>,
     result: Option<Box<Analysis>>,
     message: String,
     error: bool,
@@ -32,6 +33,20 @@ enum ChangeFilter {
 }
 
 impl State {
+    fn set_snapshot(&mut self, version: ReportVersion, dates: super::DateBounds) {
+        if self.version.is_some_and(|old| old != version)
+            || self.dates.is_some_and(|old| old != dates)
+        {
+            self.selection.page = 0;
+            for previous in &mut self.parents {
+                previous.page = 0;
+            }
+            self.message = "范围、用量或计价已更新，返回首页。".into();
+        }
+        self.version = Some(version);
+        self.dates = Some(dates);
+    }
+
     // A comparison drill-down only narrows this browser. Leave the dashboard's
     // dates, filters and ranking page intact for the return trip.
     fn query(&self, displayed: &super::Query) -> super::Query {
@@ -105,14 +120,7 @@ pub(super) fn reload(ui: &mut Ui) {
     if ui.main.surface.pending() || ui.main.surface.failed() {
         return;
     }
-    if state.version.is_some_and(|old| old != shown.version) {
-        state.selection.page = 0;
-        for previous in &mut state.parents {
-            previous.page = 0;
-        }
-        state.message = "用量或计价已更新，返回首页。".into();
-    }
-    state.version = Some(shown.version);
+    state.set_snapshot(shown.version, (shown.query.start, shown.query.end));
     state.selected_review = None;
     ui.next_request = ui.next_request.wrapping_add(1);
     state.result = None;
@@ -206,7 +214,9 @@ pub(super) fn action(code: i32) {
         let Some(state) = ui.analysis.as_mut() else {
             return;
         };
-        if ui.main.surface.pending() || ui.main.surface.failed() || state.saving_review {
+        if state.saving_review
+            || (code != 1 && (ui.main.surface.pending() || ui.main.surface.failed()))
+        {
             return;
         }
         state.message.clear();
@@ -258,6 +268,8 @@ pub(super) fn action(code: i32) {
                 }
                 if let Some(previous) = state.parents.pop() {
                     state.selection = previous;
+                    state.pending = None;
+                    state.result = None;
                 } else {
                     return;
                 }
@@ -599,6 +611,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         cost: choice.cost,
         can_back: !state.parents.is_empty(),
         busy: state.pending.is_some() || ui.main.surface.pending() || state.saving_review,
+        saving: state.saving_review,
         failed: state.error || ui.main.surface.failed(),
         notice: state.message.as_str().into(),
         ..Default::default()
@@ -761,6 +774,21 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midnight_rollover_resets_drilldown_and_parent_pages_without_database_changes() {
+        let mut state = State::default();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 31);
+        state.set_snapshot(ReportVersion::default(), (day, day));
+        state.selection.page = 3;
+        state.parents.push(state.selection.clone());
+        state.set_snapshot(ReportVersion::default(), (day, day));
+        assert_eq!(state.selection.page, 3);
+        let next = day.unwrap().succ_opt();
+        state.set_snapshot(ReportVersion::default(), (next, next));
+        assert_eq!(state.selection.page, 0);
+        assert_eq!(state.parents[0].page, 0);
+    }
 
     #[test]
     fn change_filter_preserves_the_other_dimension_and_original_query() {

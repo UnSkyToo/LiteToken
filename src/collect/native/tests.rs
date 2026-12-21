@@ -27,6 +27,68 @@ fn report(store: &Store, source: Source) -> crate::domain::Report {
 }
 
 #[test]
+fn opencode_mixed_layout_uses_completed_revision_and_corroborates_zero_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("合成 双表.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);"
+    ).unwrap();
+    let created = 1_781_000_000_000_i64;
+    for (id, newer) in [("completed", true), ("same", false)] {
+        let mut message = json!({"role":"assistant","modelID":"gpt-5.4",
+            "time":{"completed":created+5},"tokens":{"input":10,"output":2,"cache":{"read":0}}});
+        db.execute(
+            "INSERT INTO message VALUES (?1,'s',?2,?3,?4)",
+            params![id, created, created + 1, message.to_string()],
+        )
+        .unwrap();
+        message["tokens"].as_object_mut().unwrap().remove("cache");
+        if newer {
+            message["tokens"]["input"] = json!(100);
+            message["time"]["completed"] = json!(created + 3);
+        }
+        db.execute(
+            "INSERT INTO session_message VALUES (?1,'s','assistant',?2,?3,?4)",
+            params![id, created, created + 2, message.to_string()],
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&dir.path().join("usage.db")).unwrap();
+    let stats = collect(Source::OpenCode, &path, &mut store);
+    assert_eq!((stats.changes, stats.io_errors), (2, 0));
+    let totals = report(&store, Source::OpenCode).totals;
+    assert_eq!(totals.total, Some(24));
+    assert_eq!(totals.cache_sample.records, 2);
+    assert_eq!(totals.estimated_usd, Some(110_000_000));
+    assert_eq!(collect(Source::OpenCode, &path, &mut store).changes, 0);
+}
+
+#[test]
+fn opencode_keeps_valid_rows_after_bad_metadata_and_reads_nested_free_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("消息.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        INSERT INTO session_message VALUES ('a',NULL,'assistant',1000,2000,'{}');").unwrap();
+    let row = json!({"model":{"providerID":"opencode","id":"big-pickle"},"cost":0,
+        "time":{"completed":2000},"tokens":{"input":10,"output":2}});
+    db.execute(
+        "INSERT INTO session_message VALUES ('b','s','assistant',1000,2000,?1)",
+        [row.to_string()],
+    )
+    .unwrap();
+    let mut store = Store::open(&dir.path().join("usage.db")).unwrap();
+    let stats = collect(Source::OpenCode, &path, &mut store);
+    assert_eq!((stats.changes, stats.io_errors, stats.skipped), (1, 0, 1));
+    let totals = report(&store, Source::OpenCode).totals;
+    assert_eq!(totals.total, Some(12));
+    assert_eq!(totals.estimated_usd, Some(0));
+    assert_eq!(totals.recorded_cost_records, 1);
+}
+
+#[test]
 fn opencode_reads_mixed_database_and_committed_wal_without_double_counting() {
     let work = tempfile::tempdir().unwrap();
     let db_path = work.path().join("合成 OpenCode.sqlite3");
@@ -427,6 +489,57 @@ fn replaying_native_logs_repairs_old_counts_and_preserves_missing_jsonl_history(
 }
 
 #[test]
+fn antigravity_switches_are_scoped_to_their_session_across_appends() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("多会话 增量.jsonl");
+    let database = work.path().join("usage.db");
+    let switch = |session, model| {
+        json!({"type":"USER_INPUT","step_index":1,
+            "session_id":session,"content":format!(
+            "</USER_REQUEST><USER_SETTINGS_CHANGE>System changed setting \u{60}Model Selection\u{60} from None to {model}.</USER_SETTINGS_CHANGE>"
+        )})
+    };
+    let step = |session| {
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":2,
+        "session_id":session,"created_at":"2026-07-04T11:00:00Z","input_tokens":10,"output_tokens":2})
+    };
+    let prefix = format!("{}\n{}\n", switch("a", "gpt-5.4"), step("a"));
+    write_at(&path, &prefix, 1);
+    collect(
+        Source::Antigravity,
+        &path,
+        &mut Store::open(&database).unwrap(),
+    );
+    let input = format!(
+        "{prefix}{}\n{}\n{}\n",
+        step("b"),
+        step("c"),
+        switch("b", "gemini-2.5-flash-lite")
+    );
+    write_at(&path, &input, 2);
+    for db in [database, work.path().join("fresh.db")] {
+        let mut store = Store::open(&db).unwrap();
+        collect(Source::Antigravity, &path, &mut store);
+        let summary = report(&store, Source::Antigravity);
+        assert_eq!(summary.models.len(), 3);
+        assert_eq!(summary.totals.total, Some(36));
+        assert_eq!(summary.totals.estimated_usd, Some(56_800_000));
+        assert_eq!(summary.totals.unpriced.unknown_model, 1);
+        assert_eq!(collect(Source::Antigravity, &path, &mut store).changes, 0);
+        // Simulate the previous checkpoint, which applied B's switch to
+        // every response, including C's otherwise unidentified model.
+        let db = Connection::open(db).unwrap();
+        db.execute_batch(
+            "UPDATE sync_cursors SET state='jsonl-v2:' || json_set(substr(state,10),
+                '$.antigravity',json('{\"switches\":{\"1\":\"gemini-2.5-flash-lite\"},\"last_response\":2}'));
+             UPDATE usage_events SET model='gemini-2.5-flash-lite';"
+        ).unwrap();
+        collect(Source::Antigravity, &path, &mut store);
+        assert_eq!(report(&store, Source::Antigravity).totals, summary.totals);
+    }
+}
+
+#[test]
 fn antigravity_keeps_finished_steps_and_uses_explicit_model_switches() {
     let work = tempfile::tempdir().unwrap();
     let folder = work
@@ -618,6 +731,23 @@ fn cache_sample_requires_an_explicit_read_in_each_native_format() {
     let dirty = store.report(&Query::default()).unwrap();
     store.refresh_rollups().unwrap();
     assert_eq!(store.report(&Query::default()).unwrap(), dirty);
+    let reader = crate::store::ReportReader::open(&db).unwrap();
+    for source in [Source::Gemini, Source::OpenCode, Source::Antigravity] {
+        let page = reader
+            .usage_page(
+                &Query {
+                    source: Some(source.id().into()),
+                    ..Query::default()
+                },
+                Default::default(),
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+        let mut reads: Vec<_> = page.rows.iter().map(|row| row.totals.cache_read).collect();
+        reads.sort();
+        assert_eq!(&reads[..2], &[None, Some(0)]);
+    }
 }
 
 #[test]

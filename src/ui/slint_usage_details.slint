@@ -159,9 +159,10 @@ export component UsageDetailsPanel inherits Panel {
             if root.data.notice != "" : Caption { text: root.data.notice; color: Appearance.accent; height: 18px; }
             if root.data.has-history : Caption { text: "概览含历史日汇总，此处只列逐条用量。"; height: 18px; }
             Rectangle {
-                height: self.width < 836px ? 44px : 34px;
+                height: rows.visible-width < 836px ? 44px : 34px;
                 background: Appearance.canvas; border-radius: 7px;
                 DetailLine {
+                    x: 0px; width: rows.visible-width;
                     heading: true; sort: root.data.sort; available: !root.report-pending;
                     sort-by(index) => { root.select-sort(index); }
                 }
@@ -172,7 +173,7 @@ export component UsageDetailsPanel inherits Panel {
                 VerticalLayout {
                     width: rows.visible-width;
                     for item[index] in root.data.rows : row := PressTarget {
-                        height: root.width < 982px ? 52px : 46px;
+                        height: rows.visible-width < 950px ? 52px : 46px;
                         available: !root.loading && !root.data.failed;
                         accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
                         accessible-description: item.date + " · " + item.tool + " · " + item.total + " Token · " + item.cost;

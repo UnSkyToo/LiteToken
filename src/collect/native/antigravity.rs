@@ -46,6 +46,10 @@ struct Step<'a> {
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct ModelContext {
     switches: BTreeMap<u64, String>,
+    // Older checkpoints put even explicitly scoped switches into the
+    // file-wide map. Replay those files once to recover their scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sessions: Option<BTreeMap<String, BTreeMap<u64, String>>>,
     last_response: Option<u64>,
 }
 
@@ -53,6 +57,7 @@ pub(super) struct Session<'a> {
     folder: Option<&'a str>,
     file: &'a str,
     legacy: Option<(&'a str, LegacySnapshot)>,
+    unscoped: Option<(u64, i64, ModelContext)>,
 }
 
 pub(super) fn folder_session(path: &Path) -> Option<&str> {
@@ -71,11 +76,13 @@ impl<'a> Session<'a> {
         file: &'a str,
         folder: Option<&'a str>,
         legacy: Option<LegacySnapshot>,
+        unscoped: Option<(u64, i64, ModelContext)>,
     ) -> Self {
         Self {
             folder,
             file,
             legacy: path.file_stem().and_then(|name| name.to_str()).zip(legacy),
+            unscoped,
         }
     }
 }
@@ -121,20 +128,16 @@ pub(super) fn transcript(
         let id = (!row.session_id.is_empty())
             .then_some(row.session_id.as_str())
             .or(session.folder);
-        let model = usable_model(&row.model).map(model_id).or_else(|| {
-            models
-                .switches
-                .range(..=step)
-                .next_back()
-                .map(|(_, model)| model.clone())
-        });
+        let model = usable_model(&row.model)
+            .map(model_id)
+            .or_else(|| models.at(id, step));
         models.last_response = Some(models.last_response.map_or(step, |last| last.max(step)));
-        let step = step.to_string();
+        let number = step.to_string();
         let event = UsageEvent {
             source: Source::Antigravity,
             key: match id {
-                Some(id) => scoped_key("step", id, &step),
-                None => scoped_key("file-step", session.file, &step),
+                Some(id) => scoped_key("step", id, &number),
+                None => scoped_key("file-step", session.file, &number),
             },
             timestamp,
             model,
@@ -142,12 +145,23 @@ pub(super) fn transcript(
             recorded_cost: None,
             revision: Some(revision),
         };
+        if event.model.is_none()
+            && let Some((limit, old_revision, context)) = &session.unscoped
+            && end <= *limit
+            && *old_revision <= revision
+            && let Some(model) = context.at(None, step)
+        {
+            batch.pending_changes +=
+                batch
+                    .transaction
+                    .clear_unscoped_model(&event, *old_revision, &model)?;
+        }
         if id.is_none()
             && let Some((stem, prior)) = session.legacy
             && end <= prior.end
         {
             batch.transaction.retire_legacy_step(
-                &scoped_key("step", stem, &step),
+                &scoped_key("step", stem, &number),
                 prior.revision,
                 prior.incremental,
                 &event,
@@ -161,6 +175,23 @@ pub(super) fn transcript(
 }
 
 impl ModelContext {
+    pub(super) fn needs_replay(&self) -> bool {
+        self.sessions.is_none() && !self.switches.is_empty()
+    }
+
+    fn at(&self, id: Option<&str>, step: u64) -> Option<String> {
+        let scoped = id
+            .and_then(|id| self.sessions.as_ref()?.get(id))
+            .and_then(|switches| switches.range(..=step).next_back());
+        self.switches
+            .range(..=step)
+            .next_back()
+            .into_iter()
+            .chain(scoped)
+            .max_by_key(|(step, _)| *step)
+            .map(|(_, model)| model.clone())
+    }
+
     pub(super) fn read_changes(
         &mut self,
         file: &mut File,
@@ -185,10 +216,16 @@ impl ModelContext {
                     && let Some(model) = settings_model(&content)
                 {
                     let model = model_id(model);
+                    let sessions = self.sessions.get_or_insert_with(BTreeMap::new);
+                    let switches = if row.session_id.is_empty() {
+                        &mut self.switches
+                    } else {
+                        sessions.entry(row.session_id).or_default()
+                    };
                     // A late switch can precede a committed response by step number.
                     revised_history |= self.last_response.is_some_and(|last| step <= last)
-                        && self.switches.get(&step) != Some(&model);
-                    self.switches.insert(step, model);
+                        && switches.get(&step) != Some(&model);
+                    switches.insert(step, model);
                 }
             }
             offset += bytes;

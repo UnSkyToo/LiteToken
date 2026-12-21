@@ -232,6 +232,58 @@ fn codex_keeps_last_request_and_subtracts_cumulative_after_resume() {
 }
 
 #[test]
+fn codex_foreign_response_does_not_borrow_model_or_hide_local_snapshot() {
+    let mut parser = Parser::new(Source::Codex, "log", None);
+    parse(
+        &mut parser,
+        0,
+        json!({"type":"session_meta","payload":{"id":"parent","model":"gpt-5.4"}}),
+    );
+    let usage = counters(10, 2, 0, None);
+    let child = parse(
+        &mut parser,
+        20,
+        json!({
+            "type":"token_usage_record","timestamp":"2026-12-21T12:00:00Z",
+            "payload":{"thread_id":"child","response_id":"abc","usage":usage}
+        }),
+    )
+    .unwrap();
+    assert!(child.model.is_none());
+    let mut parser = Parser::new(Source::Codex, "log", Some(&parser.checkpoint()));
+    let local = parse(
+        &mut parser,
+        30,
+        snapshot("2026-12-21T12:00:01Z", usage.clone(), usage),
+    )
+    .unwrap();
+    assert_eq!(local.tokens.total, Some(12));
+    assert_eq!(local.model.as_deref(), Some("gpt-5.4"));
+}
+
+#[test]
+fn codex_explicit_matching_response_id_still_identifies_a_child_replay() {
+    let mut parser = Parser::new(Source::Codex, "log", None);
+    parse(
+        &mut parser,
+        0,
+        json!({"type":"session_meta","payload":{"id":"parent"}}),
+    );
+    let usage = counters(10, 2, 0, None);
+    parse(
+        &mut parser,
+        20,
+        json!({"type":"token_usage_record","timestamp":"2026-12-21T12:00:00Z",
+            "payload":{"thread_id":"child","response_id":"abc","usage":usage}
+        }),
+    )
+    .unwrap();
+    let mut copy = snapshot("2026-12-21T12:00:01Z", usage.clone(), usage);
+    copy["payload"]["response_id"] = json!("abc");
+    assert!(parse(&mut parser, 30, copy).is_none());
+}
+
+#[test]
 fn codex_response_preserves_exact_usage_and_suppresses_legacy_copy() {
     let response = json!({
         "timestamp": "2026-01-02T00:00:00Z", "type": "token_usage_record", "payload": {

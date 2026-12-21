@@ -419,6 +419,30 @@ fn v6_rebuilds_live_models_and_preserves_offline_winners_after_a_touch() {
 }
 
 #[test]
+fn model_only_change_cannot_revive_an_older_usage_revision() {
+    for ext in ["jsonl", "json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.sqlite3");
+        let old = dir.path().join(format!("旧 副本.{ext}"));
+        let new = dir.path().join(format!("更新.{ext}"));
+        write_at(&old, &data(ext, &[message(100, Some(A))]), 1);
+        write_at(&new, &data(ext, &[message(10, None)]), 2);
+        for path in [&old, &new] {
+            collect(SOURCE, path, &mut Store::open(&db).unwrap());
+        }
+        write_at(&old, &data(ext, &[message(100, Some(B))]), 3);
+        let mut store = Store::open(&db).unwrap();
+        collect(SOURCE, &old, &mut store);
+        store.refresh_rollups().unwrap();
+        let summary = report(&store, SOURCE);
+        assert_eq!(summary.totals.total, Some(20));
+        assert_eq!(summary.models[0].name, B);
+        assert_eq!(summary.totals.estimated_usd, Some(140_000_000));
+        assert_eq!(collect(SOURCE, &old, &mut store).changes, 0);
+    }
+}
+
+#[test]
 fn rollback_recomputes_the_winner_and_model_evidence_has_its_own_revision() {
     let root = tempfile::tempdir().unwrap();
     let first = root.path().join("session-first.jsonl");

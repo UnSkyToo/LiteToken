@@ -75,6 +75,43 @@ fn details() -> UsageDetailsView {
 }
 
 #[test]
+fn tab_navigation_cannot_escape_the_active_dialog() {
+    let app = app(680, 520);
+    let w = app.window();
+    for tabs in -6i32..9 {
+        app.set_manage_open(true);
+        w.take_snapshot().unwrap();
+        for _ in 0..tabs.abs() {
+            let text: SharedString = if tabs < 0 { Key::Backtab } else { Key::Tab }.into();
+            w.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            w.dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        escape(w);
+        assert!(!app.get_manage_open(), "Escape after {tabs} tabs");
+        w.take_snapshot().unwrap();
+    }
+}
+
+#[test]
+fn escape_during_directory_load_goes_back_one_level() {
+    let app = app(680, 520);
+    let action = Rc::new(Cell::new(-1));
+    let out = action.clone();
+    app.on_analysis_action(move |code| out.set(code));
+    let mut data = app.get_data();
+    data.analysis = AnalysisView {
+        open: true,
+        can_back: true,
+        busy: true,
+        ..Default::default()
+    };
+    app.set_data(data);
+    app.window().take_snapshot().unwrap();
+    escape(app.window());
+    assert_eq!(action.get(), 1);
+}
+
+#[test]
 fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     let app = app(1120, 664);
     let w = app.window();

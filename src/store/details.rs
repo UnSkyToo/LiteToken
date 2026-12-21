@@ -175,6 +175,17 @@ fn read_page(
             if preferences.get(&date).and_then(|apps| apps.get(source)) == Some(&true) {
                 continue;
             }
+            let mut totals = event_totals(
+                tokens,
+                reported_read,
+                price.amount,
+                price.basis == PriceBasis::Recorded,
+            );
+            // Keep the effective counts for the fee breakdown, but show an
+            // omitted read as unknown just as in the per-event CSV.
+            if !reported_read {
+                totals.cache_read = None;
+            }
             let record = UsageDetail {
                 cursor: UsageCursor {
                     value,
@@ -184,12 +195,7 @@ fn read_page(
                     version,
                 },
                 model: model.unwrap_or_default().to_owned(),
-                totals: event_totals(
-                    tokens,
-                    reported_read,
-                    price.amount,
-                    price.basis == PriceBasis::Recorded,
-                ),
+                totals,
                 tokens,
                 price,
             };

@@ -89,11 +89,15 @@ impl Observation {
     // Retain a zero placeholder's metadata while assembling fragments in
     // one log. Only copies with actual usage can claim the published event.
     fn merge_copy(&mut self, mut other: Self) {
-        if !has_usage(self.usage) {
-            self.attribution = Attribution::default();
-        }
-        if !has_usage(other.usage) {
-            other.attribution = Attribution::default();
+        for copy in [&mut *self, &mut other] {
+            if !has_usage(copy.usage) {
+                copy.attribution = Attribution::default();
+                copy.timestamp = i64::MAX;
+                copy.model = None;
+                // Individual zero components can complete a fragment, but
+                // a placeholder total must not mask the live input + output.
+                copy.usage.total = None;
+            }
         }
         self.merge(other);
     }

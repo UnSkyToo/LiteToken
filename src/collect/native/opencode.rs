@@ -7,8 +7,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    BATCH_EVENTS, Batch, Format, ScanError, SourceStats, archive_stamp, complete_file_result,
-    disjoint_tokens, file_key, home, import, metadata, nonempty_env, usable_model, visit_directory,
+    BATCH_BYTES, BATCH_EVENTS, Batch, Format, ScanError, SourceStats, archive_stamp,
+    complete_file_result, disjoint_tokens, file_key, home, import, metadata, nonempty_env,
+    usable_model, visit_directory,
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
 use crate::ingestion::{Attribution, IngestEvent, IngestRecord, scoped_key};
@@ -140,7 +141,7 @@ fn database_stamp(path: &Path) -> std::io::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(format!("sqlite:fees-v2:{base}:{wal}"))
+    Ok(format!("sqlite:fees-v3:{base}:{wal}"))
 }
 
 fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -188,7 +189,7 @@ fn scan_database(
         table(&connection, "session_message").map_err(source_error)?,
     ) {
         (true, true) => {
-            format!("{V1} UNION ALL {V2} ORDER BY id, session_id, time_updated DESC, layout DESC")
+            format!("{V1} UNION ALL {V2} ORDER BY id, session_id, layout DESC")
         }
         (true, false) => format!("{V1} ORDER BY id"),
         (false, true) => format!("{V2} ORDER BY id"),
@@ -203,22 +204,22 @@ fn scan_database(
         batch.commit(&key, cursor)?;
         Ok::<_, rusqlite::Error>(changes)
     };
-    let mut previous: Option<(String, String)> = None;
+    let mut pending: Option<IngestEvent> = None;
+    let mut buffered_bytes = 0;
     {
         let mut statement = connection.prepare(&query).map_err(source_error)?;
         let mut rows = statement.query([]).map_err(source_error)?;
         while let Some(row) = rows.next().map_err(source_error)? {
-            let id: String = row.get(0).map_err(source_error)?;
-            let session: String = row.get(1).map_err(source_error)?;
-            if previous
-                .as_ref()
-                .is_some_and(|(last_id, last_session)| last_id == &id && last_session == &session)
-            {
+            let (Ok(id), Ok(session), Ok(created), Ok(updated), Ok(kind)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, i64>(3),
+                row.get::<_, Option<String>>(4),
+            ) else {
+                stats.skipped += 1;
                 continue;
-            }
-            let created: i64 = row.get(2).map_err(source_error)?;
-            let updated: i64 = row.get(3).map_err(source_error)?;
-            let kind: Option<String> = row.get(4).map_err(source_error)?;
+            };
             let data = row.get_ref(5).map_err(source_error)?.as_str();
             let Ok(data) = data else {
                 stats.skipped += 1;
@@ -232,18 +233,31 @@ fn scan_database(
             {
                 let mut record = IngestEvent::from(event);
                 record.attribution = Attribution::session(Source::OpenCode, &session);
-                events.push(IngestRecord::Usage(record));
-                if events.len() >= BATCH_EVENTS {
-                    stats.changes += flush(store, &Cursor::default(), &events)?;
-                    events.clear();
-                    progress(stats);
+                if let Some(prior) = &mut pending
+                    && prior.event.key == record.event.key
+                {
+                    merge_layouts(&mut prior.event, record.event);
+                    continue;
                 }
-                previous = Some((id, session));
+                if let Some(ready) = pending.replace(record) {
+                    buffered_bytes +=
+                        ready.event.key.len() + ready.event.model.as_ref().map_or(0, String::len);
+                    events.push(IngestRecord::Usage(ready));
+                    if events.len() >= BATCH_EVENTS || buffered_bytes >= BATCH_BYTES as usize {
+                        stats.changes += flush(store, &Cursor::default(), &events)?;
+                        events.clear();
+                        buffered_bytes = 0;
+                        progress(stats);
+                    }
+                }
             }
         }
     }
     connection.execute_batch("COMMIT").map_err(source_error)?;
     drop(connection);
+    if let Some(ready) = pending {
+        events.push(IngestRecord::Usage(ready));
+    }
     let cursor = (database_stamp(path)? == stamp).then(|| Cursor {
         offset: 0,
         state: String::new(),
@@ -254,6 +268,24 @@ fn scan_database(
         progress(stats);
     }
     Ok(())
+}
+
+// V2 sorts first for ties. Rank complete messages by the same revision
+// used across scans, which includes completion as well as time_updated.
+fn merge_layouts(best: &mut UsageEvent, other: UsageEvent) {
+    let counts = |tokens: Tokens| Tokens {
+        cache_read: Some(tokens.cache_read.unwrap_or(0)),
+        ..tokens
+    };
+    if other.revision > best.revision {
+        *best = other;
+    } else if other.revision == best.revision
+        && other.timestamp == best.timestamp
+        && counts(other.tokens) == counts(best.tokens)
+    {
+        best.tokens.cache_read = best.tokens.cache_read.or(other.tokens.cache_read);
+        best.recorded_cost = best.recorded_cost.or(other.recorded_cost);
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -337,7 +369,7 @@ impl Message<'_> {
             .created
             .filter(|time| *time > 0)
             .unwrap_or(created);
-        if millis <= 0 {
+        if millis <= 0 || chrono::DateTime::from_timestamp_millis(millis).is_none() {
             return None;
         }
         let revision = if from_db {
@@ -348,13 +380,20 @@ impl Message<'_> {
         } else {
             value.time.completed.unwrap_or(millis).saturating_mul(1_000)
         };
+        let identity = value.model.and_then(model_identifier);
         let model = value
             .model_id
             .clone()
-            .or_else(|| value.model.and_then(model_identifier))
+            .or_else(|| identity.as_ref().map(|model| model.id.clone()))
             .filter(|value| usable_model(value).is_some());
         // Zero is often a placeholder. These exact OpenCode Zen routes advertised free usage.
-        let free_route = value.provider_id.as_deref() == Some("opencode")
+        let provider = value.provider_id.as_deref().or_else(|| {
+            let nested = identity.as_ref()?;
+            (model.as_ref() == Some(&nested.id))
+                .then_some(nested.provider_id.as_deref())
+                .flatten()
+        });
+        let free_route = provider == Some("opencode")
             && matches!(model.as_deref(), Some("big-pickle" | "mimo-v2-pro-free"));
         let recorded_cost = value
             .cost
@@ -382,16 +421,22 @@ impl Message<'_> {
     }
 }
 
-fn model_identifier(raw: &RawValue) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Identity {
-        id: String,
+#[derive(Deserialize)]
+struct Identity {
+    id: String,
+    #[serde(rename = "providerID", alias = "providerId")]
+    provider_id: Option<String>,
+}
+
+fn model_identifier(raw: &RawValue) -> Option<Identity> {
+    if raw.get().starts_with('"') {
+        Some(Identity {
+            id: serde_json::from_str(raw.get()).ok()?,
+            provider_id: None,
+        })
+    } else {
+        serde_json::from_str(raw.get()).ok()
     }
-    serde_json::from_str::<String>(raw.get()).ok().or_else(|| {
-        serde_json::from_str::<Identity>(raw.get())
-            .ok()
-            .map(|model| model.id)
-    })
 }
 
 pub(super) fn legacy(

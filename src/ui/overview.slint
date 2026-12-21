@@ -677,7 +677,7 @@ export component Overview inherits Window {
         x: 20px; y: toolbar.height + 12px;
         width: parent.width - 40px; height: scroll.height - 24px;
         back => { root.close-usage(); }
-        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open;
+        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open || root.sync-details-view.open;
         data: root.usage-details;
         report-pending: root.data.pending;
         page-step(direction) => { root.usage-page-step(direction); }
@@ -785,7 +785,7 @@ export component Overview inherits Window {
         width: parent.width - 40px; height: scroll.height - 24px;
         view: root.data.analysis;
         from-comparison: root.comparison-open;
-        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open;
+        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open || root.sync-details-view.open;
         action(i) => { root.analysis-action(i); }
         save-name(value) => { root.name-group(value); }
         verify-directory(value) => { root.verify-directory(value); }

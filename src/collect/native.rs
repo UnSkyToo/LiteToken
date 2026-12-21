@@ -167,7 +167,7 @@ fn scan_file(
     let stamp = archive_stamp(&file)?;
     let length = file.metadata()?.len();
     let prefix = match format {
-        Format::OpenCodeJson => "snapshot:opencode-fees-v2:",
+        Format::OpenCodeJson => "snapshot:opencode-fees-v3:",
         _ => "snapshot:",
     };
     let stamp = format!("{prefix}{stamp}");
@@ -386,11 +386,14 @@ fn scan_jsonl(
     };
     let bind_location = is_gemini && (path_cursor || last_location.as_deref() != Some(&key));
     let same_location = !path_cursor && !bind_location && saved.guard == stamp;
+    let mut unscoped = None;
     let verified = if let Some(state) = &mut previous
         && state.prefix.length() == saved.offset
         && saved.offset <= size
     {
-        if same_location
+        let rescope = !is_gemini && state.antigravity.needs_replay();
+        if !rescope
+            && same_location
             && saved.offset == size
             && !stats.verify_contents
             && unchanged(file, &before, &state.change)
@@ -398,7 +401,17 @@ fn scan_jsonl(
             return Ok(());
         }
         let verified = fingerprint(file, saved.offset)? == state.prefix;
-        if verified && same_location && complete_line_end(file, saved.offset, size)? == saved.offset
+        if verified && rescope {
+            if let Some(revision) = snapshot_micros(&saved.guard) {
+                unscoped = Some((
+                    saved.offset,
+                    revision,
+                    std::mem::take(&mut state.antigravity),
+                ));
+            }
+        } else if verified
+            && same_location
+            && complete_line_end(file, saved.offset, size)? == saved.offset
         {
             if let Some(stamp) = confirmed_change(file, &before) {
                 state.change = Some(stamp);
@@ -408,7 +421,7 @@ fn scan_jsonl(
             }
             return Ok(());
         }
-        verified
+        verified && !rescope
     } else {
         false
     };
@@ -474,7 +487,13 @@ fn scan_jsonl(
             length,
             start,
             revision,
-            antigravity::Session::new(path, &identity, state.folder_session.as_deref(), legacy),
+            antigravity::Session::new(
+                path,
+                &identity,
+                state.folder_session.as_deref(),
+                legacy,
+                unscoped,
+            ),
             &mut state.antigravity,
             &mut batch,
         )?

@@ -69,6 +69,17 @@ impl Details {
         self.period = None;
     }
 
+    fn begin(&mut self, id: u64, number: usize) {
+        // A sort, period or pricing filter can supersede an in-flight page.
+        // Do not display the previous rows under the new headings.
+        if number == 1 {
+            self.page = UsagePage::default();
+            self.number = 0;
+        }
+        self.pending = Some((id, number));
+        self.failed = false;
+    }
+
     fn query(&self, report: &Query) -> Query {
         let mut query = report.clone();
         if let Some((start, end)) = self.period {
@@ -225,8 +236,7 @@ fn request(position: UsagePosition, number: usize) {
             ui.next_request = ui.next_request.wrapping_add(1);
             let id = ui.next_request;
             let details = &mut ui.main.usage_details;
-            details.pending = Some((id, number));
-            details.failed = false;
+            details.begin(id, number);
             ui.backend.request_usage_page(
                 id,
                 details.query(&report.query),
@@ -432,6 +442,25 @@ fn detail_cost(amount: Option<u128>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_filter_discards_old_rows_and_rejects_late_pages() {
+        let mut details = Details::default();
+        details.open_at(None);
+        details.number = 2;
+        details.page.has_previous = true;
+        details.begin(11, 3);
+        details.options.unpriced_only = true;
+        details.begin(12, 1);
+        assert!(!details.page.has_previous);
+        assert!(!details.apply(11, None));
+        assert!(details.export(&Query::default()).is_none());
+        assert!(details.apply(12, Some(UsagePage::default())));
+        assert_eq!(
+            details.export(&Query::default()),
+            Some((Query::default(), true))
+        );
+    }
 
     #[test]
     fn obsolete_page_waits_at_most_one_sync_and_keeps_the_period() {

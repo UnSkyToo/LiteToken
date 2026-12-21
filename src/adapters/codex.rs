@@ -160,6 +160,8 @@ fn unverified_legacy_context() -> bool {
 
 #[derive(Deserialize, Serialize)]
 struct RecentResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<String>,
     id: Option<String>,
     usage: Tokens,
     timestamp_ms: Option<i64>,
@@ -293,7 +295,9 @@ impl Parser {
                     state.directory = Some(TurnDirectory { key, turn });
                 }
                 state.modern = None;
-                state.update_model(text(&payload.model));
+                if text(&payload.thread_id).is_none_or(|id| state.thread.as_deref() == Some(id)) {
+                    state.update_model(text(&payload.model));
+                }
                 Ok(directory.map(|context| IngestRecord::CodexContext {
                     fork: None,
                     directory: Some(context),
@@ -430,6 +434,7 @@ impl CodexState {
             |id| scoped_key("response", thread, id),
         );
         self.modern = Some(RecentResponse {
+            thread: text(&payload.thread_id).map(str::to_owned),
             id: id.map(str::to_owned),
             usage,
             timestamp_ms: Some(time.timestamp_millis()),
@@ -448,7 +453,13 @@ impl CodexState {
                 model: text(&payload.model)
                     .or_else(|| text(&row.model))
                     .map(str::to_owned)
-                    .or_else(|| self.model.clone()),
+                    .or_else(|| {
+                        if self.thread.as_deref().is_some_and(|id| id != thread) {
+                            None
+                        } else {
+                            self.model.clone()
+                        }
+                    }),
                 tokens: usage,
                 recorded_cost: None,
                 revision: None,
@@ -541,6 +552,17 @@ impl CodexState {
         }
         let time = event_time(&row.timestamp, &payload.timestamp)?;
         if response.as_ref().is_some_and(|response| {
+            // A matching response ID is stronger evidence than the enclosing
+            // log's thread. Only apply the thread guard to heuristic matching.
+            if response_id.is_none()
+                && let (Some(origin), Some(snapshot)) = (
+                    response.thread.as_deref(),
+                    text(&payload.thread_id).or(self.thread.as_deref()),
+                )
+                && origin != snapshot
+            {
+                return false;
+            }
             response.covers(
                 response_id,
                 usage,

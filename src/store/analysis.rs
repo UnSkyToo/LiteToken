@@ -615,7 +615,7 @@ impl Scan<'_> {
             }
             let (tokens, reported_read) = read::event_tokens(row, source)?;
             let price = pricing.price(source, model, tokens, read::recorded_cost(row)?);
-            let totals = event_totals(
+            let mut totals = event_totals(
                 tokens,
                 reported_read,
                 price.amount,
@@ -643,6 +643,9 @@ impl Scan<'_> {
                 let index = result.group_count;
                 result.group_count += 1;
                 if index / PAGE_SIZE == selection.page {
+                    if !reported_read {
+                        totals.cache_read = None;
+                    }
                     if let Some(method) = method {
                         result.inferred_events.insert(result.events.len(), method);
                     }

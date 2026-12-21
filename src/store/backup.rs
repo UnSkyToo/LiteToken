@@ -199,6 +199,7 @@ fn validate(db: &Connection) -> Result<(), String> {
              OR byte_offset<0 OR typeof(state)<>'text' OR typeof(guard)<>'text'
              OR typeof(cursor_key)<>'text')
          OR EXISTS (SELECT 1 FROM usage_events WHERE typeof(timestamp)<>'integer'
+             OR timestamp NOT BETWEEN ?1 AND ?2
              OR typeof(source)<>'text' OR typeof(event_key)<>'text'
              OR typeof(model) NOT IN ('text','null')
              OR typeof(source_revision) NOT IN ('integer','null')
@@ -207,8 +208,20 @@ fn validate(db: &Connection) -> Result<(), String> {
              OR typeof(total_tokens) NOT IN ('integer','null')
              OR typeof(cache_read_tokens) NOT IN ('integer','null')
              OR typeof(cache_write_tokens) NOT IN ('integer','null')
-             OR typeof(cache_write_extended_tokens) NOT IN ('integer','null'))",
-            [],
+             OR typeof(cache_write_extended_tokens) NOT IN ('integer','null'))
+         OR EXISTS (
+             WITH RECURSIVE rooted(layer) AS (
+                SELECT layer_key FROM gemini_parents p
+                WHERE NOT EXISTS (SELECT 1 FROM gemini_parents WHERE layer_key=p.parent_key)
+                UNION ALL
+                SELECT layer_key FROM gemini_parents JOIN rooted ON parent_key=layer
+             )
+             SELECT 1 FROM gemini_parents WHERE layer_key NOT IN rooted
+         )",
+            [
+                chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp(),
+                chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp(),
+            ],
             |r| r.get::<_, bool>(0),
         )
         .map_err(db_error)?;

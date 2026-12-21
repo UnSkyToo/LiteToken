@@ -88,6 +88,18 @@ def verify(root):
             ).fetchall()
             if hourly != expected:
                 raise ValueError(f"Incorrect hourly totals: {hourly}")
+            # Per event, in 10^-12 USD. Both inputs include their cache
+            # portions after normalization. GPT's 200 includes 30 reads.
+            expected_costs = {
+                "claude": ROWS * (100 * 3_000_000 + 8 * 15_000_000 + 10 * 300_000 + 2 * 3_750_000),
+                "codex": ROWS * (170 * 2_500_000 + 20 * 15_000_000 + 30 * 250_000),
+            }
+            costs = dict(db.execute(
+                "SELECT source, sum(CAST(cost_units AS INTEGER)) FROM report_hourly "
+                "GROUP BY source"
+            ))
+            if costs != expected_costs:
+                raise ValueError(f"Expected costs {expected_costs}, got {costs}")
     print(results)
 
 
