@@ -74,7 +74,17 @@ pub(crate) enum Evidence {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum IngestRecord {
     Usage(IngestEvent),
-    Fork(CodexFork),
+    CodexContext {
+        fork: Option<CodexFork>,
+        directory: Option<CodexDirectory>,
+    },
+}
+
+/// Context may rule out a single-directory session. It cannot by itself
+/// assign any usage to a directory.
+pub(crate) struct CodexDirectory {
+    pub session: String,
+    pub directory: String,
 }
 
 pub(crate) struct CodexFork {

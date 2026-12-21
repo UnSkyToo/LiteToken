@@ -143,8 +143,13 @@ impl UsageBatch<'_> {
         let mut changed = 0;
         for record in records {
             let ingest = match record {
-                IngestRecord::Fork(fork) => {
-                    changed += self.record_codex_fork(fork)?;
+                IngestRecord::CodexContext { fork, directory } => {
+                    if let Some(fork) = fork {
+                        changed += self.record_codex_fork(fork)?;
+                    }
+                    if let Some(directory) = directory {
+                        self.record_codex_context(directory)?;
+                    }
                     continue;
                 }
                 IngestRecord::Usage(ingest) => ingest,

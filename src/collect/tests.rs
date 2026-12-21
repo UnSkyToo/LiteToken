@@ -4,6 +4,7 @@ use super::*;
 use crate::domain::Query;
 
 mod claude_pending;
+mod codex_backfill;
 mod session_names;
 
 fn claude(id: &str, input: u64) -> String {

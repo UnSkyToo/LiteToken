@@ -482,7 +482,7 @@ fn an_old_offline_archive_duplicate_is_rekeyed_from_saved_complete_line_fingerpr
         fixture
             .execute_batch(
                 "UPDATE sync_cursors SET state = 'rollout-v4:' || substr(state, 12)
-              WHERE state GLOB 'rollout-v5:*';
+              WHERE cursor_key GLOB 'codex:*' AND state GLOB 'rollout-v7:*';
              PRAGMA user_version = 4;",
             )
             .unwrap();

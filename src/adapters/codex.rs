@@ -8,8 +8,8 @@ use super::{
 };
 use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::{
-    Attribution, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord, PriorEvent,
-    counter_values, has_usage, monotonic_merge, scoped_key,
+    Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord,
+    PriorEvent, counter_values, has_usage, monotonic_merge, scoped_key,
 };
 
 const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
@@ -260,10 +260,19 @@ impl Parser {
                 state.needs_baseline =
                     state.cumulative.is_none() && history_end.is_some_and(|end| end > 0);
                 state.update_model(text(&payload.model));
-                Ok(state.fork().map(IngestRecord::Fork))
+                let fork = state.fork();
+                let directory = thread.and_then(|thread| {
+                    Some(CodexDirectory {
+                        session: fingerprint(Source::Codex, "session", thread),
+                        directory: super::directory(Source::Codex, row.payload?.get())?,
+                    })
+                });
+                Ok((fork.is_some() || directory.is_some())
+                    .then_some(IngestRecord::CodexContext { fork, directory }))
             }
             "turn_context" => {
-                if state.thread.is_some()
+                let mut directory = None;
+                if let Some(thread) = state.thread.as_deref()
                     && !state.missing_thread
                     && !state.ambiguous_fork
                     && (state.inherited_thread.is_none() || row.ordinal.is_some())
@@ -274,11 +283,18 @@ impl Parser {
                         .and_then(|raw| super::directory(Source::Codex, raw.get()))
                     && let Ok(turn) = turn_key(row)
                 {
+                    directory = Some(CodexDirectory {
+                        session: fingerprint(Source::Codex, "session", thread),
+                        directory: key.clone(),
+                    });
                     state.directory = Some(TurnDirectory { key, turn });
                 }
                 state.modern = None;
                 state.update_model(text(&payload.model));
-                Ok(None)
+                Ok(directory.map(|context| IngestRecord::CodexContext {
+                    fork: None,
+                    directory: Some(context),
+                }))
             }
             "token_usage_record" => state
                 .response(

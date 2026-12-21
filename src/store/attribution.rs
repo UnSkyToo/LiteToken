@@ -45,7 +45,12 @@ CREATE TABLE IF NOT EXISTS codex_attribution (
 CREATE TRIGGER IF NOT EXISTS retire_codex_observation AFTER DELETE ON codex_response_observations
 BEGIN
     DELETE FROM codex_attribution WHERE observation_key=OLD.observation_key;
-END;";
+END;
+
+CREATE TABLE IF NOT EXISTS codex_directory_context (
+    session_key TEXT PRIMARY KEY,
+    directory_key TEXT NOT NULL
+) WITHOUT ROWID;";
 
 /// A v8 event key alone cannot distinguish a file scope from a thread.
 /// Accept only a single original, explicitly threaded observation which
@@ -170,14 +175,22 @@ impl UsageBatch<'_> {
         if event.key.starts_with("response:") {
             self.record_codex_evidence(&event.key, attribution)?;
         }
+        self.merge_codex_attribution(&event.key, attribution)
+    }
+
+    pub(super) fn merge_codex_attribution(
+        &self,
+        key: &str,
+        attribution: &Attribution,
+    ) -> rusqlite::Result<()> {
         let mut combined = self.0.prepare_cached(
             "SELECT session_key, directory_key FROM event_attribution WHERE source='codex' AND event_key=?1"
-        )?.query_row([&event.key], |row| Ok(Attribution {
+        )?.query_row([key], |row| Ok(Attribution {
             session: row.get(0)?,
             directory: row.get(1)?,
         })).optional()?.unwrap_or_default();
         combined.merge(attribution.clone());
-        self.project_attribution(Source::Codex, &event.key, &combined)
+        self.project_attribution(Source::Codex, key, &combined)
     }
 }
 

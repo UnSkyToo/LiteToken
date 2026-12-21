@@ -140,6 +140,7 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
     let actual = schema(db).map_err(db_error)?;
     let missing = expected.difference(&actual).any(|(kind, name, _)| {
         let introduced = match name.as_str() {
+            "codex_directory_context" => 10,
             "event_attribution" | "claude_attribution" | "codex_attribution" => 9,
             "claude_pending"
             | "claude_prefixes"
@@ -147,7 +148,7 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
             | "report_dirty"
             | "report_hourly"
             | "gemini_location_file" => 8,
-            _ if kind == "trigger" => migrations::VERSION,
+            _ if kind == "trigger" => 9,
             _ => 7,
         };
         source_version >= introduced
@@ -255,7 +256,11 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
                     OR (observation_key GLOB 'response:*' AND EXISTS (
                         SELECT 1 FROM usage_events u
                         WHERE u.source='codex' AND u.event_key=x.observation_key)))
-         FROM codex_attribution x",
+         FROM codex_attribution x
+         UNION ALL
+         SELECT session_key,directory_key,
+                typeof(session_key)='text' AND session_key<>'' AND typeof(directory_key)='text'
+         FROM codex_directory_context",
         )
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;

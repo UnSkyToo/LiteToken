@@ -5,7 +5,8 @@ use rusqlite::{OptionalExtension, params};
 use super::{UsageBatch, encode_count, rollouts::read_rollout_event};
 use crate::domain::{Source, UsageEvent};
 use crate::ingestion::{
-    Attribution, CodexFork, CodexResponse, PriorEvent, monotonic_merge, scoped_key,
+    Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestRecord, PriorEvent,
+    monotonic_merge, scoped_key,
 };
 
 const OBSERVED: &str = "event_key, timestamp, model, input_tokens, output_tokens, total_tokens,
@@ -18,7 +19,138 @@ struct Observation {
     event: UsageEvent,
 }
 
+impl CodexResponse {
+    pub(super) fn observation_key(&self) -> String {
+        scoped_key(
+            if self.explicit_thread {
+                "explicit"
+            } else {
+                "observed"
+            },
+            &self.thread,
+            &format!(
+                "{}:{}",
+                self.ordinal,
+                self.id.as_deref().unwrap_or_default()
+            ),
+        )
+    }
+}
+
 impl UsageBatch<'_> {
+    // Once two valid paths have been observed, even a later switch back
+    // cannot establish that the entire session used only one directory.
+    pub(super) fn record_codex_context(&self, context: &CodexDirectory) -> rusqlite::Result<()> {
+        let changed = self
+            .0
+            .prepare_cached(
+                "INSERT INTO codex_directory_context(session_key,directory_key) VALUES (?1,?2)
+             ON CONFLICT(session_key) DO UPDATE SET directory_key=''
+             WHERE directory_key<>'' AND directory_key<>excluded.directory_key",
+            )?
+            .execute(params![context.session, context.directory])?;
+        if changed != 0 {
+            // A context-only append can retract prior inferences without
+            // changing a usage row or any of the directly confirmed keys.
+            self.0.execute(
+                "UPDATE report_version SET generation=generation+1 WHERE singleton=1",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// An old cursor authorizes inspecting the committed prefix, never
+    /// re-ingesting it. Recover only evidence for an exact published event.
+    pub(crate) fn backfill_codex_attribution(
+        &self,
+        records: &[IngestRecord],
+    ) -> rusqlite::Result<()> {
+        let mut published = self.0.prepare_cached(&format!(
+            "SELECT {OBSERVED} FROM usage_events
+             WHERE source='codex' AND event_key=?1
+               AND NOT EXISTS (SELECT 1 FROM event_attribution WHERE source='codex'
+                   AND event_key=?1 AND session_key IS NOT NULL AND session_key<>?2)"
+        ))?;
+        let mut observed = self.0.prepare_cached(&format!(
+            "SELECT {OBSERVED} FROM codex_response_observations
+             WHERE observation_key=?1 AND origin=?2 AND ordinal=?3 AND response_id=?4
+               AND explicit_thread=?5 AND legacy=0"
+        ))?;
+        for record in records {
+            let item = match record {
+                IngestRecord::CodexContext { directory, .. } => {
+                    if let Some(directory) = directory {
+                        self.record_codex_context(directory)?;
+                    }
+                    continue;
+                }
+                IngestRecord::Usage(item) => item,
+            };
+            let Some(session) = item.attribution.session.as_deref() else {
+                continue;
+            };
+            if item.prior_event.is_some() {
+                continue;
+            }
+            let event = &item.event;
+            let matches = |old: &UsageEvent| {
+                old.timestamp == event.timestamp
+                    && old.model == event.model
+                    && old.tokens == event.tokens
+            };
+            let (key, observation) = match &item.evidence {
+                Evidence::Codex(response) => {
+                    // Never move an inherited child's directory onto the parent.
+                    // Also verify the original slot, even for a named response.
+                    let ordinal = response.ordinal as i64;
+                    let id = response.id.as_deref().unwrap_or_default();
+                    let obs = response.observation_key();
+                    let Some(previous) = observed
+                        .query_row(
+                            params![obs, response.thread, ordinal, id, response.explicit_thread],
+                            |r| read_rollout_event(Source::Codex, r),
+                        )
+                        .optional()?
+                    else {
+                        continue;
+                    };
+                    if !matches(&previous)
+                        || previous.key != codex_event_key(&response.thread, ordinal, id)
+                    {
+                        continue;
+                    }
+                    (previous.key, Some(obs))
+                }
+                Evidence::Direct
+                    if event.key.starts_with("response:")
+                        || event.key.starts_with("event:")
+                        || event.key.starts_with("snapshot:") =>
+                {
+                    (event.key.clone(), None)
+                }
+                _ => continue,
+            };
+            if !published
+                .query_row(params![key, session], |r| {
+                    read_rollout_event(Source::Codex, r)
+                })
+                .optional()?
+                .as_ref()
+                .is_some_and(matches)
+            {
+                continue;
+            }
+            if let Some(obs) = observation {
+                self.record_codex_evidence(&obs, &item.attribution)?;
+                self.merge_codex_attribution(&key, &item.attribution)?;
+            } else {
+                self.attribute_direct_codex(event, &item.attribution)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn load_codex_observations(&self) -> rusqlite::Result<()> {
         self.0.execute_batch(
             "INSERT OR IGNORE INTO codex_response_observations
@@ -117,15 +249,7 @@ impl UsageBatch<'_> {
             self.remember_untracked_alias(&natural_key, &origin, response)?;
         }
 
-        let observation = scoped_key(
-            if response.explicit_thread {
-                "explicit"
-            } else {
-                "observed"
-            },
-            &response.thread,
-            &format!("{ordinal}:{id}"),
-        );
+        let observation = response.observation_key();
         let previous = self
             .0
             .prepare_cached(&format!(

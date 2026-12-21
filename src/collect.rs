@@ -11,6 +11,7 @@ use crate::store::Store;
 
 mod change;
 mod claude;
+mod codex;
 mod legacy;
 mod native;
 #[cfg(test)]
@@ -349,7 +350,8 @@ fn scan_file(
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Plain)?;
     let mut reader = BufReader::with_capacity(READ_BUFFER, file);
     let mut cursor = store.cursor(file_key)?.unwrap_or_default();
-    let current_format = cursor.state.starts_with(rollout_cursor_prefix(source));
+    let codex_history = source == Source::Codex && codex::needs_backfill(&cursor);
+    let current_format = cursor.state.starts_with(rollout_cursor_prefix(source)) || codex_history;
     let legacy = if source == Source::Codex {
         verified_legacy_cursor(store, &mut reader, size, created)?
     } else {
@@ -415,6 +417,10 @@ fn scan_file(
         || (cursor.offset != 0 && guard(&mut reader, cursor.offset, created)? != cursor.guard)
     {
         cursor = Cursor::default();
+    } else if codex_history && cursor.offset != 0 {
+        codex::plain(store, &mut reader, &rollout, file_key, &mut cursor, || {
+            progress(stats)
+        })?;
     }
     let complete_size = complete_line_end(&mut reader, cursor.offset, size)?;
     if cursor.offset == complete_size {
@@ -579,10 +585,12 @@ fn scan_archive(
     let complete_guard = format!("zstd:complete:{stamp}");
     let pending_guard = format!("zstd:pending:{stamp}");
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
-    let cursor = store.cursor(file_key)?.unwrap_or_default();
-    let current_format = cursor
+    let mut cursor = store.cursor(file_key)?.unwrap_or_default();
+    let codex_history = codex::needs_backfill(&cursor);
+    let current_format = (cursor
         .state
         .starts_with(rollout_cursor_prefix(Source::Codex))
+        || codex_history)
         && rollout.cursor_matches_handle();
     let legacy = store.legacy_archive_cursor(&complete_guard)?;
     let unchanged = current_format && cursor.guard == complete_guard && legacy.is_none();
@@ -591,15 +599,24 @@ fn scan_archive(
         archive_digest(&file, size, requested)
     })?;
     if unchanged && plain.is_none() {
+        if codex_history {
+            codex::archive(store, &file, &rollout, file_key, &mut cursor, || {
+                progress(stats)
+            })?;
+        }
         return Ok(());
     }
 
-    let mut offset =
-        if current_format && cursor.guard == pending_guard && plain.is_none() && legacy.is_none() {
-            cursor.offset
-        } else {
-            0
-        };
+    let mut offset = if current_format
+        && !codex_history
+        && cursor.guard == pending_guard
+        && plain.is_none()
+        && legacy.is_none()
+    {
+        cursor.offset
+    } else {
+        0
+    };
     rollout.resolve(store, entry, catalog, unchanged, false, |requested| {
         archive_digest(&file, size, requested)
     })?;
@@ -764,7 +781,7 @@ fn old_claude_state(state: &str) -> Option<&str> {
 
 fn rollout_cursor_prefix(source: Source) -> &'static str {
     if source == Source::Codex {
-        "rollout-v5:"
+        "rollout-v7:"
     } else {
         "claude-v6:"
     }

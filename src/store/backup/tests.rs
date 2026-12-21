@@ -301,6 +301,50 @@ fn substituted_staging_and_inert_files_are_never_applied() {
 }
 
 #[test]
+fn v9_backup_upgrades_in_isolation_and_context_conflicts_survive_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let v9 = dir.path().join("旧版 9.sqlite3");
+    let live = dir.path().join("active.sqlite3");
+    let v10 = dir.path().join("新版 10.sqlite3");
+    fixture(&v9, 30)
+        .connection
+        .execute_batch("DROP TABLE codex_directory_context; PRAGMA user_version=9")
+        .unwrap();
+    stage_restore(&live, &v9).unwrap();
+    apply_pending(&live).unwrap();
+    assert_eq!(version(&Connection::open(&v9).unwrap()).unwrap(), 9);
+    let store = Store::open(&live).unwrap();
+    assert_eq!(version(&store.connection).unwrap(), migrations::VERSION);
+    store
+        .connection
+        .execute_batch(
+            "INSERT INTO codex_directory_context VALUES('1234567890abcdef1234567890abcdef','')",
+        )
+        .unwrap();
+    create(&live, &v10).unwrap();
+    drop(store);
+    stage_restore(&live, &v10).unwrap();
+    apply_pending(&live).unwrap();
+    let db = Connection::open(&live).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT directory_key FROM codex_directory_context",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        ""
+    );
+    drop(db);
+    Connection::open(&v10)
+        .unwrap()
+        .execute_batch("UPDATE codex_directory_context SET directory_key='untrusted'")
+        .unwrap();
+    assert!(stage_restore(&live, &v10).is_err());
+    assert!(!pending(&live));
+}
+
+#[test]
 fn v8_without_attribution_retains_saved_daily_history() {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("usage.sqlite3");
