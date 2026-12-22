@@ -97,6 +97,9 @@ fn summary_uses_only_visible_metadata_and_picks_up_wal_renames() {
         || true,
     );
     drop(db);
+    assert_eq!(visible(&brain).0, [format!("{ID}:改名")]);
+    assert!(!product.join("conversation_summaries.db-wal").exists());
+    assert!(!product.join("conversation_summaries.db-shm").exists());
     fs::remove_file(product.join("conversation_summaries.db")).unwrap();
     assert_eq!(visible(&brain), Default::default());
     assert!(!product.join("conversation_summaries.db").exists());

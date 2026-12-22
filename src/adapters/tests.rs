@@ -262,6 +262,37 @@ fn codex_foreign_response_does_not_borrow_model_or_hide_local_snapshot() {
 }
 
 #[test]
+fn codex_state_reader_observes_committed_wal_and_leaves_closed_database_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("索引 %23 #.sqlite");
+    let source = rusqlite::Connection::open(&path).unwrap();
+    source
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+        CREATE TABLE threads(id TEXT PRIMARY KEY,name TEXT);
+        INSERT INTO threads VALUES ('one','synthetic');
+        BEGIN IMMEDIATE; INSERT INTO threads VALUES ('two','pending');",
+        )
+        .unwrap();
+    let names = || {
+        let mut ids = Vec::new();
+        codex::state_names(&path, |id, _| {
+            ids.push(id.to_owned());
+            true
+        })
+        .unwrap();
+        ids.sort();
+        ids
+    };
+    assert_eq!(names(), ["one"]);
+    source.execute_batch("COMMIT").unwrap();
+    assert_eq!(names(), ["one", "two"]);
+    drop(source);
+    assert_eq!(names(), ["one", "two"]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn codex_explicit_matching_response_id_still_identifies_a_child_replay() {
     let mut parser = Parser::new(Source::Codex, "log", None);
     parse(

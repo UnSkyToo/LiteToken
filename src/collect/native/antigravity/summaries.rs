@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
-
 use super::{PRODUCTS, Source};
 use crate::domain::fingerprint;
 
@@ -135,10 +133,7 @@ fn read_index(
     if !path.is_file() {
         return Ok(true);
     }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
-    )?;
+    let db = crate::external_db::open(path)?;
     db.busy_timeout(Duration::ZERO)?;
     db.execute_batch(
         "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-1024; BEGIN;",

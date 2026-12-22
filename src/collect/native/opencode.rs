@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -175,11 +175,8 @@ pub(super) fn same_v3_file(saved: &Cursor, current: &str) -> bool {
 fn open_database(
     path: &Path,
     timeout: Option<std::time::Duration>,
-) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
-    )?;
+) -> rusqlite::Result<crate::external_db::ExternalDb> {
+    let db = crate::external_db::open(path)?;
     if let Some(timeout) = timeout {
         db.busy_timeout(timeout)?;
     }
