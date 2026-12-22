@@ -10,7 +10,12 @@ use std::collections::BTreeSet;
 // Only SINGLE_DIRECTORY reads this relation. Event-specific evidence still
 // joins main.event_attribution by its real (source, event_key) identity.
 pub(super) const OWNERS: &str = "event_attribution AS (
-    SELECT source,session_key,directory_key FROM report_owners
+    SELECT source,session_key,directory_key FROM report_owners WHERE hour NOT IN report_dirty
+    UNION ALL
+    SELECT u.source,a.session_key,a.directory_key
+    FROM report_dirty d CROSS JOIN usage_events u INDEXED BY usage_by_timestamp
+    JOIN main.event_attribution a USING(source,event_key)
+    WHERE u.timestamp BETWEEN d.hour*3600 AND d.hour*3600+3599
 )";
 const MAX_RANGES: usize = 256;
 
@@ -22,10 +27,11 @@ pub(super) enum Outcome {
 
 fn complete_owners(db: &Connection) -> rusqlite::Result<bool> {
     db.prepare_cached(
-        "SELECT NOT EXISTS(SELECT 1 FROM report_dirty)
-            AND NOT EXISTS(SELECT 1 FROM report_hourly WHERE basis=-1)
-            AND NOT EXISTS(SELECT 1 FROM report_owners WHERE mixed_session OR mixed_directory
-                 OR (linked<>0 AND linked<>events))",
+        "SELECT NOT EXISTS(SELECT 1 FROM report_dirty LIMIT 1 OFFSET 256)
+            AND NOT EXISTS(SELECT 1 FROM report_dirty WHERE hour NOT BETWEEN -2562047788015214 AND 2562047788015214)
+            AND NOT EXISTS(SELECT 1 FROM report_hourly WHERE basis=-1 AND hour NOT IN report_dirty)
+            AND NOT EXISTS(SELECT 1 FROM report_owners WHERE (mixed_session OR mixed_directory
+                 OR (linked<>0 AND linked<>events)) AND hour NOT IN report_dirty)",
     )?
     .query_row([], |r| r.get(0))
 }
@@ -48,6 +54,8 @@ impl Scan<'_> {
         let mut stmt = db.prepare_cached(
             "SELECT hour FROM report_owners
              WHERE session_key || ':' || source=?1 AND hour BETWEEN ?2 AND ?3
+             UNION
+             SELECT hour FROM report_dirty WHERE hour BETWEEN ?2 AND ?3
              UNION
              SELECT timestamp/3600-(timestamp%3600<0)
              FROM codex_recovery AS r CROSS JOIN usage_events AS u
@@ -94,9 +102,8 @@ impl Scan<'_> {
         if raw.len() > MAX_RANGES {
             return Ok(Outcome::Events);
         }
-        // Session uniqueness is global. Only substitute the partitions
-        // for direct evidence when every hour, even outside this filter,
-        // is fully represented. Reuse the original conflict/context rule.
+        // Global evidence is the disjoint union of clean partitions and
+        // actual links in every dirty hour, including dates outside this filter.
         let mut sql = String::new();
         if self.infer {
             if !complete_owners(db)? {

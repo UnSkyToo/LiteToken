@@ -1306,6 +1306,63 @@ fn spilled_pages_reuse_exact_ranks_and_drop_cancelled_or_revised_snapshots() {
 }
 
 #[test]
+fn one_dirty_hour_supplies_live_global_evidence_outside_the_requested_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("脏小时.db");
+    let mut writer = Store::open(&path).unwrap();
+    let r = ReportReader::open(&path).unwrap();
+    writer.connection.execute_batch("INSERT INTO usage_events(source,event_key,timestamp,recorded_cost_units) VALUES
+         ('codex','known',0,'3'),('codex','gap',1,'5'),('codex','later',400000,'9');
+         INSERT INTO event_attribution VALUES('codex','known','s','dir'),('codex','gap','s',NULL),('codex','later','s','dir')").unwrap();
+    writer.refresh_rollups().unwrap();
+    let q = Query {
+        end: read::local_date(&Local, 1),
+        ..Default::default()
+    };
+    let dirs = Selection {
+        dimension: Dimension::Directory,
+        ..Default::default()
+    };
+    for (sql, expected) in [
+        (
+            "UPDATE usage_events SET recorded_cost_units='7' WHERE event_key='gap'",
+            1,
+        ),
+        (
+            "UPDATE event_attribution SET directory_key='conflict' WHERE event_key='later'",
+            0,
+        ),
+        ("DELETE FROM usage_events WHERE event_key='later'", 1),
+    ] {
+        writer.connection.execute_batch(sql).unwrap();
+        let scan = Scan {
+            query: &q,
+            version: read::snapshot_version(&r.connection, false).unwrap(),
+            selection: &dirs,
+            saved: &[],
+            schema: migrations::VERSION,
+            infer: true,
+            workspace: false,
+        };
+        assert!(matches!(
+            scan.hourly(
+                &r.connection,
+                &mut Analysis::default(),
+                &mut Groups::default(),
+                &mut || false
+            )
+            .unwrap(),
+            hourly::Outcome::Complete(_)
+        ));
+        let live = load(&r, &q, &dirs, false);
+        assert_eq!(live.inferred.records, expected);
+        assert_eq!(live.matched.estimated_usd, Some(10));
+        writer.refresh_rollups().unwrap();
+        same_list(&live, &load(&r, &q, &dirs, false));
+    }
+}
+
+#[test]
 fn switch_sort_cancel_then_retry_spill() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("oversized.db");
