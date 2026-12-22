@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::Totals;
+use crate::store::backup;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -166,4 +167,67 @@ fn manual_verification_finds_equal_size_middle_edits_and_keeps_partial_appends_o
     let totals = scan(&db, &log).0;
     assert_eq!(totals.total, Some(53));
     assert_eq!(totals, scan(&dir.path().join("clean.db"), &log).0);
+}
+
+#[test]
+fn restore_rejects_broken_state_and_wrong_offset_but_accepts_a_thread_named_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("usage.db");
+    let log = dir.path().join("log.jsonl");
+    fs::write(
+        &log,
+        format!(
+            "{}\n{}\n",
+            header("verified"),
+            snapshot("verified", "m", 10)
+        ),
+    )
+    .unwrap();
+    assert_eq!(scan(&db, &log).0.total, Some(10));
+    let live = dir.path().join("restore.db");
+    for (i, update) in [
+        "state='rollout-v7:invalid'",
+        "state='rollout-v7:{}'",
+        "byte_offset=byte_offset+1",
+        "state=replace(state,'rollout-v7:', 'claude-v6:')",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let file = dir.path().join(format!("test{i}.db"));
+        backup::create(&db, &file).unwrap();
+        Connection::open(&file)
+            .unwrap()
+            .execute(&format!("UPDATE sync_cursors SET {update}"), [])
+            .unwrap();
+        assert!(backup::stage_restore(&live, &file).is_err());
+        assert!(!backup::pending(&live));
+    }
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "UPDATE sync_cursors SET state='rollout-v7:'||json_remove(substr(state,12),'$.verified')",
+    )
+    .unwrap();
+    assert_eq!(scan(&db, &log).0.total, Some(10));
+    conn.execute_batch("UPDATE sync_cursors SET state='rollout-v7:invalid'")
+        .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&log).unwrap(),
+        "{}",
+        snapshot("verified", "m", 10)
+    )
+    .unwrap();
+    let paths = SourcePaths {
+        codex: log.display().to_string(),
+        ..absent_sources(dir.path())
+    };
+    let mut store = Store::open(&db).unwrap();
+    assert_eq!(
+        synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].io_errors,
+        1
+    );
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(10)
+    );
 }

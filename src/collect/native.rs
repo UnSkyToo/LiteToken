@@ -340,6 +340,32 @@ impl<R: Read> Read for SnapshotReader<R> {
 const JSONL_V1: &str = "jsonl-v1:";
 const ANTIGRAVITY_STATE: &str = "jsonl-v2:";
 
+pub(super) fn valid_cursor(source: Source, cursor: &Cursor) -> bool {
+    if source == Source::OpenCode {
+        if cursor.guard.starts_with("sqlite:") {
+            return cursor.offset == 0 && matches!(cursor.state.as_str(), "" | "copies-v1");
+        }
+        return cursor.state.is_empty()
+            || (cursor.guard.starts_with("snapshot:opencode-")
+                && serde_json::from_str::<Fingerprint>(&cursor.state)
+                    .is_ok_and(|prefix| prefix.length() == cursor.offset));
+    }
+    if let Some(json) = cursor.state.strip_prefix(JSONL_V1).or_else(|| {
+        (source == Source::Antigravity)
+            .then(|| cursor.state.strip_prefix(ANTIGRAVITY_STATE))
+            .flatten()
+    }) {
+        return cursor.guard.starts_with("snapshot:")
+            && serde_json::from_str::<LogState>(json)
+                .is_ok_and(|state| state.prefix.length() == cursor.offset);
+    }
+    cursor.state.is_empty()
+        || (source == Source::Gemini
+            && cursor.guard.starts_with("snapshot:")
+            && serde_json::from_str::<SnapshotState>(&cursor.state)
+                .is_ok_and(|state| state.fingerprint.length() == cursor.offset))
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct LogState {
     prefix: Fingerprint,
@@ -408,10 +434,19 @@ fn scan_jsonl(
         },
         None => (Cursor::default(), false),
     };
-    let mut previous = saved
+    let parsed = saved
         .state
         .strip_prefix(version)
-        .and_then(|state| serde_json::from_str::<LogState>(state).ok())
+        .map(serde_json::from_str::<LogState>)
+        .transpose()
+        .map_err(|_| ScanError::File)?;
+    if parsed
+        .as_ref()
+        .is_some_and(|state| state.prefix.length() != saved.offset)
+    {
+        return Err(ScanError::File);
+    }
+    let mut previous = parsed
         .filter(|state| state.file_identity.is_none() || state.file_identity == id)
         .filter(|state| {
             !is_gemini || (!replay_gemini && state.gemini.is_some() && state.checked_envelopes)
@@ -432,7 +467,6 @@ fn scan_jsonl(
     let mut model_prefix = None;
     let mut backfill_layout = false;
     let verified = if let Some(state) = &mut previous
-        && state.prefix.length() == saved.offset
         && saved.offset <= size
     {
         let rescope = !is_gemini && state.antigravity.needs_model_replay();

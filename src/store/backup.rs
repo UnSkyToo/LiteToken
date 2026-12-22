@@ -252,6 +252,26 @@ fn validate(db: &Connection) -> Result<(), String> {
     if invalid {
         return Err("用量库的事件或同步游标不完整。".into());
     }
+    let mut statement = db
+        .prepare("SELECT cursor_key,byte_offset,state,guard FROM sync_cursors")
+        .map_err(db_error)?;
+    let mut cursors = statement.query([]).map_err(db_error)?;
+    while let Some(row) = cursors.next().map_err(db_error)? {
+        let cursor = crate::domain::Cursor {
+            offset: row.get::<_, i64>(1).map_err(db_error)? as u64,
+            state: row.get(2).map_err(db_error)?,
+            guard: row.get(3).map_err(db_error)?,
+        };
+        if !crate::collect::valid_cursor(
+            row.get_ref(0)
+                .map_err(db_error)?
+                .as_str()
+                .map_err(|_| "无效游标")?,
+            &cursor,
+        ) {
+            return Err("备份中的同步游标损坏或版本不匹配。".into());
+        }
+    }
     validate_attribution(db)?;
     let mut costs = db
         .prepare(
