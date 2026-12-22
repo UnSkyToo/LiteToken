@@ -20,7 +20,9 @@ LiteToken 在 Windows 11 x64 上统计 AI 编程工具的 Token 用量和预估�
 | Codex CLI | `.codex\sessions` 和 `.codex\archived_sessions` 下的 `.jsonl`、`.jsonl.zst` | `CODEX_HOME` |
 | OpenCode | `.local\share\opencode` 下的 SQLite 数据库和 `storage\message` 中的旧 JSON | `XDG_DATA_HOME`、`OPENCODE_DB` |
 | Gemini CLI | `.gemini\tmp` 下各项目的 `chats` 及 `session-` 开头的 JSON、JSONL | `GEMINI_CLI_HOME` |
-| Antigravity | `.gemini` 下 `antigravity-cli`、`antigravity`、`antigravity-acp` 各自的 `brain` 目录中的 `transcript_full.jsonl` | — |
+| Antigravity | `.gemini` 下 `antigravity-cli`、`antigravity`、`antigravity-acp`、`antigravity-ide` 各自的 `brain` 目录中的 `transcript_full.jsonl` | — |
+
+五个来源都支持在会话列表、明细和单条费用中查看已识别的会话名。首次升级后，在线来源会在同步时补齐可核实的归属。工作目录中标有「按工作区推断」的记录来自 Gemini CLI 项目标记或 Antigravity 工作区，关闭「含推断」可只看直接确认的目录。详见[归属依据和限制](docs/attribution-study.md)。
 
 每次同步完成 15 分钟后，程序会再次检查增量。缺少记录时，点主窗口底部的同步状态查看检查路径和异常，再点「立即同步」。用量库和设置保存在 `%LOCALAPPDATA%\LiteToken`。
 

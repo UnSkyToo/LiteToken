@@ -1,6 +1,6 @@
 # 会话与工作目录归属
 
-归属按事件判断。会话和工作目录可以分别确认，无法确认的用量仍计入总量。工作目录只能说明事件发生时所用的路径，不能据此合并不同工具或工作树中的项目。界面操作见[会话与工作目录](usage.md#会话与工作目录)。
+归属按事件判断。会话和工作目录可以分别确认，无法确认的用量仍计入总量。直接目录来自请求上下文，工作区推断只说明会话和项目根的关联。不同工具或工作树不会按目录名合并。界面操作见[会话与工作目录](usage.md#会话与工作目录)。
 
 ## 直接归属
 
@@ -8,14 +8,21 @@
 | --- | --- | --- |
 | [Claude Code](../src/adapters/claude.rs) | 消息有稳定键时采用顶层 `sessionId`。键依次取 `message.id`、`requestId`、`uuid` | 同一消息行的绝对路径 `cwd`，可独立确认 |
 | [Codex CLI](../src/adapters/codex.rs) | 可核实的线程上下文或响应指明的原线程。带序号响应按最终 `origin` 重算 | 同一线程、同一轮次的 `turn_context.payload.cwd` 绝对路径 |
-| [OpenCode](../src/collect/native/opencode.rs) | SQLite V1、V2 有效消息的显式 `session_id`。旧 JSON 暂不归属 | 未知 |
-| [Gemini CLI](../src/collect/native/gemini.rs) | 未知，跨快照、检查点和副本的消息 ID 只能用于消息去重 | 未知 |
-| [Antigravity](../src/collect/native/antigravity.rs) | 步骤的显式 `session_id`。文件身份和标准目录名只用于去重 | 未知 |
+| [OpenCode](../src/collect/native/opencode.rs) | SQLite 消息列 `session_id`。旧 JSON 需同时提供明确且一致的会话 ID 和消息 ID | 采用 V1 或可靠旧 JSON 消息的 `path.cwd`。V2 可复用同键消息的证据，不能仅凭当前会话目录或项目根补历史 |
+| [Gemini CLI](../src/collect/native/gemini.rs) | JSON 会话根、JSONL 会话头及有效 `$set` 的 `sessionId`。相同消息在不同会话中出现时保留冲突 | 无直接目录，可核对项目根 |
+| [Antigravity](../src/collect/native/antigravity.rs) | 优先使用步骤的显式 `session_id`。缺失时仅接受受支持产品的标准 `brain/<UUID>/.system_generated/logs/transcript_full.jsonl` 且 UUID 与已保留的去重作用域一致 | 无直接目录，可核对会话工作区 |
 
 [写入层](../src/store/attribution.rs)以 `(source, event_key)` 关联 `usage_events` 和 `event_attribution`。无关联或 `NULL` 代表未知，空字符串代表冲突，其余值为按工具和维度计算的 128 位指纹。两个有效副本给出不同目录时，只将目录标为冲突。目录字段损坏、重复或缺失不影响有效计数。
 
 - Claude 的文件偏移回退键不能确认归属。全零副本不为其他文件的用量提供归属。
 - Codex 事件与目录上下文的轮次标识必须匹配。只有一侧提供标识时不沿用目录。两侧均缺失的旧格式仅在未跨轮次、上下文可核实时沿用。分叉还要求目录上下文有序号且已越过继承范围，避免用子线程目录覆盖父事件。
+
+## Google 工具的工作区推断
+
+会话与项目根的关联单列为「按工作区推断」。关闭「含推断」时不参与目录匹配，按会话查看的用量始终保留。多个来源即使使用完全相同的 ID 和路径也分别统计。
+
+- **Gemini CLI**　以[会话记录](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts)的 `projectHash` 核验记录中的绝对路径或项目缓存中的 `.project_root`。Windows 使用系统 SHA-256 对原始 UTF-8 路径逐字节核对，大小写不同也不猜测。在多个路径指向同一文件时分别保存验证结果，按物理文件合并，按会话核对全局唯一性。未匹配的目录、文件名和缓存目录名都不能证明项目归属。
+- **Antigravity**　[只读索引](../src/collect/native/antigravity/summaries.rs)按会话 ID 匹配产品目录中 `conversation_summaries.db` 的 `conversation_summaries` 表，仅接受单一本地 `file` URI。多工作区、矛盾副本、远程地址和缺失索引不提供推断，子代理不继承父会话工作区。字段依赖本地版本，参见[上游会话与工作区说明](https://antigravity.google/docs/hooks/)。
 
 ## Codex 目录推断
 
@@ -47,10 +54,10 @@
 
 | 显示项 | 查找顺序 |
 | --- | --- |
-| 会话名 | 本机别名优先。Codex 依次查 `state_5.sqlite` 的 `threads.name`、`session_index.jsonl` 的 `thread_name`。Claude 手动名称 `customTitle` 或 `custom-title.json` 优先于 `aiTitle`。OpenCode 从 `session.title` 和 `session_v2.title` 中选取 `time_updated` 最新的有效标题，并列时优先 V2。 |
+| 会话名 | 本机别名优先。Codex 依次查 `state_5.sqlite` 的 `threads.name`、`session_index.jsonl` 的 `thread_name`。Claude 手动名称 `customTitle` 或 `custom-title.json` 优先于 `aiTitle`。OpenCode 从 `session.title` 和 `session_v2.title` 中选取 `time_updated` 最新的有效标题，并列时优先 V2。Gemini 只使用已有的 `summary`，Antigravity 按精确会话 ID 读取索引中的 `title`。 |
 | 目录路径 | Codex 先查 `threads.cwd`，再查匹配日志或归档的目录上下文。Claude 按片段找到 `assistant` 行的 `cwd`。当前路径只能用于匹配指纹，不能证明历史归属。 |
 
-[OpenCode 标题查询](../src/collect/native/opencode.rs)沿用同步的路径与数据库发现规则。在只读快照中比对会话 ID 的指纹，只为当前页已确认的会话读取标题。普通明细在完成排序和分页后按事件键查归属。缺表、锁定、损坏和空标题不影响用量，找不到可用名称时显示短标识。旧 JSON 缺少可核实的归属，不从对话正文或文件名猜测标题。上游标题只用于本次展示，不写入用量库、备份、设置或 CSV。
+普通明细先完成排序和分页，再按当前页的事件键查会话归属。五种来源共用标题查询，只为当前页匹配本机名称。上游离线、锁定或没有标题时，已识别会话回退到短标识。没有可靠会话依据的记录不从正文、预览或文件名猜测标题。上游标题只用于本次展示，不写入用量库、备份、设置或 CSV。
 
 ## 合成样本与对账
 
@@ -60,11 +67,11 @@
 cargo test --locked --test attribution_study -- --nocapture
 ```
 
-`production (session, directory)` 输出的是直接写入结果，数组顺序为未知、已归属、冲突。每格为「记录数 / Token 数」，括号为占 500 Token 的比例。测试末尾的 `total` 是早期候选实验，含未采用的 OpenCode 旧 JSON 会话和假设的项目关联，不用于核对生产库。
+`production (session, directory)` 输出的是直接写入结果，数组顺序为未知、已归属、冲突。每格为「记录数 / Token 数」，括号为占 500 Token 的比例。测试末尾的 `total` 还包含假设的 OpenCode 项目关联，不用于核对实际目录归属。
 
 | 维度 | 未知 | 已归属 | 冲突 | 合计 |
 | --- | ---: | ---: | ---: | ---: |
-| 会话 | 8 / 130（26%） | 11 / 360（72%） | 1 / 10（2%） | 20 / 500 |
+| 会话 | 4 / 50（10%） | 14 / 420（84%） | 2 / 30（6%） | 20 / 500 |
 | 工作目录 | 14 / 300（60%） | 5 / 180（36%） | 1 / 20（4%） | 20 / 500 |
 
 以下回归分别核对推断、撤回和总量守恒。
