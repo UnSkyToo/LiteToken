@@ -172,7 +172,28 @@ impl Observation {
         // A truncated log can end with a zero-valued placeholder. Only a
         // complete set of explicit zero counters can withdraw published usage.
         let raw = self.usage;
+        let old = previous.usage;
+        let complete = normalize_claude_usage(raw).is_ok_and(|new| {
+            (old.total.is_none() || new.total.is_some())
+                && [
+                    raw.input,
+                    raw.output,
+                    raw.cache_read,
+                    raw.cache_write,
+                    raw.cache_write_extended,
+                ]
+                .into_iter()
+                .zip([
+                    old.input,
+                    old.output,
+                    old.cache_read,
+                    old.cache_write,
+                    old.cache_write_extended,
+                ])
+                .all(|(new, old)| old.is_none() || new.is_some())
+        });
         self.fragments >= previous.fragments
+            && complete
             && (!has_usage(previous.usage)
                 || has_usage(raw)
                 || [raw.input, raw.output, raw.cache_read, raw.cache_write]
@@ -185,21 +206,5 @@ impl Observation {
         self.usage = monotonic_merge(previous.usage, self.usage);
         self.model = previous.model.or(self.model.take());
         self.timestamp = previous.timestamp.min(self.timestamp);
-    }
-
-    pub(crate) fn revise(&mut self, previous: Self) {
-        // A missing component isn't evidence of zero. Only replace components
-        // explicitly present in the reassembled message.
-        let new = self.usage;
-        let old = previous.usage;
-        self.usage = Tokens {
-            input: new.input.or(old.input),
-            output: new.output.or(old.output),
-            total: new.total.or(old.total),
-            cache_read: new.cache_read.or(old.cache_read),
-            cache_write: new.cache_write.or(old.cache_write),
-            cache_write_extended: new.cache_write_extended.or(old.cache_write_extended),
-        };
-        self.model = self.model.take().or(previous.model);
     }
 }

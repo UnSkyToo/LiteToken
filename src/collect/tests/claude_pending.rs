@@ -22,6 +22,52 @@ fn append(log: &Path, line: &str) -> u64 {
 }
 
 #[test]
+fn nonzero_replay_waits_for_components_then_drops_the_prior_reported_total() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("记录 重放.jsonl");
+    let db = temp.path().join("usage.sqlite3");
+    let msg = |session: &str, usage: serde_json::Value| {
+        serde_json::json!({
+            "type":"assistant","sessionId":session,"timestamp":"2026-12-02T03:00:00Z",
+            "message":{"id":"m","model":"claude-sonnet-4-6","usage":usage}
+        })
+        .to_string()
+    };
+    let first = msg(
+        "old",
+        serde_json::json!({"input_tokens":100,"output_tokens":10,
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0,"total_tokens":110}),
+    );
+    replace_claude_log(&log, &format!("{first}\n"), 1);
+    scan(&db, &log, 110);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let session = || {
+        conn.query_row("SELECT session_key FROM event_attribution", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let old = session();
+    let part = msg("new", serde_json::json!({"input_tokens":5}));
+    replace_claude_log(&log, &format!("{part}\n"), 2);
+    scan(&db, &log, 110);
+    assert_eq!(session(), old);
+    append(
+        &log,
+        &msg(
+            "new",
+            serde_json::json!({"output_tokens":3,
+        "cache_read_input_tokens":0,"cache_creation_input_tokens":0}),
+        ),
+    );
+    scan(&db, &log, 8);
+    assert_eq!(
+        session(),
+        crate::domain::fingerprint(Source::Claude, "session", "new")
+    );
+}
+
+#[test]
 fn truncation_between_batches_aborts_before_checkpointing_an_incomplete_line() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("stats.db");
@@ -199,7 +245,7 @@ fn missing_fields_can_decrease_on_append_and_rollback_with_the_cursor() {
     scan(&db, &log, 116);
     let partial = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"a","usage":{"input_tokens":10}}}"#;
     replace_claude_log(&log, &format!("{partial}\n"), 2);
-    scan(&db, &log, 27);
+    scan(&db, &log, 116);
     let extra = claude("a", 11).replace(r#""output_tokens":7"#, r#""output_tokens":1"#);
     let added = append(&log, &extra);
     let connection = rusqlite::Connection::open(&db).unwrap();
@@ -218,7 +264,7 @@ fn missing_fields_can_decrease_on_append_and_rollback_with_the_cursor() {
         assert!(synchronize(&mut store, &paths, |_, _| {}).is_err());
         assert_eq!(
             store.report(&Query::default()).unwrap().totals.total,
-            Some(27)
+            Some(116)
         );
         let fragments: i64 = connection
             .query_row(

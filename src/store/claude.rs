@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use super::{Store, UsageBatch, decode_count, encode_count, write::EventWriter};
 use crate::adapters::claude::{Observation, normalize_claude_usage};
 use crate::domain::{Source, Tokens, UsageEvent};
-use crate::ingestion::{Attribution, counter_values, has_usage};
+use crate::ingestion::{Attribution, has_usage};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS claude_observations (
@@ -120,16 +120,6 @@ impl Observation {
             model: row.get(7)?,
             fragments: row.get(8)?,
         })
-    }
-
-    fn missing_fields(&self, previous: &Self) -> bool {
-        (self.model.is_none() && previous.model.is_some())
-            || (self.usage.cache_write_extended.is_none()
-                && previous.usage.cache_write_extended.is_some())
-            || counter_values(self.usage)
-                .into_iter()
-                .zip(counter_values(previous.usage))
-                .any(|(new, old)| new.is_none() && old.is_some())
     }
 }
 
@@ -307,8 +297,12 @@ impl UsageBatch<'_> {
                 let previous = Observation::read(row)?;
                 let file: Option<String> = row.get(11)?;
                 if file.as_deref() == Some(origin) {
-                    revised =
-                        self.merge_claude_prefix(key, origin, &mut observation, previous, &scan)?;
+                    let Some(replace) =
+                        self.merge_claude_prefix(key, origin, &mut observation, previous, &scan)?
+                    else {
+                        return Ok(0);
+                    };
+                    revised = replace;
                 } else if file.is_none()
                     && matches!(scan, Scan::Replay { upgrading: true })
                     && previous.usage == observation.usage
@@ -395,7 +389,7 @@ impl UsageBatch<'_> {
         current: &mut Observation,
         previous: Observation,
         scan: &Scan,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<Option<bool>> {
         if matches!(scan, Scan::Append) {
             let pending = if origin.is_empty() {
                 None
@@ -412,30 +406,26 @@ impl UsageBatch<'_> {
             let Some(prefix) = pending else {
                 current.fragments += previous.fragments;
                 current.merge(previous);
-                return Ok(false);
+                return Ok(Some(false));
             };
             current.fragments += prefix.fragments;
             current.merge(prefix);
         }
 
-        let revise = current.can_revise(&previous);
-        if !revise || current.missing_fields(&previous) {
+        if !current.can_revise(&previous) {
             self.store_claude_observation(key, origin, current, Evidence::Pending)?;
-            if revise {
-                current.attribution.merge(previous.attribution.clone());
-            }
-        } else if matches!(scan, Scan::Append) {
+            // Keep the entire published observation, including attribution and
+            // time. The pending prefix alone participates in future appends.
+            return Ok(None);
+        }
+        if matches!(scan, Scan::Append) {
             self.0
                 .prepare_cached("DELETE FROM claude_pending WHERE event_key=?1 AND origin=?2")?
                 .execute(params![key, origin])?;
         }
-        if revise {
-            current.revise(previous);
-        } else {
-            current.fragments = previous.fragments;
-            current.merge(previous);
-        }
-        Ok(revise)
+        // Never carry a reported total into a new set of components.
+        current.model = current.model.take().or(previous.model);
+        Ok(Some(true))
     }
 
     fn store_claude_observation(
