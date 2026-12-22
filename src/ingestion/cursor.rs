@@ -77,10 +77,40 @@ pub(crate) struct SnapshotState {
 pub(crate) const JSONL_V1: &str = "jsonl-v1:";
 pub(crate) const ANTIGRAVITY_STATE: &str = "jsonl-v2:";
 
+pub(crate) const MAX_BLOCKS: usize = 8192;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct MessageProof {
+    pub(crate) blocks: Vec<String>,
+    pub(crate) change: Option<String>,
+}
+impl MessageProof {
+    pub(crate) fn read(cursor: &Cursor) -> Option<Self> {
+        let json = cursor.state.strip_prefix("copies-v2:")?;
+        if json.len() > MAX_BLOCKS * 36 + 1024 {
+            return None;
+        }
+        let proof: Self = serde_json::from_str(json).ok()?;
+        (proof.blocks.len() <= MAX_BLOCKS
+            && proof.blocks.iter().all(|b| {
+                b.is_empty() || (b.len() == 32 && b.bytes().all(|c| c.is_ascii_hexdigit()))
+            }))
+        .then_some(proof)
+    }
+    pub(crate) fn save(&self) -> std::io::Result<String> {
+        Ok(format!(
+            "copies-v2:{}",
+            serde_json::to_string(self).map_err(std::io::Error::other)?
+        ))
+    }
+}
+
 fn valid_native(source: Source, cursor: &Cursor) -> bool {
     if source == Source::OpenCode {
         if cursor.guard.starts_with("sqlite:") {
-            return cursor.offset == 0 && matches!(cursor.state.as_str(), "" | "copies-v1");
+            return cursor.offset == 0
+                && (matches!(cursor.state.as_str(), "" | "copies-v1")
+                    || MessageProof::read(cursor).is_some());
         }
         return cursor.state.is_empty()
             || (cursor.guard.starts_with("snapshot:opencode-")

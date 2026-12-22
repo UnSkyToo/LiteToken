@@ -198,3 +198,119 @@ fn gemini_mixed_envelopes_cannot_revise_usage_or_manufacture_cache_misses() {
         assert_eq!(report(&store, Source::Gemini).totals, t);
     }
 }
+
+#[test]
+fn opencode_titles_skip_decoding_but_an_equal_revision_inside_a_live_wal_does_not() {
+    use super::opencode::metrics::PARSED;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("上游 标题.db");
+    let upstream = Connection::open(&path).unwrap();
+    upstream.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT);
+        INSERT INTO session VALUES('s','旧标题');").unwrap();
+    let body = |n| {
+        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
+            .to_string()
+    };
+    upstream
+        .execute(
+            "WITH RECURSIVE ids(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<1024)
+        INSERT INTO message SELECT printf('%04d',i),'s',1000,2000,? FROM ids",
+            [body(10)],
+        )
+        .unwrap();
+    let usage = dir.path().join("usage.db");
+    let scan = || {
+        let mut store = Store::open(&usage).unwrap();
+        PARSED.set(0);
+        let stats = collect(Source::OpenCode, &path, &mut store);
+        assert_eq!(stats.io_errors, 0);
+        (
+            PARSED.get(),
+            stats.changes,
+            report(&store, Source::OpenCode).totals.total,
+        )
+    };
+    assert_eq!(scan(), (1024, 1024, Some(11264)));
+    upstream
+        .execute_batch("UPDATE session SET title='新标题'; BEGIN IMMEDIATE")
+        .unwrap();
+    upstream
+        .execute("UPDATE message SET data=? WHERE id='0340'", [body(20)])
+        .unwrap();
+    assert_eq!(scan(), (0, 0, Some(11264)));
+    upstream.execute_batch("COMMIT").unwrap();
+    assert_eq!(scan(), (256, 1, Some(11274)));
+    upstream
+        .execute(
+            "INSERT INTO message VALUES('1025','s',1000,2000,?)",
+            [body(11)],
+        )
+        .unwrap();
+    assert_eq!(scan(), (1, 1, Some(11286)));
+    upstream
+        .execute(
+            "UPDATE message SET data=?,time_updated=500 WHERE id='0340'",
+            [body(15)],
+        )
+        .unwrap();
+    assert_eq!(scan(), (256, 1, Some(11281)));
+    let cursor = Store::open(&usage)
+        .unwrap()
+        .cursor(&file_key(Source::OpenCode, &path))
+        .unwrap()
+        .unwrap();
+    assert!(!cursor.state.contains("标题") && !cursor.state.contains("tokens"));
+    let backup = dir.path().join("副本.db");
+    crate::store::backup::create(&usage, &backup).unwrap();
+    Connection::open(&usage)
+        .unwrap()
+        .execute_batch("UPDATE sync_cursors SET state='copies-v2:{\"blocks\":[\"broken\"]}'")
+        .unwrap();
+    assert!(crate::store::backup::create(&usage, &dir.path().join("错误.db")).is_err());
+}
+
+#[test]
+#[ignore = "large OpenCode message scan benchmark"]
+fn opencode_fifty_thousand_title_and_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("五万消息.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT);
+        INSERT INTO session VALUES('s','title')").unwrap();
+    let body =
+        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":9,"output":1}})
+            .to_string();
+    db.execute(
+        "WITH RECURSIVE ids(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<50000)
+        INSERT INTO message SELECT printf('%05d',i),'s',1000,2000,?1 FROM ids",
+        [&body],
+    )
+    .unwrap();
+    let mut store = Store::open(&dir.path().join("usage.db")).unwrap();
+    for (action, expected) in [("import", 50000), ("rename", 0), ("new", 1)] {
+        if action == "rename" {
+            db.execute("UPDATE session SET title='other'", []).unwrap();
+        }
+        if action == "new" {
+            db.execute(
+                "INSERT INTO message VALUES('50001','s',1000,2000,?)",
+                [&body],
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        let stats = collect(Source::OpenCode, &path, &mut store);
+        eprintln!(
+            "opencode rows=50000 {action}(us)={}",
+            start.elapsed().as_micros()
+        );
+        assert_eq!(stats.changes, expected);
+    }
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(500010)
+    );
+}

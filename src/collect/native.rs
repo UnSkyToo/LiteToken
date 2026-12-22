@@ -22,7 +22,9 @@ use super::{
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
 use crate::ingestion::GeminiFormat;
-use crate::ingestion::cursor::{ANTIGRAVITY_STATE, JSONL_V1, LogState, SnapshotState};
+use crate::ingestion::cursor::{
+    ANTIGRAVITY_STATE, JSONL_V1, LogState, MAX_BLOCKS, MessageProof, SnapshotState,
+};
 use crate::store::{Store, UsageBatch};
 #[cfg(test)]
 use tests::incremental::change_stamp;

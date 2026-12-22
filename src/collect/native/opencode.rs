@@ -282,6 +282,52 @@ const V2: &str = "SELECT id, session_id, time_created, time_updated, type AS kin
     CASE WHEN length(CAST(data AS BLOB)) <= 2097152 THEN data END AS body, 2 AS layout
     FROM session_message WHERE type IN ('assistant','compaction')";
 
+// A database stamp includes changes to titles and unrelated tables. Check
+// ordered blocks from the same read snapshot, including *all* bytes used by
+// the parser. time_updated is not a reliable revision or high-water mark.
+#[derive(Hash)]
+struct Input {
+    id: String,
+    session: String,
+    created: i64,
+    updated: i64,
+    kind: Option<String>,
+    data: String,
+}
+
+impl Input {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            session: row.get(1)?,
+            created: row.get(2)?,
+            updated: row.get(3)?,
+            kind: row.get(4)?,
+            data: row.get(5)?,
+        })
+    }
+}
+
+fn stable_order(db: &Connection, table: &str) -> bool {
+    db.query_row("SELECT count(*)=1 AND min(name)='id' AND min(type)='TEXT' FROM pragma_table_info(?1) WHERE pk>0",[table],|r|r.get(0)).unwrap_or(false)
+}
+
+fn marker(path: &Path) -> Option<String> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    // A file marker cannot prove the committed end of a live WAL.
+    if Path::new(&wal).try_exists().ok()? {
+        return None;
+    }
+    super::super::change::stamp(&File::open(path).ok()?)
+}
+
+#[cfg(test)]
+pub(super) mod metrics {
+    use std::cell::Cell;
+    thread_local! {pub(crate) static PARSED:Cell<usize>=const{Cell::new(0)};}
+}
+
 fn scan_database(
     path: &Path,
     store: &mut Store,
@@ -291,9 +337,21 @@ fn scan_database(
     let stamp = database_stamp(path)?;
     let key = file_key(Source::OpenCode, path);
     let saved = store.cursor(&key)?;
-    if saved
+    let before = marker(path);
+    // Matching bytes only prove that a block was parsed under the same
+    // fee policy if its cursor also carries the current fee version.
+    let prior = saved
         .as_ref()
-        .is_some_and(|cursor| cursor.guard == stamp && cursor.state == "copies-v1")
+        .filter(|cursor| cursor.guard.starts_with("sqlite:fees-v5:"))
+        .and_then(super::MessageProof::read);
+    if !stats.verify_contents
+        && saved.as_ref().is_some_and(|c| c.guard == stamp)
+        && let (Some(saved), Some(mark)) = (
+            prior.as_ref().and_then(|p| p.change.as_deref()),
+            before.as_deref(),
+        )
+        && super::super::change::reusable(saved, mark)
+        && marker(path) == before
     {
         return Ok(());
     }
@@ -302,10 +360,19 @@ fn scan_database(
     });
     let source_error = |_| ScanError::File;
     let connection = open_database(path, None).map_err(source_error)?;
-    let query = match (
+    let layouts = (
         table(&connection, "message").map_err(source_error)?,
         table(&connection, "session_message").map_err(source_error)?,
-    ) {
+    );
+    // Dual layouts must be merged by logical message before comparing
+    // revisions. Keep their original full stream and all unknown schemas.
+    let selective = upgrade.is_none()
+        && match layouts {
+            (true, false) => stable_order(&connection, "message"),
+            (false, true) => stable_order(&connection, "session_message"),
+            _ => false,
+        };
+    let query = match layouts {
         (true, true) => {
             format!("{V1} UNION ALL {V2} ORDER BY id, session_id, layout DESC")
         }
@@ -328,57 +395,96 @@ fn scan_database(
     };
     let mut pending: Option<(IngestEvent, u8)> = None;
     let mut buffered_bytes = 0;
+    let mut proof = super::MessageProof::default();
     {
+        use siphasher::sip128::{Hasher128, SipHasher24};
+        use std::hash::Hash;
         let mut statement = connection.prepare(&query).map_err(source_error)?;
         let mut rows = statement.query([]).map_err(source_error)?;
-        while let Some(row) = rows.next().map_err(source_error)? {
-            let (Ok(id), Ok(session), Ok(created), Ok(updated), Ok(kind)) = (
-                row.get::<_, String>(0),
-                row.get::<_, String>(1),
-                row.get::<_, i64>(2),
-                row.get::<_, i64>(3),
-                row.get::<_, Option<String>>(4),
-            ) else {
-                stats.skipped += 1;
-                continue;
-            };
-            let data = row.get_ref(5).map_err(source_error)?.as_str();
-            let Ok(data) = data else {
-                stats.skipped += 1;
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Message<'_>>(data) else {
-                stats.skipped += 1;
-                continue;
-            };
-            if let Some(event) = value.event(kind.as_deref(), &session, &id, created, updated, true)
-            {
-                let mut record = IngestEvent::from(event);
-                record.attribution = if kind.is_none() {
-                    value.v1_attribution(data.as_bytes(), &session, &id)
-                } else {
-                    Attribution::session(Source::OpenCode, &session)
+        let mut block = Vec::with_capacity(256);
+        loop {
+            let mut bytes = 0;
+            while block.len() < 256 && bytes < BATCH_BYTES as usize {
+                let Some(row) = rows.next().map_err(source_error)? else {
+                    break;
                 };
-                let layout = if kind.is_some() { 2 } else { 1 };
-                if let Some((prior, prior_layout)) = &mut pending
-                    && prior.event.key == record.event.key
-                {
-                    if record.event.revision > prior.event.revision {
-                        *prior_layout = layout;
-                    }
-                    merge_layouts(&mut prior.event, record.event);
-                    prior.attribution.merge(record.attribution);
+                let Ok(item) = Input::read(row) else {
+                    stats.skipped += 1;
+                    continue;
+                };
+                bytes += item.id.len()
+                    + item.session.len()
+                    + item.data.len()
+                    + item.kind.as_ref().map_or(0, String::len);
+                block.push(item);
+            }
+            if block.is_empty() {
+                break;
+            }
+            if selective && proof.blocks.len() < super::MAX_BLOCKS {
+                let mut hash = SipHasher24::new();
+                block.hash(&mut hash);
+                let digest = format!("{:032x}", hash.finish128().as_u128());
+                let unchanged = prior
+                    .as_ref()
+                    .and_then(|p| p.blocks.get(proof.blocks.len()))
+                    == Some(&digest);
+                proof.blocks.push(digest);
+                if unchanged {
+                    block.clear();
+                    progress(stats);
                     continue;
                 }
-                if let Some(ready) = pending.replace((record, layout)) {
-                    buffered_bytes += ready.0.event.key.len()
-                        + ready.0.event.model.as_ref().map_or(0, String::len);
-                    events.push(ready);
-                    if events.len() >= BATCH_EVENTS || buffered_bytes >= BATCH_BYTES as usize {
-                        stats.changes += flush(store, &Cursor::default(), &events)?;
-                        events.clear();
-                        buffered_bytes = 0;
-                        progress(stats);
+            }
+            for Input {
+                id,
+                session,
+                created,
+                updated,
+                kind,
+                data,
+            } in block.drain(..)
+            {
+                #[cfg(test)]
+                metrics::PARSED.set(metrics::PARSED.get() + 1);
+                let data = data.as_str();
+                let Ok(value) = serde_json::from_str::<Message<'_>>(data) else {
+                    if let Some(key) = proof.blocks.last_mut() {
+                        key.clear();
+                    }
+                    stats.skipped += 1;
+                    continue;
+                };
+                if let Some(event) =
+                    value.event(kind.as_deref(), &session, &id, created, updated, true)
+                {
+                    let mut record = IngestEvent::from(event);
+                    record.attribution = if kind.is_none() {
+                        value.v1_attribution(data.as_bytes(), &session, &id)
+                    } else {
+                        Attribution::session(Source::OpenCode, &session)
+                    };
+                    let layout = if kind.is_some() { 2 } else { 1 };
+                    if let Some((prior, prior_layout)) = &mut pending
+                        && prior.event.key == record.event.key
+                    {
+                        if record.event.revision > prior.event.revision {
+                            *prior_layout = layout;
+                        }
+                        merge_layouts(&mut prior.event, record.event);
+                        prior.attribution.merge(record.attribution);
+                        continue;
+                    }
+                    if let Some(ready) = pending.replace((record, layout)) {
+                        buffered_bytes += ready.0.event.key.len()
+                            + ready.0.event.model.as_ref().map_or(0, String::len);
+                        events.push(ready);
+                        if events.len() >= BATCH_EVENTS || buffered_bytes >= BATCH_BYTES as usize {
+                            stats.changes += flush(store, &Cursor::default(), &events)?;
+                            events.clear();
+                            buffered_bytes = 0;
+                            progress(stats);
+                        }
                     }
                 }
             }
@@ -389,11 +495,21 @@ fn scan_database(
     if let Some(ready) = pending {
         events.push(ready);
     }
-    let cursor = (database_stamp(path)? == stamp).then(|| Cursor {
-        offset: 0,
-        state: "copies-v1".into(),
-        guard: stamp,
-    });
+    let cursor = if database_stamp(path)? == stamp {
+        proof.change = before
+            .filter(|s| marker(path).as_ref() == Some(s))
+            .map(|s| super::super::change::verified(&s));
+        Some(Cursor {
+            offset: 0,
+            state: proof.save()?,
+            guard: stamp,
+        })
+    } else {
+        None
+    };
+    if cursor.is_some() && events.is_empty() && saved == cursor {
+        return Ok(());
+    }
     if cursor.is_some() || !events.is_empty() {
         stats.changes += flush(store, &cursor.unwrap_or_default(), &events)?;
         progress(stats);
