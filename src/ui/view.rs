@@ -5,6 +5,18 @@ use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD, usd};
 
 use super::{DateBounds, Metric};
 
+pub(super) fn session_title(
+    key: &str,
+    alias: Option<&str>,
+    upstream: Option<&str>,
+) -> (String, String) {
+    let short = key.chars().take(8).collect::<String>();
+    match alias.or(upstream) {
+        Some(name) => (name.to_owned(), short),
+        None => (format!("会话 · {short}"), String::new()),
+    }
+}
+
 pub(super) fn format_count(value: Option<u64>) -> String {
     let Some(value) = value else {
         return "—".to_owned();

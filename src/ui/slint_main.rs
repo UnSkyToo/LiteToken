@@ -406,7 +406,7 @@ pub(super) fn refresh_sync_details() {
 pub(super) fn refresh_usage_details() {
     let Some((window, view)) = with_ui(|ui| {
         let window = ui.dashboard.as_ref()?.window.clone_strong();
-        Some((window, usage_details::view(&ui.main)))
+        Some((window, usage_details::view(ui)))
     })
     .flatten() else {
         return;
@@ -434,7 +434,7 @@ pub(super) fn refresh() {
     let Some((window, state, usage, report_changed)) = with_ui(|ui| {
         let capacity = ui.dashboard.as_ref()?.window.get_rank_capacity();
         let (state, sources, models) = snapshot(ui, capacity);
-        let usage = usage_details::view(&ui.main);
+        let usage = usage_details::view(ui);
         let query = ui.main.report.as_ref().map(|report| &report.query);
         let dashboard = ui.dashboard.as_mut()?;
         dashboard.sources = sources;

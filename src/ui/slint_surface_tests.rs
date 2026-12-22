@@ -52,6 +52,11 @@ fn details() -> UsageDetailsView {
                 time: format!("14:{:02}:38", 52 - i * 4).into(),
                 tool: tool.into(),
                 model: model.into(),
+                session: if tool == "OpenCode" {
+                    "测试项目 · 修复增量导入".into()
+                } else {
+                    Default::default()
+                },
                 total: format!("{},200", 9 - i % 6).into(),
                 input: "1,200".into(),
                 output: "800".into(),
@@ -66,6 +71,7 @@ fn details() -> UsageDetailsView {
         open: true,
         scope: "2026-12-21".into(),
         has_period: true,
+        has_sessions: true,
         filters: "全部工具 · 全部模型".into(),
         rows: list(rows),
         can_next: true,
@@ -166,7 +172,8 @@ fn record_and_about_close_without_losing_details() {
     app.set_usage_details(details());
     app.invoke_show_record_fee(RecordFeeView {
         model: "claude-sonnet-4-6".into(),
-        context: "Claude Code · 2026-12-21 14:48:38".into(),
+        context: "OpenCode · 2026-12-21 14:48:38".into(),
+        session: "测试项目 · 修复增量导入并核对同一会话在两种数据库格式下的用量".into(),
         note: "按内置 API 参考单价估算。".into(),
         total: "$0.01815".into(),
         parts: list(

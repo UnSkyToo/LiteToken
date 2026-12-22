@@ -47,8 +47,10 @@
 
 | 显示项 | 查找顺序 |
 | --- | --- |
-| 会话名 | 本机别名优先。Codex 依次查 `state_5.sqlite` 的 `threads.name`、`session_index.jsonl` 的 `thread_name`。Claude 手动名称 `customTitle` 或 `custom-title.json` 优先于 `aiTitle`。 |
+| 会话名 | 本机别名优先。Codex 依次查 `state_5.sqlite` 的 `threads.name`、`session_index.jsonl` 的 `thread_name`。Claude 手动名称 `customTitle` 或 `custom-title.json` 优先于 `aiTitle`。OpenCode 从 `session.title` 和 `session_v2.title` 中选取 `time_updated` 最新的有效标题，并列时优先 V2。 |
 | 目录路径 | Codex 先查 `threads.cwd`，再查匹配日志或归档的目录上下文。Claude 按片段找到 `assistant` 行的 `cwd`。当前路径只能用于匹配指纹，不能证明历史归属。 |
+
+[OpenCode 标题查询](../src/collect/native/opencode.rs)沿用同步的路径与数据库发现规则。在只读快照中比对会话 ID 的指纹，只为当前页已确认的会话读取标题。普通明细在完成排序和分页后按事件键查归属。缺表、锁定、损坏和空标题不影响用量，找不到可用名称时显示短标识。旧 JSON 缺少可核实的归属，不从对话正文或文件名猜测标题。上游标题只用于本次展示，不写入用量库、备份、设置或 CSV。
 
 ## 合成样本与对账
 

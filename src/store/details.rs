@@ -1,8 +1,9 @@
 use chrono::TimeZone;
-use rusqlite::{Connection, ToSql};
+use rusqlite::{Connection, OptionalExtension, ToSql};
 
 use crate::domain::{
-    PriceBasis, Query, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort,
+    PriceBasis, Query, Source, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition,
+    UsageSession, UsageSort,
 };
 use crate::pricing::PagePricing;
 use crate::reporting::event_totals;
@@ -232,6 +233,7 @@ fn read_page(
                 totals.cache_read = None;
             }
             let record = UsageDetail {
+                session: None,
                 cursor: UsageCursor {
                     value,
                     timestamp,
@@ -255,6 +257,30 @@ fn read_page(
     rows.truncate(PAGE_SIZE);
     if reverse {
         rows.reverse();
+    }
+    // Only the final page needs session evidence. Keep these point lookups
+    // on the same snapshot, outside the potentially large ranking scan.
+    if rows
+        .iter()
+        .any(|r| r.cursor.source == Source::OpenCode.id())
+        && migrations::schema_version(connection)? >= 9
+    {
+        let mut lookup = connection.prepare_cached(
+            "SELECT session_key FROM event_attribution
+             WHERE source='opencode' AND event_key=?1 AND session_key<>''",
+        )?;
+        for record in &mut rows {
+            if record.cursor.source == Source::OpenCode.id() {
+                record.session = lookup
+                    .query_row([&record.cursor.event_key], |row| {
+                        Ok(UsageSession {
+                            fingerprint: row.get(0)?,
+                            title: None,
+                        })
+                    })
+                    .optional()?;
+            }
+        }
     }
     let nonempty = !rows.is_empty();
     Ok(Some(UsagePage {

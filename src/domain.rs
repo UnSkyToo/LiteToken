@@ -194,8 +194,16 @@ pub enum UsagePosition {
 }
 
 #[derive(Debug)]
+pub struct UsageSession {
+    pub fingerprint: String,
+    /// Visible page only. Never used for cursor comparisons or exports.
+    pub title: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct UsageDetail {
     pub cursor: UsageCursor,
+    pub session: Option<UsageSession>,
     pub model: String,
     pub totals: Totals,
     pub tokens: Tokens,

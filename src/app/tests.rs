@@ -650,6 +650,109 @@ fn receive(backend: &Backend) -> Update {
 }
 
 #[test]
+fn opencode_labels_follow_the_visible_page_and_stay_out_of_exports() {
+    use crate::domain::{UsageOptions, UsagePosition};
+    use crate::store::analysis::Selection;
+    let (root, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let folder = PathBuf::from(backend.paths().opencode);
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("opencode-local.db");
+    let source = rusqlite::Connection::open(&path).unwrap();
+    source.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY, title TEXT);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+         INSERT INTO session_v2 VALUES ('a','甲的名称'), ('b','乙的名称');",
+    ).unwrap();
+    for i in 0..13 {
+        let session = if i == 0 { "b" } else { "a" };
+        let ms = 1_781_000_000_000_i64 + i * 1000;
+        let usage = serde_json::json!({"modelID":"gpt-5.4","time":{"completed":ms + 10},
+            "tokens":{"input":10,"output":1}});
+        source
+            .execute(
+                "INSERT INTO session_message VALUES (?1,?2,'assistant',?3,?3,?4)",
+                rusqlite::params![i.to_string(), session, ms, usage.to_string()],
+            )
+            .unwrap();
+    }
+    backend.sync(true);
+    finish_sync(&backend, None);
+    let query = Query::default();
+    backend.request_report(ReportTarget::Main, 1, query.clone());
+    let Update::Report {
+        version, report, ..
+    } = receive(&backend)
+    else {
+        panic!()
+    };
+    assert_eq!(report.totals.records, 13);
+    let get = |position| {
+        backend.request_usage_page(2, query.clone(), UsageOptions::default(), position);
+        let Update::UsagePage {
+            page: Some(page), ..
+        } = receive(&backend)
+        else {
+            panic!()
+        };
+        page
+    };
+    let first = get(UsagePosition::FirstAt(version));
+    assert_eq!(first.rows.len(), 12);
+    assert!(
+        first
+            .rows
+            .iter()
+            .all(|row| { row.session.as_ref().unwrap().title.as_deref() == Some("甲的名称") })
+    );
+    let last = get(UsagePosition::Next(
+        first.rows.last().unwrap().cursor.clone(),
+    ));
+    assert_eq!(last.rows.len(), 1);
+    assert_eq!(
+        last.rows[0].session.as_ref().unwrap().title.as_deref(),
+        Some("乙的名称")
+    );
+    source
+        .execute("UPDATE session_v2 SET title='修改名称' WHERE id='a'", [])
+        .unwrap();
+    let back = get(UsagePosition::Previous(last.rows[0].cursor.clone()));
+    assert_eq!(
+        back.rows[0].session.as_ref().unwrap().title.as_deref(),
+        Some("修改名称")
+    );
+    backend.request_analysis(3, query.clone(), version, Selection::default());
+    let Update::Analysis {
+        result: Some(grouped),
+        ..
+    } = receive(&backend)
+    else {
+        panic!()
+    };
+    assert_eq!(grouped.session_names[&grouped.rows[0].key], "修改名称");
+    assert_eq!(grouped.matched, report.totals);
+    source.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let locked = get(UsagePosition::FirstAt(version));
+    assert_eq!(locked.rows[0].totals, first.rows[0].totals);
+    assert!(locked.rows[0].session.as_ref().unwrap().title.is_none());
+    source.execute_batch("ROLLBACK;").unwrap();
+    let csv = root.path().join("合成明细.csv");
+    crate::store::export::csv(
+        &root.path().join(DATABASE_NAME),
+        &csv,
+        &query,
+        version,
+        Some(false),
+    )
+    .unwrap();
+    assert!(!fs::read_to_string(csv).unwrap().contains("名称"));
+    assert!(
+        !fs::read_to_string(root.path().join(PREFERENCES_NAME))
+            .unwrap()
+            .contains("名称")
+    );
+}
+
+#[test]
 fn dashboard_drilldown_and_export_use_one_committed_version() {
     use crate::store::analysis::{Bucket, Dimension, Selection};
     let (directory, mut backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);

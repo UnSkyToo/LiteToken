@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -11,18 +12,13 @@ use super::{
     complete_file_result, disjoint_tokens, file_key, home, import, metadata, nonempty_env,
     usable_model, visit_directory,
 };
-use crate::domain::{Cursor, Source, Tokens, UsageEvent};
+use crate::domain::{Cursor, Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::{Attribution, IngestEvent, IngestRecord, scoped_key};
 use crate::store::Store;
 
 const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
 
-pub(super) fn sync(
-    configured: &str,
-    store: &mut Store,
-    stats: &mut SourceStats,
-    progress: &mut impl FnMut(&SourceStats),
-) -> rusqlite::Result<()> {
+fn roots(configured: &str) -> Vec<PathBuf> {
     let data = nonempty_env("XDG_DATA_HOME")
         .filter(|path| path.is_absolute())
         .or_else(|| home().map(|home| home.join(".local").join("share")))
@@ -40,11 +36,41 @@ pub(super) fn sync(
             }
         })
     };
-    let roots = if let Some(path) = explicit {
-        vec![path]
-    } else {
-        data.into_iter().collect()
-    };
+    explicit.or(data).into_iter().collect()
+}
+
+fn databases(root: &Path, stats: &mut SourceStats) -> std::io::Result<Vec<PathBuf>> {
+    let mut databases = Vec::new();
+    for file in fs::read_dir(root)? {
+        let Ok(file) = file else {
+            stats.io_errors += 1;
+            continue;
+        };
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if (name.as_ref() == "opencode.db"
+            || (name.starts_with("opencode-") && name.ends_with(".db")))
+            && file.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            databases.push(file.path());
+        }
+    }
+    databases.sort();
+    Ok(databases)
+}
+
+fn is_json(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+pub(super) fn sync(
+    configured: &str,
+    store: &mut Store,
+    stats: &mut SourceStats,
+    progress: &mut impl FnMut(&SourceStats),
+) -> rusqlite::Result<()> {
+    let roots = roots(configured);
     stats.record_roots(&roots);
     for root in roots {
         let Some(info) = metadata(&root, stats) else {
@@ -52,10 +78,7 @@ pub(super) fn sync(
         };
         stats.found = true;
         if info.is_file() {
-            if root
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            {
+            if is_json(&root) {
                 import(
                     Source::OpenCode,
                     Format::OpenCodeJson,
@@ -68,25 +91,10 @@ pub(super) fn sync(
                 import_database(&root, store, stats, progress)?;
             }
         } else if info.is_dir() {
-            let Ok(files) = fs::read_dir(&root) else {
+            let Ok(databases) = databases(&root, stats) else {
                 stats.io_errors += 1;
                 continue;
             };
-            let mut databases = Vec::new();
-            for file in files {
-                let Ok(file) = file else {
-                    stats.io_errors += 1;
-                    continue;
-                };
-                let name = file.file_name();
-                let name = name.to_string_lossy();
-                if (name.as_ref() == "opencode.db"
-                    || (name.starts_with("opencode-") && name.ends_with(".db")))
-                    && file.file_type().is_ok_and(|kind| kind.is_file())
-                {
-                    databases.push(file.path());
-                }
-            }
             let mut messages = root.join("storage").join("message");
             if !messages.is_dir() && !configured.is_empty() && databases.is_empty() {
                 messages = root.join("message");
@@ -96,10 +104,7 @@ pub(super) fn sync(
             }
             if messages.is_dir() {
                 let mut discover = |entry: PathBuf, stats: &mut SourceStats| {
-                    if entry
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                    {
+                    if is_json(&entry) {
                         import(
                             Source::OpenCode,
                             Format::OpenCodeJson,
@@ -113,7 +118,6 @@ pub(super) fn sync(
                 };
                 visit_directory(&messages, stats, &mut discover)?;
             }
-            databases.sort();
             for path in databases {
                 import_database(&path, store, stats, progress)?;
             }
@@ -152,6 +156,103 @@ fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
     )
 }
 
+fn open_database(
+    path: &Path,
+    timeout: Option<std::time::Duration>,
+) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
+    )?;
+    if let Some(timeout) = timeout {
+        db.busy_timeout(timeout)?;
+    }
+    db.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048; BEGIN;",
+    )?;
+    Ok(db)
+}
+
+/// Scan only the ID index. Fetch a title only if its source-scoped fingerprint
+/// is on the requested page. Never consult message bodies for a name.
+pub(in crate::collect) fn session_titles(
+    configured: &str,
+    wanted: &BTreeSet<&str>,
+    mut offer: impl FnMut(&str, &str, Option<i64>, bool),
+    mut should_yield: impl FnMut() -> bool,
+) {
+    if wanted.is_empty() || should_yield() {
+        return;
+    }
+    for root in roots(configured.trim()) {
+        let paths = if root.is_dir() {
+            databases(&root, &mut SourceStats::default()).unwrap_or_default()
+        } else if !is_json(&root) && root.is_file() {
+            vec![root]
+        } else {
+            continue;
+        };
+        for path in paths {
+            if should_yield() {
+                return;
+            }
+            let Ok(db) = open_database(&path, Some(std::time::Duration::ZERO)) else {
+                continue;
+            };
+            // Each layout can be missing or damaged independently.
+            for (name, v2) in [("session", false), ("session_v2", true)] {
+                if should_yield() {
+                    return;
+                }
+                let _ = read_titles(
+                    &db,
+                    name,
+                    wanted,
+                    &mut should_yield,
+                    |key, title, updated| offer(key, title, updated, v2),
+                );
+            }
+        }
+    }
+}
+
+fn read_titles(
+    db: &Connection,
+    name: &'static str,
+    wanted: &BTreeSet<&str>,
+    should_yield: &mut impl FnMut() -> bool,
+    mut offer: impl FnMut(&str, &str, Option<i64>),
+) -> rusqlite::Result<()> {
+    if !table(db, name)? {
+        return Ok(());
+    }
+    let mut ids = db.prepare(&format!("SELECT id FROM {name}"))?;
+    let mut title = db
+        .prepare(&format!(
+            "SELECT title,time_updated FROM {name} WHERE id=?1"
+        ))
+        .or_else(|_| db.prepare(&format!("SELECT title,NULL FROM {name} WHERE id=?1")))?;
+    let mut rows = ids.query([])?;
+    while let Some(row) = rows.next()? {
+        if should_yield() {
+            break;
+        }
+        let Ok(id) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        let key = fingerprint(Source::OpenCode, "session", id);
+        if wanted.contains(key.as_str()) {
+            let _ = title.query_row([id], |row| {
+                if let Ok(value) = row.get_ref(0)?.as_str() {
+                    offer(&key, value, row.get(1).ok());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
+}
+
 const V1: &str = "SELECT id, session_id, time_created, time_updated, NULL AS kind,
     CASE WHEN length(CAST(data AS BLOB)) <= 2097152 THEN data END AS body, 1 AS layout
     FROM message";
@@ -174,16 +275,7 @@ fn scan_database(
         return Ok(());
     }
     let source_error = |_| ScanError::File;
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE,
-    )
-    .map_err(source_error)?;
-    connection
-        .execute_batch(
-            "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048; BEGIN;",
-        )
-        .map_err(source_error)?;
+    let connection = open_database(path, None).map_err(source_error)?;
     let query = match (
         table(&connection, "message").map_err(source_error)?,
         table(&connection, "session_message").map_err(source_error)?,

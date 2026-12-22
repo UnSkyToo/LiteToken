@@ -1,6 +1,6 @@
 //! Best-effort local labels for only the visible sessions. A missing index,
 //! locked database or bad title must never take the usage report down.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use super::{
     BufReader, File, RolloutFile, SourceStats, read_line, rollout_kind, roots, visit_directory,
 };
 use crate::adapters::{claude, codex, logged_directory};
-use crate::domain::{Source, SourcePaths, fingerprint};
+use crate::domain::{Source, SourcePaths, UsagePage, fingerprint};
 use crate::store::ReportReader;
 use crate::store::analysis::{Analysis, Bucket, Dimension, Selection};
 
@@ -24,7 +24,7 @@ pub(crate) fn load(
     if page.stale {
         return;
     }
-    for source in [Source::Codex, Source::Claude] {
+    for source in [Source::Codex, Source::Claude, Source::OpenCode] {
         let visible = |dimension| {
             let selected = match dimension {
                 Dimension::Session => &selection.session,
@@ -52,6 +52,25 @@ pub(crate) fn load(
         if (wanted.is_empty() && directories.is_empty()) || should_yield() {
             continue;
         }
+        if source == Source::OpenCode {
+            let titles =
+                opencode_titles(&paths.opencode, wanted.keys().copied(), &mut should_yield);
+            for (key, title) in titles {
+                if let Some(bucket) = wanted.get(key.as_str()) {
+                    page.session_names.insert((*bucket).clone(), title);
+                }
+            }
+            if let Some(bucket) = &selection.session {
+                for session in page
+                    .events
+                    .iter_mut()
+                    .filter_map(|row| row.session.as_mut())
+                {
+                    session.title = page.session_names.get(bucket).cloned();
+                }
+            }
+            continue;
+        }
         let mut names = Names {
             source,
             wanted,
@@ -68,6 +87,63 @@ pub(crate) fn load(
             page.session_names.insert(key.clone(), name);
         }
     }
+}
+
+pub(crate) fn load_usage(
+    paths: &SourcePaths,
+    page: &mut UsagePage,
+    should_yield: impl FnMut() -> bool,
+) {
+    let keys = page.rows.iter().filter_map(|row| {
+        row.session
+            .as_ref()
+            .map(|session| session.fingerprint.as_str())
+    });
+    let titles = opencode_titles(&paths.opencode, keys, should_yield);
+    for session in page.rows.iter_mut().filter_map(|row| row.session.as_mut()) {
+        session.title = titles.get(&session.fingerprint).cloned();
+    }
+}
+
+fn opencode_titles<'a>(
+    configured: &str,
+    keys: impl Iterator<Item = &'a str>,
+    should_yield: impl FnMut() -> bool,
+) -> BTreeMap<String, String> {
+    let wanted = keys.collect::<BTreeSet<_>>();
+    let mut found = BTreeMap::new();
+    super::native::opencode::session_titles(
+        configured,
+        &wanted,
+        |key, value, updated, v2| {
+            let rank = (updated, v2);
+            if found.get(key).is_none_or(|(prior, _)| rank >= *prior)
+                && let Some(title) = clean_title(value)
+            {
+                found.insert(key.to_owned(), (rank, title));
+            }
+        },
+        should_yield,
+    );
+    found.into_iter().map(|(k, (_, v))| (k, v)).collect()
+}
+
+// Keep names single-line, including when read from an untrusted copy.
+fn clean_title(value: &str) -> Option<String> {
+    let name: String = value
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(160)
+        .collect();
+    (!name.trim().is_empty()).then_some(name)
 }
 
 struct Names<'a, 'out> {
@@ -95,21 +171,7 @@ impl Names<'_, '_> {
         {
             return;
         }
-        // Keep names single-line, including when read from an untrusted copy.
-        let name: String = value
-            .trim()
-            .chars()
-            .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-            .map(|c| {
-                if c.is_control() || c.is_whitespace() {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .take(160)
-            .collect();
-        if !name.trim().is_empty() {
+        if let Some(name) = clean_title(value) {
             self.found.insert(bucket, (preferred, name));
         }
     }

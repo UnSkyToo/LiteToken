@@ -1,6 +1,6 @@
 mod antigravity;
 mod gemini;
-mod opencode;
+pub(super) mod opencode;
 #[cfg(test)]
 mod tests;
 

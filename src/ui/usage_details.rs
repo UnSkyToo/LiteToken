@@ -251,7 +251,20 @@ fn request(position: UsagePosition, number: usize) {
     }
 }
 
-pub(super) fn view(main: &Main) -> UsageDetailsView {
+fn session_name(record: &UsageDetail, alias: impl Fn(&str) -> Option<String>) -> String {
+    let Some(session) = &record.session else {
+        return String::new();
+    };
+    let selector = format!("{}:{}", session.fingerprint, record.cursor.source);
+    let label = alias(&selector);
+    super::view::session_title(&selector, label.as_deref(), session.title.as_deref()).0
+}
+
+pub(super) fn view(ui: &super::Ui) -> UsageDetailsView {
+    details_view(&ui.main, |key| ui.backend.analysis_label(key))
+}
+
+fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDetailsView {
     let details = &main.usage_details;
     if !details.open {
         return UsageDetailsView::default();
@@ -266,6 +279,7 @@ pub(super) fn view(main: &Main) -> UsageDetailsView {
     );
     UsageDetailsView {
         open: true,
+        has_sessions: details.page.rows.iter().any(|row| row.session.is_some()),
         rows: list(
             details
                 .page
@@ -285,6 +299,7 @@ pub(super) fn view(main: &Main) -> UsageDetailsView {
                             .into(),
                         tool: app_label(&record.cursor.source).into(),
                         model: model_name(&record.model).into(),
+                        session: session_name(record, &alias).into(),
                         total: token_count(totals.total).into(),
                         input: token_count(totals.fresh_input).into(),
                         output: token_count(totals.output).into(),
@@ -346,7 +361,11 @@ pub(super) fn show_record_fee(index: i32) {
         if details.pending.is_some() || details.failed || ui.main.surface.load != ReportLoad::Idle {
             return None;
         }
-        details.page.rows.get(index as usize).map(record_fee)
+        details
+            .page
+            .rows
+            .get(index as usize)
+            .map(|record| record_fee(record, |key| ui.backend.analysis_label(key)))
     })
     .flatten();
     if let Some(view) = view
@@ -356,7 +375,10 @@ pub(super) fn show_record_fee(index: i32) {
     }
 }
 
-pub(super) fn record_fee(record: &UsageDetail) -> RecordFeeView {
+pub(super) fn record_fee(
+    record: &UsageDetail,
+    alias: impl Fn(&str) -> Option<String>,
+) -> RecordFeeView {
     let date_time = Local
         .timestamp_opt(record.cursor.timestamp, 0)
         .single()
@@ -409,6 +431,7 @@ pub(super) fn record_fee(record: &UsageDetail) -> RecordFeeView {
     }
     RecordFeeView {
         model: model_name(&record.model).into(),
+        session: session_name(record, alias).into(),
         context: format!("{} · {date_time}", app_label(&record.cursor.source)).into(),
         total: price
             .amount
@@ -442,6 +465,61 @@ fn detail_cost(amount: Option<u128>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn view(main: &Main) -> UsageDetailsView {
+        details_view(main, |_| None)
+    }
+
+    #[test]
+    fn opencode_row_and_fee_share_alias_title_and_short_id_fallback() {
+        use crate::domain::{UsageCursor, UsagePrice, UsageSession};
+        use slint::Model;
+        let mut main = Main::new();
+        main.usage_details.open_at(None);
+        main.usage_details.page.rows.push(UsageDetail {
+            cursor: UsageCursor {
+                source: "opencode".into(),
+                event_key: "message:1:s:m".into(),
+                timestamp: 1_781_000_000,
+                version: Default::default(),
+                value: None,
+            },
+            session: Some(UsageSession {
+                fingerprint: "abcd1234ef".into(),
+                title: Some("上游名称".into()),
+            }),
+            model: "model".into(),
+            totals: Default::default(),
+            tokens: Default::default(),
+            price: UsagePrice {
+                basis: PriceBasis::Recorded,
+                amount: Ok(0),
+                rates: None,
+            },
+        });
+        let check = |main: &Main, alias: Option<&str>, expected: &str| {
+            let lookup = |key: &str| {
+                assert_eq!(key, "abcd1234ef:opencode");
+                alias.map(String::from)
+            };
+            let details = details_view(main, lookup);
+            assert_eq!(details.has_sessions, !expected.is_empty());
+            let row = details.rows.row_data(0).unwrap();
+            let fee = record_fee(&main.usage_details.page.rows[0], lookup);
+            assert_eq!(row.session.as_str(), expected);
+            assert_eq!(fee.session, row.session);
+        };
+        check(&main, Some("本机别名"), "本机别名");
+        check(&main, None, "上游名称");
+        main.usage_details.page.rows[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .title = None;
+        check(&main, None, "会话 · abcd1234");
+        main.usage_details.page.rows[0].session = None;
+        check(&main, None, "");
+    }
 
     #[test]
     fn switching_filter_discards_old_rows_and_rejects_late_pages() {

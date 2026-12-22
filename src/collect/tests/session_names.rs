@@ -54,12 +54,145 @@ fn directories() -> Selection {
     }
 }
 
+#[test]
+fn opencode_titles_follow_committed_renames_without_syncing_or_storing_them() {
+    let root = tempfile::tempdir().unwrap();
+    let usage = root.path().join("usage.sqlite3");
+    let logs = root.path().join("合成 数据");
+    fs::create_dir(&logs).unwrap();
+    let path = logs.join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+         CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT,time_updated INTEGER);
+         CREATE TABLE session_v2(id TEXT PRIMARY KEY,title TEXT,time_updated INTEGER);
+         INSERT INTO session VALUES ('old','原始标题',1),('same','同版旧表',7),
+            ('newer','新名称',9),('blank','完整标题',1),('irrelevant','不在页面',1);
+         INSERT INTO session_v2 VALUES ('new','  中文'||char(10)||'标题  ',3),
+            ('same','同版新表',7),('newer','过期名称',8),('blank','   ',9),
+            ('bad',x'0041',4),('invalid',CAST(x'ff' AS TEXT),5);",
+    ).unwrap();
+    let data =
+        json!({"role":"assistant","modelID":"gpt-5.4","time":{"completed":1_781_000_000_111_i64},
+        "tokens":{"input":10,"output":2}})
+        .to_string();
+    for id in ["new", "same", "newer", "blank", "bad", "invalid"] {
+        db.execute(
+            "INSERT INTO session_message VALUES (?1,?1,'assistant',1781000000000,1781000000001,?2)",
+            rusqlite::params![id, data],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO message VALUES ('v1','old',1781000000000,1781000000001,?1)",
+        [&data],
+    )
+    .unwrap();
+    let mut paths = SourcePaths {
+        opencode: logs.display().to_string(),
+        ..absent_sources(root.path())
+    };
+    let mut store = Store::open(&usage).unwrap();
+    synchronize(&mut store, &paths, |_, _| {}).unwrap();
+    let first = page(&usage, &paths, Selection::default());
+    assert_eq!(first.matched.total, Some(84));
+    assert_eq!(first.session_names.len(), 5);
+    let key = |id| bucket(Source::OpenCode, id);
+    for (id, name) in [
+        ("old", "原始标题"),
+        ("same", "同版新表"),
+        ("newer", "新名称"),
+        ("new", "中文 标题"),
+        ("blank", "完整标题"),
+    ] {
+        assert_eq!(first.session_names[&key(id)], name);
+    }
+    let selected = Selection {
+        session: Some(key("new")),
+        ..Default::default()
+    };
+    paths.opencode = path.display().to_string();
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE session_v2 SET title='提交后的名称' WHERE id='new';")
+        .unwrap();
+    let prior = page(&usage, &paths, selected.clone());
+    assert_eq!(prior.session_names[&key("new")], "中文 标题");
+    db.execute_batch("COMMIT;").unwrap();
+    let after = page(&usage, &paths, selected.clone());
+    assert_eq!(after.session_names.len(), 1);
+    assert_eq!(after.session_names[&key("new")], "提交后的名称");
+    assert_eq!(
+        after.events[0].session.as_ref().unwrap().title.as_deref(),
+        Some("提交后的名称")
+    );
+    assert_eq!(prior.matched, after.matched);
+    paths.opencode = logs.join("离线.db").display().to_string();
+    let offline = page(&usage, &paths, selected);
+    assert!(offline.session_names.is_empty());
+    assert_eq!(offline.matched, after.matched);
+    assert!(!Path::new(&paths.opencode).exists());
+    drop(store);
+    let bytes = fs::read(&usage).unwrap();
+    for title in ["提交后的名称", "同版新表", "原始标题"] {
+        assert!(!bytes.windows(title.len()).any(|w| w == title.as_bytes()));
+    }
+}
+
 fn directory(source: Source, path: &str) -> Bucket {
     Bucket::Known(format!(
         "{}:{}",
         fingerprint(source, "directory", path),
         source.id()
     ))
+}
+
+#[test]
+fn opencode_title_lookup_is_scoped_cancellable_and_tolerates_partial_copies() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("opencode-legacy.db");
+    let newer = temp.path().join("opencode-next.db");
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT,time_updated INTEGER);
+         INSERT INTO session VALUES ('same','源标题',1),('other','其他会话',1);
+         CREATE TABLE session_v2(id TEXT PRIMARY KEY);",
+    )
+    .unwrap();
+    let db2 = Connection::open(&newer).unwrap();
+    db2.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY,title TEXT,time_updated INTEGER);
+         INSERT INTO session_v2 VALUES ('same','最新'||char(8238)||'标题',2);",
+    )
+    .unwrap();
+    fs::write(temp.path().join("opencode-broken.db"), b"invalid").unwrap();
+    let usage = temp.path().join("usage.sqlite3");
+    drop(Store::open(&usage).unwrap());
+    let reader = ReportReader::open(&usage).unwrap();
+    let key = bucket(Source::OpenCode, "same");
+    let mut page = Analysis::default();
+    let mut paths = SourcePaths {
+        opencode: temp.path().display().to_string(),
+        ..absent_sources(temp.path())
+    };
+    let selected = Selection {
+        session: Some(key.clone()),
+        ..Default::default()
+    };
+    titles::load(&reader, &paths, &selected, &mut page, || false);
+    assert_eq!(page.session_names.len(), 1);
+    assert_eq!(page.session_names[&key], "最新标题");
+    paths.opencode = source.display().to_string();
+    titles::load(&reader, &paths, &selected, &mut page, || false);
+    assert_eq!(page.session_names[&key], "源标题");
+    titles::load(&reader, &paths, &selected, &mut page, || true);
+    assert!(page.session_names.is_empty());
+    let other = Selection {
+        session: Some(bucket(Source::Codex, "same")),
+        ..Default::default()
+    };
+    titles::load(&reader, &paths, &other, &mut page, || false);
+    assert!(page.session_names.is_empty());
 }
 
 #[test]

@@ -4,13 +4,13 @@ import { PressTarget } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading } from "slint_surfaces.slint";
 
 export struct UsageDetailView {
-    date: string, time: string, tool: string, model: string, total: string, input: string, output: string,
+    date: string, time: string, tool: string, model: string, session: string, total: string, input: string, output: string,
     cache-read: string, cache-write: string, cost: string, cost-source: string,
 }
 
 export struct UsageDetailsView {
     open: bool, rows: [UsageDetailView], page: string, scope: string, filters: string, has-period: bool,
-    sort: int, unpriced-only: bool, pending: bool, failed: bool, has-history: bool,
+    sort: int, unpriced-only: bool, pending: bool, failed: bool, has-history: bool, has-sessions: bool,
     can-previous: bool, can-next: bool, notice: string,
 }
 
@@ -44,6 +44,7 @@ component CountPair inherits HorizontalLayout {
 component DetailLine inherits HorizontalLayout {
     in property <UsageDetailView> record;
     in property <bool> heading;
+    in property <bool> has-sessions;
     in property <bool> stacked: self.width < 836px;
     in property <bool> combined: self.width < 950px;
     in property <int> sort;
@@ -69,11 +70,15 @@ component DetailLine inherits HorizontalLayout {
         horizontal-stretch: 1; alignment: center;
         Label {
             height: 20px;
-            text: root.heading ? (root.combined ? "模型 · 工具" : "模型") : root.record.model;
+            text: root.heading ? (root.combined ? "模型 · 工具" : "模型") + (root.has-sessions ? " · 会话" : "") : root.record.model;
             color: root.heading ? Appearance.muted : Appearance.ink;
             font-size: root.heading ? 12px : 13px; font-weight: root.heading ? 400 : 600;
         }
-        if root.combined && !root.heading : Caption { height: 17px; text: root.record.tool; }
+        if !root.heading && (root.combined || root.record.session != "") : Caption {
+            height: 17px;
+            text: !root.combined ? root.record.session : root.record.session == "" ? root.record.tool :
+                root.record.tool + " · " + root.record.session;
+        }
     }
     if root.heading : SortHeading {
         width: 76px; text: "总 Token"; selected: root.sort == 2;
@@ -163,7 +168,7 @@ export component UsageDetailsPanel inherits Panel {
                 background: Appearance.canvas; border-radius: 7px;
                 DetailLine {
                     x: 0px; width: rows.visible-width;
-                    heading: true; sort: root.data.sort; available: !root.report-pending;
+                    heading: true; has-sessions: root.data.has-sessions; sort: root.data.sort; available: !root.report-pending;
                     sort-by(index) => { root.select-sort(index); }
                 }
             }
@@ -176,7 +181,8 @@ export component UsageDetailsPanel inherits Panel {
                         height: rows.visible-width < 950px ? 52px : 46px;
                         available: !root.loading && !root.data.failed;
                         accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
-                        accessible-description: item.date + " · " + item.tool + " · " + item.total + " Token · " + item.cost;
+                        accessible-description: item.date + " · " + item.tool + (item.session == "" ? "" : " · " + item.session)
+                            + " · " + item.total + " Token · " + item.cost;
                         activate => { root.open-record(index); }
                         changed focused => {
                             if self.focused {
@@ -221,7 +227,7 @@ export struct RecordFeePart {
 }
 
 export struct RecordFeeView {
-    model: string, context: string, total: string, note: string, parts: [RecordFeePart],
+    model: string, context: string, session: string, total: string, note: string, parts: [RecordFeePart],
 }
 
 component RecordFeeLine inherits HorizontalLayout {
@@ -241,7 +247,13 @@ component RecordFeeLine inherits HorizontalLayout {
 export component RecordFeePanel inherits Sheet {
     in property <RecordFeeView> data;
     title: "单条费用"; subtitle: root.data.context;
-    height: 214px + (root.data.parts.length > 0 ? 40px + root.data.parts.length * 32px : 0px);
+    height: 214px + (root.data.session == "" ? 0px : 50px)
+        + (root.data.parts.length > 0 ? 40px + root.data.parts.length * 32px : 0px);
+    if root.data.session != "" : Label {
+        height: 40px; text: root.data.session; wrap: char-wrap;
+        accessible-label: "会话 · " + root.data.session;
+        color: Appearance.accent; font-size: 14px; font-weight: 600;
+    }
     Label {
         height: 30px; text: root.data.model;
         font-size: 14px; font-weight: 600; wrap: char-wrap;

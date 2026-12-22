@@ -7,7 +7,8 @@ use rusqlite::{Connection, ToSql};
 
 use super::{ReportReader, history, migrations, read};
 use crate::domain::{
-    PriceBasis, Query, ReportVersion, Source, Totals, UsageCursor, UsageDetail, fingerprint,
+    PriceBasis, Query, ReportVersion, Source, Totals, UsageCursor, UsageDetail, UsageSession,
+    fingerprint,
 };
 use crate::pricing::PagePricing;
 use crate::reporting::{event_totals, merge_totals};
@@ -885,6 +886,14 @@ impl Scan<'_> {
                         result.inferred_events.insert(result.events.len(), method);
                     }
                     result.events.push(UsageDetail {
+                        session: selection
+                            .session
+                            .as_ref()
+                            .and_then(|bucket| bucket.key_for(Source::OpenCode))
+                            .map(|key| UsageSession {
+                                fingerprint: key.to_owned(),
+                                title: None,
+                            }),
                         cursor: UsageCursor {
                             timestamp,
                             source: source.to_owned(),

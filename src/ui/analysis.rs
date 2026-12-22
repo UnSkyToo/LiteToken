@@ -304,7 +304,9 @@ pub(super) fn action(code: i32) {
                     return;
                 }
                 if state.selection.session.is_some() {
-                    fee = data.events.get(i).map(usage_details::record_fee);
+                    fee = data.events.get(i).map(|record| {
+                        usage_details::record_fee(record, |key| ui.backend.analysis_label(key))
+                    });
                     return;
                 }
                 let Some(row) = data.rows.get(i) else { return };
@@ -373,16 +375,14 @@ fn display_title(
     upstream: Option<&str>,
 ) -> (String, String) {
     let title = match key {
+        Bucket::Known(key) if dimension == Dimension::Session => {
+            return super::view::session_title(key, alias, upstream);
+        }
         Bucket::Known(key) => {
-            let short = key.chars().take(8).collect::<String>();
-            if dimension == Dimension::Session {
-                if let Some(name) = alias.or(upstream) {
-                    return (name.to_owned(), short);
-                }
-                format!("会话 · {short}")
-            } else if let Some(path) = upstream {
+            if let Some(path) = upstream {
                 directory_title(path, alias)
             } else {
+                let short = key.chars().take(8).collect::<String>();
                 format!("{} · {short}", alias.unwrap_or("工作目录"))
             }
         }
