@@ -869,7 +869,8 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
         let totals = points
             .binary_search_by_key(&day, |point| point.date)
             .ok()
-            .map(|index| &points[index].totals);
+            .map(|index| &points[index].totals)
+            .filter(|totals| totals.records != 0);
         let usage = totals
             .and_then(|totals| main.metric.value(totals))
             .unwrap_or(0);
@@ -880,14 +881,12 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
             detail: format!(
                 "{} · {}",
                 day,
-                totals.map_or_else(
-                    || main.metric.detail_value(Some(0)),
-                    |totals| main.metric.detail(totals)
-                )
+                totals.map_or_else(|| "无记录".to_owned(), |totals| main.metric.detail(totals))
             )
             .into(),
             intensity: (usage as f64 / peak as f64) as f32,
             inside: start.is_none_or(|start| day >= start) && end.is_none_or(|end| day <= end),
+            has_records: totals.is_some(),
             day: day.num_days_from_ce(),
         });
         let Some(next) = day.succ_opt() else {
@@ -1237,6 +1236,64 @@ mod tests {
         assert!(!failed.review_luna && !failed.review_enabled && !failed.review_updating);
         assert_eq!(failed.total, broken.total);
         assert!(failed.error.as_str().contains("上次结果"));
+    }
+
+    #[test]
+    fn calendar_skips_blank_days_but_drills_into_free_and_unpriced_usage() {
+        use crate::domain::{Period, Report, Totals};
+        use slint::Model;
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let app = Overview::new().unwrap();
+        let window = app.window();
+        window.set_size(PhysicalSize::new(680, 620));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let drilled = Rc::new(Cell::new(None));
+        let out = drilled.clone();
+        app.on_drill_usage(move |a, b| out.set(Some((a, b))));
+        let start = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(); // Monday
+        let mut main = Main::new();
+        main.apply_report(
+            Query {
+                start: Some(start),
+                end: Some(start + Days::new(8)),
+                ..Default::default()
+            },
+            Box::new(Report {
+                daily: [(0, Some(0)), (2, None)]
+                    .into_iter()
+                    .map(|(n, cost)| Period {
+                        date: start + Days::new(n),
+                        totals: Totals {
+                            records: 1,
+                            estimated_usd: cost,
+                            priced_records: u64::from(cost.is_some()),
+                            ..Default::default()
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            Default::default(),
+        );
+        main.set_metric(Metric::Cost);
+        let mut data = OverviewData {
+            calendar: true,
+            cost: true,
+            ..Default::default()
+        };
+        fill_calendar(&mut data, &main);
+        let blank = data.days.row_data(1).unwrap();
+        assert!(blank.inside && !blank.has_records && blank.detail.contains("无记录"));
+        for pending in [false, true] {
+            data.pending = pending;
+            app.set_data(data.clone());
+            window.take_snapshot().unwrap();
+            for (n, x) in [78., 163., 248.].into_iter().enumerate() {
+                press(window, x, 391.);
+                let day = start.num_days_from_ce() + n as i32;
+                assert_eq!(drilled.take(), (!pending && n != 1).then_some((day, day)));
+            }
+        }
     }
 
     #[test]

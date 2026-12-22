@@ -21,7 +21,7 @@ export { RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView } from 
 
 export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, start-day: int, end-day: int }
 export struct RankingCapacity { with-pager: int, without-pager: int }
-export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, day: int }
+export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, has-records: bool, day: int }
 export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float }
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
@@ -619,9 +619,9 @@ export component Overview inherits Window {
                                     : cell.intensity < 0.25 ? Appearance.heat-low : cell.intensity < 0.50 ? Appearance.heat-mid
                                     : cell.intensity < 0.75 ? Appearance.heat-high : Appearance.heat-peak;
                                 accessible-role: button;
-                                accessible-enabled: cell.inside && !root.data.pending;
-                                accessible-label: cell.inside ? "查看用量明细 · " + cell.detail : cell.detail;
-                                accessible-action-default => { if cell.inside { root.drill-to-usage(cell.day, cell.day); } }
+                                accessible-enabled: cell.inside && cell.has-records && !root.data.pending;
+                                accessible-label: cell.inside && cell.has-records ? "查看用量明细 · " + cell.detail : cell.detail;
+                                accessible-action-default => { if cell.inside && cell.has-records && !root.data.pending { root.drill-to-usage(cell.day, cell.day); } }
                                 Label {
                                     text: cell.label;
                                     font-size: 12px;
@@ -629,7 +629,7 @@ export component Overview inherits Window {
                                     color: !cell.inside ? Appearance.muted : cell.intensity < 0.75 ? Appearance.ink : Appearance.on-heat-peak;
                                 }
                                 TouchArea {
-                                    enabled: cell.inside;
+                                    enabled: cell.inside && cell.has-records && !root.data.pending;
                                     mouse-cursor: pointer;
                                     clicked => { root.drill-to-usage(cell.day, cell.day); }
                                     changed has-hover => { root.hover-detail = self.has-hover ? cell.detail : ""; }
