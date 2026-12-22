@@ -88,7 +88,7 @@ pub struct Tokens {
     pub cache_write_extended: Option<u64>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct UsageEvent {
     pub source: Source,
     pub key: String,

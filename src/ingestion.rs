@@ -25,6 +25,7 @@ impl GeminiFormat {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct IngestEvent {
     pub offset: u64,
     pub event: UsageEvent,
@@ -36,7 +37,7 @@ pub(crate) struct IngestEvent {
 /// No evidence, exactly one identifier, or a conflict (empty identifier).
 /// Merge the dimensions independently so a disputed directory cannot hide a
 /// known session. Only fingerprints leave the parser.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Attribution {
     pub session: Option<String>,
     pub directory: Option<String>,
@@ -67,6 +68,7 @@ impl Attribution {
 
 /// Source-specific evidence is mutually exclusive. Direct events can be upserted
 /// immediately, while fragments and forked responses need a committed baseline.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Evidence {
     Direct,
     Claude(Tokens),
@@ -76,6 +78,7 @@ pub(crate) enum Evidence {
 // Almost every record is usage. Keep the bounded batch contiguous instead
 // of allocating one box per parsed line just to shrink the rare fork variant.
 #[allow(clippy::large_enum_variant)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum IngestRecord {
     Usage(IngestEvent),
     // Only emitted while reconciling the pre-thread-isolation checkpoint.
@@ -91,18 +94,20 @@ pub(crate) enum IngestRecord {
 
 /// Context may rule out a single-directory session. It cannot by itself
 /// assign any usage to a directory.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexDirectory {
     pub session: String,
     pub directory: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexFork {
     pub thread: String,
     pub parent: String,
     pub cutoff: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexResponse {
     pub thread: String,
     pub ordinal: u64,
@@ -110,6 +115,7 @@ pub(crate) struct CodexResponse {
     pub explicit_thread: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum PriorEvent {
     Inherited(String),
     File(String),

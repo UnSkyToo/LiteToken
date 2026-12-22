@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 
+use super::staging::Spool;
 use super::{
     Cursor, Fingerprint, Parser, READ_BUFFER, RolloutFile, ScanError, Source, Store,
     archive_decoder, archive_stamp, change, guard, read_line, rollout_cursor_prefix,
@@ -12,7 +13,7 @@ pub(super) use crate::ingestion::cursor::{Verified, needs_backfill};
 use crate::store::UsageBatch;
 
 fn replay(
-    batch: &UsageBatch<'_>,
+    staged: &mut Spool,
     reader: &mut BufReader<impl Read>,
     rollout: &RolloutFile,
     offset: u64,
@@ -28,7 +29,9 @@ fn replay(
         Parser::new(Source::Codex, &rollout.namespace, None),
         0,
         |_, _, _, records, _| {
-            batch.backfill_codex_attribution(records)?;
+            if !records.is_empty() {
+                staged.push(records)?;
+            }
             progress();
             Ok(())
         },
@@ -63,8 +66,8 @@ pub(super) fn plain(
 ) -> Result<(), ScanError> {
     let stamp = change::stamp(reader.get_ref());
     reader.rewind()?;
-    let batch = store.begin_batch()?;
-    let digest = replay(&batch, reader, rollout, cursor.offset, progress)?;
+    let mut staged = Spool::default();
+    let digest = replay(&mut staged, reader, rollout, cursor.offset, progress)?;
     let created = reader.get_ref().metadata()?.created().ok();
     if guard(reader, cursor.offset, created)? != cursor.guard
         || ((stamp.is_none() || change::stamp(reader.get_ref()) != stamp)
@@ -72,6 +75,9 @@ pub(super) fn plain(
     {
         return Err(ScanError::File);
     }
+    let batch = store.begin_batch()?;
+    staged
+        .replay(|records: Vec<super::IngestRecord>| batch.backfill_codex_attribution(&records))?;
     commit(batch, file_key, cursor)
 }
 
@@ -85,8 +91,8 @@ pub(super) fn archive(
 ) -> Result<(), ScanError> {
     let decoder = archive_decoder(file, file.metadata()?.len())?;
     let mut reader = BufReader::with_capacity(READ_BUFFER, decoder);
-    let batch = store.begin_batch()?;
-    replay(&batch, &mut reader, rollout, cursor.offset, progress)?;
+    let mut staged = Spool::default();
+    replay(&mut staged, &mut reader, rollout, cursor.offset, progress)?;
     // Drain the decoder through the final checksum. Only a partial last
     // line may follow an already completed archive checkpoint.
     if read_line(&mut reader, &mut Vec::new(), u64::MAX)?.is_some() {
@@ -96,5 +102,8 @@ pub(super) fn archive(
     if format!("zstd:complete:{}", archive_stamp(file)?) != cursor.guard {
         return Err(ScanError::File);
     }
+    let batch = store.begin_batch()?;
+    staged
+        .replay(|records: Vec<super::IngestRecord>| batch.backfill_codex_attribution(&records))?;
     commit(batch, file_key, cursor)
 }

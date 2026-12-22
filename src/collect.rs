@@ -19,6 +19,7 @@ mod native;
 #[cfg(test)]
 mod reconciliation_tests;
 mod rollouts;
+mod staging;
 pub(crate) mod titles;
 use crate::ingestion::cursor::{old_claude_state, rollout_cursor_prefix, valid_rollout_cursor};
 pub(crate) use codex_lineage::LineageCache;
@@ -604,8 +605,7 @@ fn scan_file(
         // Do not publish a new parser checkpoint in the middle of a
         // migration: retrying must also compare the remaining old aliases.
         parser.compare_codex_prefix(limit);
-        let batch = store.begin_batch()?;
-        let mut changes = 0;
+        let mut staged = staging::Spool::default();
         let mut skipped = 0;
         let (end, parser) = scan_lines(
             &mut reader,
@@ -613,7 +613,9 @@ fn scan_file(
             parser,
             0,
             |_, _, _, records, count| {
-                changes += batch.write_codex_file(records, origin, false)?;
+                if !records.is_empty() {
+                    staged.push(records)?;
+                }
                 skipped += count;
                 progress(stats);
                 Ok(())
@@ -626,6 +628,13 @@ fn scan_file(
         {
             return Err(ScanError::File);
         }
+        let guard = guard(reader.inner, end, created)?;
+        let batch = store.begin_batch()?;
+        let mut changes = 0;
+        staged.replay(|records: Vec<IngestRecord>| {
+            changes += batch.write_codex_file(&records, origin, false)?;
+            Ok(())
+        })?;
         if parser.uses_file_namespace() {
             batch.record_rollout(
                 file_key,
@@ -642,7 +651,7 @@ fn scan_file(
                 change: stamp.as_deref().map(change::verified),
             }
             .save(&parser),
-            guard: guard(reader.inner, end, created)?,
+            guard,
         };
         batch.commit(file_key, &cursor)?;
         stats.changes += changes;
