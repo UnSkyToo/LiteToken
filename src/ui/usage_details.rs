@@ -379,14 +379,6 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
         }
         .into(),
         failed: details.failed || main.surface.failed(),
-        has_history: main.displayed_report().is_some_and(|report| {
-            report.totals.historical_records > 0
-                && details.period.is_none_or(|(start, end)| {
-                    report.daily.iter().any(|day| {
-                        day.date >= start && day.date <= end && day.totals.historical_records > 0
-                    })
-                })
-        }),
         can_previous: !main.surface.failed() && details.page.has_previous,
         can_next: !main.surface.failed() && details.page.has_next,
     }

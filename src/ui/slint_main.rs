@@ -598,12 +598,9 @@ fn fee_view(
     let report = &shown.data;
     let totals = &report.totals;
     let cache = totals.cache_sample;
-    let count = totals.records.saturating_sub(totals.historical_records);
-    // Only individual events have a pricing error classification.
-    let individual_gaps = totals.unpriced.count();
-    let priced = count.saturating_sub(individual_gaps);
-    let unpriced = totals.records.saturating_sub(totals.priced_records);
-    let missing_history = unpriced.saturating_sub(individual_gaps);
+    let count = totals.records;
+    let priced = totals.priced_records;
+    let unpriced = count.saturating_sub(priced);
     let review_dates = report.fees.review_dates;
     let config_error = matches!(sync, SyncStatus::ConfigError);
     let stale = main.surface.failed();
@@ -621,7 +618,7 @@ fn fee_view(
             date_text((Some(start), Some(end)))
         })
     };
-    let mut gaps: Vec<_> = report
+    let gaps: Vec<_> = report
         .fees
         .gaps
         .iter()
@@ -650,13 +647,6 @@ fn fee_view(
             }
         })
         .collect();
-    if missing_history != 0 {
-        gaps.push(FeeGapRow {
-            title: "历史日汇总".into(),
-            reason: "未保存金额，无法核对逐条计价".into(),
-            count: format!("{} 条", format_count(Some(missing_history))).into(),
-        });
-    }
     FeeView {
         available: true,
         scope: format!(
@@ -700,24 +690,10 @@ fn fee_view(
         )
         .into(),
         unpriced: format_count(Some(unpriced)).into(),
-        has_unpriced_details: individual_gaps > 0,
+        has_unpriced_details: unpriced > 0,
         total: usd(totals.estimated_usd).into(),
         recorded: usd(report.fees.recorded_usd).into(),
         reference: usd(report.fees.reference_usd).into(),
-        historical: if totals.historical_records != 0 {
-            usd(report.fees.historical_usd).into()
-        } else {
-            SharedString::default()
-        },
-        history_note: if totals.historical_records != 0 {
-            format!(
-                "{} 条历史日汇总记录单独展示。计价覆盖率按逐条记录计算。",
-                format_count(Some(totals.historical_records))
-            )
-            .into()
-        } else {
-            SharedString::default()
-        },
         review_amount: report
             .fees
             .review_usd
@@ -941,8 +917,6 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                     format!("{} 条未计价", format_count(Some(missing)))
                 } else if main.rank == Rank::Sources || row.totals.estimated_usd.is_none() {
                     format!("{} 条记录", format_count(Some(row.totals.records)))
-                } else if row.totals.historical_records > 0 {
-                    "含历史估算".into()
                 } else if row.totals.recorded_cost_records > 0 {
                     "含日志记录费用".into()
                 } else if let Some(note) = review_price_note(row, review_luna) {
@@ -1153,7 +1127,6 @@ mod tests {
         let report = Report {
             totals: Totals {
                 records: 5,
-                historical_records: 1,
                 input: Some(1_000),
                 cache_read: Some(300),
                 cache_sample: CacheSample {
@@ -1176,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_history_cost_is_a_separate_gap_from_individual_pricing() {
+    fn fee_coverage_reconciles_with_individual_gaps() {
         use crate::domain::{FeeDetails, FeeGap, Report, Totals, UnpricedCounts};
         use slint::Model;
 
@@ -1187,9 +1160,8 @@ mod tests {
         };
         let report = Report {
             totals: Totals {
-                records: 7,
-                historical_records: 4,
-                priced_records: 3,
+                records: 3,
+                priced_records: 2,
                 estimated_usd: Some(0),
                 unpriced: reasons.clone(),
                 ..Default::default()
@@ -1209,13 +1181,10 @@ mod tests {
         let view = fee_view(&main, &sync, None, false);
         assert_eq!(view.coverage, "66.7%");
         assert_eq!(view.priced_note, "2 / 3 条逐条记录");
-        assert_eq!(view.unpriced, "4");
+        assert_eq!(view.unpriced, "1");
         assert!(view.has_unpriced_details);
-        assert_eq!(view.gaps.row_count(), 2);
+        assert_eq!(view.gaps.row_count(), 1);
         assert_eq!(view.gaps.row_data(0).unwrap().count, "1 条");
-        let historical = view.gaps.row_data(1).unwrap();
-        assert_eq!(historical.title, "历史日汇总");
-        assert_eq!(historical.count, "3 条");
     }
 
     #[test]

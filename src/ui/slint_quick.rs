@@ -295,8 +295,6 @@ fn snapshot(ui: &Ui) -> QuickData {
 fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: Metric) {
     let series = &report.series;
     data.hourly = report.hourly.len() == 24;
-    data.daily_only =
-        report.totals.historical_records > 0 && dates.0.is_some() && dates.0 == dates.1;
     if let Some(empty) = empty_trend(series, metric) {
         data.empty = empty.into();
         return;
@@ -436,7 +434,7 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
 
     let mut data = QuickData::default();
     fill_chart(&mut data, &report, dates, Metric::Cost);
-    assert!(data.hourly && !data.daily_only);
+    assert!(data.hourly);
     assert_eq!(data.labels.row_count(), 5);
     assert_eq!(data.bars.row_count(), 24);
     let bar = |i| data.bars.row_data(i).unwrap();
@@ -448,10 +446,9 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     assert_eq!(bar(23).ratio, 1.0);
 
     report.hourly.clear();
-    report.totals.historical_records = 1;
     let mut data = QuickData::default();
     fill_chart(&mut data, &report, dates, Metric::Cost);
-    assert!(!data.hourly && data.daily_only);
+    assert!(!data.hourly);
     assert_eq!(data.bars.row_count(), 1);
     assert_eq!(data.bars.row_data(0).unwrap().value, "$1.00");
 }

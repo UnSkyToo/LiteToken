@@ -9,7 +9,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
 
 #[test]
-fn theme_settings_keep_legacy_paths_and_apply_without_syncing_them() {
+fn theme_settings_keep_paths_and_apply_without_syncing_them() {
     let directory = tempfile::tempdir().unwrap();
     let paths = SourcePaths {
         claude: "日志 样本".into(),
@@ -132,7 +132,7 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
 }
 
 #[test]
-fn broken_legacy_diagnostics_do_not_reset_preferences_on_sync() {
+fn broken_diagnostics_do_not_reset_preferences_on_sync() {
     let directory = tempfile::tempdir().unwrap();
     let absent = directory
         .path()
@@ -453,41 +453,35 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
 }
 
 #[test]
-fn legacy_status_is_opaque_and_valid_source_diagnostics_take_precedence() {
+fn sync_status_uses_only_structured_diagnostics_from_its_own_file() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let paths = SourcePaths::default();
-    let mut saved = serde_json::json!({"status": "opaque · old · text"});
-    save_json(root, PREFERENCES_NAME, &saved).unwrap();
-    assert_eq!(
-        load_sync_state(root, &paths).restored_status(),
-        Some(SyncStatus::Legacy("opaque · old · text".into()))
-    );
-
+    let mut saved = serde_json::json!({"configured_paths": &paths});
     saved["source_sync"] = serde_json::json!({
         "claude": {"checked_at": "bad"},
         "codex": {
             "paths": ["合成 归档"], "checked_at": 200, "last_success_at": 100,
-            "found": true, "files": 3, "compressed_files": 1, "skipped": 4, "io_errors": 2
+            "found": true, "files": 3, "compressed_files": 1, "skipped": 4, "io_errors": 2, "conflicts": 0
         }
     });
-    for filename in [PREFERENCES_NAME, SYNC_STATE_NAME] {
-        save_json(root, filename, &saved).unwrap();
-        let state = load_sync_state(root, &paths);
-        assert_eq!(state.source_sync["codex"].last_success_at, Some(100));
-        assert_eq!(
-            state.restored_status(),
-            Some(SyncStatus::Finished(SyncSummary {
-                checked_at: 200,
-                found: true,
-                files: 3,
-                skipped: 4,
-                io_errors: 2,
-                conflicts: 0,
-            }))
-        );
-        assert!(serde_json::to_value(state).unwrap().get("status").is_none());
-    }
+    save_json(root, PREFERENCES_NAME, &saved).unwrap();
+    assert!(load_sync_state(root, &paths).restored_status().is_none());
+    save_json(root, SYNC_STATE_NAME, &saved).unwrap();
+    let state = load_sync_state(root, &paths);
+    assert_eq!(state.source_sync["codex"].last_success_at, Some(100));
+    assert_eq!(
+        state.restored_status(),
+        Some(SyncStatus::Finished(SyncSummary {
+            checked_at: 200,
+            found: true,
+            files: 3,
+            skipped: 4,
+            io_errors: 2,
+            conflicts: 0,
+        }))
+    );
+    assert!(serde_json::to_value(state).unwrap().get("status").is_none());
 }
 
 #[test]
@@ -937,7 +931,7 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
 
 #[test]
 fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
-    assert_eq!(DATABASE_NAME, "usage.sqlite3");
+    assert_eq!(DATABASE_NAME, "litetoken.sqlite3");
     assert_eq!(SYNC_STATE_NAME, "sync-state.json");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -957,11 +951,10 @@ fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
             theme: Theme::WarmIndigo,
             codex_review_luna: true,
             analysis_names: [("id".to_owned(), "合成别名".to_owned())].into(),
-            ..Default::default()
         },
     )
     .unwrap();
-    let old = root.join("archive.sqlite3");
+    let old = root.join("usage.sqlite3");
     let mut store = Store::open(&old).unwrap();
     store
         .apply_batch(
@@ -976,12 +969,12 @@ fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
     drop(store);
     rusqlite::Connection::open(&old)
         .unwrap()
-        .execute_batch("PRAGMA user_version=12")
+        .execute_batch("PRAGMA user_version=16")
         .unwrap();
     let files = [
-        "archive.sqlite3-wal",
-        "archive.sqlite3-shm",
-        "archive.sqlite3.restore-pending",
+        "usage.sqlite3-wal",
+        "usage.sqlite3-shm",
+        "usage.sqlite3.restore-pending",
         "archive-state.json",
     ];
     for file in files {
@@ -1009,7 +1002,7 @@ fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
         let totals = await_report(&backend, 1, &query).totals;
         assert_eq!((totals.total, totals.records), (Some(count), 1));
         assert!(backend.database_bytes() > 0);
-        assert!(root.join("usage.sqlite3").is_file());
+        assert!(root.join(DATABASE_NAME).is_file());
         assert!(root.join("sync-state.json").is_file());
         assert_eq!(fs::read(&old).unwrap(), previous);
         assert_eq!(fs::read(root.join(PREFERENCES_NAME)).unwrap(), settings);

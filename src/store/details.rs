@@ -9,10 +9,10 @@ use crate::pricing::PagePricing;
 use crate::reporting::event_totals;
 
 use super::read::{
-    EVENT_COLUMNS, day_preferences, event_tokens, filter_events, in_range, local_date,
-    recorded_cost, small_source_model, snapshot_version, source_model_range, timestamp_bounds,
+    EVENT_COLUMNS, event_tokens, filter_events, in_range, local_date, recorded_cost,
+    small_source_model, snapshot_version, source_model_range, timestamp_bounds,
 };
-use super::{encode_count, history, migrations, rollups};
+use super::{encode_count, rollups};
 
 #[cfg(test)]
 mod benchmarks;
@@ -89,12 +89,6 @@ fn read_page(
             ..UsagePage::default()
         }));
     }
-    let saved = if history::has_saved_history(connection)? {
-        history::saved_history(connection, query)?
-    } else {
-        Vec::new()
-    };
-    let preferences = day_preferences(&saved);
     let bounds = timestamp_bounds(query);
     let reverse = matches!(position, UsagePosition::Previous(_));
     let mut cursor = match position {
@@ -106,8 +100,7 @@ fn read_page(
     if (query.source.is_some()
         || query.model.is_some()
         || query.start.is_some()
-        || query.end.is_some()
-        || !saved.is_empty())
+        || query.end.is_some())
         && should_yield()
     {
         return Ok(None);
@@ -219,9 +212,6 @@ fn read_page(
             if !in_range(query, date) {
                 continue;
             }
-            if preferences.get(&date).and_then(|apps| apps.get(source)) == Some(&true) {
-                continue;
-            }
             let mut totals = event_totals(
                 tokens,
                 reported_read,
@@ -261,7 +251,7 @@ fn read_page(
     }
     // Only the final page needs session evidence. Keep these point lookups
     // on the same snapshot, outside the potentially large ranking scan.
-    if !rows.is_empty() && migrations::schema_version(connection)? >= 9 {
+    if !rows.is_empty() {
         let mut lookup = connection.prepare_cached(
             "SELECT session_key FROM event_attribution
              WHERE source=?1 AND event_key=?2 AND session_key<>''",
@@ -300,8 +290,7 @@ fn price_hours(
     options: UsageOptions,
     reverse: bool,
 ) -> rusqlite::Result<Option<rusqlite::CachedStatement<'_>>> {
-    if migrations::schema_version(db)? < 13
-        || !rollups::current(db)?
+    if !rollups::current(db)?
         || db
             .prepare_cached(
                 "SELECT 1 FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 1 OFFSET 256",
@@ -419,17 +408,6 @@ fn page_scans(
         UsageSort::Tokens => {}
     }
 
-    // A read-only connection can see the old snapshot until migration commits.
-    let indexed: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE type = 'index' AND name = 'usage_by_tokens')",
-        )?
-        .query_row([], |row| row.get(0))?;
-    if !indexed {
-        return Ok(&[Ranked]);
-    }
-
     // A row comparison with NULL cannot cross the boundary. Seek each
     // contiguous range separately, stopping as soon as the page is full.
     Ok(match position {
@@ -471,7 +449,7 @@ impl Scan {
                 " FROM usage_events INDEXED BY usage_by_timestamp WHERE timestamp BETWEEN ? AND ?",
             );
             let mut args = vec![&bounds.0 as &dyn ToSql, &bounds.1];
-            super::read::filter_names(&mut sql, query, true, &mut args);
+            super::read::filter_names(&mut sql, query, &mut args);
             return (sql, args, false);
         }
         if self == Self::SmallSourceModel {
@@ -481,7 +459,7 @@ impl Scan {
             return (sql, args, false);
         }
         let mut filters = String::new();
-        let mut args = filter_events(&mut filters, query, bounds, true);
+        let mut args = filter_events(&mut filters, query, bounds);
         let projected = self.by_tokens() && !filters.is_empty();
         if projected {
             // Project the filter so even sparse matches yield every 128 index

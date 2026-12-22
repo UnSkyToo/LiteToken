@@ -1,5 +1,4 @@
-//! Both periods share the overview's filtered stream, including its choice of
-//! historical or local data for each tool and calendar day.
+//! Both periods share the overview's filtered event stream.
 use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 
 use crate::domain::{ComparisonPeriod, ComparisonStatus, GroupBy, PeriodComparison, Query, Totals};
@@ -10,7 +9,6 @@ use ComparisonStatus::*;
 pub(super) struct Windows {
     previous: Window,
     current: Window,
-    unsplittable: bool,
 }
 
 struct Window {
@@ -90,7 +88,6 @@ impl Windows {
                 tz,
             )?,
             current: Window::new(start, end, tz)?,
-            unsplittable: false,
         })
     }
 
@@ -105,7 +102,7 @@ impl Windows {
     pub(super) fn add(
         &mut self,
         date: NaiveDate,
-        timestamp: Option<i64>,
+        timestamp: i64,
         app: &str,
         model: &str,
         totals: &Totals,
@@ -115,13 +112,7 @@ impl Windows {
         } else {
             &mut self.current
         };
-        if let Some(timestamp) = timestamp {
-            if !(period.from..period.until).contains(&timestamp) {
-                return;
-            }
-        } else if date == period.end.date() {
-            // No part of a day starting exactly at the cutoff is requested.
-            self.unsplittable |= period.end.time() != NaiveTime::MIN;
+        if !(period.from..period.until).contains(&timestamp) {
             return;
         }
         period.usage.add(date, app, model, totals, false);
@@ -152,9 +143,7 @@ impl Windows {
         }
         let (previous, missing_previous) = pair.previous.finish();
         let (current, missing_current) = pair.current.finish();
-        let status = if pair.unsplittable {
-            DailyHistory
-        } else if previous.totals.records == 0 {
+        let status = if previous.totals.records == 0 {
             NoPrevious
         } else if current.totals.records == 0 {
             NoCurrent

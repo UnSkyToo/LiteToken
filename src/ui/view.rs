@@ -126,8 +126,6 @@ pub(super) fn price_note(totals: Option<&Totals>) -> String {
     let missing = totals.records.saturating_sub(totals.priced_records);
     if missing != 0 {
         format!("{} 条未计价", format_count(Some(missing)))
-    } else if totals.historical_records > 0 {
-        "含已保存的历史估算".into()
     } else if totals.recorded_cost_records > 0 {
         "含日志记录费用".into()
     } else if totals.estimated_usd.is_some() {

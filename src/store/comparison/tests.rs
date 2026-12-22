@@ -152,61 +152,6 @@ fn calendar_windows_ignore_bucketing_and_use_local_dates() {
 }
 
 #[test]
-fn historical_precedence_is_resolved_before_testing_for_partial_days() {
-    let now = "2024-04-02T13:00:00".parse::<NaiveDateTime>().unwrap();
-    let t = now.and_utc().timestamp();
-    let mut store = Store::open(Path::new(":memory:")).unwrap();
-    store
-        .apply_batch(
-            "file",
-            &Cursor::default(),
-            &[
-                event("today", t - 1, 100, Some(1)),
-                event("prior", t - 86401, 80, Some(2)),
-            ],
-        )
-        .unwrap();
-    store.connection.execute_batch(
-        "CREATE TABLE imported_daily_usage(
-            date, app, model, records, input_tokens, fresh_input_tokens, output_tokens, total_tokens,
-            cache_read_tokens, cache_write_tokens, cost_units, incomplete, preferred);
-         INSERT INTO imported_daily_usage (date,app,model,records,total_tokens,cost_units,incomplete,preferred)
-         VALUES ('2024-04-01','codex','saved',-9223372036854775807,-9223372036854775798,'101',0,1);"
-    ).unwrap();
-    let q = query(now, 1);
-    let partial = report(&store, &q, now, false);
-    let cmp = partial.comparison.unwrap();
-    assert_eq!(cmp.status, DailyHistory);
-    assert_eq!(partial.totals.total, Some(100));
-    assert_eq!(cmp.previous.totals.records, 0);
-    let complete = report(&store, &q, now + Days::new(1), false)
-        .comparison
-        .unwrap();
-    assert_eq!(complete.status, Ready);
-    assert_eq!(complete.previous.totals.estimated_usd, Some(101));
-    assert_eq!(complete.previous.totals.total, Some(10));
-    store
-        .connection
-        .execute("UPDATE imported_daily_usage SET preferred=0", [])
-        .unwrap();
-    store.refresh_rollups().unwrap();
-    let local = report(&store, &q, now, false).comparison.unwrap();
-    assert_eq!(local.status, Ready);
-    assert_eq!(local.previous.totals.total, Some(80));
-    let saved = Query {
-        model: Some("saved".into()),
-        ..q
-    };
-    assert_eq!(
-        report(&store, &saved, now, false)
-            .comparison
-            .unwrap()
-            .status,
-        NoPrevious
-    );
-}
-
-#[test]
 fn main_reader_fixes_one_snapshot_and_review_policy_and_can_cancel() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("对比 样本.db");

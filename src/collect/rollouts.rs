@@ -30,71 +30,6 @@ impl RolloutPath {
 
 pub(super) type RolloutCatalog<'a> = HashMap<&'a str, &'a RolloutPath>;
 
-pub(super) fn audit_rollouts(
-    store: &mut Store,
-    files: &RolloutCatalog<'_>,
-) -> rusqlite::Result<()> {
-    let pending = store.rollout_audit_files()?;
-    for group in pending.chunk_by(|a, b| a.identity.namespace == b.identity.namespace) {
-        if let Some(split) = compare_saved_prefixes(store, group, files)? {
-            store.finish_rollout_audit(&group[0].identity.namespace, split)?;
-        }
-    }
-    Ok(())
-}
-
-fn compare_saved_prefixes(
-    store: &Store,
-    group: &[SavedRollout],
-    files: &RolloutCatalog<'_>,
-) -> rusqlite::Result<Option<bool>> {
-    let mut complete = true;
-    for (index, longer) in group.iter().enumerate() {
-        for shorter in &group[..index] {
-            let short = Fingerprint::from_identity(&shorter.identity);
-            let long = &longer.identity;
-            let same_prefix = if short.length == long.length {
-                Some(matches_identity(short, long))
-            } else {
-                let live = files
-                    .get(longer.cursor_key.as_str())
-                    .and_then(|file| has_saved_prefix(&file.path, file.kind, short, long));
-                if live.is_some() {
-                    live
-                } else if store.has_archive_prefix(&long.namespace, long.length, long.hash)?
-                    && store.has_archive_prefix(&long.namespace, short.length, short.hash)?
-                {
-                    Some(true)
-                } else {
-                    None
-                }
-            };
-            match same_prefix {
-                Some(false) => {
-                    // A mismatch explains the bad grouping, but we need both
-                    // inputs to reconstruct the events that were overwritten.
-                    return Ok(group
-                        .iter()
-                        .all(|saved| {
-                            files.get(saved.cursor_key.as_str()).is_some_and(|file| {
-                                has_saved_prefix(
-                                    &file.path,
-                                    file.kind,
-                                    Fingerprint::from_identity(&saved.identity),
-                                    &saved.identity,
-                                ) == Some(true)
-                            })
-                        })
-                        .then_some(true));
-                }
-                None => complete = false,
-                Some(true) => {}
-            }
-        }
-    }
-    Ok(complete.then_some(false))
-}
-
 impl Default for Fingerprint {
     fn default() -> Self {
         Self {
@@ -214,16 +149,11 @@ impl RolloutFile {
 
     pub(super) fn cursor_matches_handle(&self) -> bool {
         self.stored.as_ref().is_none_or(|saved| {
-            saved.prior_scope.as_deref() != Some(saved.namespace.as_str())
-                && saved
-                    .physical_id
-                    .as_ref()
-                    .is_none_or(|old| self.physical_id.as_ref() == Some(old))
+            saved
+                .physical_id
+                .as_ref()
+                .is_none_or(|old| self.physical_id.as_ref() == Some(old))
         })
-    }
-
-    pub(super) fn has_known_generation(&self) -> bool {
-        self.known_generation
     }
 
     pub(super) fn physical_id(&self) -> Option<&str> {
@@ -327,29 +257,17 @@ impl RolloutFile {
         entry: &RolloutPath,
         files: &RolloutCatalog<'_>,
         verified_cursor: bool,
-        recheck_saved_copies: bool,
         mut probe: impl FnMut(Option<u64>) -> Result<Option<Fingerprint>, ScanError>,
     ) -> Result<(), ScanError> {
         if let Some(saved) = &self.stored {
-            let split = saved.prior_scope.as_deref() == Some(saved.namespace.as_str());
             let prefix_matches = verified_cursor
                 || probe(Some(saved.length))?
                     .is_some_and(|fingerprint| matches_identity(fingerprint, saved));
             if prefix_matches {
                 self.prior_scope = saved.prior_scope.clone();
-                if !split {
-                    self.namespace.clone_from(&saved.namespace);
-                    self.known_generation = true;
-                    if !recheck_saved_copies || store.rollout_audit_pending(&self.namespace)? {
-                        return Ok(());
-                    }
-                } else {
-                    // The preceding version put two proven different files
-                    // under this key. Replay their original records separately.
-                    self.namespace
-                        .push_str(&format!("-{:016x}-{:x}", saved.hash, saved.length));
-                    return Ok(());
-                }
+                self.namespace.clone_from(&saved.namespace);
+                self.known_generation = true;
+                return Ok(());
             }
         }
 
@@ -359,16 +277,14 @@ impl RolloutFile {
             self.physical_id.is_some() && self.physical_id == peer.identity.physical_id
         });
         self.known_handle = file_peers != 0;
-        if !self.known_generation {
-            for peer in peers[..file_peers].iter().map(|peer| &peer.identity) {
-                if probe(Some(peer.length))?
-                    .is_some_and(|fingerprint| matches_identity(fingerprint, peer))
-                {
-                    self.namespace.clone_from(&peer.namespace);
-                    self.prior_scope.clone_from(&peer.prior_scope);
-                    self.known_generation = true;
-                    return Ok(());
-                }
+        for peer in peers[..file_peers].iter().map(|peer| &peer.identity) {
+            if probe(Some(peer.length))?
+                .is_some_and(|fingerprint| matches_identity(fingerprint, peer))
+            {
+                self.namespace.clone_from(&peer.namespace);
+                self.prior_scope.clone_from(&peer.prior_scope);
+                self.known_generation = true;
+                return Ok(());
             }
         }
         let copies = &peers[file_peers..];
@@ -428,7 +344,7 @@ impl RolloutFile {
                 return Ok(());
             }
         }
-        if self.stored.is_some() && !self.known_generation {
+        if self.stored.is_some() {
             // A replaced path must not overwrite the retired generation's offsets.
             let fingerprint = match self.probe {
                 Some(fingerprint) => fingerprint,
@@ -458,8 +374,8 @@ impl RolloutFile {
         if store.has_archive_prefix(&archive.namespace, short.length, short.hash)? {
             return Ok(Some(true));
         }
-        // Old databases did not keep intermediate digests. Confirm the entire
-        // saved archive before trusting a prefix cut out of the live file.
+        // Without a saved digest for this offset, verify the whole archive
+        // before trusting a prefix cut out of the live file.
         let mut sibling = entry.path.as_os_str().to_owned();
         sibling.push(".zst");
         let sibling = PathBuf::from(sibling);
@@ -527,8 +443,8 @@ impl RolloutFile {
         })
     }
 
-    pub(super) fn replay_scope(&self, stem: String) -> String {
-        self.prior_scope.clone().unwrap_or(stem)
+    pub(super) fn previous_scope(&self) -> Option<&str> {
+        self.prior_scope.as_deref()
     }
 
     pub(super) fn verified_prefix(&self, length: u64) -> Fingerprint {

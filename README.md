@@ -8,7 +8,7 @@ LiteToken 在 Windows 11 x64 上统计 AI 编程工具的 Token 用量和预估�
 2. 在「概览」选择日期、工具和模型。点击「总 Token」或「预估费用」切换图表和排行，点击趋势柱或日历日期查看明细。
 3. 关闭主窗口后程序留在托盘。单击或右键点击图标打开浮窗，双击打开主窗口。要完全退出，在浮窗中点「退出」。找不到图标时，展开任务栏的隐藏图标区。
 
-**升级前**，建议先在「数据管理」中点「新建备份」，再从托盘退出旧版。当前代码首次启动会把用量库升级到格式 16。首次同步会重新核对旧游标和可访问的日志，可能比平时久。请勿用旧版打开已升级的库。详见[备份与恢复](docs/usage.md#备份与恢复)。
+首版的数据库格式和小时汇总策略均为 1。用量库位于 `%LOCALAPPDATA%\LiteToken\litetoken.sqlite3`。首发前直接维护当前结构，不迁移开发库。即使格式号相同，表结构不匹配的测试库及备份也不能载入。原文件会保留，详见[备份与恢复](docs/usage.md#备份与恢复)。
 
 ## 数据来源
 
@@ -22,7 +22,7 @@ LiteToken 在 Windows 11 x64 上统计 AI 编程工具的 Token 用量和预估�
 | Gemini CLI | `.gemini\tmp` 下各项目的 `chats` 及 `session-` 开头的 JSON、JSONL | `GEMINI_CLI_HOME` |
 | Antigravity | `.gemini` 下 `antigravity-cli`、`antigravity`、`antigravity-acp`、`antigravity-ide` 各自的 `brain` 目录中的 `transcript_full.jsonl` | — |
 
-五个来源都支持在会话列表、明细和单条费用中查看已识别的会话名。首次升级后，在线来源会在同步时补齐可核实的归属。工作目录中标有「按工作区推断」的记录来自 Gemini CLI 项目标记或 Antigravity 工作区，关闭「含推断」可只看直接确认的目录。详见[归属依据和限制](docs/attribution-study.md)。
+五个来源都支持在会话列表、明细和单条费用中查看已识别的会话名。同步时会为在线来源补齐可核实的归属。工作目录中标有「按工作区推断」的记录来自 Gemini CLI 项目标记或 Antigravity 工作区，关闭「含推断」可只看直接确认的目录。详见[归属依据和限制](docs/attribution-study.md)。
 
 每次同步完成 15 分钟后，程序会再次检查增量。缺少记录时，点主窗口底部的同步状态查看检查路径和异常，再点「立即同步」。用量库和设置保存在 `%LOCALAPPDATA%\LiteToken`。
 

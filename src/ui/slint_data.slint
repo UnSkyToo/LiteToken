@@ -75,7 +75,7 @@ export component DataPanel inherits Sheet {
         Caption {
             x: 12px; width: parent.width - 24px;
             text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
-                root.view.message != "" ? root.view.message : "请使用新文件名。历史日汇总仅包含在汇总 CSV 中。";
+                root.view.message != "" ? root.view.message : "请使用新文件名。";
             wrap: char-wrap;
             color: root.view.error ? Appearance.warning : root.view.busy ? Appearance.accent : Appearance.muted;
         }

@@ -294,7 +294,7 @@ fn repeated_replacements_keep_only_deltas_and_the_bound_cursor() {
 }
 
 #[test]
-fn v7_compaction_preserves_aliases_legacy_guards_and_moved_evidence() {
+fn detached_cursor_cleanup_preserves_aliases_and_moved_evidence() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("usage.sqlite3");
     let p = root.path().join("已替换.jsonl");
@@ -312,7 +312,7 @@ fn v7_compaction_preserves_aliases_legacy_guards_and_moved_evidence() {
     let mut store = Store::open(&db).unwrap();
     collect(SOURCE, &p, &mut store);
     collect(SOURCE, &alias, &mut store);
-    let before = store.cursor(&key).unwrap().unwrap();
+    assert!(store.cursor(&key).unwrap().is_some());
     write_at(&tmp, &fresh, 2);
     fs::rename(&tmp, &p).unwrap();
     collect(SOURCE, &p, &mut store);
@@ -345,26 +345,9 @@ fn v7_compaction_preserves_aliases_legacy_guards_and_moved_evidence() {
     assert!(store.cursor(&key).unwrap().is_none());
     drop(store);
 
-    // Restore the unbound cursor as it would have survived in a v7 DB.
-    // A guard-only cursor still carries its own revision. A cursor without
-    // a physical head has no independently verified replay baseline.
-    conn.execute(
-        "INSERT INTO sync_cursors VALUES (?1,?2,?3,?4)",
-        params![key, before.offset as i64, before.state, before.guard],
-    )
-    .unwrap();
-    conn.execute_batch(
-        "INSERT INTO sync_cursors VALUES ('gemini:file:guard', 1, '', 'snapshot:old');
-         INSERT INTO gemini_heads VALUES ('gemini:file:guard','gemini:file:guard');
-         INSERT INTO sync_cursors VALUES ('gemini:file:unbound', 1, 'jsonl-v1:{}', '');
-         PRAGMA user_version=7;",
-    )
-    .unwrap();
     let mut store = Store::open(&db).unwrap();
     assert!(store.cursor(&key).unwrap().is_none());
-    assert_eq!(count(&conn, "SELECT count(*) FROM sync_cursors"), 3);
-    assert!(store.cursor("gemini:file:guard").unwrap().is_some());
-    assert!(store.cursor("gemini:file:unbound").unwrap().is_some());
+    assert_eq!(count(&conn, "SELECT count(*) FROM sync_cursors"), 1);
     write_at(&offline, &old, 3);
     let stats = collect(SOURCE, &offline, &mut store);
     assert_eq!((stats.changes, stats.conflicts), (0, 0));
@@ -374,9 +357,9 @@ fn v7_compaction_preserves_aliases_legacy_guards_and_moved_evidence() {
 }
 
 #[test]
-fn v6_rebuilds_live_models_and_preserves_offline_winners_after_a_touch() {
+fn live_models_and_offline_winners_survive_a_touch() {
     let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("v6.db");
+    let db = root.path().join("usage.db");
     let live = root.path().join("session-a.jsonl");
     let offline = root.path().join("session-b.jsonl");
     let text = data(
@@ -395,23 +378,16 @@ fn v6_rebuilds_live_models_and_preserves_offline_winners_after_a_touch() {
         let mut store = Store::open(&db).unwrap();
         collect(SOURCE, &live, &mut store);
         collect(SOURCE, &offline, &mut store);
-        // Even the v6 guard can be newer than both the original observation
+        // The guard can be newer than both the original observation
         // and the offline winner if an older file had already been touched.
         write_at(&live, &text, 3);
         collect(SOURCE, &live, &mut store);
     }
     fs::remove_file(offline).unwrap();
-    let conn = Connection::open(&db).unwrap();
-    downgrade_v6(&conn);
-    conn.execute(
-        "UPDATE usage_events SET model='gemini-2.5-flash-lite' WHERE event_key='message:shared'",
-        [],
-    )
-    .unwrap();
     write_at(&live, &text, 4);
     let mut store = Store::open(&db).unwrap();
     let stats = collect(SOURCE, &live, &mut store);
-    assert_eq!((stats.changes, stats.conflicts), (1, 0));
+    assert_eq!((stats.changes, stats.conflicts), (0, 0));
     let result = report(&store, SOURCE);
     assert_eq!(result.totals.total, Some(40));
     assert!(result.models.iter().any(|model| model.name == B));
@@ -609,7 +585,7 @@ fn changed_moved_file_and_reused_path_commute_when_the_old_path_reappears() {
 }
 
 #[test]
-fn v6_interior_repair_uses_current_stamp_even_if_the_edges_match() {
+fn interior_repair_uses_current_stamp_even_if_the_edges_match() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("usage.sqlite3");
     let p = root.path().join("p.jsonl");
@@ -625,29 +601,11 @@ fn v6_interior_repair_uses_current_stamp_even_if_the_edges_match() {
         collect(SOURCE, &p, &mut store);
         collect(SOURCE, &other, &mut store);
     }
-    downgrade_v6(&Connection::open(&db).unwrap());
     write_at(&p, &log(200), 3);
     let mut store = Store::open(&db).unwrap();
     collect(SOURCE, &p, &mut store);
     collect(SOURCE, &other, &mut store);
     assert_eq!(report(&store, SOURCE).totals.total, Some(210));
-}
-
-fn downgrade_v6(conn: &Connection) {
-    conn.execute_batch(
-        "CREATE TABLE old_observations(
-          cursor_key TEXT NOT NULL,event_key TEXT NOT NULL,projection INTEGER NOT NULL,
-          PRIMARY KEY(cursor_key,event_key)) WITHOUT ROWID;
-         INSERT INTO old_observations SELECT cursor_key,event_key,projection FROM gemini_observations;
-         DROP TABLE gemini_observations;
-         ALTER TABLE old_observations RENAME TO gemini_observations;
-         DROP TABLE gemini_parents;
-         DROP TABLE gemini_heads;
-         DROP TABLE gemini_conflicts;
-         DROP INDEX gemini_location_layer;
-         ALTER TABLE gemini_locations DROP COLUMN layer_key;
-         PRAGMA user_version=6;"
-    ).unwrap();
 }
 
 #[test]

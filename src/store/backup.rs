@@ -3,7 +3,7 @@
 use super::{
     ReportReader,
     analysis::{Dimension, Selection},
-    migrations,
+    schema,
 };
 use crate::domain::Query;
 use crate::ingestion::file_id;
@@ -13,7 +13,6 @@ use rusqlite::{
 };
 use siphasher::sip::SipHasher24;
 use std::{
-    collections::BTreeSet,
     fs::{self, File},
     hash::Hasher,
     io::{self, BufRead, BufReader, Write},
@@ -81,17 +80,17 @@ fn copy(source: &Connection, dest: &mut Connection) -> Result<(), String> {
     }
 }
 
-fn version(db: &Connection) -> Result<u32, String> {
-    let version: i64 = db
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(db_error)?;
-    if version > i64::from(migrations::VERSION) {
-        return Err(format!("数据库版本 {version} 过高，请使用新版 LiteToken。"));
-    }
-    if version < 7 {
-        return Err("请选择数据库格式为 7 或更高版本的 LiteToken 用量库。".into());
-    }
-    Ok(version as u32)
+fn check_format(db: &Connection) -> Result<(), String> {
+    schema::require_current(db).map_err(|error| {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::SchemaChanged) {
+            format!(
+                "备份格式不兼容，请选择 LiteToken 格式 {} 的用量库。",
+                schema::VERSION
+            )
+        } else {
+            db_error(error)
+        }
+    })
 }
 
 fn integrity(db: &Connection) -> Result<(), String> {
@@ -110,111 +109,15 @@ fn integrity(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-// Migrated tables can have a different CREATE statement from new databases.
-// Compare columns, keys and generated-column flags using SQLite's own parser.
-type SchemaObject = (String, String, String);
-
-fn schema(db: &Connection) -> rusqlite::Result<BTreeSet<SchemaObject>> {
-    db.prepare(
-        "SELECT type, name,
-            CASE WHEN type='table' THEN (
-                SELECT group_concat(printf('%s:%s:%d:%d:%d',name,type,[notnull],pk,hidden), ',' ORDER BY name)
-                FROM pragma_table_xinfo(s.name)
-            ) WHEN type='index' THEN (
-                SELECT group_concat(printf('%s:%d:%s',name,desc,coll), ',' ORDER BY seqno)
-                FROM pragma_index_xinfo(s.name) WHERE key=1
-            ) || ':' || tbl_name || ':' || (
-                SELECT printf('%d:%d',[unique],partial) FROM pragma_index_list(s.tbl_name) WHERE name=s.name
-            ) ELSE replace(sql,char(13),'') END
-         FROM sqlite_schema s WHERE name NOT GLOB 'sqlite_*'"
-    )?.query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect()
-}
-
-// Validate the source *before* CREATE IF NOT EXISTS can replace missing
-// evidence with empty tables. v7 had generation-only report triggers, which
-// are replaced by the v8 migration and checked again after the upgrade.
-fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
-    let mut template = Connection::open_in_memory().map_err(db_error)?;
-    migrations::initialize(&mut template).map_err(db_error)?;
-    let expected = schema(&template).map_err(db_error)?;
-    let actual = schema(db).map_err(db_error)?;
-    let missing = expected.difference(&actual).any(|(kind, name, _)| {
-        let introduced = match name.as_str() {
-            "report_overview" => 16,
-            "opencode_observations"
-            | "opencode_conflicts"
-            | "antigravity_origins"
-            | "codex_suspended_reviews"
-            | "codex_replay_conflicts"
-            | "codex_event_origins" => 15,
-            "gemini_attribution"
-            | "gemini_project_markers"
-            | "gemini_attribution_event"
-            | "gemini_attribution_session"
-            | "gemini_attribution_directory"
-            | "retire_gemini_attribution"
-            | "gemini_workspace_added"
-            | "gemini_workspace_removed"
-            | "gemini_workspace_changed"
-            | "antigravity_workspaces"
-            | "antigravity_sessions"
-            | "retire_antigravity_workspace" => 14,
-            "codex_directory_gaps"
-            | "report_price_ranges"
-            | "report_owners"
-            | "link_owner"
-            | "unlink_owner"
-            | "revise_owner" => 13,
-            "codex_recovery"
-            | "codex_review"
-            | "retire_codex_recovery"
-            | "revise_codex_recovery" => 12,
-            "codex_inference_files"
-            | "codex_inference_events"
-            | "codex_turn_context"
-            | "codex_inference_by_event"
-            | "retire_codex_hint"
-            | "revise_codex_hint" => 11,
-            "codex_directory_context" => 10,
-            "event_attribution" | "claude_attribution" | "codex_attribution" => 9,
-            "claude_pending"
-            | "claude_prefixes"
-            | "report_policy"
-            | "report_dirty"
-            | "report_hourly"
-            | "gemini_location_file" => 8,
-            _ if kind == "trigger" => 9,
-            _ => 7,
-        };
-        source_version >= introduced
-    });
-    // Old releases may retain auxiliary tables, notably imported_daily_usage.
-    // Extra views/triggers would change query or write behavior and are unsafe.
-    let unexpected = actual
-        .difference(&expected)
-        .any(|(kind, name, _)| match kind.as_str() {
-            "table" | "index" => false,
-            "trigger" if source_version == 7 => !matches!(
-                name.as_str(),
-                "report_event_added" | "report_event_removed" | "report_event_changed"
-            ),
-            _ => true,
-        });
-    if missing || unexpected {
-        return Err("文件不是完整的 LiteToken 用量库，表结构、索引或触发器不匹配。".into());
-    }
-    Ok(())
+fn validate_schema(db: &Connection) -> Result<(), String> {
+    schema::require_layout(db)
+        .map_err(|_| "文件不是完整的 LiteToken 用量库，表结构、索引或触发器不匹配。".to_owned())
 }
 
 fn validate(db: &Connection) -> Result<(), String> {
-    if version(db)? != migrations::VERSION {
-        return Err("恢复副本版本不匹配，请重新选择备份。".into());
-    }
-    validate_schema(db, migrations::VERSION)?;
+    check_format(db)?;
+    validate_schema(db)?;
     integrity(db)?;
-    if super::history::has_saved_history(db).map_err(db_error)? {
-        super::history::saved_history(db, &crate::domain::Query::default()).map_err(db_error)?;
-    }
     // SQLite's integrity_check permits text in non-STRICT integer columns.
     let invalid = db
         .query_row(
@@ -453,7 +356,7 @@ fn snapshot(source: &Path, directory: &Path, purpose: Snapshot) -> Result<TempPa
     {
         let db = open(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.execute_batch("BEGIN").map_err(db_error)?;
-        version(&db)?;
+        check_format(&db)?;
         copy(&db, &mut dest)?;
     }
     prepare_snapshot(file, dest, purpose)
@@ -489,24 +392,18 @@ fn prepare_snapshot(
     mut dest: Connection,
     purpose: Snapshot,
 ) -> Result<TempPath, String> {
-    let source_version = version(&dest)?;
-    if purpose == Snapshot::Safety || source_version < migrations::VERSION {
-        validate_schema(&dest, source_version)?;
+    if purpose == Snapshot::Safety {
+        check_format(&dest)?;
+        validate_schema(&dest)?;
         integrity(&dest)?;
-    }
-    if purpose != Snapshot::Safety && source_version < migrations::VERSION {
-        migrations::initialize(&mut dest).map_err(db_error)?;
+    } else {
+        validate(&dest)?;
     }
     let mode: String = dest
         .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
         .map_err(db_error)?;
     if mode != "delete" {
         return Err("无法生成独立的备份文件。".into());
-    }
-    // Preserve the original format and values for recovery, even if a broken
-    // event (e.g. an unreadable cost) is the reason for restoring a good copy.
-    if purpose != Snapshot::Safety {
-        validate(&dest)?;
     }
     if purpose == Snapshot::Restore {
         // A matching pricing policy cannot prove cached hours are complete.
@@ -586,7 +483,7 @@ fn staged(live_db: &Path, hash: u64) -> PathBuf {
     sibling(live_db, &format!(".restore-{hash:016x}.sqlite3"))
 }
 
-/// Only the isolated copy is upgraded. No path supplied by the user is stored.
+/// Only the isolated copy is prepared for restore. No path supplied by the user is stored.
 pub fn stage_restore(live_db: &Path, source: &Path) -> Result<(), String> {
     available(&marker(live_db))?;
     if live_db.try_exists().map_err(io_error)? {

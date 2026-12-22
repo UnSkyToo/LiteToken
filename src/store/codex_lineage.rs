@@ -184,7 +184,7 @@ impl Store {
                         cache_read_tokens,cache_write_tokens,cache_write_extended_tokens
                      FROM codex_response_observations
                      WHERE observation_key=?1 AND origin=?2 AND ordinal=?3 AND response_id=?4
-                        AND explicit_thread=1 AND legacy=0",
+                        AND explicit_thread=1",
                     )?
                     .query_row(
                         params![r.observation_key(), r.thread, r.ordinal as i64, r.id],

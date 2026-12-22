@@ -10,7 +10,7 @@ export struct QuickData {
     total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool,
     input: string, output: string, cache-read: string, cache-write: string,
     empty: string, peak: string, middle: string, zero: string,
-    hourly: bool, daily-only: bool, labels: [string], bars: [QuickBar],
+    hourly: bool, labels: [string], bars: [QuickBar],
 }
 
 component TraySwitch inherits Rectangle {
@@ -170,8 +170,7 @@ component TrayTrend inherits Rectangle {
     background: SurfaceColors.plate; border-radius: 11px;
     Label {
         x: 12px; y: root.tight ? 6px : 10px; width: parent.width - switcher.width - 26px; height: 28px;
-        text: root.data.daily-only ? "当日合计 · 含日汇总" :
-            (root.data.hourly ? "每小时" : "") + (root.cost ? "费用趋势" : "用量趋势");
+        text: (root.data.hourly ? "每小时" : "") + (root.cost ? "费用趋势" : "用量趋势");
         font-size: parent.width < 265px ? 12px : 13px; font-weight: 600;
     }
     switcher := TraySwitch {

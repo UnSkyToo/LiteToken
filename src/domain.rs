@@ -241,27 +241,6 @@ pub struct SourceCoverage {
 
 pub type SourceCoverages = [SourceCoverage; Source::ALL.len()];
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReviewExemption {
-    start_day: i32,
-    end_day: i32,
-}
-
-impl ReviewExemption {
-    pub fn new(start: NaiveDate, end: NaiveDate) -> Option<Self> {
-        (start <= end).then(|| Self {
-            start_day: start.num_days_from_ce(),
-            end_day: end.num_days_from_ce(),
-        })
-    }
-
-    pub fn dates(self) -> Option<(NaiveDate, NaiveDate)> {
-        let start = NaiveDate::from_num_days_from_ce_opt(self.start_day)?;
-        let end = NaiveDate::from_num_days_from_ce_opt(self.end_day)?;
-        (start <= end).then_some((start, end))
-    }
-}
-
 /// Sums over the same records. Missing cache information is not a cache miss.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheSample {
@@ -283,7 +262,6 @@ pub struct Totals {
     pub priced_records: u64,
     pub recorded_cost_records: u64,
     pub unpriced: UnpricedCounts,
-    pub historical_records: u64,
     pub records: u64,
     pub incomplete: bool,
 }
@@ -351,7 +329,6 @@ pub struct Breakdown {
 pub struct FeeDetails {
     pub recorded_usd: Option<u128>,
     pub reference_usd: Option<u128>,
-    pub historical_usd: Option<u128>,
     pub review_usd: Option<u128>,
     pub review_priced_records: u64,
     pub review_luna: bool,
@@ -408,7 +385,6 @@ pub enum ComparisonStatus {
     #[default]
     NotApplicable,
     AmbiguousTime,
-    DailyHistory,
     MissingDays,
     NoPrevious,
     NoCurrent,

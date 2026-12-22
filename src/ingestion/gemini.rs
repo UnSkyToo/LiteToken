@@ -12,7 +12,7 @@ fn revision_tokens(mut tokens: Tokens) -> Tokens {
     tokens
 }
 
-// Keep the exact v6 FNV-1a representation for irreversible legacy projections.
+// Include the model in the fingerprint to detect model-only edits.
 fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
@@ -59,8 +59,7 @@ impl Observation {
         if !explicit_model && self.event.model == previous.event.model {
             self.model_revision = previous.model_revision;
         }
-        // The legacy projection also hashes the raw model. Correcting just
-        // that name must not promote stale counts over another file's edit.
+        // A model correction alone must not promote stale counts over a newer copy.
         if revision_tokens(self.event.tokens) == revision_tokens(previous.event.tokens)
             && self.event.timestamp == previous.event.timestamp
         {

@@ -7,57 +7,6 @@ use super::{
 };
 use crate::store::UsageBatch;
 
-/// V4 cursors can lack both keys, V5 can lack directories. Reconstruct the
-/// exact saved prefix in the normal scratch origin. A changed file falls
-/// through to ordinary replay, including truncation and rotation handling.
-pub(super) fn backfill_attribution(
-    store: &mut Store,
-    reader: &mut BufReader<File>,
-    rollout: &RolloutFile,
-    file_key: &str,
-    cursor: &mut Cursor,
-    stats: &mut SourceStats,
-    progress: &mut impl FnMut(&SourceStats),
-) -> Result<Fingerprint, ScanError> {
-    use std::io::Seek;
-
-    reader.rewind()?;
-    let mut reader = DigestReader {
-        inner: reader,
-        digest: Fingerprint::default(),
-    };
-    let batch = store.begin_batch()?;
-    let (end, _) = scan_lines(
-        &mut reader,
-        cursor.offset,
-        Parser::new(Source::Claude, "", None),
-        0,
-        |_, _, _, events, _| {
-            batch.write_ingested(events, Some(""))?;
-            progress(stats);
-            Ok(())
-        },
-    )?;
-    #[cfg(test)]
-    {
-        stats.claude_parsed_bytes += end;
-    }
-    if rollout.matches_saved_prefix(reader.digest) {
-        if end != cursor.offset {
-            return Err(ScanError::File);
-        }
-        batch.backfill_claude_attribution(rollout.physical_id().unwrap_or(file_key))?;
-        // Keep the original parser accumulator, namespace and byte offset.
-        cursor.state = format!(
-            "{}{}",
-            super::rollout_cursor_prefix(Source::Claude),
-            super::parser_state(Source::Claude, cursor),
-        );
-        batch.commit(file_key, cursor)?;
-    }
-    Ok(reader.digest)
-}
-
 // A missing stamp never authorizes the fast path, even when the saved guard
 // is empty (an unsupported filesystem or a partially committed scan).
 pub(super) fn verify_prefix(
@@ -83,7 +32,6 @@ pub(super) struct Log<'a> {
     pub complete_size: u64,
     pub rollout: RolloutFile,
     pub file_key: &'a str,
-    pub upgrading: bool,
 }
 
 impl Log<'_> {
@@ -124,11 +72,7 @@ impl Log<'_> {
         };
         // Resolution can match a different file at the same path before
         // consulting moved handles. A known origin read from zero must replay.
-        if start == 0
-            && (self.rollout.known_handle()
-                || self.upgrading
-                || store.has_claude_history(origin)?)
-        {
+        if start == 0 && (self.rollout.known_handle() || store.has_claude_history(origin)?) {
             let batch = store.begin_batch()?;
             let mut changes = 0;
             let mut skipped = 0;
@@ -138,7 +82,7 @@ impl Log<'_> {
                 parser,
                 0,
                 |_, _, _, events, count| {
-                    changes += batch.write_ingested(events, Some(""))?;
+                    changes += batch.write_ingested(events, "")?;
                     skipped += count;
                     progress(stats);
                     Ok(())
@@ -158,7 +102,7 @@ impl Log<'_> {
                     return Err(ScanError::File);
                 }
             }
-            changes += batch.finish_claude_replay(origin, self.upgrading)?;
+            changes += batch.finish_claude_replay(origin)?;
             commit(batch, &reader, &parser)?;
             stats.changes += changes;
             stats.skipped += skipped;
@@ -178,7 +122,7 @@ impl Log<'_> {
                     }
                     if saved != offset {
                         let batch = store.begin_batch()?;
-                        let changes = batch.write_ingested(events, Some(origin))?;
+                        let changes = batch.write_ingested(events, origin)?;
                         commit(batch, reader, parser)?;
                         saved = offset;
                         stats.changes += changes;

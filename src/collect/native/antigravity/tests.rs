@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use rusqlite::{Connection, params};
 use serde_json::json;
 
-use super::super::{ANTIGRAVITY_STATE, SourceStats, Store, file_id, jsonl_key, sync};
+use super::super::{SourceStats, Store, file_id, sync};
 use super::*;
 use crate::domain::fingerprint;
 
@@ -159,23 +159,9 @@ fn collect(path: &Path, store: &mut Store) -> SourceStats {
     stats
 }
 
-fn downgrade_cursor(file: &Path, store: &mut Store) {
-    let physical = file_id(&File::open(file).unwrap());
-    let key = jsonl_key(SOURCE, file, physical.as_deref());
-    let mut cursor = store.cursor(&key).unwrap().unwrap();
-    let mut prior: serde_json::Value =
-        serde_json::from_str(cursor.state.strip_prefix(ANTIGRAVITY_STATE).unwrap()).unwrap();
-    prior["antigravity"]
-        .as_object_mut()
-        .unwrap()
-        .remove("layout_checked");
-    cursor.state = format!("{ANTIGRAVITY_STATE}{prior}");
-    store.apply_batch(&key, &cursor, &[]).unwrap();
-}
-
 #[test]
-fn layout_upgrade_never_revises_a_step_from_a_newer_mirror() {
-    for append_during_upgrade in [false, true] {
+fn moving_into_a_recognized_layout_never_revises_a_step_from_a_newer_mirror() {
+    for append_during_move in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let path = |product: &str| {
             let folder = root
@@ -187,8 +173,8 @@ fn layout_upgrade_never_revises_a_step_from_a_newer_mirror() {
             fs::create_dir_all(&folder).unwrap();
             folder.join("transcript_full.jsonl")
         };
-        let cli = path("antigravity-cli");
-        let app = path("antigravity");
+        let cli = path("export");
+        let app = path("mirror");
         let db = root.path().join("usage.db");
         let mut store = Store::open(&db).unwrap();
         let write = |path: &Path, text: &str, seconds: u64| {
@@ -217,7 +203,7 @@ fn layout_upgrade_never_revises_a_step_from_a_newer_mirror() {
         write(&app, &step(1, 20), 2);
         collect(&app, &mut store);
         write(&cli, &format!("{}{}", step(1, 10), step(2, 1)), 3);
-        if !append_during_upgrade {
+        if !append_during_move {
             collect(&cli, &mut store);
         }
         let reader = Connection::open(&db).unwrap();
@@ -232,16 +218,20 @@ fn layout_upgrade_never_revises_a_step_from_a_newer_mirror() {
         };
         let before = revision();
         let prior = store.report(&Default::default()).unwrap().totals;
-        downgrade_cursor(&cli, &mut store);
-        reader.execute("DELETE FROM event_attribution", []).unwrap();
+        if file_id(&File::open(&cli).unwrap()).is_none() {
+            return;
+        }
+        let moved = path("antigravity-cli");
+        fs::rename(&cli, &moved).unwrap();
+        let cli = moved;
         let stats = collect(&cli, &mut store);
         let totals = store.report(&Default::default()).unwrap().totals;
         assert_eq!(totals.total, Some(21));
-        if !append_during_upgrade {
+        if !append_during_move {
             assert_eq!(totals, prior);
         }
         assert_eq!(revision(), before);
-        assert_eq!(stats.changes, usize::from(append_during_upgrade));
+        assert_eq!(stats.changes, usize::from(append_during_move));
         let attributed = reader
             .query_row(
                 "SELECT count(*) FROM event_attribution WHERE session_key=?1",
@@ -255,7 +245,7 @@ fn layout_upgrade_never_revises_a_step_from_a_newer_mirror() {
 }
 
 #[test]
-fn standard_uuid_backfills_an_old_cursor_without_rekeying_usage() {
+fn standard_uuid_identifies_anonymous_steps_without_rekeying_usage() {
     let root = tempfile::tempdir().unwrap();
     let brain = root.path().join("中文 合成/antigravity-cli/brain");
     let file = brain
@@ -311,13 +301,6 @@ fn standard_uuid_backfills_an_old_cursor_without_rekeying_usage() {
     };
     check(&store, 2);
     let physical = file_id(&File::open(&file).unwrap());
-    downgrade_cursor(&file, &mut store);
-    reader
-        .execute(
-            "DELETE FROM event_attribution WHERE session_key=?1",
-            [session(ID)],
-        )
-        .unwrap();
     assert_eq!(collect(&file, &mut store).changes, 0);
     check(&store, 2);
     assert_eq!(collect(&file, &mut store).skipped, 0);

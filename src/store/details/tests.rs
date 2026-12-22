@@ -4,7 +4,7 @@ use chrono::{FixedOffset, NaiveDate, Utc};
 use rusqlite::{StatementStatus, params};
 
 use super::*;
-use crate::store::{ReportReader, Store, migrations::SCHEMA, read::event_usage};
+use crate::store::{ReportReader, Store, read::event_usage};
 
 const TOKENS: UsageOptions = UsageOptions {
     sort: UsageSort::Tokens,
@@ -18,17 +18,14 @@ const COST: UsageOptions = UsageOptions {
 
 #[test]
 fn model_only_probes_seek_across_tools_for_named_empty_and_missing_models() {
-    // A pre-token-index reader must also use the existing source/model index.
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(SCHEMA).unwrap();
+    let db = Store::open(Path::new(":memory:")).unwrap().connection;
     db.execute_batch(
-        "PRAGMA user_version = 5;
-         WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<20000)
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<20000)
          INSERT INTO usage_events(source,event_key,timestamp,model)
-         SELECT CASE i%2 WHEN 0 THEN 'codex' ELSE 'legacy' END,i,10,'common' FROM ids;
+         SELECT CASE i%2 WHEN 0 THEN 'codex' ELSE 'custom' END,i,10,'common' FROM ids;
          INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
-         VALUES ('legacy','a',1,'rare',1,'2'),('codex','b',2,'rare',2,'1'),
-                ('legacy','c',1,NULL,1,NULL),('codex','d',2,'',2,NULL);",
+         VALUES ('custom','a',1,'rare',1,'2'),('codex','b',2,'rare',2,'1'),
+                ('custom','c',1,NULL,1,NULL),('codex','d',2,'',2,NULL);",
     )
     .unwrap();
     for (model, keys) in [("rare", "ba"), ("", "dc"), ("absent", "")] {
@@ -157,17 +154,9 @@ fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policie
 }
 
 #[test]
-fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_switches() {
+fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_and_policy_switches() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let db = &store.connection;
-    db.execute_batch(
-        "CREATE TABLE imported_daily_usage (
-            date,app,model,records,input_tokens,fresh_input_tokens,output_tokens,total_tokens,
-            cache_read_tokens,cache_write_tokens,cost_units,incomplete,preferred);
-         INSERT INTO imported_daily_usage(date,app,model,records,total_tokens,incomplete,preferred)
-            VALUES ('1970-01-01','codex','legacy',-9223372036854775807,-9223372036854775805,0,1);",
-    )
-    .unwrap();
     for i in 0..180i64 {
         let cost = match i % 9 {
             0 => Some(u128::MAX),
@@ -297,36 +286,22 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_
 }
 
 #[test]
-fn upgrading_a_live_reader_preserves_history_and_filtered_token_totals() {
+fn reopening_a_writer_preserves_filtered_token_totals() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("明细 旧版.sqlite3");
-    let legacy = Connection::open(&path).unwrap();
-    legacy.execute_batch(SCHEMA).unwrap();
-    legacy
-        .execute_batch(
-            "PRAGMA user_version = 5;
-         CREATE TABLE imported_daily_usage (
-             date, app, model, records, input_tokens, fresh_input_tokens, output_tokens,
-             total_tokens, cache_read_tokens, cache_write_tokens, cost_units, incomplete, preferred
-         );
-         INSERT INTO imported_daily_usage (date, app, model, incomplete, preferred)
-         VALUES ('1970-01-01', 'codex', 'other', 0, 1);",
-        )
-        .unwrap();
-    legacy
-        .execute(
-            "INSERT INTO usage_events
+    let path = dir.path().join("明细 历史.sqlite3");
+    let db = Store::open(&path).unwrap().connection;
+    db.execute(
+        "INSERT INTO usage_events
          (source, event_key, timestamp, model, input_tokens, output_tokens) VALUES
-         ('codex', 'preferred-history', 0, 'test', ?1, ?1),
          ('codex', 'before-start', -28801, 'test', ?1, ?1),
          ('codex', 'after-end', 144000, 'test', ?1, ?1),
          ('codex', 'other-model', 57600, 'other', ?1, ?1),
          ('claude', 'other-source', 57600, 'test', ?1, ?1),
          ('codex', 'selected', 57600, 'test', ?1, ?2)",
-            params![encode_count(Some(10)), encode_count(Some(3))],
-        )
-        .unwrap();
-    drop(legacy);
+        params![encode_count(Some(10)), encode_count(Some(3))],
+    )
+    .unwrap();
+    drop(db);
     let reader = ReportReader::open(&path).unwrap();
     let zone = FixedOffset::east_opt(8 * 3600).unwrap();
     let query = Query {

@@ -36,7 +36,6 @@ pub enum SyncStatus {
     Failed,
     IncompatibleDatabase,
     ConfigError,
-    Legacy(String),
 }
 
 impl SyncStatus {

@@ -236,7 +236,7 @@ fn gemini_touching_a_stale_jsonl_copy_keeps_the_newer_message() {
     use std::fs::{self, FileTimes, OpenOptions};
     use std::time::{Duration, SystemTime};
 
-    for upgrade in [false, true] {
+    for replay in [false, true] {
         let work = tempfile::tempdir().unwrap();
         let old = work.path().join("session-stale.jsonl");
         let new = work.path().join("session-current.jsonl");
@@ -266,14 +266,10 @@ fn gemini_touching_a_stale_jsonl_copy_keeps_the_newer_message() {
             collect(Source::Gemini, &new, &mut store);
             assert_eq!(report(&store, Source::Gemini).totals.total, Some(20));
         }
-        if upgrade {
-            let previous = Connection::open(&database).unwrap();
-            previous
-                .execute_batch(
-                    "DELETE FROM gemini_observations;
-                 UPDATE sync_cursors SET state = '';
-                 PRAGMA user_version = 1;",
-                )
+        if replay {
+            Connection::open(&database)
+                .unwrap()
+                .execute_batch("DELETE FROM sync_cursors;")
                 .unwrap();
         }
         set_modified(&old, 120);
@@ -404,91 +400,6 @@ fn opencode_keeps_positive_logged_cost_with_empty_or_absent_token_objects() {
 }
 
 #[test]
-fn replaying_native_logs_repairs_old_counts_and_preserves_missing_jsonl_history() {
-    let work = tempfile::tempdir().unwrap();
-    let database = work.path().join("旧用量.sqlite3");
-    let gemini = work.path().join("session-old.json");
-    let transcript = work.path().join("transcript_full.jsonl");
-    std::fs::write(
-        &gemini,
-        json!({"messages":[
-            {"id":"sample","type":"gemini","timestamp":"2026-07-04T11:00:00Z",
-             "model":"gemini-3.8-flash","tokens":{"input":100,"output":10}}
-        ]})
-        .to_string(),
-    )
-    .unwrap();
-    let step = json!({
-        "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":1, "session_id":"sample",
-        "created_at":"2026-07-04T11:00:00Z", "model":"gpt-5.4", "output_tokens":10
-    });
-    std::fs::write(&transcript, format!("{step}\n")).unwrap();
-
-    // Seed the prior projection and an already-committed cursor, as v0.9.1 did.
-    {
-        let mut store = Store::open(&database).unwrap();
-        for (source, path, key, input, revision) in [
-            (Source::Gemini, &gemini, "message:sample", 10, 21),
-            (
-                Source::Antigravity,
-                &transcript,
-                "step:6:sample:1",
-                0,
-                revision_for_file(&File::open(&transcript).unwrap()).unwrap(),
-            ),
-        ] {
-            store
-                .apply_batch(
-                    &file_key(source, path),
-                    &Cursor {
-                        offset: std::fs::metadata(path).unwrap().len(),
-                        guard: format!(
-                            "snapshot:{}",
-                            archive_stamp(&File::open(path).unwrap()).unwrap()
-                        ),
-                        ..Cursor::default()
-                    },
-                    &[UsageEvent {
-                        source,
-                        key: key.into(),
-                        timestamp: date_time("2026-07-04T11:00:00Z").unwrap(),
-                        model: Some(
-                            if source == Source::Gemini {
-                                "gemini-3.8-flash"
-                            } else {
-                                "gpt-5.4"
-                            }
-                            .into(),
-                        ),
-                        tokens: Tokens {
-                            input: Some(input),
-                            output: Some(10),
-                            total: Some(input + 10),
-                            cache_read: Some(0),
-                            cache_write: Some(0),
-                            ..Tokens::default()
-                        },
-                        recorded_cost: None,
-                        revision: Some(revision),
-                    }],
-                )
-                .unwrap();
-        }
-    }
-    Connection::open(&database)
-        .unwrap()
-        .pragma_update(None, "user_version", 0)
-        .unwrap();
-    let mut store = Store::open(&database).unwrap();
-    collect(Source::Gemini, &gemini, &mut store);
-    assert_eq!(report(&store, Source::Gemini).totals.total, Some(20));
-    collect(Source::Antigravity, &transcript, &mut store);
-    let usage = report(&store, Source::Antigravity).totals;
-    assert_eq!((usage.records, usage.input, usage.total), (1, None, None));
-    assert!(usage.incomplete);
-}
-
-#[test]
 fn antigravity_switches_are_scoped_to_their_session_across_appends() {
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("多会话 增量.jsonl");
@@ -526,16 +437,6 @@ fn antigravity_switches_are_scoped_to_their_session_across_appends() {
         assert_eq!(summary.totals.estimated_usd, Some(56_800_000));
         assert_eq!(summary.totals.unpriced.unknown_model, 1);
         assert_eq!(collect(Source::Antigravity, &path, &mut store).changes, 0);
-        // Simulate the previous checkpoint, which applied B's switch to
-        // every response, including C's otherwise unidentified model.
-        let db = Connection::open(db).unwrap();
-        db.execute_batch(
-            "UPDATE sync_cursors SET state='jsonl-v2:' || json_set(substr(state,10),
-                '$.antigravity',json('{\"switches\":{\"1\":\"gemini-2.5-flash-lite\"},\"last_response\":2}'));
-             UPDATE usage_events SET model='gemini-2.5-flash-lite';"
-        ).unwrap();
-        collect(Source::Antigravity, &path, &mut store);
-        assert_eq!(report(&store, Source::Antigravity).totals, summary.totals);
     }
 }
 
@@ -751,7 +652,7 @@ fn cache_sample_requires_an_explicit_read_in_each_native_format() {
 }
 
 #[test]
-fn v8_native_cache_zero_upgrade_preserves_prices_revisions_conflicts_and_cursors() {
+fn native_cache_zero_reopen_preserves_prices_revisions_conflicts_and_cursors() {
     use crate::domain::{UsageOptions, UsagePosition};
     use crate::store::ReportReader;
     let root = tempfile::tempdir().unwrap();
@@ -821,24 +722,19 @@ fn v8_native_cache_zero_upgrade_preserves_prices_revisions_conflicts_and_cursors
     let original = evidence();
     let prices = details();
     assert_eq!(prices.last().unwrap().0, Tokens::default());
-    let mut expected = store.report(&Query::default()).unwrap().totals;
+    let expected = store.report(&Query::default()).unwrap().totals;
     assert_eq!(expected.cache_sample.records, 3);
-    expected.cache_sample = Default::default();
-    // The pre-v9 zeroes are unverified. Keep pricing and fresh input,
-    // but don't turn this absence into a measured zero in the overview.
-    expected.cache_read = None;
+    assert_eq!(expected.cache_read, Some(0));
     store.refresh_rollups().unwrap();
     drop(store);
-    db.execute_batch("PRAGMA user_version=8").unwrap();
     let mut store = Store::open(&path).unwrap();
     assert_eq!(evidence(), original);
     assert_eq!(details(), prices);
     assert_eq!(store.report(&Query::default()).unwrap().totals, expected);
-    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    assert_eq!(store.refresh_rollups().unwrap(), 0);
     assert_eq!(store.report(&Query::default()).unwrap().totals, expected);
     assert_eq!(collect(Source::Gemini, &file, &mut store).changes, 0);
-    // A normal append supplies the missing evidence without upgrading
-    // the mtime-based priority or changing the legacy digest.
+    // Repeating the same row must preserve the explicit zero and its revision.
     write_at(&file, &format!("{row}\n{row}\n"), 2);
     collect(Source::Gemini, &file, &mut store);
     assert_eq!(evidence().1, original.1);
@@ -1002,80 +898,39 @@ fn gemini_snapshot_changed_during_import_rolls_back_every_batch() {
 }
 
 #[test]
-fn antigravity_anonymous_steps_follow_the_file_and_reconcile_only_matching_history() {
+fn antigravity_anonymous_steps_follow_the_file_across_moves() {
     use std::fs;
 
-    for upgrade in [false, true] {
-        let work = tempfile::tempdir().unwrap();
-        let database = work.path().join("usage.sqlite3");
-        let root = work.path().join("合成 报表");
-        let mut store = Store::open(&database).unwrap();
-        let mut files = Vec::new();
-        for i in 1..=2 {
-            let folder = root.join(format!("session-{i}"));
-            fs::create_dir_all(&folder).unwrap();
-            let path = folder.join("transcript_full.jsonl");
-            let step = json!({
-                "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":5,
-                "created_at": format!("2026-07-0{i}T11:00:00Z"),
-                "input_tokens": i * 10 - 2, "output_tokens": 2, "model":format!("test-{i}")
-            });
-            fs::write(&path, format!("{step}\n")).unwrap();
-            if upgrade {
-                // Simulate the previous importer: two valid cursors and a single
-                // stem-based row overwritten by the second file.
-                let mut file = File::open(&path).unwrap();
-                let size = file.metadata().unwrap().len();
-                let state = LogState {
-                    prefix: Fingerprint::default().through(&mut file, size).unwrap(),
-                    ..LogState::default()
-                };
-                store
-                    .apply_batch(
-                        &file_key(Source::Antigravity, &path),
-                        &Cursor {
-                            offset: size,
-                            state: format!("jsonl-v1:{}", serde_json::to_string(&state).unwrap()),
-                            guard: format!("snapshot:{}", archive_stamp(&file).unwrap()),
-                        },
-                        &[UsageEvent {
-                            source: Source::Antigravity,
-                            key: "step:15:transcript_full:5".into(),
-                            timestamp: date_time(step["created_at"].as_str().unwrap()).unwrap(),
-                            model: Some(format!("test-{i}")),
-                            tokens: disjoint_tokens(Some(i * 10 - 2), Some(2), Some(0), 0).unwrap(),
-                            recorded_cost: None,
-                            revision: Some(revision_for_file(&file).unwrap()),
-                        }],
-                    )
-                    .unwrap();
-            }
-            if upgrade && i == 2 {
-                writeln!(fs::OpenOptions::new().append(true).open(&path).unwrap()).unwrap();
-            }
-            files.push(path);
-        }
-        if upgrade {
-            collect(Source::Antigravity, &files[0], &mut store);
-            let totals = report(&store, Source::Antigravity).totals;
-            assert_eq!((totals.records, totals.total), (2, Some(30)));
-            drop(store);
-            store = Store::open(&database).unwrap();
-        }
-        collect(Source::Antigravity, &root, &mut store);
-        assert_eq!(collect(Source::Antigravity, &root, &mut store).changes, 0);
-        let totals = report(&store, Source::Antigravity).totals;
-        assert_eq!((totals.records, totals.total), (2, Some(30)));
+    let work = tempfile::tempdir().unwrap();
+    let database = work.path().join("usage.sqlite3");
+    let root = work.path().join("合成 报表");
+    let mut store = Store::open(&database).unwrap();
+    let mut files = Vec::new();
+    for i in 1..=2 {
+        let folder = root.join(format!("session-{i}"));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("transcript_full.jsonl");
+        let step = json!({
+            "type":"PLANNER_RESPONSE", "status":"DONE", "step_index":5,
+            "created_at": format!("2026-07-0{i}T11:00:00Z"),
+            "input_tokens": i * 10 - 2, "output_tokens": 2, "model":format!("test-{i}")
+        });
+        fs::write(&path, format!("{step}\n")).unwrap();
+        files.push(path);
+    }
+    collect(Source::Antigravity, &root, &mut store);
+    assert_eq!(collect(Source::Antigravity, &root, &mut store).changes, 0);
+    let totals = report(&store, Source::Antigravity).totals;
+    assert_eq!((totals.records, totals.total), (2, Some(30)));
 
-        if file_id(&File::open(&files[0]).unwrap()).is_some() {
-            fs::rename(&files[0], root.join("transcript_full.jsonl")).unwrap();
-            collect(Source::Antigravity, &root, &mut store);
-            assert_eq!(report(&store, Source::Antigravity).totals.total, Some(30));
-            fs::copy(&files[1], &files[0]).unwrap();
-            collect(Source::Antigravity, &root, &mut store);
-            let totals = report(&store, Source::Antigravity).totals;
-            assert_eq!((totals.records, totals.total), (3, Some(50)));
-        }
+    if file_id(&File::open(&files[0]).unwrap()).is_some() {
+        fs::rename(&files[0], root.join("transcript_full.jsonl")).unwrap();
+        collect(Source::Antigravity, &root, &mut store);
+        assert_eq!(report(&store, Source::Antigravity).totals.total, Some(30));
+        fs::copy(&files[1], &files[0]).unwrap();
+        collect(Source::Antigravity, &root, &mut store);
+        let totals = report(&store, Source::Antigravity).totals;
+        assert_eq!((totals.records, totals.total), (3, Some(50)));
     }
 }
 
@@ -1144,17 +999,6 @@ fn antigravity_preserves_a_matching_explicit_session_from_another_revision() {
     });
     std::fs::write(&path, format!("{step}\n")).unwrap();
     let file = File::open(&path).unwrap();
-    store
-        .apply_batch(
-            &file_key(source, &path),
-            &Cursor {
-                offset: file.metadata().unwrap().len(),
-                state: String::new(),
-                guard: format!("snapshot:{}", archive_stamp(&file).unwrap()),
-            },
-            &[],
-        )
-        .unwrap();
     step["session_id"] = json!("transcript_full");
     std::fs::write(&explicit, format!("{step}\n")).unwrap();
     std::fs::OpenOptions::new()
@@ -1373,68 +1217,6 @@ fn antigravity_step_scope_survives_moves_into_and_out_of_the_standard_layout() {
 }
 
 #[test]
-fn antigravity_upgrade_matches_earlier_revisions_only_within_the_verified_prefix() {
-    let work = tempfile::tempdir().unwrap();
-    let database = work.path().join("usage.sqlite3");
-    let path = work.path().join("transcript_full.jsonl");
-    let source = Source::Antigravity;
-    let mut store = Store::open(&database).unwrap();
-    let key = file_key(source, &path);
-    let mut log = String::new();
-    for n in 1..=3 {
-        log.push_str(&anonymous_step(n));
-        write_at(&path, &log, n);
-        let mut file = File::open(&path).unwrap();
-        let offset = log.len() as u64;
-        let state = LogState {
-            prefix: Fingerprint::default().through(&mut file, offset).unwrap(),
-            ..LogState::default()
-        };
-        let cursor = Cursor {
-            offset,
-            state: format!("jsonl-v1:{}", serde_json::to_string(&state).unwrap()),
-            guard: format!("snapshot:{}", archive_stamp(&file).unwrap()),
-        };
-        let event = UsageEvent {
-            source,
-            key: format!("step:15:transcript_full:{n}"),
-            timestamp: date_time(&format!("2026-07-0{n}T11:00:00Z")).unwrap(),
-            tokens: disjoint_tokens(Some(10 * n - 2), Some(2), Some(0), 0).unwrap(),
-            model: Some("synthetic".to_string()),
-            recorded_cost: None,
-            revision: Some(revision_for_file(&file).unwrap()),
-        };
-        // The third row belongs to an unrelated old source and has the same
-        // fields as a step appended only after this file's last old cursor.
-        if n == 3 {
-            let mut other = event;
-            other.revision = Some(1_781_000_002_000_000);
-            store
-                .apply_batch("other", &Cursor::default(), &[other])
-                .unwrap();
-        } else {
-            store.apply_batch(&key, &cursor, &[event]).unwrap();
-        }
-    }
-    drop(store);
-    for _ in 0..2 {
-        let mut store = Store::open(&database).unwrap();
-        collect(source, &path, &mut store);
-        let totals = report(&store, source).totals;
-        assert_eq!((totals.records, totals.total), (4, Some(90)));
-        let keys = Connection::open(&database)
-            .unwrap()
-            .prepare("SELECT event_key FROM usage_events WHERE event_key LIKE 'step:%'")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(keys, ["step:15:transcript_full:3"]);
-    }
-}
-
-#[test]
 fn gemini_same_stamp_interior_edits_invalidate_the_saved_projection() {
     let root = tempfile::tempdir().unwrap();
     for ext in ["jsonl", "json"] {
@@ -1485,45 +1267,8 @@ fn gemini_skips_the_whole_checkpoint_when_a_usage_record_is_invalid() {
 }
 
 #[test]
-fn gemini_upgrades_path_observations_before_a_later_move() {
-    let work = tempfile::tempdir().unwrap();
-    let db = work.path().join("usage.sqlite3");
-    let old = work.path().join("session-old.jsonl");
-    let moved = work.path().join("session-moved.jsonl");
-    let current = work.path().join("new.jsonl");
-    let stale = format!("{}\n", gemini_message("shared", 100));
-    write_at(&old, &stale, 1);
-    let Some(id) = file_id(&File::open(&old).unwrap()) else {
-        return;
-    };
-    let source = Source::Gemini;
-    let old_key = file_key(source, &old);
-    let key = jsonl_key(source, &old, Some(&id));
-    let mut store = Store::open(&db).unwrap();
-    collect(source, &old, &mut store);
-    write_at(&current, &format!("{}\n", gemini_message("shared", 10)), 2);
-    collect(source, &current, &mut store);
-    let conn = Connection::open(&db).unwrap();
-    conn.execute("DELETE FROM gemini_locations", []).unwrap();
-    conn.execute(
-        "UPDATE gemini_observations SET cursor_key=?1 WHERE cursor_key=?2",
-        params![old_key, key],
-    )
-    .unwrap();
-    conn.execute("UPDATE sync_cursors SET cursor_key=?1,state='jsonl-v1:'||json_remove(substr(state,10),'$.file_identity') WHERE cursor_key=?2",params![old_key,key]).unwrap();
-    drop(conn);
-    assert_eq!(collect(source, &old, &mut store).changes, 0);
-    assert!(store.cursor(&old_key).unwrap().is_none());
-    assert!(store.cursor(&key).unwrap().is_some());
-    std::fs::rename(&old, &moved).unwrap();
-    write_at(&moved, &format!("\n{stale}"), 3);
-    assert_eq!(collect(source, &moved, &mut store).changes, 0);
-    assert_eq!(report(&store, source).totals.total, Some(20));
-}
-
-#[test]
-fn gemini_path_evidence_survives_atomic_replacement_and_v1_rewrite() {
-    for legacy in [false, true] {
+fn gemini_path_evidence_survives_atomic_replacement_and_in_place_rewrite() {
+    for rewrite in [false, true] {
         let work = tempfile::tempdir().unwrap();
         let db = work.path().join("usage.sqlite3");
         let old = work.path().join("session-old.jsonl");
@@ -1537,17 +1282,7 @@ fn gemini_path_evidence_survives_atomic_replacement_and_v1_rewrite() {
             collect(source, &old, &mut store);
             collect(source, &current, &mut store);
         }
-        if legacy {
-            let id = file_id(&File::open(&old).unwrap());
-            let key = jsonl_key(source, &old, id.as_deref());
-            let conn = Connection::open(&db).unwrap();
-            conn.execute("DELETE FROM gemini_locations", []).unwrap();
-            conn.execute(
-                "UPDATE gemini_observations SET cursor_key=?1 WHERE cursor_key=?2",
-                params![file_key(source, &old), key],
-            )
-            .unwrap();
-            conn.execute("UPDATE sync_cursors SET cursor_key=?1,state='jsonl-v1:'||json_remove(substr(state,10),'$.file_identity') WHERE cursor_key=?2",params![file_key(source,&old),key]).unwrap();
+        if rewrite {
             write_at(
                 &old,
                 &format!("\n{stale}\n{}\n", gemini_message("added", 5)),
@@ -1571,7 +1306,7 @@ fn gemini_path_evidence_survives_atomic_replacement_and_v1_rewrite() {
 }
 
 #[test]
-fn antigravity_keeps_legacy_folder_case_and_explicit_session_spelling() {
+fn antigravity_keeps_folder_case_and_explicit_session_spelling() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("sample/.SYSTEM_GENERATED/logs");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1690,7 +1425,7 @@ fn csv_preserves_cache_absence_and_reconciles_effective_samples() {
     // The raw aggregate contains 1,010 input tokens but only 110 have a
     // measured read count. Both known hits and explicit misses contribute.
     assert_eq!(columns[9], "1010");
-    assert_eq!(&columns[29..], &["110", "50", "2"]);
+    assert_eq!(&columns[28..], &["110", "50", "2"]);
     assert_eq!(report.totals.cache_sample.read, 50);
     assert_eq!(report.totals.cache_sample.records, 2);
 }

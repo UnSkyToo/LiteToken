@@ -141,7 +141,7 @@ pub(super) struct ReadQueue {
     // current slot until it finishes, even if the same view reopens meanwhile.
     active: Option<Slot>,
     // Row polling cannot see work SQLite performs before the next result
-    // (sparse WHERE, DISTINCT, history and temporary sorts).
+    // (sparse WHERE, DISTINCT and temporary sorts).
     interrupt: Option<rusqlite::InterruptHandle>,
     release_cache: bool,
 }

@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::UsageBatch;
 use crate::domain::{Source, UsageEvent};
-use crate::ingestion::{Attribution, scoped_key};
+use crate::ingestion::Attribution;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS event_attribution (
@@ -54,46 +54,6 @@ CREATE TABLE IF NOT EXISTS codex_directory_context (
     directory_key TEXT NOT NULL
 ) WITHOUT ROWID;";
 
-/// A v8 event key alone cannot distinguish a file scope from a thread.
-/// Accept only a single original, explicitly threaded observation which
-/// fully explains the committed event. Do not replay usage or move cursors.
-pub(super) fn backfill(batch: &UsageBatch<'_>) -> rusqlite::Result<()> {
-    let mut stmt = batch.0.prepare(
-        "SELECT o.event_key, o.observation_key, o.origin, o.ordinal, o.response_id
-         FROM codex_response_observations o
-         JOIN usage_events u ON u.source='codex' AND u.event_key=o.event_key
-         WHERE o.legacy=0 AND o.explicit_thread=1 AND o.ordinal>=0
-           AND NOT EXISTS (SELECT 1 FROM codex_response_observations other
-               WHERE other.event_key=o.event_key AND other.observation_key<>o.observation_key)
-           AND (o.timestamp,o.model,o.input_tokens,o.output_tokens,o.total_tokens,
-                o.cache_read_tokens,o.cache_write_tokens,o.cache_write_extended_tokens)
-            IS (u.timestamp,u.model,u.input_tokens,u.output_tokens,u.total_tokens,
-                u.cache_read_tokens,u.cache_write_tokens,u.cache_write_extended_tokens)",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let event: String = row.get(0)?;
-        let observation: String = row.get(1)?;
-        let origin: String = row.get(2)?;
-        let ordinal: i64 = row.get(3)?;
-        let id: String = row.get(4)?;
-        let expected = if id.is_empty() {
-            scoped_key("ordinal", &origin, &ordinal.to_string())
-        } else {
-            scoped_key("response", &origin, &id)
-        };
-        if !origin.trim().is_empty()
-            && event == expected
-            && observation == scoped_key("explicit", &origin, &format!("{ordinal}:{id}"))
-        {
-            let evidence = Attribution::session(Source::Codex, &origin);
-            batch.record_codex_evidence(&observation, &evidence)?;
-            batch.project_attribution(Source::Codex, &event, &evidence)?;
-        }
-    }
-    Ok(())
-}
-
 impl UsageBatch<'_> {
     pub(super) fn project_attribution(
         &self,
@@ -131,7 +91,7 @@ impl UsageBatch<'_> {
         Ok(())
     }
 
-    // An old cursor may cover several append revisions. The session is
+    // A committed prefix can cover several append revisions. The session is
     // encoded in the step key, but another copy may own the winning usage.
     pub(crate) fn backfill_step_session(
         &self,
@@ -229,7 +189,7 @@ mod tests {
     use super::*;
     use crate::adapters::Parser;
     use crate::domain::{Cursor, fingerprint};
-    use crate::ingestion::IngestRecord;
+    use crate::ingestion::{IngestRecord, scoped_key};
     use crate::store::Store;
     use serde_json::{Value, json};
 
@@ -263,9 +223,7 @@ mod tests {
 
     fn save(store: &mut Store, source: Source, origin: &str, rows: &[Value]) {
         let batch = store.begin_batch().unwrap();
-        batch
-            .write_ingested(&parse(source, rows), Some(origin))
-            .unwrap();
+        batch.write_ingested(&parse(source, rows), origin).unwrap();
         batch.commit(origin, &Cursor::default()).unwrap();
     }
 
@@ -348,10 +306,8 @@ mod tests {
             assert_eq!(get(&store, source, "message:a"), expected);
             let before = generation(&store);
             let batch = store.begin_batch().unwrap();
-            batch
-                .write_ingested(&parse(source, &[empty]), Some(""))
-                .unwrap();
-            batch.finish_claude_replay("two", false).unwrap();
+            batch.write_ingested(&parse(source, &[empty]), "").unwrap();
+            batch.finish_claude_replay("two").unwrap();
             batch.commit("two", &Cursor::default()).unwrap();
             assert_eq!(get(&store, source, "message:a"), expected);
             assert_eq!(generation(&store), before);
@@ -431,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn old_codex_cursor_cannot_certify_missing_thread_or_ambiguous_fork() {
+    fn missing_thread_or_ambiguous_fork_remains_unproven_on_resume() {
         let source = Source::Codex;
         for meta in [
             json!({"type":"session_meta","payload":{"id":"child","forked_from_id":"parent"}}),
@@ -443,27 +399,24 @@ mod tests {
                 full.parse_ingest_line(0, row.to_string().as_bytes())
                     .unwrap();
             }
-            let mut checkpoint: Value = serde_json::from_str(&full.checkpoint()).unwrap();
-            for field in ["ambiguous_fork", "missing_thread", "directory_key"] {
-                checkpoint["codex"].as_object_mut().unwrap().remove(field);
-            }
-            let mut old = Parser::new(source, "one", Some(&checkpoint.to_string()));
+            let mut resumed_parser = Parser::new(source, "one", Some(&full.checkpoint()));
             let line = response("a", 1, 10).to_string();
             let expected = usage(&mut full, &line);
-            let resumed = usage(&mut old, &line);
+            let resumed = usage(&mut resumed_parser, &line);
             assert_eq!(resumed.event, expected.event);
             assert_eq!(resumed.attribution, Attribution::default());
             assert_eq!(resumed.attribution, expected.attribution);
             let mut explicit = response("b", 2, 20);
             explicit["payload"]["thread_id"] = json!("parent");
             assert_eq!(
-                usage(&mut old, &explicit.to_string()).attribution,
+                usage(&mut resumed_parser, &explicit.to_string()).attribution,
                 Attribution::session(source, "parent")
             );
-            old.parse_ingest_line(300, valid.to_string().as_bytes())
+            resumed_parser
+                .parse_ingest_line(300, valid.to_string().as_bytes())
                 .unwrap();
             assert_eq!(
-                usage(&mut old, &line).attribution,
+                usage(&mut resumed_parser, &line).attribution,
                 Attribution::session(source, "child")
             );
         }
@@ -500,10 +453,10 @@ mod tests {
         batch
             .write_ingested(
                 &parse(source, &[claude("a", "s2", A, 0), original[1].clone()]),
-                Some(""),
+                "",
             )
             .unwrap();
-        batch.finish_claude_replay("two", false).unwrap();
+        batch.finish_claude_replay("two").unwrap();
         batch.commit("two", &Cursor::default()).unwrap();
         assert_eq!(
             get(&store, source, "message:a").session,
@@ -541,7 +494,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let batch = store.begin_batch().unwrap();
-        batch.write_ingested(&[event], None).unwrap();
+        batch.write_ingested(&[event], "one").unwrap();
         batch.commit("one", &Cursor::default()).unwrap();
         let key = scoped_key("response", "s", "a");
         assert_eq!(
@@ -708,56 +661,6 @@ mod tests {
     }
 
     #[test]
-    fn v8_backfill_requires_an_exact_unambiguous_explicit_observation() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("v8.sqlite3");
-        let source = Source::Codex;
-        let key = |id| scoped_key("response", "s", id);
-        let before = {
-            let mut store = Store::open(&path).unwrap();
-            let mut events = vec![
-                json!({"type":"session_meta","payload":{"id":"s"}}),
-                json!({"type":"turn_context","payload":{"cwd":A}}),
-                response("inferred", 1, 10),
-            ];
-            for (index, id) in ["valid", "legacy", "conflict", "changed", ""]
-                .iter()
-                .enumerate()
-            {
-                let mut row = response(id, index as u64 + 2, 10);
-                row["payload"]["thread_id"] = json!("s");
-                events.push(row);
-            }
-            save(&mut store, source, "old", &events);
-            store.connection.execute_batch(
-                "UPDATE codex_response_observations SET legacy=1 WHERE response_id='legacy';
-                 UPDATE codex_response_observations SET timestamp=0 WHERE response_id='changed';
-                 INSERT INTO codex_response_observations
-                 SELECT 'contradiction','other',ordinal,response_id,1,0,event_key,timestamp,model,
-                    input_tokens,output_tokens,total_tokens,cache_read_tokens,cache_write_tokens,cache_write_extended_tokens
-                 FROM codex_response_observations WHERE response_id='conflict';
-                 UPDATE sync_cursors SET byte_offset=99 WHERE cursor_key='old';
-                 DROP TABLE event_attribution;
-                 DROP TABLE codex_attribution;
-                 PRAGMA user_version=8;"
-            ).unwrap();
-            store.report(&Default::default()).unwrap().totals
-        };
-        let store = Store::open(&path).unwrap();
-        assert_eq!(store.report(&Default::default()).unwrap().totals, before);
-        assert_eq!(store.cursor("old").unwrap().unwrap().offset, 99);
-        for event in [key("valid"), scoped_key("ordinal", "s", "6")] {
-            assert_eq!(
-                get(&store, source, &event),
-                Attribution::session(source, "s")
-            );
-        }
-        for id in ["legacy", "inferred", "conflict", "changed"] {
-            assert_eq!(get(&store, source, &key(id)), Attribution::default());
-        }
-    }
-
-    #[test]
     fn old_events_wait_for_evidence_and_failed_commits_leave_neither_usage_nor_attribution() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("旧库 示例.sqlite3");
@@ -775,10 +678,6 @@ mod tests {
         {
             let mut store = Store::open(&path).unwrap();
             store.apply_batch("one", &old, &[event]).unwrap();
-            store
-                .connection
-                .execute_batch("DROP TABLE event_attribution; PRAGMA user_version=8;")
-                .unwrap();
         }
         let mut store = Store::open(&path).unwrap();
         assert_eq!(store.cursor("one").unwrap().unwrap().offset, 100);
@@ -788,7 +687,7 @@ mod tests {
         batch
             .write_ingested(
                 &parse(source, &[row.clone(), claude("b", "s", B, 20)]),
-                Some("one"),
+                "one",
             )
             .unwrap();
         assert!(
@@ -896,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_preserves_turn_evidence_and_distrusts_unscoped_legacy_directories() {
+    fn checkpoint_preserves_scoped_turn_evidence() {
         let mut parser = Parser::new(Source::Codex, "file", None);
         for row in [meta(), turn("private-turn")] {
             parser
@@ -921,10 +820,6 @@ mod tests {
             Some(fingerprint(Source::Codex, "directory", A))
         );
         assert_eq!(read(&saved, "other"), None);
-        let mut legacy: Value = serde_json::from_str(&saved).unwrap();
-        legacy["codex"].as_object_mut().unwrap().remove("directory");
-        legacy["codex"]["directory_key"] = json!(fingerprint(Source::Codex, "directory", A));
-        assert_eq!(read(&legacy.to_string(), "private-turn"), None);
         let mut malformed = tagged_response();
         malformed["payload"]["turn_id"] = json!({"bad":"not an identifier"});
         assert_eq!(directory_for(&[meta(), turn("T"), malformed]), None);

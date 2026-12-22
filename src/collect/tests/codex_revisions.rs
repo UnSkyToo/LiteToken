@@ -29,113 +29,56 @@ fn scan(db: &Path, dir: &Path) -> (Totals, u64) {
 }
 
 #[test]
-fn pre_digest_v7_reconciles_alias_and_parent_model_atomically_with_or_without_child_copy() {
-    for (copy, ambiguous) in [(false, false), (true, false), (false, true)] {
+fn interleaved_threads_keep_their_models_and_count_replayed_snapshots_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("usage.db");
+    let log = dir.path().join("父 会话.jsonl");
+    let mut child = snapshot("child", "c1", 10);
+    child["payload"]["info"]["model"] = json!("gpt-5-mini");
+    let local = snapshot("parent", "p1", 20);
+    let head = header("parent");
+    fs::write(&log, format!("{head}\n{child}\n{local}\n")).unwrap();
+    let totals = scan(&db, dir.path()).0;
+    assert_eq!((totals.records, totals.total), (2, Some(30)));
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&log).unwrap(),
+        "{child}"
+    )
+    .unwrap();
+    assert_eq!(scan(&db, dir.path()).0, totals);
+    let db = Connection::open(&db).unwrap();
+    let model: String = db
+        .query_row(
+            "SELECT model FROM usage_events WHERE event_key='response:6:parent:p1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(model, "gpt-5");
+}
+
+#[test]
+fn numbered_and_unnumbered_copies_keep_one_complete_response_in_either_order() {
+    let header = header("root");
+    let mut partial = json!({"type":"token_usage_record", "timestamp":TIME,
+        "payload":{"response_id":"one","usage":{"input_tokens":10,"output_tokens":0}}});
+    let mut complete = partial.clone();
+    complete["payload"]["usage"]["input_tokens"] = json!(20);
+    partial["ordinal"] = json!(1);
+    for pair in [[&complete, &partial], [&partial, &complete]] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("usage.db");
-        let log = dir.path().join("父 会话.jsonl");
-        let mut child = snapshot("child", "c1", 10);
-        child["payload"]["info"]["model"] = json!("gpt-5-mini");
-        let local = snapshot("parent", "p1", 20);
-        let head = header("parent");
-        let pad = format!(
-            "{{\"type\":\"other\",\"text\":\"{}\"}}\n",
-            "x".repeat(1024 * 1024)
-        )
-        .repeat(4);
-        let body = format!("{head}\n{child}\n{pad}{local}\n");
-        fs::write(&log, &body).unwrap();
-        // The old parser interpreted the child snapshot exactly as if
-        // thread_id were absent and carried its model into the next row.
-        let mut old = Parser::new(Source::Codex, "unused", None);
-        old.parse_line(0, head.to_string().as_bytes()).unwrap();
-        let mut alias = child.clone();
-        alias["payload"]["thread_id"] = Value::Null;
-        let mut first = old
-            .parse_line(1, alias.to_string().as_bytes())
-            .unwrap()
-            .unwrap();
-        if ambiguous {
-            first.tokens.total = Some(11);
-        }
-        let second = old
-            .parse_line(2, local.to_string().as_bytes())
-            .unwrap()
-            .unwrap();
-        let mut events = vec![first, second];
-        if copy {
-            fs::write(
-                dir.path().join("child.jsonl"),
-                format!("{}\n{child}\n", header("child")),
+        let log = dir.path().join("合成 会话.jsonl");
+        fs::write(&log, format!("{header}\n{}\n", pair[0])).unwrap();
+        scan(&db, &log);
+        for item in [pair[1], &partial] {
+            writeln!(
+                fs::OpenOptions::new().append(true).open(&log).unwrap(),
+                "{item}"
             )
             .unwrap();
-            events.push(
-                Parser::new(Source::Codex, "child", None)
-                    .parse_line(0, child.to_string().as_bytes())
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-        let key = file_key(Source::Codex, &log);
-        let mut cursor = versioned_checkpoint(Source::Codex, &old, body.len() as u64);
-        cursor.guard = guard(
-            &mut File::open(&log).unwrap(),
-            cursor.offset,
-            log.metadata().unwrap().created().ok(),
-        )
-        .unwrap();
-        Store::open(&db)
-            .unwrap()
-            .apply_batch(&key, &cursor, &events)
-            .unwrap();
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "DROP TABLE codex_event_origins; DROP TABLE codex_replay_conflicts;
-            PRAGMA user_version=14;
-            CREATE TRIGGER reject_upgrade BEFORE UPDATE ON sync_cursors
-            BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
-        )
-        .unwrap();
-        let mut store = Store::open(&db).unwrap();
-        let paths = SourcePaths {
-            codex: log.display().to_string(),
-            ..absent_sources(dir.path())
-        };
-        assert!(synchronize(&mut store, &paths, |_, _| {}).is_err());
-        assert_eq!(store.cursor(&key).unwrap().unwrap(), cursor);
-        assert_eq!(
-            store.report(&Query::default()).unwrap().totals.records,
-            events.len() as u64
-        );
-        conn.execute_batch("DROP TRIGGER reject_upgrade").unwrap();
-        drop(store);
-        for round in 0..2 {
-            if round == 1 {
-                writeln!(
-                    fs::OpenOptions::new().append(true).open(&log).unwrap(),
-                    "{child}"
-                )
-                .unwrap();
-            }
-            let (totals, conflicts) = scan(&db, dir.path());
-            assert_eq!(conflicts, u64::from(ambiguous));
-            assert_eq!(
-                (totals.records, totals.total),
-                (2, Some(if ambiguous { 31 } else { 30 }))
-            );
-            let model: String = conn
-                .query_row(
-                    "SELECT model FROM usage_events WHERE event_key='response:6:parent:p1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(model, "gpt-5");
-            let moved:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM usage_events WHERE event_key='response:5:child:c1')",[],|r|r.get(0)).unwrap();
-            assert_eq!(moved, !ambiguous);
-            if !ambiguous {
-                assert_eq!(totals, scan(&dir.path().join("fresh.db"), dir.path()).0);
-            }
+            let totals = scan(&db, &log).0;
+            assert_eq!((totals.records, totals.total), (1, Some(20)));
         }
     }
 }
@@ -186,10 +129,12 @@ fn restore_rejects_broken_state_and_wrong_offset_but_accepts_a_thread_named_veri
     assert_eq!(scan(&db, &log).0.total, Some(10));
     let live = dir.path().join("restore.db");
     for (i, update) in [
-        "state='rollout-v7:invalid'",
-        "state='rollout-v7:{}'",
+        "state='codex-v1:invalid'",
+        "state='codex-v1:{}'",
         "byte_offset=byte_offset+1",
-        "state=replace(state,'rollout-v7:', 'claude-v6:')",
+        "state=replace(state,'codex-v1:', 'claude-v1:')",
+        "state='codex-v1:'||json_remove(substr(state,10),'$.verified')",
+        "state=replace(state,'codex-v1:', 'other:')",
     ]
     .iter()
     .enumerate()
@@ -204,12 +149,7 @@ fn restore_rejects_broken_state_and_wrong_offset_but_accepts_a_thread_named_veri
         assert!(!backup::pending(&live));
     }
     let conn = Connection::open(&db).unwrap();
-    conn.execute_batch(
-        "UPDATE sync_cursors SET state='rollout-v7:'||json_remove(substr(state,12),'$.verified')",
-    )
-    .unwrap();
-    assert_eq!(scan(&db, &log).0.total, Some(10));
-    conn.execute_batch("UPDATE sync_cursors SET state='rollout-v7:invalid'")
+    conn.execute_batch("UPDATE sync_cursors SET state='codex-v1:invalid'")
         .unwrap();
     writeln!(
         fs::OpenOptions::new().append(true).open(&log).unwrap(),

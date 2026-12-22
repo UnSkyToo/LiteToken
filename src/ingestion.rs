@@ -26,13 +26,12 @@ impl GeminiFormat {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct IngestEvent {
     pub offset: u64,
     pub event: UsageEvent,
     pub attribution: Attribution,
     pub evidence: Evidence,
-    pub prior_event: Option<PriorEvent>,
+    pub prior_event: Option<String>,
 }
 
 /// No evidence, exactly one identifier, or a conflict (empty identifier).
@@ -69,7 +68,6 @@ impl Attribution {
 
 /// Source-specific evidence is mutually exclusive. Direct events can be upserted
 /// immediately, while fragments and forked responses need a committed baseline.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum Evidence {
     Direct,
     Claude(Tokens),
@@ -79,14 +77,8 @@ pub(crate) enum Evidence {
 // Almost every record is usage. Keep the bounded batch contiguous instead
 // of allocating one box per parsed line just to shrink the rare fork variant.
 #[allow(clippy::large_enum_variant)]
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum IngestRecord {
     Usage(IngestEvent),
-    // Only emitted while reconciling the pre-thread-isolation checkpoint.
-    CodexRepair {
-        previous: Box<UsageEvent>,
-        replacement: Option<Box<IngestEvent>>,
-    },
     CodexContext {
         fork: Option<CodexFork>,
         directory: Option<CodexDirectory>,
@@ -95,13 +87,11 @@ pub(crate) enum IngestRecord {
 
 /// Context may rule out a single-directory session. It cannot by itself
 /// assign any usage to a directory.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexDirectory {
     pub session: String,
     pub directory: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexFork {
     pub thread: String,
     pub parent: String,
@@ -114,13 +104,6 @@ pub(crate) struct CodexResponse {
     pub ordinal: u64,
     pub id: Option<String>,
     pub explicit_thread: bool,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) enum PriorEvent {
-    Inherited(String),
-    File(String),
-    DeferredLegacy,
 }
 
 impl From<UsageEvent> for IngestEvent {
@@ -182,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_ids_keep_embedded_separators_and_legacy_utf8_lengths() {
+    fn scoped_ids_keep_embedded_separators_and_utf8_lengths() {
         assert_ne!(
             scoped_key("step", "a:b", "c"),
             scoped_key("step", "a", "b:c")

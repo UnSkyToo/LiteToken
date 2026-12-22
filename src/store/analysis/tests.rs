@@ -21,12 +21,6 @@ fn load(reader: &ReportReader, query: &Query, selection: &Selection, review: boo
     result
 }
 
-const HISTORY: &str = "
-    CREATE TABLE imported_daily_usage (
-        date, app, model, records, input_tokens, fresh_input_tokens, output_tokens,
-        total_tokens, cache_read_tokens, cache_write_tokens, cost_units, incomplete, preferred
-    );";
-
 #[test]
 fn single_directory_inference_is_global_reversible_and_uses_the_same_drilldown() {
     let reader = reader();
@@ -222,12 +216,6 @@ fn inference_needs_confirmed_event_evidence_and_never_crosses_tools_or_conflicts
 fn directory_coverage_and_split_session_reconcile_to_global_totals() {
     let reader = reader();
     let db = &reader.connection;
-    db.execute_batch(HISTORY).unwrap();
-    db.execute(
-        "INSERT INTO imported_daily_usage(date,app,model,records,total_tokens,cost_units,incomplete,preferred)
-         VALUES('2010-01-01','codex','old',?1,?2,'50',0,1)",
-        params![encode_count(Some(2)), encode_count(Some(50))],
-    ).unwrap();
     for (key, ts, model, count, cost) in [
         ("a", 1, "A", 500, Some("1")),
         ("b", 2, "B", 250, Some("8")),
@@ -252,9 +240,9 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
         ..Selection::default()
     };
     let result = load(&reader, &query, &directories, false);
-    assert_eq!(result.matched.total, Some(1000));
+    assert_eq!(result.matched.total, Some(950));
     assert_eq!(result.identified.total, Some(850));
-    assert_eq!(result.matched.estimated_usd, Some(59));
+    assert_eq!(result.matched.estimated_usd, Some(9));
     assert_eq!(result.matched.unpriced.count(), 1);
     assert_eq!(
         result
@@ -262,11 +250,9 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
             .iter()
             .map(|r| r.totals.total.unwrap())
             .collect::<Vec<_>>(),
-        [600, 250, 100, 50]
+        [600, 250, 100]
     );
     assert_eq!(result.rows[2].key, Bucket::Unknown);
-    assert_eq!(result.rows[3].key, Bucket::History);
-    assert_eq!(result.rows[3].first, None);
     assert!(
         result
             .rows
@@ -282,10 +268,10 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
         },
         false,
     );
-    assert_eq!(cost.rows[0].key, Bucket::History);
-    assert_eq!(cost.rows[1].key, result.rows[1].key);
+    assert_eq!(cost.rows[0].key, result.rows[1].key);
+    assert_eq!(cost.rows[1].key, result.rows[0].key);
     let sessions = load(&reader, &query, &Selection::default(), false);
-    assert_eq!(sessions.group_count, 3);
+    assert_eq!(sessions.group_count, 2);
     let common = &sessions.rows[0];
     assert_eq!(common.totals.total, Some(850));
     assert_eq!((common.first, common.last), (Some(1), Some(86401)));
@@ -296,10 +282,6 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
             ..Selection::default()
         };
         let subset = load(&reader, &query, &filter, false);
-        if dir.key == Bucket::History {
-            assert!(subset.rows.is_empty());
-            continue;
-        }
         assert_eq!(subset.matched, dir.totals);
         assert_eq!(subset.group_count, 1);
         let details = load(
@@ -395,83 +377,9 @@ fn directory_check_requires_an_exact_tool_scoped_fingerprint() {
         Bucket::from_key(Some(&fingerprint(Source::Codex, "session", path)), "codex"),
         Bucket::Unknown,
         Bucket::Conflict,
-        Bucket::History,
     ] {
         assert!(!bucket.matches_directory(path));
     }
-}
-
-#[test]
-fn legacy_dates_and_hidden_models_obey_daily_precedence_across_an_upgrade() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("会话 旧版.sqlite3");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(migrations::SCHEMA).unwrap();
-    db.execute_batch(HISTORY).unwrap();
-    db.execute_batch("PRAGMA user_version=5").unwrap();
-    let today = read::local_date(&Local, 0).unwrap();
-    let tomorrow = read::local_date(&Local, 86400).unwrap();
-    db.execute(
-        "INSERT INTO imported_daily_usage(date,app,model,records,total_tokens,cost_units,incomplete,preferred)
-         VALUES (?1,'codex','test',?3,?4,'101',0,1), (?2,'codex','test',?3,?4,'202',0,0)",
-        params![today.to_string(), tomorrow.to_string(), encode_count(Some(1)), encode_count(Some(77))],
-    ).unwrap();
-    db.execute_batch(
-        "INSERT INTO usage_events(source,event_key,timestamp,model) VALUES
-         ('codex','preferred',0,'test'), ('codex','hidden',86400,'other'),
-         ('codex','outside',360000,'test'), ('claude','other',86400,'test');",
-    )
-    .unwrap();
-    drop(db);
-    let reader = ReportReader::open(&path).unwrap();
-    let version = read::snapshot_version(&reader.connection, false).unwrap();
-    let query = Query {
-        start: Some(today),
-        end: Some(tomorrow),
-        source: Some("codex".to_owned()),
-        model: Some("test".to_owned()),
-        ..Query::default()
-    };
-    let selection = Selection::default();
-    let check = || {
-        let list = load(&reader, &query, &selection, false);
-        assert_eq!(list.group_count, 1);
-        assert_eq!(list.rows[0].key, Bucket::History);
-        assert_eq!(list.matched.total, Some(77));
-        assert_eq!(list.matched.estimated_usd, Some(101));
-        let details = load(
-            &reader,
-            &query,
-            &Selection {
-                session: Some(Bucket::Unknown),
-                ..Selection::default()
-            },
-            false,
-        );
-        assert!(details.events.is_empty());
-    };
-    check();
-    let writer = Store::open(&path).unwrap();
-    check();
-    let stale = || {
-        reader
-            .analysis(&query, version, &selection, || false)
-            .unwrap()
-            .unwrap()
-    };
-    assert!(stale().stale);
-    let version = read::snapshot_version(&reader.connection, false).unwrap();
-    writer
-        .connection
-        .execute_batch("INSERT INTO event_attribution VALUES ('codex','hidden','known',NULL);")
-        .unwrap();
-    let result = reader
-        .analysis(&query, version, &selection, || false)
-        .unwrap()
-        .unwrap();
-    assert!(result.stale);
-    assert_eq!(result.matched, Totals::default());
-    assert!(result.rows.is_empty());
 }
 
 #[test]
@@ -1047,8 +955,6 @@ fn only_unresolved_hint_hours_need_events_and_review_switches_are_reversible() {
             query: &q,
             selection,
             version: read::snapshot_version(&reader.connection, false).unwrap(),
-            saved: &[],
-            schema: migrations::VERSION,
             infer: true,
             workspace: false,
         };
@@ -1339,8 +1245,6 @@ fn one_dirty_hour_supplies_live_global_evidence_outside_the_requested_dates() {
             query: &q,
             version: read::snapshot_version(&r.connection, false).unwrap(),
             selection: &dirs,
-            saved: &[],
-            schema: migrations::VERSION,
             infer: true,
             workspace: false,
         };

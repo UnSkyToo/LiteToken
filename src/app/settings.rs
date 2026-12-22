@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SyncStatus, SyncSummary};
 use crate::collect::SyncStats;
-use crate::domain::{ReviewExemption, Source, SourcePaths};
+use crate::domain::{Source, SourcePaths};
 
 pub(super) const PREFERENCES_NAME: &str = "settings.json";
 pub(super) const SYNC_STATE_NAME: &str = "sync-state.json";
@@ -51,7 +51,6 @@ pub struct SourceSync {
     pub compressed_files: u64,
     pub skipped: u64,
     pub io_errors: u64,
-    #[serde(default)]
     pub conflicts: u64,
 }
 
@@ -63,9 +62,6 @@ pub(super) struct Preferences {
     pub(super) paths: SourcePaths,
     pub(super) theme: Theme,
     pub(super) codex_review_luna: bool,
-    // Preserve date confirmations saved by older versions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) review_exemption: Option<ReviewExemption>,
 }
 
 #[derive(Default)]
@@ -78,20 +74,17 @@ pub(super) struct SettingsState {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct SyncState {
-    #[serde(skip)]
-    legacy_status: Option<String>,
     configured_paths: SourcePaths,
     pub(super) source_sync: BTreeMap<String, SourceSync>,
 }
 
 impl SyncState {
     pub(super) fn restored_status(&self) -> Option<SyncStatus> {
-        // Legacy settings may contain valid diagnostics for only some sources.
-        // Never infer counts or dates by parsing a localized status line.
-        if let Some(checked_at) = self.source_sync.values().map(|row| row.checked_at).max() {
-            return Some(SyncStatus::Finished(self.summary(checked_at)));
-        }
-        self.legacy_status.clone().map(SyncStatus::Legacy)
+        self.source_sync
+            .values()
+            .map(|row| row.checked_at)
+            .max()
+            .map(|checked_at| SyncStatus::Finished(self.summary(checked_at)))
     }
 
     fn summary(&self, checked_at: i64) -> SyncSummary {
@@ -114,9 +107,6 @@ impl SyncState {
     }
 
     pub(super) fn apply_paths(&mut self, paths: &SourcePaths) {
-        if self.configured_paths != *paths {
-            self.legacy_status = None;
-        }
         for source in Source::ALL {
             if self.configured_paths.get(source) != paths.get(source) {
                 self.source_sync.remove(source.id());
@@ -126,7 +116,6 @@ impl SyncState {
     }
 
     pub(super) fn record_sync(&mut self, checked: i64, stats: SyncStats) -> SyncSummary {
-        self.legacy_status = None;
         for (source, stats) in Source::ALL.into_iter().zip(stats) {
             let last_success_at = if stats.files != 0 && stats.io_errors == 0 {
                 Some(checked)
@@ -186,25 +175,26 @@ pub(super) fn save_preferences(directory: &Path, preferences: &Preferences) -> i
 }
 
 pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncState {
-    let bytes = match fs::read(directory.join(SYNC_STATE_NAME)) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::read(directory.join(PREFERENCES_NAME))
-        }
-        Err(error) => Err(error),
-    };
-    let value: serde_json::Value = bytes
+    #[derive(Deserialize)]
+    struct Saved {
+        configured_paths: SourcePaths,
+        source_sync: BTreeMap<String, serde_json::Value>,
+    }
+    let Some(saved) = fs::read(directory.join(SYNC_STATE_NAME))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+        .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+    else {
+        return SyncState {
+            configured_paths: paths.clone(),
+            ..Default::default()
+        };
+    };
     let mut state = SyncState {
-        legacy_status: value["status"].as_str().map(str::to_owned),
-        configured_paths: serde_json::from_value(value["configured_paths"].clone())
-            .unwrap_or_else(|_| paths.clone()),
+        configured_paths: saved.configured_paths,
         source_sync: Source::ALL
             .into_iter()
             .filter_map(|source| {
-                serde_json::from_value(value["source_sync"][source.id()].clone())
+                serde_json::from_value(saved.source_sync.get(source.id())?.clone())
                     .ok()
                     .map(|state| (source.id().to_owned(), state))
             })

@@ -9,7 +9,7 @@ use super::{
 use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::{
     Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord,
-    PriorEvent, counter_values, has_usage, monotonic_merge, scoped_key,
+    counter_values, has_usage, monotonic_merge, scoped_key,
 };
 
 pub(crate) mod inference;
@@ -95,7 +95,9 @@ pub(crate) fn state_directories(
 }
 
 pub(crate) fn checkpoint_session(state: &str) -> Option<String> {
-    let (_, json) = state.split_once(':')?;
+    let json = state.strip_prefix(crate::ingestion::cursor::rollout_cursor_prefix(
+        Source::Codex,
+    ))?;
     let saved: super::State = serde_json::from_str(json).ok()?;
     Some(fingerprint(
         Source::Codex,
@@ -105,13 +107,9 @@ pub(crate) fn checkpoint_session(state: &str) -> Option<String> {
 }
 
 #[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
 pub(super) struct CodexState {
     thread: Option<String>,
-    // Old checkpoints carried only directory_key. Ignore that unscoped hint
-    // without resetting the thread, counters or deduplication baseline.
     directory: Option<TurnDirectory>,
-    #[serde(default = "unverified_legacy_context")]
     missing_thread: bool,
     ambiguous_fork: bool,
     model: Option<String>,
@@ -125,7 +123,7 @@ pub(super) struct CodexState {
     // A rollout can interleave another thread's events with its own.
     // Only the root has children. Do not evict a known baseline to make
     // room for an unbounded stream of unrelated thread identifiers.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     foreign: BTreeMap<String, CodexState>,
 }
 
@@ -152,13 +150,6 @@ fn turn_key(row: &LogLine) -> Result<Option<String>, ()> {
         }
         _ => Err(()),
     }
-}
-
-// Older v5 checkpoints did not record missing metadata or contradictory
-// fork boundaries. Keep their counters and keys, but wait for fresh metadata
-// before using the saved thread as attribution evidence.
-fn unverified_legacy_context() -> bool {
-    true
 }
 
 #[derive(Deserialize, Serialize)]
@@ -203,7 +194,6 @@ impl Parser {
         &mut self,
         offset: u64,
         row: &LogLine,
-        prior: bool,
     ) -> Result<Option<IngestRecord>, ParseError> {
         let kind = row.kind.as_str();
         match kind {
@@ -220,8 +210,7 @@ impl Parser {
         let payload: LogPayload = decode(row.payload)?.ok_or(ParseError::Record)?;
         let mut temporary = CodexState::default();
         let foreign = text(&payload.thread_id).filter(|&thread| {
-            !prior
-                && state.thread.as_deref() != Some(thread)
+            state.thread.as_deref() != Some(thread)
                 && (kind == "event_msg" || (kind == "token_usage_record" && state.thread.is_some()))
         });
         let state = if let Some(thread) = foreign {
@@ -344,15 +333,7 @@ impl Parser {
                 }))
             }
             "token_usage_record" => state
-                .response(
-                    &self.namespace,
-                    self.legacy_namespace
-                        .as_ref()
-                        .map_or(self.namespace.as_str(), |(_, legacy)| legacy),
-                    offset,
-                    row,
-                    &payload,
-                )
+                .response(&self.namespace, offset, row, &payload)
                 .map(|event| event.map(IngestRecord::Usage)),
             "event_msg" => match text(&payload.kind) {
                 Some("thread_settings_applied") => {
@@ -459,7 +440,6 @@ impl CodexState {
     fn response(
         &mut self,
         namespace: &str,
-        legacy_namespace: &str,
         offset: u64,
         row: &LogLine,
         payload: &LogPayload,
@@ -518,14 +498,7 @@ impl CodexState {
                 recorded_cost: None,
                 revision: None,
             },
-            prior_event: id.filter(|_| thread != former_thread).map(|id| {
-                let old_scope = if former_thread == namespace {
-                    legacy_namespace
-                } else {
-                    former_thread
-                };
-                PriorEvent::Inherited(scoped_key("response", old_scope, id))
-            }),
+            prior_event: None,
             evidence: row
                 .ordinal
                 .filter(|ordinal| *ordinal <= i64::MAX as u64 && former_thread != namespace)

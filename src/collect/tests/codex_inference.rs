@@ -235,7 +235,7 @@ fn startup_requires_child_launch_parent_edge_and_registry_agreement_and_revokes_
 }
 
 #[test]
-fn disabled_and_mixed_inferences_reconcile_across_drilldown_and_archive_upgrade() {
+fn disabled_and_mixed_inferences_reconcile_across_drilldown_and_archive_rebuild() {
     let mut f = Fixture::new();
     let raw = f.file("t");
     let compressed = raw.with_extension("jsonl.zst");
@@ -308,11 +308,6 @@ fn disabled_and_mixed_inferences_reconcile_across_drilldown_and_archive_upgrade(
         CREATE TRIGGER no_usage BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT,'rewritten'); END;
         CREATE TRIGGER no_cursor BEFORE UPDATE ON sync_cursors BEGIN SELECT RAISE(ABORT,'replayed'); END;").unwrap();
     f.sync();
-    assert_eq!(
-        f.load(directories()).inference_totals,
-        before.inference_totals
-    );
-    assert_eq!(f.load(directories()).matched, before.matched);
     let version = || {
         db.query_row("SELECT generation FROM report_version", [], |r| {
             r.get::<_, i64>(0)
@@ -322,6 +317,11 @@ fn disabled_and_mixed_inferences_reconcile_across_drilldown_and_archive_upgrade(
     let saved = version();
     f.sync();
     assert_eq!(version(), saved);
+    db.execute_batch("DROP TRIGGER no_usage; DROP TRIGGER no_cursor;")
+        .unwrap();
+    let rebuilt = f.load(directories());
+    assert_eq!(rebuilt.inference_totals, before.inference_totals);
+    assert_eq!(rebuilt.matched, before.matched);
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM codex_inference_events WHERE cursor_key=''",

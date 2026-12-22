@@ -10,7 +10,7 @@ export struct UsageDetailView {
 
 export struct UsageDetailsView {
     open: bool, rows: [UsageDetailView], page: string, scope: string, filters: string, has-period: bool,
-    sort: int, unpriced-only: bool, pending: bool, failed: bool, has-history: bool, has-sessions: bool,
+    sort: int, unpriced-only: bool, pending: bool, failed: bool, has-sessions: bool,
     can-previous: bool, can-next: bool, notice: string,
 }
 
@@ -162,7 +162,6 @@ export component UsageDetailsPanel inherits Panel {
                 Caption { text: "点击表头排序，选择记录查看计价依据"; }
             }
             if root.data.notice != "" : Caption { text: root.data.notice; color: Appearance.accent; height: 18px; }
-            if root.data.has-history : Caption { text: "概览含历史日汇总，此处只列逐条用量。"; height: 18px; }
             TableHeading {
                 height: rows.visible-width < 836px ? 44px : 34px;
                 DetailLine {

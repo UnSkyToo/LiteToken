@@ -259,7 +259,7 @@ impl Labels {
     }
 }
 
-// Permit cancellation even inside an unusually large legacy snapshot.
+// Permit cancellation even inside an unusually large JSON snapshot.
 struct Cancellable<'a, R>(R, &'a mut dyn FnMut() -> bool);
 impl<R: Read> Read for Cancellable<'_, R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {

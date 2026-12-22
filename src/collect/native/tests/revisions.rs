@@ -50,12 +50,6 @@ fn opencode_disagreeing_replicas_ignore_title_changes_and_offline_order() {
             .unwrap();
         assert_eq!(scan(&a), (totals.clone(), 1));
         assert_eq!(scan(&replicas), (totals.clone(), 1));
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "DROP TABLE opencode_observations; DROP TABLE opencode_conflicts;
-            UPDATE sync_cursors SET state=''; PRAGMA user_version=14;",
-        )
-        .unwrap();
         assert_eq!(scan(&a).0, totals);
         assert_eq!(scan(&replicas).0, totals);
     }
@@ -266,7 +260,7 @@ fn opencode_titles_skip_decoding_but_an_equal_revision_inside_a_live_wal_does_no
     crate::store::backup::create(&usage, &backup).unwrap();
     Connection::open(&usage)
         .unwrap()
-        .execute_batch("UPDATE sync_cursors SET state='copies-v2:{\"blocks\":[\"broken\"]}'")
+        .execute_batch("UPDATE sync_cursors SET state='copies-v1:{\"blocks\":[\"broken\"]}'")
         .unwrap();
     assert!(crate::store::backup::create(&usage, &dir.path().join("错误.db")).is_err());
 }

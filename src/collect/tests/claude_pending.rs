@@ -65,12 +65,6 @@ fn nonzero_replay_waits_for_components_then_drops_the_prior_reported_total() {
         session(),
         crate::domain::fingerprint(Source::Claude, "session", "new")
     );
-    // Recreate the stale v14 total with its still-complete pending evidence.
-    conn.execute_batch("INSERT INTO claude_pending SELECT * FROM claude_observations;
-        INSERT INTO claude_attribution SELECT event_key,origin,1,session_key,directory_key FROM claude_attribution WHERE pending=0;
-        UPDATE claude_observations SET reported_total=-9223372036854775698;
-        UPDATE usage_events SET total_tokens=-9223372036854775698;
-        PRAGMA user_version=14;").unwrap();
     scan(&db, &log, 8);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM claude_pending", [], |r| r
@@ -187,9 +181,9 @@ fn interrupted_scan_resumes_the_unread_batch_with_an_unchanged_file_stamp() {
 }
 
 #[test]
-fn v7_pending_rebuilds_once_then_only_parses_appends_even_with_an_absent_message() {
+fn pending_rebuilds_once_then_only_parses_appends_even_with_an_absent_message() {
     let temp = tempfile::tempdir().unwrap();
-    let log = temp.path().join("旧库 分片.jsonl");
+    let log = temp.path().join("待核对 分片.jsonl");
     let db = temp.path().join("usage.sqlite3");
     let pad = serde_json::json!({"type":"user","text":"x".repeat(512 * 1024)});
     let previous = format!(
@@ -206,10 +200,9 @@ fn v7_pending_rebuilds_once_then_only_parses_appends_even_with_an_absent_message
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch(
-            "DROP TABLE claude_prefixes;
-         DROP TABLE claude_pending;
-         UPDATE sync_cursors SET guard='pending:old';
-         PRAGMA user_version=7;",
+            "DELETE FROM claude_prefixes;
+         DELETE FROM claude_pending;
+         UPDATE sync_cursors SET guard='';",
         )
         .unwrap();
     let mut length = revised.len() as u64;
@@ -262,14 +255,14 @@ fn missing_fields_can_decrease_on_append_and_rollback_with_the_cursor() {
     let extra = claude("a", 11).replace(r#""output_tokens":7"#, r#""output_tokens":1"#);
     let added = append(&log, &extra);
     let connection = rusqlite::Connection::open(&db).unwrap();
-    connection
-        .execute_batch(
-            "CREATE TRIGGER reject_pending BEFORE UPDATE ON sync_cursors
-         BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
-        )
-        .unwrap();
     {
         let mut store = Store::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_pending BEFORE UPDATE ON sync_cursors
+         BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+            )
+            .unwrap();
         let paths = SourcePaths {
             claude: log.display().to_string(),
             ..absent_sources(temp.path())
@@ -323,7 +316,7 @@ fn returning_to_an_old_path_cannot_apply_the_same_fragments_twice() {
 
 #[test]
 fn returning_over_an_identical_copy_rebuilds_the_original_pending_fragment() {
-    for upgrade in [false, true] {
+    for missing_prefix in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let log = temp.path().join("原 路径.jsonl");
         let moved = temp.path().join("移出 记录.jsonl");
@@ -340,13 +333,12 @@ fn returning_over_an_identical_copy_rebuilds_the_original_pending_fragment() {
         fs::rename(&log, &moved).unwrap();
         replace_claude_log(&log, &partial, 3);
         scan(&db, &log, 116);
-        if upgrade {
+        if missing_prefix {
             rusqlite::Connection::open(&db)
                 .unwrap()
                 .execute_batch(
-                    "DROP TABLE claude_prefixes;
-                     DROP TABLE claude_pending;
-                     PRAGMA user_version=7;",
+                    "DELETE FROM claude_prefixes;
+                     DELETE FROM claude_pending;",
                 )
                 .unwrap();
         }

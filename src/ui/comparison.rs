@@ -20,7 +20,6 @@ fn problem(status: ComparisonStatus) -> &'static str {
     match status {
         ComparisonStatus::NotApplicable => "此范围没有可用的上一周期",
         ComparisonStatus::AmbiguousTime => "本地时区变化，无法确定同一截止时间",
-        ComparisonStatus::DailyHistory => "日汇总无法拆分到相同截止时间",
         ComparisonStatus::MissingDays => "部分日期没有记录，无法确认数据覆盖",
         ComparisonStatus::NoPrevious => "上一周期暂无记录",
         ComparisonStatus::NoCurrent => "本期暂无记录",
@@ -140,9 +139,7 @@ fn metric_view(
     let old = metric.value(b);
     let show = !matches!(
         pair.status,
-        ComparisonStatus::NotApplicable
-            | ComparisonStatus::AmbiguousTime
-            | ComparisonStatus::DailyHistory
+        ComparisonStatus::NotApplicable | ComparisonStatus::AmbiguousTime
     );
     let value = |v: Option<u128>| {
         v.filter(|_| show)

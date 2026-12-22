@@ -55,8 +55,6 @@ export struct FeeView {
     total: string,
     recorded: string,
     reference: string,
-    historical: string,
-    history-note: string,
     review-amount: string,
     gaps: [FeeGapRow],
     review-range: string,
@@ -110,8 +108,6 @@ export component FeeDetailsPanel inherits Sheet {
                 spacing: 2px;
                 FeeLine { title: "日志金额"; value: root.data.recorded; }
                 FeeLine { title: "公开 API 单价估算"; value: root.data.reference; }
-                if root.data.historical != "" : FeeLine { title: "历史日汇总"; value: root.data.historical; }
-                if root.data.history-note != "" : Caption { text: root.data.history-note; wrap: word-wrap; }
                 if root.data.review-amount != "" : FeeLine { title: "Codex 自动审查估算"; value: root.data.review-amount; }
             }
             Rule { }

@@ -429,7 +429,7 @@ fn project_markers_are_checked_against_the_exact_hash_even_with_a_warm_cursor() 
 }
 
 #[test]
-fn old_cursors_backfill_without_repricing_and_a_failed_commit_is_retryable() {
+fn session_corrections_do_not_reprice_and_a_failed_commit_is_retryable() {
     for jsonl in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("usage.db");
@@ -458,14 +458,6 @@ fn old_cursors_backfill_without_repricing_and_a_failed_commit_is_retryable() {
         write(ID);
         assert_eq!(collect(&mut store, &path).changes, 1);
         let original = store.report(&Default::default()).unwrap().totals;
-        conn.execute_batch(
-            "DELETE FROM event_attribution; DELETE FROM gemini_attribution;
-             UPDATE sync_cursors SET state=CASE WHEN state LIKE 'jsonl-v1:%'
-             THEN 'jsonl-v1:'||json_remove(substr(state,10),'$.gemini')
-             ELSE json_remove(state,'$.gemini') END;",
-        )
-        .unwrap();
-        assert_eq!(collect(&mut store, &path).changes, 0);
         let key = fingerprint(SOURCE, "session", ID);
         assert_eq!(session(&conn, "a").as_deref(), Some(key.as_str()));
         let generation = version();

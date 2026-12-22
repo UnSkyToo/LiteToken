@@ -34,7 +34,7 @@ fn fixture(path: &Path, total: u64) -> Store {
         .unwrap();
     store
         .connection
-        .execute_batch("INSERT INTO rollout_audits VALUES ('history')")
+        .execute_batch("INSERT INTO rollout_archive_prefixes VALUES ('history',42,123)")
         .unwrap();
     store
 }
@@ -54,7 +54,7 @@ fn check(path: &Path, total: u64) {
     assert!(
         store
             .connection
-            .prepare("SELECT 1 FROM rollout_audits WHERE namespace='history'")
+            .prepare("SELECT 1 FROM rollout_archive_prefixes WHERE namespace='history'")
             .unwrap()
             .exists([])
             .unwrap()
@@ -71,7 +71,7 @@ fn live_wal_snapshot_excludes_inflight_import_and_travels_alone() {
         .connection
         .execute_batch(
             "BEGIN IMMEDIATE; DELETE FROM usage_events; DELETE FROM sync_cursors;
-        DELETE FROM rollout_audits;",
+        DELETE FROM rollout_archive_prefixes;",
         )
         .unwrap();
     assert!(sibling(&live, "-wal").metadata().unwrap().len() > 0);
@@ -163,8 +163,9 @@ fn invalid_or_newer_databases_never_replace_live_usage() {
     fs::write(&bad, b"non-sqlite").unwrap();
     assert!(stage_restore(&live, &bad).is_err());
     for (index, sql) in [
+        "CREATE TABLE unexpected(id INTEGER)",
         "DROP TABLE sync_cursors",
-        "DROP TABLE rollout_audits",
+        "DROP TABLE rollout_archive_prefixes",
         "CREATE TRIGGER unwanted AFTER DELETE ON sync_cursors BEGIN DELETE FROM usage_events; END;",
         "UPDATE usage_events SET input_tokens='invalid'",
         "UPDATE usage_events SET timestamp=9223372036854775807",
@@ -174,12 +175,22 @@ fn invalid_or_newer_databases_never_replace_live_usage() {
         "UPDATE usage_events SET recorded_cost_units='340282366920938463463374607431768211456'",
         "DROP INDEX gemini_by_layer",
         "DROP INDEX usage_by_timestamp; CREATE INDEX usage_by_timestamp ON usage_events(model)",
-        "DROP TABLE gemini_heads; PRAGMA user_version=8",
-        "DROP TABLE claude_prefixes; PRAGMA user_version=8",
-        "DROP INDEX gemini_location_file; PRAGMA user_version=8",
-        "ALTER TABLE usage_events DROP COLUMN source_revision; PRAGMA user_version=7",
-        "DROP TABLE gemini_locations; PRAGMA user_version=7",
-        "DROP INDEX codex_observation_slot; PRAGMA user_version=7",
+        "DROP TABLE gemini_heads",
+        "DROP TABLE claude_prefixes",
+        "DROP INDEX gemini_location_file",
+        "ALTER TABLE usage_events DROP COLUMN source_revision",
+        "DROP TABLE gemini_locations",
+        "DROP INDEX codex_observation_slot",
+        "DROP TABLE report_overview",
+        "DROP TABLE report_owners",
+        "DROP TABLE report_price_ranges",
+        "DROP TRIGGER link_owner",
+        "DROP INDEX codex_directory_gaps",
+        "DROP TABLE codex_directory_context",
+        "PRAGMA application_id=0",
+        "PRAGMA user_version=0",
+        "PRAGMA user_version=2",
+        "PRAGMA user_version=16",
         "PRAGMA user_version=9999",
     ]
     .iter()
@@ -247,33 +258,6 @@ fn restored_projection_is_rebuilt_from_events_without_touching_the_source() {
 }
 
 #[test]
-fn v12_snapshot_can_be_explicitly_restored_without_migrating_the_original() {
-    let root = tempfile::tempdir().unwrap();
-    let old = root.path().join("格式 12.sqlite3");
-    let live = root.path().join("格式 13.sqlite3");
-    fixture(&old, 31)
-        .connection
-        .execute_batch(
-            "DROP TRIGGER link_owner;
-         DROP TRIGGER unlink_owner;
-         DROP TRIGGER revise_owner;
-         DROP TABLE report_owners;
-         DROP TABLE report_price_ranges;
-         DROP INDEX codex_directory_gaps;
-         PRAGMA user_version=12;",
-        )
-        .unwrap();
-    let original = fs::read(&old).unwrap();
-    stage_restore(&live, &old).unwrap();
-    apply_pending(&live).unwrap();
-    check(&live, 31);
-    assert_eq!(fs::read(&old).unwrap(), original);
-    let mut store = Store::open(&live).unwrap();
-    assert_eq!(store.refresh_rollups().unwrap(), 1);
-    assert_eq!(version(&store.connection).unwrap(), migrations::VERSION);
-}
-
-#[test]
 fn rollback_preserves_invalid_cost_in_the_original_without_importing_it() {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("live.sqlite3");
@@ -281,13 +265,13 @@ fn rollback_preserves_invalid_cost_in_the_original_without_importing_it() {
     drop(fixture(&good, 12));
     fixture(&live, 18)
         .connection
-        .execute_batch("UPDATE usage_events SET recorded_cost_units=x'44'; PRAGMA user_version=8")
+        .execute_batch("UPDATE usage_events SET recorded_cost_units=x'44'")
         .unwrap();
     stage_restore(&live, &good).unwrap();
     let original = apply_pending(&live).unwrap().unwrap();
     check(&live, 12);
     let old = Connection::open(&original).unwrap();
-    assert_eq!(version(&old).unwrap(), 8);
+    check_format(&old).unwrap();
     assert_eq!(
         old.query_row("SELECT recorded_cost_units FROM usage_events", [], |r| r
             .get::<_, Vec<u8>>(0))
@@ -297,27 +281,6 @@ fn rollback_preserves_invalid_cost_in_the_original_without_importing_it() {
     drop(old);
     assert!(stage_restore(&live, &original).is_err());
     check(&live, 12);
-}
-
-#[test]
-fn legacy_copy_is_upgraded_in_isolation() {
-    let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("usage.sqlite3");
-    let legacy = dir.path().join("legacy.sqlite3");
-    fixture(&legacy, 26)
-        .connection
-        .execute_batch(
-            "DROP TABLE report_policy; DROP TABLE report_dirty; DROP TABLE report_hourly;
-         DROP TABLE claude_pending; DROP TABLE claude_prefixes; DROP INDEX gemini_location_file;
-         DROP TABLE IF EXISTS event_attribution; DROP TABLE IF EXISTS codex_attribution;
-         DROP TABLE IF EXISTS claude_attribution; PRAGMA user_version=7;",
-        )
-        .unwrap();
-    let bytes = fs::read(&legacy).unwrap();
-    stage_restore(&live, &legacy).unwrap();
-    apply_pending(&live).unwrap();
-    assert_eq!(fs::read(&legacy).unwrap(), bytes);
-    check(&live, 26);
 }
 
 #[test]
@@ -342,29 +305,20 @@ fn substituted_staging_and_inert_files_are_never_applied() {
 }
 
 #[test]
-fn v9_backup_upgrades_in_isolation_and_context_conflicts_survive_restore() {
+fn context_conflicts_survive_restore() {
     let dir = tempfile::tempdir().unwrap();
-    let v9 = dir.path().join("旧版 9.sqlite3");
     let live = dir.path().join("active.sqlite3");
-    let v10 = dir.path().join("新版 10.sqlite3");
-    fixture(&v9, 30)
-        .connection
-        .execute_batch("DROP TABLE codex_directory_context; PRAGMA user_version=9")
-        .unwrap();
-    stage_restore(&live, &v9).unwrap();
-    apply_pending(&live).unwrap();
-    assert_eq!(version(&Connection::open(&v9).unwrap()).unwrap(), 9);
-    let store = Store::open(&live).unwrap();
-    assert_eq!(version(&store.connection).unwrap(), migrations::VERSION);
+    let backup = dir.path().join("上下文 备份.sqlite3");
+    let store = fixture(&live, 30);
     store
         .connection
         .execute_batch(
             "INSERT INTO codex_directory_context VALUES('1234567890abcdef1234567890abcdef','')",
         )
         .unwrap();
-    create(&live, &v10).unwrap();
+    create(&live, &backup).unwrap();
     drop(store);
-    stage_restore(&live, &v10).unwrap();
+    stage_restore(&live, &backup).unwrap();
     apply_pending(&live).unwrap();
     let db = Connection::open(&live).unwrap();
     assert_eq!(
@@ -377,47 +331,12 @@ fn v9_backup_upgrades_in_isolation_and_context_conflicts_survive_restore() {
         ""
     );
     drop(db);
-    Connection::open(&v10)
+    Connection::open(&backup)
         .unwrap()
         .execute_batch("UPDATE codex_directory_context SET directory_key='untrusted'")
         .unwrap();
-    assert!(stage_restore(&live, &v10).is_err());
+    assert!(stage_restore(&live, &backup).is_err());
     assert!(!pending(&live));
-}
-
-#[test]
-fn v8_without_attribution_retains_saved_daily_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("usage.sqlite3");
-    let legacy = dir.path().join("旧汇总.sqlite3");
-    let store = fixture(&legacy, 35);
-    store.connection.execute_batch(
-        "DROP TRIGGER retire_attribution;
-         DROP TRIGGER retire_claude_observation;
-         DROP TRIGGER retire_claude_pending;
-         DROP TRIGGER retire_codex_observation;
-         DROP TABLE event_attribution;
-         DROP TABLE claude_attribution;
-         DROP TABLE codex_attribution;
-         CREATE TABLE imported_daily_usage (
-            date TEXT NOT NULL, app TEXT NOT NULL, model TEXT NOT NULL,
-            records INTEGER NOT NULL, input_tokens INTEGER, fresh_input_tokens INTEGER,
-            output_tokens INTEGER, total_tokens INTEGER, cache_read_tokens INTEGER,
-            cache_write_tokens INTEGER, cost_units TEXT, incomplete INTEGER NOT NULL,
-            preferred INTEGER NOT NULL, PRIMARY KEY(date,app,model)
-         ) WITHOUT ROWID;
-         INSERT INTO imported_daily_usage(date,app,model,records,total_tokens,cost_units,incomplete,preferred)
-           VALUES ('2021-07-01','synthetic','history',-9223372036854775807,-9223372036854775801,'597',0,1);
-         PRAGMA user_version=8;").unwrap();
-    drop(store);
-    stage_restore(&live, &legacy).unwrap();
-    apply_pending(&live).unwrap();
-    let store = Store::open(&live).unwrap();
-    let totals = store.report(&Query::default()).unwrap().totals;
-    assert_eq!((totals.records, totals.total), (2, Some(42)));
-    assert_eq!(totals.historical_records, 1);
-    assert_eq!(version(&store.connection).unwrap(), migrations::VERSION);
-    assert_eq!(version(&Connection::open(&legacy).unwrap()).unwrap(), 8);
 }
 
 #[test]
@@ -459,27 +378,10 @@ fn malformed_request_is_disarmed_and_does_not_block_recovery() {
 }
 
 #[test]
-fn v13_backups_upgrade_in_isolation_and_missing_v14_evidence_is_rejected() {
+fn missing_or_invalid_workspace_evidence_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("格式 13.sqlite3");
     let live = dir.path().join("现有用量.sqlite3");
-    fixture(&source, 73)
-        .connection
-        .execute_batch(
-            "DROP TRIGGER retire_gemini_attribution;
-         DROP TRIGGER retire_antigravity_workspace;
-         DROP INDEX antigravity_sessions;
-         DROP TABLE antigravity_workspaces;
-         DROP TABLE gemini_attribution;
-         DROP TABLE gemini_project_markers;
-         PRAGMA user_version=13;",
-        )
-        .unwrap();
-    let bytes = fs::read(&source).unwrap();
-    stage_restore(&live, &source).unwrap();
-    apply_pending(&live).unwrap();
-    check(&live, 73);
-    assert_eq!(fs::read(&source).unwrap(), bytes);
+    drop(fixture(&live, 73));
     for (i, damage) in [
         "DROP TABLE gemini_attribution",
         "DROP TABLE gemini_project_markers",
@@ -543,8 +445,8 @@ fn attribution_restore_requires_valid_keys_and_matching_evidence() {
          INSERT INTO claude_pending (event_key,origin,fragments,timestamp) VALUES ('partial','file',1,1);
          INSERT INTO claude_attribution VALUES ('partial','file',1,NULL,'');
          INSERT INTO codex_response_observations
-             (observation_key,origin,ordinal,response_id,explicit_thread,legacy,event_key,timestamp)
-             VALUES ('obs','thread',2,'r',1,0,'test-99',1);
+             (observation_key,origin,ordinal,response_id,explicit_thread,event_key,timestamp)
+             VALUES ('obs','thread',2,'r',1,'test-99',1);
          INSERT INTO codex_attribution VALUES ('obs','1234567890abcdef1234567890abcdef',NULL);"
     ).unwrap();
     drop(store);
@@ -596,31 +498,25 @@ fn malformed_text_unreadable_by_real_reports_is_rejected() {
 }
 
 #[test]
-fn v15_upgrades_and_restores_rebuild_both_projections_without_changing_the_input() {
+fn format_one_restore_rebuilds_both_projections_without_changing_input() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("旧格式 15.sqlite3");
+    let source = dir.path().join("格式 1.sqlite3");
     let live = dir.path().join("使用库.sqlite3");
-    let mut old = fixture(&source, 123);
-    old.refresh_rollups().unwrap();
-    old.connection.execute_batch("DROP TABLE report_overview; UPDATE report_policy SET policy='4:old'; PRAGMA user_version=15").unwrap();
-    drop(old);
+    let mut original = fixture(&source, 123);
+    original.refresh_rollups().unwrap();
+    drop(original);
     let bytes = fs::read(&source).unwrap();
     stage_restore(&live, &source).unwrap();
     apply_pending(&live).unwrap();
     assert_eq!(bytes, fs::read(&source).unwrap());
-    for path in [&source, &live] {
-        check(path, 123);
-        let mut writer = Store::open(path).unwrap();
-        assert_eq!(writer.refresh_rollups().unwrap(), 1);
-        assert_eq!(
-            writer
-                .connection
-                .query_row("SELECT sum(records) FROM report_overview", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-        assert_eq!(writer.refresh_rollups().unwrap(), 0);
-        check(path, 123);
+    check(&live, 123);
+    let mut writer = Store::open(&live).unwrap();
+    assert_eq!(writer.refresh_rollups().unwrap(), 1);
+    for table in ["report_hourly", "report_overview"] {
+        let sql = format!("SELECT sum(records) FROM {table}");
+        let count: i64 = writer.connection.query_row(&sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
+    assert_eq!(writer.refresh_rollups().unwrap(), 0);
+    check(&live, 123);
 }

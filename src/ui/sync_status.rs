@@ -18,7 +18,9 @@ pub(super) fn footer(
     report: Option<&Report>,
 ) -> String {
     let mut text = match sync {
-        SyncStatus::IncompatibleDatabase => "数据库版本较新，请用新版 LiteToken 打开。".to_owned(),
+        SyncStatus::IncompatibleDatabase => {
+            "数据库格式不兼容，请使用匹配的 LiteToken 版本。".to_owned()
+        }
         SyncStatus::Searching => "正在查找本地会话日志…".to_owned(),
         SyncStatus::Progress {
             source,
@@ -32,7 +34,6 @@ pub(super) fn footer(
         }
         SyncStatus::Failed => "同步失败，已完成的批次保存在本地，可以重试。".to_owned(),
         SyncStatus::ConfigError => "配置读取失败，重新保存设置后可同步。".to_owned(),
-        SyncStatus::Legacy(message) => message.clone(),
         SyncStatus::Finished(summary) => {
             let mut text = Local
                 .timestamp_opt(summary.checked_at, 0)
@@ -85,7 +86,7 @@ pub(super) fn activity(
     surface: &Surface,
 ) -> String {
     let status = match sync {
-        SyncStatus::IncompatibleDatabase => "数据库版本较新",
+        SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
         SyncStatus::Failed => "同步失败",
         SyncStatus::ConfigError => "配置读取失败",
         SyncStatus::Searching | SyncStatus::Progress { .. } => "正在同步…",
@@ -141,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_come_from_counts_and_legacy_text_is_opaque() {
+    fn diagnostics_come_from_counts() {
         let surface = Surface::default();
         let status = SyncStatus::Finished(SyncSummary {
             checked_at: 100,
@@ -156,12 +157,7 @@ mod tests {
         assert_eq!(activity(&status, None, &surface), "日志读取异常");
         assert!(text.contains("来源冲突 2 条"));
         let incompatible = SyncStatus::IncompatibleDatabase;
-        assert!(footer(&incompatible, None, &surface, None).contains("新版 LiteToken"));
-        assert!(activity(&incompatible, None, &surface).contains("数据库版本较新"));
-        let legacy = SyncStatus::Legacy("older · opaque · summary".into());
-        assert_eq!(
-            footer(&legacy, None, &surface, None),
-            "older · opaque · summary"
-        );
+        assert!(footer(&incompatible, None, &surface, None).contains("匹配的 LiteToken 版本"));
+        assert!(activity(&incompatible, None, &surface).contains("数据库格式不兼容"));
     }
 }

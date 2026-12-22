@@ -20,7 +20,7 @@ pub(in crate::collect::native) fn record_bytes(count: u64) {
 }
 
 #[test]
-fn stable_files_skip_full_hashes_after_restart_and_cursor_upgrade() {
+fn stable_files_skip_full_hashes_after_restart_and_reverify_missing_stamps() {
     let padding = " ".repeat(1024 * 1024);
     let messages = json!({"messages":[gemini_message("one", 10)]});
     let checkpoint = json!({"$set":messages});
@@ -70,8 +70,7 @@ fn stable_files_skip_full_hashes_after_restart_and_cursor_upgrade() {
         let length = text.len() as u64;
         assert_eq!(cold, 2 * length);
         assert_eq!(warm, if trusted { 0 } else { length });
-        // Simulate the pre-stamp cursor, retaining its original digest,
-        // snapshot time, location and observations.
+        // A file with a missing change marker must still verify its saved prefix.
         {
             let mut store = Store::open(&db).unwrap();
             let mut cursor = store.cursor(&key).unwrap().unwrap();
@@ -84,12 +83,12 @@ fn stable_files_skip_full_hashes_after_restart_and_cursor_upgrade() {
             cursor.state = format!("{prefix}{json}");
             store.apply_batch(&key, &cursor, &[]).unwrap();
         }
-        let upgrade = scan(0);
-        assert_eq!(upgrade, length);
+        let recheck = scan(0);
+        assert_eq!(recheck, length);
         let repeat = scan(0);
         assert_eq!(repeat, warm);
         eprintln!(
-            "{name}: size={length}, fingerprint bytes cold={cold}, warm={warm}, upgrade={upgrade}, repeat={repeat}"
+            "{name}: size={length}, fingerprint bytes cold={cold}, warm={warm}, recheck={recheck}, repeat={repeat}"
         );
     }
 }

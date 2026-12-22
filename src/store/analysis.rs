@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::Local;
 use rusqlite::{Connection, ToSql};
 
-use super::{ReportReader, history, migrations, read};
+use super::{ReportReader, read};
 use crate::domain::{
     PriceBasis, Query, ReportVersion, Source, Totals, UsageCursor, UsageDetail, UsageSession,
     fingerprint,
@@ -70,7 +70,6 @@ pub enum Bucket {
     Known(String),
     Unknown,
     Conflict,
-    History,
 }
 
 impl Bucket {
@@ -112,7 +111,6 @@ impl Bucket {
             Self::Unknown => key.is_none(),
             Self::Conflict => key == Some(""),
             Self::Known(selector) => selector.rsplit_once(':') == key.map(|key| (key, source)),
-            Self::History => false,
         }
     }
 }
@@ -162,14 +160,12 @@ impl Entry {
         }
     }
 
-    fn include(&mut self, source: &str, timestamp: Option<i64>, totals: &Totals) {
+    fn include(&mut self, source: &str, at: i64, totals: &Totals) {
         if self.source.as_deref() != Some(source) {
             self.source = None;
         }
-        if let Some(at) = timestamp {
-            self.first = Some(self.first.unwrap_or(at).min(at));
-            self.last = Some(self.last.unwrap_or(at).max(at));
-        }
+        self.first = Some(self.first.unwrap_or(at).min(at));
+        self.last = Some(self.last.unwrap_or(at).max(at));
         merge_totals(&mut self.totals, totals);
     }
 }
@@ -252,7 +248,7 @@ impl ReportReader {
         let mut files = BTreeSet::new();
         // A historical turn can be the only evidence for a directory that
         // no longer appears in threads.cwd or any directly attributed row.
-        if migrations::schema_version(&self.connection)? >= 11 {
+        {
             let mut hints = self.connection.prepare_cached(&format!(
                 "SELECT DISTINCT cursor_key FROM codex_inference_events WHERE directory_key IN ({})",
                 markers(directories.len())
@@ -301,16 +297,13 @@ impl ReportReader {
                 ..Analysis::default()
             }));
         }
-        let schema = migrations::schema_version(&db)?;
         if selection.review {
             let mut page = Analysis::default();
-            if schema >= 12 {
-                super::codex_lineage::reviews(&db, selection.page, &mut page)?;
-            }
+            super::codex_lineage::reviews(&db, selection.page, &mut page)?;
             db.commit()?;
             return Ok(Some(page));
         }
-        // Proof and history tables can also be edited in an explicitly
+        // Proof tables can also be edited in an explicitly
         // supplied library database. Such edits may not have gone through
         // the desktop writer's generation increment.
         let changes = (
@@ -354,15 +347,9 @@ impl ReportReader {
         // DDL is transactional. Keep the previous descriptor alive until
         // commit, including during cancellation, SQL errors and interruption.
         spill::clear(&db)?;
-        let saved = if history::has_saved_history(&db)? {
-            history::saved_history(&db, query)?
-        } else {
-            Vec::new()
-        };
         let infer_directories = !selection.confirmed_only
             && (selection.dimension == Dimension::Directory || selection.directory.is_some());
-        let workspace = schema >= 14
-            && infer_directories
+        let workspace = infer_directories
             && query
                 .source
                 .as_deref()
@@ -377,11 +364,8 @@ impl ReportReader {
             query,
             version,
             selection,
-            saved: &saved,
-            schema,
             workspace,
-            infer: schema >= 10
-                && infer_directories
+            infer: infer_directories
                 && query
                     .source
                     .as_deref()
@@ -390,7 +374,7 @@ impl ReportReader {
         // A missing session with no recovery evidence cannot get a path.
         // With no eligible gaps, even a large direct-only query needs no
         // global uniqueness join. This probe runs on the same snapshot.
-        if scan.infer && schema >= 13 {
+        if scan.infer {
             scan.infer = db
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM event_attribution INDEXED BY codex_directory_gaps
@@ -410,7 +394,7 @@ impl ReportReader {
         {
             return Ok(None);
         }
-        if schema >= 12 && selection.dimension == Dimension::Directory {
+        if selection.dimension == Dimension::Directory {
             result.pending_reviews = db.query_row(
                 "SELECT count(*) FROM codex_review WHERE confirmed=0",
                 [],
@@ -601,8 +585,6 @@ struct Scan<'a> {
     query: &'a Query,
     version: ReportVersion,
     selection: &'a Selection,
-    saved: &'a [history::SavedDay],
-    schema: u32,
     infer: bool,
     workspace: bool,
 }
@@ -650,25 +632,14 @@ impl Scan<'_> {
     fn event_query<'a>(
         &'a self,
         bounds: &'a (i64, i64),
-        all_models: bool,
         ranges: &'a [(i64, i64)],
     ) -> (String, Vec<&'a dyn ToSql>) {
         let selection = self.selection;
         let details = selection.session.is_some();
-        let (directory, inferred) = if self.infer && self.schema >= 12 {
+        let (directory, inferred) = if self.infer {
             (
                 "COALESCE(directory_key,sole_directory,hint_directory,recovered_directory)",
                 "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,recovered_kind,0) END",
-            )
-        } else if self.infer && self.schema >= 11 {
-            (
-                "COALESCE(directory_key,sole_directory,hint_directory)",
-                "CASE WHEN sole_directory IS NOT NULL THEN 1 ELSE coalesce(hint_kind,0) END",
-            )
-        } else if self.infer {
-            (
-                "COALESCE(directory_key, sole_directory)",
-                "sole_directory IS NOT NULL",
             )
         } else {
             ("directory_key", "0")
@@ -684,14 +655,13 @@ impl Scan<'_> {
         };
         // Only a validated owner in a retained segment can fill a missing
         // session within a directory. Agreement and review are path-only.
-        let session = if self.infer && self.schema >= 12 {
+        let session = if self.infer {
             "COALESCE(session_key,CASE WHEN recovered_kind=4 THEN recovered_session END)"
         } else {
             "session_key"
         };
         let column = match selection.dimension {
             _ if details => "event_key",
-            _ if self.schema < 9 => "NULL",
             Dimension::Directory => directory,
             Dimension::Session => session,
         };
@@ -722,46 +692,38 @@ impl Scan<'_> {
         } else {
             sql.push_str("intervals CROSS JOIN usage_events INDEXED BY usage_by_timestamp");
         }
-        if self.schema >= 9 {
-            sql.push_str(" LEFT JOIN main.event_attribution USING(source, event_key)");
-        }
+        sql.push_str(" LEFT JOIN main.event_attribution USING(source, event_key)");
         if self.workspace {
             sql.push_str(super::workspaces::JOIN);
         }
         if self.infer {
             sql.push_str(SINGLE_DIRECTORY);
-            if self.schema >= 11 {
-                sql.push_str(EXTRA_DIRECTORIES);
-                if selection.exclude_agents {
-                    sql.push_str(" AND hint_kind=2");
-                }
-                if self.schema >= 12 {
-                    sql.push_str(super::codex_lineage::DIRECTORIES);
-                    if selection.exclude_agents {
-                        sql.push_str(" AND recovered_kind<>5");
-                    }
-                }
+            sql.push_str(EXTRA_DIRECTORIES);
+            if selection.exclude_agents {
+                sql.push_str(" AND hint_kind=2");
+            }
+            sql.push_str(super::codex_lineage::DIRECTORIES);
+            if selection.exclude_agents {
+                sql.push_str(" AND recovered_kind<>5");
             }
         }
         if ranges.is_empty() {
             sql.push_str(" WHERE 1");
-            args = read::filter_events(&mut sql, self.query, bounds, !all_models);
+            args = read::filter_events(&mut sql, self.query, bounds);
         } else {
             sql.push_str(" WHERE timestamp BETWEEN lo AND hi");
-            read::filter_names(&mut sql, self.query, !all_models, &mut args);
+            read::filter_names(&mut sql, self.query, &mut args);
         }
         // Filter before sorting so a drill-down doesn't materialize other
-        // directories' sessions. Legacy events all lack evidence.
+        // directories' sessions.
         for (field, filter) in [
             (directory, &selection.directory),
             (session, &selection.session),
         ] {
-            let field = if self.schema >= 9 { field } else { "NULL" };
             match filter {
                 None => {}
                 Some(Bucket::Unknown) => sql.push_str(&format!(" AND {field} IS NULL")),
                 Some(Bucket::Conflict) => sql.push_str(&format!(" AND {field} = ''")),
-                Some(Bucket::History) => sql.push_str(" AND 0"),
                 Some(Bucket::Known(selector)) => {
                     sql.push_str(&format!(" AND {field} || ':' || source = ?"));
                     args.push(selector);
@@ -785,18 +747,12 @@ impl Scan<'_> {
     ) -> rusqlite::Result<bool> {
         let selection = self.selection;
         let details = selection.session.is_some();
-        let global = !details && selection.directory.is_none();
-        // A local record in any model supersedes a non-preferred history
-        // day. Keep such records until the local day has been accounted for.
-        let all_models = global && !self.saved.is_empty();
-        let preferences = read::day_preferences(self.saved);
-        let mut local_days = BTreeSet::new();
         let bounds = read::timestamp_bounds(self.query);
         let interior = interior(bounds);
         let mut ranges = Vec::new();
-        if details && self.schema >= 13 {
+        if details {
             ranges = self.detail_ranges(db, bounds)?;
-        } else if !details && self.schema >= 13 && self.saved.is_empty() {
+        } else {
             match self.hourly(db, result, groups, should_yield)? {
                 hourly::Outcome::Complete(hours) if hours.is_empty() => {
                     return Ok(true);
@@ -817,7 +773,7 @@ impl Scan<'_> {
                 }
             }
         }
-        let (sql, args) = self.event_query(&bounds, all_models, &ranges);
+        let (sql, args) = self.event_query(&bounds, &ranges);
         let mut statement = db.prepare_cached(&sql)?;
         let mut rows = statement.query(args.as_slice())?;
         let mut pricing = PagePricing::new(self.version.review_luna);
@@ -829,35 +785,15 @@ impl Scan<'_> {
             }
             let source = row.get_ref(1)?.as_str()?;
             let timestamp = row.get(0)?;
-            if !preferences.is_empty() || !interior.contains(&timestamp) {
+            if !interior.contains(&timestamp) {
                 let Some(date) = read::local_date(&Local, timestamp) else {
                     continue;
                 };
                 if !read::in_range(self.query, date) {
                     continue;
                 }
-                if let Some((app, preferred)) = preferences
-                    .get(&date)
-                    .and_then(|apps| apps.get_key_value(source))
-                {
-                    if *preferred {
-                        continue;
-                    }
-                    if global {
-                        local_days.insert((date, *app));
-                    }
-                }
             }
             let model = row.get_ref(2)?.as_str_or_null()?;
-            if all_models
-                && self
-                    .query
-                    .model
-                    .as_deref()
-                    .is_some_and(|m| m != model.unwrap_or_default())
-            {
-                continue;
-            }
             let (tokens, reported_read) = read::event_tokens(row, source)?;
             let price = pricing.price(source, model, tokens, read::recorded_cost(row)?);
             let mut totals = event_totals(
@@ -920,28 +856,10 @@ impl Scan<'_> {
             }
             let key = row.get_ref(10)?.as_str_or_null()?;
             let entry = groups.entry(db, &mut result.rows, key, source)?;
-            entry.include(source, Some(timestamp), &totals);
+            entry.include(source, timestamp, &totals);
             if let Some(method) = method {
                 entry.inferred_records += 1;
                 entry.inference_counts[method as usize] += 1;
-            }
-        }
-        if global {
-            let mut history = None;
-            for (index, day) in self.saved.iter().enumerate() {
-                if index.is_multiple_of(128) && should_yield() {
-                    return Ok(false);
-                }
-                if !local_days.contains(&(day.date, day.app.as_str()))
-                    && self.query.model.as_ref().is_none_or(|m| m == &day.model)
-                {
-                    history
-                        .get_or_insert_with(|| Entry::new(Bucket::History, &day.app))
-                        .include(&day.app, None, &day.totals);
-                }
-            }
-            if let Some(history) = history {
-                result.rows.push(history);
             }
         }
         Ok(true)

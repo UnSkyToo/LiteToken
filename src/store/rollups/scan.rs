@@ -2,12 +2,9 @@
 //! events, just complete hours, or disjoint ranges from both.
 use super::{RAW, current, hour_usage, limits};
 use crate::domain::{Query, Totals};
-use crate::store::{
-    migrations,
-    read::{
-        EVENT_COLUMNS, event_usage, filter_events, filter_names, in_range, local_date,
-        local_date_and_offset, small_source_model, source_model_range, timestamp_bounds,
-    },
+use crate::store::read::{
+    EVENT_COLUMNS, event_usage, filter_events, filter_names, in_range, local_date,
+    local_date_and_offset, small_source_model, source_model_range, timestamp_bounds,
 };
 use chrono::{NaiveDate, TimeZone};
 use rusqlite::{Connection, ToSql};
@@ -16,11 +13,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy)]
 pub(in crate::store) enum Read {
     Coverage,
-    Usage {
-        review_luna: bool,
-        all_models: bool,
-        by_hour: bool,
-    },
+    Usage { review_luna: bool, by_hour: bool },
 }
 
 enum Plan {
@@ -33,22 +26,8 @@ enum Plan {
 }
 
 impl Read {
-    fn by_model(self) -> bool {
-        matches!(
-            self,
-            Self::Usage {
-                all_models: false,
-                ..
-            }
-        )
-    }
-
-    fn plan(self, db: &Connection, query: &Query) -> rusqlite::Result<Plan> {
-        if migrations::schema_version(db)? < 8 {
-            return Ok(Plan::Events);
-        }
-        // History can require a check for local events of other models.
-        if (self.by_model() || query.model.is_none()) && small_source_model(db, query)? {
+    fn plan(db: &Connection, query: &Query) -> rusqlite::Result<Plan> {
+        if small_source_model(db, query)? {
             return Ok(Plan::Selected);
         }
         if !current(db)? {
@@ -82,7 +61,7 @@ impl Read {
             scanned += 1;
             scanned.is_multiple_of(128) && should_yield()
         };
-        let mut plan = self.plan(db, query)?;
+        let mut plan = Self::plan(db, query)?;
         let review_luna = matches!(
             self,
             Self::Usage {
@@ -145,7 +124,7 @@ impl Read {
                     emit(date, limits(hour).0, source, "", &Totals::default(), false);
                 } else {
                     let model = row.get_ref(2)?.as_str()?;
-                    if (!self.by_model() || query.model.as_deref().is_none_or(|name| name == model))
+                    if query.model.as_deref().is_none_or(|name| name == model)
                         && let Some((usage, review)) = hour_usage(row, review_luna)?
                     {
                         emit(date, limits(hour).0, source, model, &usage, review);
@@ -222,12 +201,12 @@ impl Read {
                 // entire selected range for each individual fallback hour.
                 sql.push_str(" FROM usage_events INDEXED BY usage_by_timestamp WHERE timestamp BETWEEN ? AND ?");
                 let mut args = Vec::new();
-                filter_names(&mut sql, query, self.by_model(), &mut args);
+                filter_names(&mut sql, query, &mut args);
                 args
             }
             Plan::Events => {
                 sql.push_str(" FROM usage_events WHERE 1");
-                filter_events(&mut sql, query, bounds, self.by_model())
+                filter_events(&mut sql, query, bounds)
             }
         };
         (sql, filters)
@@ -268,7 +247,6 @@ mod tests {
         .unwrap();
         let read = Read::Usage {
             review_luna: false,
-            all_models: false,
             by_hour: false,
         };
         let day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
@@ -296,7 +274,7 @@ mod tests {
             model: Some("rare".into()),
             ..query
         };
-        assert!(matches!(read.plan(db, &rare).unwrap(), Plan::Selected));
+        assert!(matches!(Read::plan(db, &rare).unwrap(), Plan::Selected));
         assert_eq!(store.report(&rare).unwrap().totals.records, 7);
     }
 }

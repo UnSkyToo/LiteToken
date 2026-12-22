@@ -163,7 +163,7 @@ fn bad_locations_do_not_hide_counts_or_accept_the_project_root() {
 }
 
 #[test]
-fn unchanged_sources_replay_old_cursors_and_conflicting_copies_do_not_reassign_usage() {
+fn unchanged_sources_and_conflicting_copies_do_not_reassign_usage() {
     let root = tempfile::tempdir().unwrap();
     let messages = root.path().join("storage/message/s");
     fs::create_dir_all(&messages).unwrap();
@@ -192,12 +192,6 @@ fn unchanged_sources_replay_old_cursors_and_conflicting_copies_do_not_reassign_u
         let mut store = Store::open(&usage).unwrap();
         assert_eq!(scan(root.path(), &mut store).changes, 4);
     }
-    reader
-        .execute_batch(
-            "DELETE FROM event_attribution;
-         UPDATE sync_cursors SET guard=replace(guard,'fees-v5:', 'fees-v3:');",
-        )
-        .unwrap();
     let mut store = Store::open(&usage).unwrap();
     scan(root.path(), &mut store);
     assert_eq!(observed(&reader, "db"), expected(Some(A)));
@@ -234,7 +228,7 @@ fn amount(reader: &Connection, id: &str) -> (String, i64) {
 }
 
 #[test]
-fn console_fees_replay_v4_snapshots_without_duplicating_usage() {
+fn console_fees_keep_explicit_zero_and_provider_prices_without_duplicates() {
     let root = tempfile::tempdir().unwrap();
     let messages = root.path().join("合成 用量/storage/message/s");
     fs::create_dir_all(&messages).unwrap();
@@ -262,22 +256,6 @@ fn console_fees_replay_v4_snapshots_without_duplicating_usage() {
     let mut store = Store::open(&usage).unwrap();
     let reader = Connection::open(&usage).unwrap();
     assert_eq!(scan(&path, &mut store).changes, 2);
-    // The old adapter discarded the zero and stored only the bare route ID.
-    reader.execute_batch(
-        "UPDATE sync_cursors SET guard=replace(guard,'fees-v5:', 'fees-v4:');
-         UPDATE usage_events SET recorded_cost_units=NULL,model=replace(model,'opencode/','');
-         UPDATE opencode_observations SET recorded_cost_units=NULL,model=replace(model,'opencode/','');",
-    ).unwrap();
-    store.refresh_rollups().unwrap();
-    assert_eq!(
-        store
-            .report(&Query::default())
-            .unwrap()
-            .totals
-            .priced_records,
-        0
-    );
-    assert_eq!(scan(&path, &mut store).changes, 2);
     assert_eq!(amount(&reader, "free").0, "0");
     let report = store.report(&Query::default()).unwrap();
     assert_eq!(report.totals.records, 2);
@@ -292,7 +270,7 @@ fn console_fees_replay_v4_snapshots_without_duplicating_usage() {
 }
 
 #[test]
-fn evidence_upgrade_never_reprices_an_unchanged_copy_when_its_peer_is_offline() {
+fn an_unchanged_copy_keeps_its_offline_peers_price() {
     for sqlite in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let usage = root.path().join("usage.sqlite");
@@ -326,12 +304,7 @@ fn evidence_upgrade_never_reprices_an_unchanged_copy_when_its_peer_is_offline() 
         let before = store.report(&Query::default()).unwrap();
         assert_eq!(before.totals.total, Some(22));
         let cost = amount(&reader, "m");
-        reader
-            .execute_batch(
-                "DELETE FROM event_attribution;
-            UPDATE sync_cursors SET guard=replace(guard,'fees-v5:', 'fees-v3:');",
-            )
-            .unwrap();
+        reader.execute("DELETE FROM sync_cursors", []).unwrap();
         assert_eq!(scan(&sources[0], &mut store).changes, 0);
         assert_eq!(store.report(&Query::default()).unwrap(), before);
         assert_eq!(amount(&reader, "m"), cost);

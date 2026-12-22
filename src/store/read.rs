@@ -1,15 +1,10 @@
 //! Read-only SQL and snapshot boundaries for overview, tray and details.
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike};
-use rusqlite::{Connection, OpenFlags, Row, ToSql, params_from_iter};
+use rusqlite::{Connection, OpenFlags, Row, ToSql};
 
-use super::{
-    ReportReader, comparison::Windows, decode_count, details, history, migrations, rollups,
-};
+use super::{ReportReader, comparison::Windows, decode_count, details, rollups, schema};
 use crate::domain::{
     PriceBasis, Query, Report, ReportVersion, Source, SourceCoverage, SourceCoverages, Tokens,
     Totals, UsageOptions, UsagePage, UsagePosition, UsagePrice,
@@ -28,8 +23,7 @@ pub(super) const EVENT_COLUMNS: &str =
                             cache_read_tokens, cache_write_tokens, cache_write_extended_tokens,
                             recorded_cost_units";
 
-// Seek past a whole tool on the leading column of (source, model). This
-// also discovers legacy tools that aren't among today's built-in sources.
+// Seek directly to the next tool in (source, model).
 const DISTINCT_TOOLS: &str = "WITH RECURSIVE tools(app) AS (
     SELECT min(source) FROM usage_events
     UNION ALL
@@ -43,7 +37,8 @@ impl ReportReader {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        migrations::schema_version(&connection)?;
+        schema::require_current(&connection)?;
+        schema::require_layout(&connection)?;
         Ok(Self::from_connection(connection))
     }
 
@@ -194,9 +189,8 @@ pub(super) fn coverage_in_timezone(
     if should_yield() {
         return Ok(None);
     }
-    let mut scanned = 0usize;
     let snapshot = connection.unchecked_transaction()?;
-    migrations::schema_version(&snapshot)?;
+    schema::require_current(&snapshot)?;
     let mut totals = [SourceCoverage::default(); Source::ALL.len()];
     if !rollups::Read::Coverage.visit(
         &snapshot,
@@ -208,19 +202,6 @@ pub(super) fn coverage_in_timezone(
     )? || should_yield()
     {
         return Ok(None);
-    }
-    if history::has_saved_history(&snapshot)? {
-        let mut statement =
-            snapshot.prepare_cached("SELECT DISTINCT app, date FROM imported_daily_usage")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            scanned += 1;
-            if scanned.is_multiple_of(128) && should_yield() {
-                return Ok(None);
-            }
-            let source = row.get_ref(0)?.as_str()?;
-            include_coverage(&mut totals, source, history::parse_date(row, 1)?, dates);
-        }
     }
     snapshot.commit()?;
     Ok(Some(totals))
@@ -299,20 +280,11 @@ pub(super) fn snapshot_version(
     db: &Connection,
     review_luna: bool,
 ) -> rusqlite::Result<ReportVersion> {
-    // Check the file format on this read snapshot too. A compatible read-only
-    // connection can predate the migration, or outlive a newer writer.
-    let schema = migrations::schema_version(db)?;
-    let (database, generation) = if schema >= 7 {
-        db.prepare_cached("SELECT database_id, generation FROM report_version WHERE singleton=1")?
-            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?
-    } else {
-        // Old snapshots have no persisted generation. A negative schema tag
-        // separates these reads from the subsequently upgraded database.
-        (
-            -(schema as i64),
-            db.pragma_query_value(None, "data_version", |row| row.get(0))?,
-        )
-    };
+    // The writer can change after a reader opens. Check the same snapshot.
+    schema::require_current(db)?;
+    let (database, generation) = db
+        .prepare_cached("SELECT database_id, generation FROM report_version WHERE singleton=1")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(ReportVersion {
         zone: local_zone(),
         database,
@@ -395,41 +367,26 @@ fn read_range(
     } else {
         query
     };
-    let has_saved_history = history::has_saved_history(connection)?;
-    let history = if has_saved_history {
-        history::saved_history(connection, range)?
-    } else {
-        Vec::new()
-    };
-    if (has_saved_history || query.source.is_some() || query.model.is_some()) && should_yield() {
+    if (query.source.is_some() || query.model.is_some()) && should_yield() {
         return Ok(None);
     }
-    let preferences = day_preferences(&history);
-    let mut local_days = BTreeSet::new();
     let mut result = ReportBuilder::new(codex_review_luna);
     let by_hour = !hourly.is_empty();
-    let mut include = |date, timestamp, app: &str, model: &str, totals: &Totals, review| {
+    let include = |date, timestamp, app: &str, model: &str, totals: &Totals, review| {
         if let Some(pair) = &mut windows {
             pair.add(date, timestamp, app, model, totals);
             if !in_range(query, date) {
                 return;
             }
         }
-        if !hourly.is_empty() {
-            if let Some(local) = timestamp.and_then(|ts| timezone.timestamp_opt(ts, 0).single()) {
-                merge_totals(&mut hourly[local.hour() as usize], totals);
-            } else {
-                // Never distribute an undated daily sum across clock hours.
-                hourly.clear();
-            }
+        if by_hour && let Some(local) = timezone.timestamp_opt(timestamp, 0).single() {
+            merge_totals(&mut hourly[local.hour() as usize], totals);
         }
         result.add(date, app, model, totals, review);
     };
     let usage = rollups::Read::Usage {
         review_luna: codex_review_luna,
         by_hour,
-        // A local model hidden by the filter can still supersede a saved day.
-        all_models: !history.is_empty(),
     };
     if !usage.visit(
         connection,
@@ -437,39 +394,15 @@ fn read_range(
         timezone,
         &cutoffs,
         &mut should_yield,
-        |date, timestamp, source_id, model, totals, review| {
-            if let Some((app, prefer_history)) = preferences
-                .get(&date)
-                .and_then(|apps| apps.get_key_value(source_id))
-            {
-                if *prefer_history {
-                    return;
-                }
-                local_days.insert((date, *app));
-            }
-            if matches_filter(query.model.as_deref(), model) {
-                include(date, Some(timestamp), source_id, model, totals, review);
-            }
-        },
+        include,
     )? {
         return Ok(None);
     }
 
-    for (i, day) in history.iter().enumerate() {
-        if i.is_multiple_of(128) && should_yield() {
-            return Ok(None);
-        }
-        if !local_days.contains(&(day.date, day.app.as_str()))
-            && matches_filter(query.model.as_deref(), &day.model)
-        {
-            include(day.date, None, &day.app, &day.model, &day.totals, false);
-        }
-    }
     if should_yield() {
         return Ok(None);
     }
-    let (model_names, source_names) =
-        available_names(connection, has_saved_history, query.source.as_deref())?;
+    let (model_names, source_names) = available_names(connection, query.source.as_deref())?;
     let mut report = result.finish(query.group, model_names, source_names);
     report.hourly = hourly;
     if let Some(comparison) = comparison {
@@ -478,22 +411,8 @@ fn read_range(
     Ok(Some(report))
 }
 
-pub(super) fn day_preferences(
-    history: &[history::SavedDay],
-) -> BTreeMap<NaiveDate, BTreeMap<&str, bool>> {
-    let mut preferences = BTreeMap::<NaiveDate, BTreeMap<&str, bool>>::new();
-    for day in history {
-        preferences
-            .entry(day.date)
-            .or_default()
-            .insert(&day.app, day.preferred);
-    }
-    preferences
-}
-
 // SQLite can seek (source, model) for a model-only filter if we supply
-// the leading key. Step directly to the next distinct source, including
-// any legacy source names, without scanning all entries for each tool.
+// the leading key. Step directly to each distinct source without a full scan.
 pub(super) fn source_model_range<'a>(sql: &mut String, query: &'a Query) -> Vec<&'a dyn ToSql> {
     let mut args: Vec<&dyn ToSql> = Vec::new();
     sql.push_str(" FROM ");
@@ -545,28 +464,26 @@ pub(super) fn filter_events<'a>(
     sql: &mut String,
     query: &'a Query,
     bounds: &'a (i64, i64),
-    by_model: bool,
 ) -> Vec<&'a dyn ToSql> {
     let mut arguments: Vec<&dyn ToSql> = Vec::with_capacity(7);
     if query.start.is_some() || query.end.is_some() {
         sql.push_str(" AND timestamp BETWEEN ? AND ?");
         arguments.extend([&bounds.0 as &dyn ToSql, &bounds.1]);
     }
-    filter_names(sql, query, by_model, &mut arguments);
+    filter_names(sql, query, &mut arguments);
     arguments
 }
 
 pub(super) fn filter_names<'a>(
     sql: &mut String,
     query: &'a Query,
-    by_model: bool,
     arguments: &mut Vec<&'a dyn ToSql>,
 ) {
     if let Some(source) = &query.source {
         sql.push_str(" AND source = ?");
         arguments.push(source);
     }
-    if by_model && let Some(model) = &query.model {
+    if let Some(model) = &query.model {
         if model.is_empty() {
             sql.push_str(" AND (model IS NULL OR model = '')");
         } else {
@@ -629,7 +546,6 @@ pub(super) fn event_usage(
 
 fn available_names(
     connection: &Connection,
-    has_saved_history: bool,
     source: Option<&str>,
 ) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
     // Display all model options independently of the selected date. Jump
@@ -646,26 +562,10 @@ fn available_names(
             FROM names WHERE name IS NOT NULL
         ) SELECT name FROM names WHERE name IS NOT NULL"
     ))?;
-    let mut model_names = models
+    let model_names = models
         .query_map([source], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let mut source_names: BTreeSet<_> = Source::ALL.iter().map(|s| s.id().to_owned()).collect();
-    if has_saved_history {
-        let model_query = if source.is_some() {
-            "SELECT DISTINCT model FROM imported_daily_usage WHERE app = ?1"
-        } else {
-            "SELECT DISTINCT model FROM imported_daily_usage"
-        };
-        let mut imported_models = connection.prepare_cached(model_query)?;
-        for name in imported_models.query_map(params_from_iter(source), |row| row.get(0))? {
-            model_names.insert(name?);
-        }
-        let mut imported_sources =
-            connection.prepare_cached("SELECT DISTINCT app FROM imported_daily_usage")?;
-        for name in imported_sources.query_map([], |row| row.get(0))? {
-            source_names.insert(name?);
-        }
-    }
+    let source_names: BTreeSet<_> = Source::ALL.iter().map(|s| s.id().to_owned()).collect();
     Ok((
         model_names.into_iter().collect(),
         source_names.into_iter().collect(),
@@ -674,10 +574,6 @@ fn available_names(
 
 pub(super) fn in_range(query: &Query, date: NaiveDate) -> bool {
     query.start.is_none_or(|start| date >= start) && query.end.is_none_or(|end| date <= end)
-}
-
-fn matches_filter(filter: Option<&str>, value: &str) -> bool {
-    filter.is_none_or(|filter| filter == value)
 }
 
 pub(super) fn timestamp_bounds(query: &Query) -> (i64, i64) {

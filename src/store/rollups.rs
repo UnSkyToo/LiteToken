@@ -23,16 +23,16 @@ const RECORDED: i64 = 1;
 const REVIEW_FREE: i64 = 2;
 const REVIEW_LUNA: i64 = 3;
 // Partition rows with a known cache denominator from incomplete rows so a
-// missing read count never biases the ratio. Older builds reject policy 2.
+// missing read count never biases the ratio.
 const CACHE_SAMPLE: i64 = 4;
 // Two price bits, one sample bit, then the ownership partition. Partition
 // zero remains available for explicitly late links to unassigned events.
 pub(super) const PART_SHIFT: u32 = 3;
 
-// The rate table has a published date. Advance the format tag when changing
-// calculation semantics independently of a rate update.
+// Keep the first release at policy 1. Rate changes invalidate summaries
+// independently through the price table date.
 fn policy() -> String {
-    format!("5:{PRICE_TABLE_DATE}")
+    format!("1:{PRICE_TABLE_DATE}")
 }
 
 pub(super) fn current(db: &Connection) -> rusqlite::Result<bool> {
@@ -393,6 +393,5 @@ fn totals(row: &Row<'_>, basis: i64) -> rusqlite::Result<Totals> {
             missing_rate: row.get::<_, i64>(16)? as u64,
         },
         incomplete: row.get(17)?,
-        ..Totals::default()
     })
 }

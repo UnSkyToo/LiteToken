@@ -115,3 +115,12 @@ BEGIN
                                      (NEW.timestamp/3600 - (NEW.timestamp%3600 < 0))
         ON CONFLICT DO NOTHING;
 END;
+
+CREATE TRIGGER IF NOT EXISTS report_attribution_added AFTER INSERT ON event_attribution
+BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS report_attribution_removed AFTER DELETE ON event_attribution
+BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS report_attribution_changed AFTER UPDATE ON event_attribution
+WHEN (OLD.source, OLD.event_key, OLD.session_key, OLD.directory_key) IS NOT
+     (NEW.source, NEW.event_key, NEW.session_key, NEW.directory_key)
+BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;

@@ -60,7 +60,7 @@ def generate(root):
 
 
 def verify(root):
-    database = root / "LiteToken" / "usage.sqlite3"
+    database = root / "LiteToken" / "litetoken.sqlite3"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         # Reverse the sign-bit shift for the small unsigned fixture values.
         results = db.execute(
@@ -79,8 +79,9 @@ def verify(root):
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite integrity check failed")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != 16:
-            raise ValueError(f"Unexpected usage database version {version}")
+        app_id = db.execute("PRAGMA application_id").fetchone()[0]
+        if version != 1 or app_id != int.from_bytes(b"LTKN", "big"):
+            raise ValueError(f"Unexpected usage database format {version}, ID {app_id}")
         if db.execute("SELECT 1 FROM report_dirty LIMIT 1").fetchone():
             raise ValueError("Incomplete hourly maintenance")
         # Both fixture models use reference pricing, with one policy
@@ -109,7 +110,7 @@ def verify(root):
         ).fetchall()
         if overview != [(*row, expected_costs[row[0]]) for row in expected]:
             raise ValueError(f"Incorrect overview totals: {overview}")
-        if not db.execute("SELECT 1 FROM report_policy WHERE policy LIKE '5:%'").fetchone():
+        if not db.execute("SELECT 1 FROM report_policy WHERE policy LIKE '1:%'").fetchone():
             raise ValueError("Unexpected hourly policy")
         ownership = db.execute(
             "SELECT source, sum(events), sum(linked) FROM report_owners "

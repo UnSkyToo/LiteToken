@@ -15,19 +15,16 @@ mod codex_lineage;
 mod comparison;
 mod details;
 pub mod export;
-mod history;
-mod migrations;
 mod native;
 mod read;
 mod rollouts;
 mod rollups;
+mod schema;
 mod workspaces;
 mod write;
 
 use read::report_in_timezone;
-pub(crate) use rollouts::{LegacyCodexCursor, RolloutIdentity, SavedRollout};
-// Kept for existing library clients. The desktop uses reporting directly.
-pub use crate::reporting::{daily_buckets, period_buckets};
+pub(crate) use rollouts::{RolloutIdentity, SavedRollout};
 
 pub struct Store {
     connection: Connection,
@@ -44,7 +41,7 @@ pub(crate) struct UsageBatch<'a>(Transaction<'a>);
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let mut connection = Connection::open(path)?;
-        migrations::initialize(&mut connection)?;
+        schema::initialize(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -85,7 +82,7 @@ impl Store {
     }
 
     pub(crate) fn begin_batch(&mut self) -> rusqlite::Result<UsageBatch<'_>> {
-        // Fragment and migration batches inspect existing rows before updating
+        // Fragment and replay batches inspect existing rows before updating
         // them. Acquire the writer role before taking a WAL read snapshot.
         Ok(UsageBatch(self.connection.transaction_with_behavior(
             TransactionBehavior::Immediate,

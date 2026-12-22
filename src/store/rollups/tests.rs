@@ -92,7 +92,7 @@ fn tray_local_hours_match_the_day_before_and_after_maintenance() {
 
 #[test]
 #[ignore = "release comparison of 432 queries before and after hourly maintenance"]
-fn history_and_live_edits_agree_for_every_report_filter_combination() {
+fn live_edits_agree_for_every_report_filter_combination() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let events = (0..4000)
         .map(|i| {
@@ -122,16 +122,6 @@ fn history_and_live_edits_agree_for_every_report_filter_combination() {
     store
         .apply_batch("fixture", &Cursor::default(), &events)
         .unwrap();
-    store.connection.execute_batch(
-        "CREATE TABLE imported_daily_usage (
-            date, app, model, records, input_tokens, fresh_input_tokens, output_tokens,
-            total_tokens, cache_read_tokens, cache_write_tokens, cost_units, incomplete, preferred
-         );
-         INSERT INTO imported_daily_usage(date, app, model, records, total_tokens, cost_units, incomplete, preferred)
-         VALUES ('1970-01-01','codex','legacy',-9223372036854775807,-9223372036854775800,'101',1,1),
-                ('1970-01-02','codex','legacy',-9223372036854775807,-9223372036854775800,'102',1,0),
-                ('1970-01-04','other','legacy',-9223372036854775807,-9223372036854775800,'103',1,0);"
-    ).unwrap();
     store.refresh_rollups().unwrap();
     store
         .connection
@@ -146,7 +136,7 @@ fn history_and_live_edits_agree_for_every_report_filter_combination() {
             for model in [
                 None,
                 Some(""),
-                Some("legacy"),
+                Some("gpt-5.4"),
                 Some(CODEX_AUTO_REVIEW_MODEL),
             ] {
                 for bounded in [true, false] {
@@ -257,47 +247,26 @@ fn an_hour_that_revisits_the_previous_month_is_counted_by_event() {
 }
 
 #[test]
-fn v7_upgrade_replaces_generation_only_triggers_atomically() {
+fn reopen_preserves_generation_and_event_triggers() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("版本 7.db");
+    let path = dir.path().join("小时 汇总.db");
     let mut store = Store::open(&path).unwrap();
     store
         .apply_batch("file", &Cursor::default(), &[event("a", 0, "gpt-5.4")])
         .unwrap();
     let expected = store.report(&Query::default()).unwrap();
-    store
-        .connection
-        .execute_batch(
-            "DROP TRIGGER report_event_added;
-         DROP TRIGGER report_event_removed;
-         DROP TRIGGER report_event_changed;
-         DROP TABLE report_hourly;
-         DROP TABLE report_dirty;
-         DROP TABLE report_policy;
-         CREATE TRIGGER report_event_added AFTER INSERT ON usage_events
-         BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
-         PRAGMA user_version=7;",
-        )
-        .unwrap();
     drop(store);
     let reader = ReportReader::open(&path).unwrap();
     assert_eq!(reader.report(&Query::default(), false).unwrap(), expected);
     let v = snapshot_version(&reader.connection, false).unwrap();
-    // Force a table-name collision after dropping the old triggers.
-    let old = Connection::open(&path).unwrap();
-    old.execute_batch("CREATE INDEX report_hourly ON usage_events(model);")
-        .unwrap();
-    assert!(Store::open(&path).is_err());
-    assert_eq!(crate::store::migrations::schema_version(&old).unwrap(), 7);
-    old.execute_batch("DROP INDEX report_hourly;").unwrap();
-    let mut migrated = Store::open(&path).unwrap();
-    assert_eq!(migrated.refresh_rollups().unwrap(), 1);
+    let mut reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.refresh_rollups().unwrap(), 1);
     assert_eq!(reader.report(&Query::default(), false).unwrap(), expected);
     assert_eq!(snapshot_version(&reader.connection, false).unwrap(), v);
-    migrated
+    reopened
         .apply_batch("file", &Cursor::default(), &[event("b", 1, "gpt-5.4")])
         .unwrap();
-    assert_eq!(count(&old, "report_dirty"), 1);
+    assert_eq!(count(&reopened.connection, "report_dirty"), 1);
     assert_eq!(
         reader
             .report(&Query::default(), false)

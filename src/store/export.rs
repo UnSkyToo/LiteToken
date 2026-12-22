@@ -9,7 +9,7 @@ use chrono::{FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
 use rusqlite::Connection;
 use tempfile::NamedTempFile;
 
-use super::{ReportReader, history, migrations, read};
+use super::{ReportReader, read};
 use crate::{
     domain::{PriceBasis, Query, ReportVersion, Totals},
     pricing::UNITS_PER_USD,
@@ -95,10 +95,7 @@ fn publish(
 }
 
 fn check_version(db: &Connection, expected: ReportVersion) -> Result<(), String> {
-    // Older databases only have a connection-local PRAGMA data_version.
-    if migrations::schema_version(db).map_err(|_| READ_ERROR)? < 7
-        || read::snapshot_version(db, expected.review_luna).map_err(|_| READ_ERROR)? != expected
-    {
+    if read::snapshot_version(db, expected.review_luna).map_err(|_| READ_ERROR)? != expected {
         return Err(STALE.into());
     }
     Ok(())
@@ -116,13 +113,6 @@ fn stream(
     timezone: &impl TimeZone,
     writer: &mut impl Write,
 ) -> Result<u64, String> {
-    let saved = if history::has_saved_history(db).map_err(|_| READ_ERROR)? {
-        history::saved_history(db, query).map_err(|_| READ_ERROR)?
-    } else {
-        Vec::new()
-    };
-    let preferences = read::day_preferences(&saved);
-    let mut replaced = BTreeSet::new();
     let mut output = Csv::new(writer, query).map_err(|_| WRITE_ERROR)?;
     let mut days = BTreeMap::<NaiveDate, Groups>::new();
     let details = unpriced_only.is_some();
@@ -133,7 +123,7 @@ fn stream(
         read::EVENT_COLUMNS
     );
     let bounds = read::timestamp_bounds(query);
-    let args = read::filter_events(&mut sql, query, &bounds, details || saved.is_empty());
+    let args = read::filter_events(&mut sql, query, &bounds);
     sql.push_str(" ORDER BY timestamp DESC, source DESC, event_key DESC");
     let mut statement = db.prepare(&sql).map_err(|_| READ_ERROR)?;
     let mut rows = statement.query(args.as_slice()).map_err(|_| READ_ERROR)?;
@@ -145,25 +135,6 @@ fn stream(
             continue;
         };
         let (source, model) = event_names(row).map_err(|_| READ_ERROR)?;
-        if let Some((&app, &preferred)) = preferences
-            .get(&date)
-            .and_then(|apps| apps.get_key_value(source))
-        {
-            if preferred {
-                continue;
-            }
-            // A model hidden by the query still supersedes the saved tool-day.
-            if !details {
-                replaced.insert((date, app));
-            }
-        }
-        if query
-            .model
-            .as_deref()
-            .is_some_and(|name| name != model.unwrap_or_default())
-        {
-            continue;
-        }
         let (mut totals, tokens, price) =
             read::event_usage(row, source, model, review_luna).map_err(|_| READ_ERROR)?;
         // Native pricing may treat an omitted read as free of cache hits.
@@ -204,21 +175,6 @@ fn stream(
     }
     for (day, groups) in days.into_iter().rev() {
         output.groups(day, groups).map_err(|_| WRITE_ERROR)?;
-    }
-    if !details {
-        for day in &saved {
-            if !replaced.contains(&(day.date, day.app.as_str()))
-                && query.model.as_deref().is_none_or(|name| name == day.model)
-            {
-                let entry = Entry {
-                    totals: day.totals.clone(),
-                    ..Entry::default()
-                };
-                output
-                    .row(day.date, None, &day.app, &day.model, &entry)
-                    .map_err(|_| WRITE_ERROR)?;
-            }
-        }
     }
     Ok(output.count)
 }
@@ -275,7 +231,7 @@ impl<'a, W: Write> Csv<'a, W> {
             concat!(
                 "\u{feff}范围开始,范围结束,类型,本地日期,本地时间,时区,工具,模型,记录数,",
                 "输入,非缓存输入,输出,总Token,缓存读取,缓存写入,其中扩展写入,",
-                "金额USD,记录金额USD,参考价USD,审核免费USD,审核Luna USD,历史金额USD,",
+                "金额USD,记录金额USD,参考价USD,审核免费USD,审核Luna USD,",
                 "未计价记录数,未知模型,计数缺失,计数无效,单价缺失,用量不完整,金额缺失或不完整,",
                 "缓存样本输入,缓存样本读取,缓存样本记录数\r\n"
             )
@@ -306,24 +262,17 @@ impl<'a, W: Write> Csv<'a, W> {
         entry: &Entry,
     ) -> io::Result<()> {
         let t = &entry.totals;
-        let history = entry.offsets.is_empty();
-        let kind = if history {
-            "历史汇总"
-        } else if time.is_some() {
+        let kind = if time.is_some() {
             "明细"
         } else {
             "本地汇总"
         };
-        let zone = if history {
-            "历史日期（偏移未知）".into()
-        } else {
-            entry
-                .offsets
-                .iter()
-                .map(|&s| format!("UTC{}", FixedOffset::east_opt(s).unwrap()))
-                .collect::<Vec<_>>()
-                .join("/")
-        };
+        let zone = entry
+            .offsets
+            .iter()
+            .map(|&s| format!("UTC{}", FixedOffset::east_opt(s).unwrap()))
+            .collect::<Vec<_>>()
+            .join("/");
         let w = &mut self.writer;
         write!(
             w,
@@ -354,7 +303,6 @@ impl<'a, W: Write> Csv<'a, W> {
             entry.reference,
             entry.review_zero,
             entry.review_luna,
-            t.estimated_usd.filter(|_| history),
         ] {
             write!(w, ",")?;
             if let Some(value) = cost {

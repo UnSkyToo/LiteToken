@@ -4,10 +4,9 @@ use super::*;
 use crate::{
     domain::{Cursor, Source, Tokens, UsageEvent},
     pricing::CODEX_AUTO_REVIEW_MODEL,
-    store::{Store, encode_count},
+    store::Store,
 };
 use chrono::Utc;
-use rusqlite::params;
 use tempfile::tempdir;
 
 fn event(index: i64) -> UsageEvent {
@@ -79,9 +78,9 @@ fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
         output.lines().next().unwrap().split(',').count()
     );
     assert_eq!(cols[7], "\"\"");
-    assert_eq!(&cols[16..22], &[""; 6]);
-    assert_eq!(&cols[22..29], &["1", "1", "0", "0", "0", "0", "1"]);
-    assert_eq!(&cols[29..], &["10", "3", "1"]);
+    assert_eq!(&cols[16..21], &[""; 5]);
+    assert_eq!(&cols[21..28], &["1", "1", "0", "0", "0", "0", "1"]);
+    assert_eq!(&cols[28..], &["10", "3", "1"]);
 }
 
 #[test]
@@ -188,8 +187,8 @@ fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
         &cols[16..19],
         &["0.000105250000", "0.000000000000", "0.000105250000"]
     );
-    assert_eq!(&cols[22..29], &["1", "0", "1", "0", "0", "1", "1"]);
-    assert_eq!(&cols[29..], &["20", "6", "2"]);
+    assert_eq!(&cols[21..28], &["1", "0", "1", "0", "0", "1", "1"]);
+    assert_eq!(&cols[28..], &["20", "6", "2"]);
     let mut buf = Vec::new();
     assert_eq!(
         stream(
@@ -210,53 +209,6 @@ fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
         .map(|line| line.split(',').nth(16).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(amounts, ["", "0.000105250000", "0.000000000000"]);
-}
-
-#[test]
-fn preferred_and_superseded_history_are_decided_before_filtering_models() {
-    let mut store = Store::open(Path::new(":memory:")).unwrap();
-    write(&mut store, &[event(0), event(86400), event(86400 * 36500)]);
-    let db = &store.connection;
-    db.execute_batch(
-        "CREATE TABLE imported_daily_usage (
-         date TEXT, app TEXT, model TEXT, records INTEGER, input_tokens INTEGER,
-         fresh_input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
-         cache_read_tokens INTEGER, cache_write_tokens INTEGER, cost_units TEXT,
-         incomplete INTEGER, preferred INTEGER, PRIMARY KEY(date,app,model)
-         ) WITHOUT ROWID",
-    )
-    .unwrap();
-    for (day, preferred) in [("1970-01-01", true), ("1970-01-02", false)] {
-        db.execute(
-            "INSERT INTO imported_daily_usage VALUES (
-            ?1,'codex','历史',?2,NULL,NULL,NULL,?3,NULL,NULL,'3000000000000',1,?4)",
-            params![
-                day,
-                encode_count(Some(3)),
-                encode_count(Some(99)),
-                preferred
-            ],
-        )
-        .unwrap();
-    }
-    let export = |query: &Query, mode| {
-        let mut buf = Vec::new();
-        let count = stream(db, query, false, mode, &Utc, &mut buf).unwrap();
-        (count, String::from_utf8(buf).unwrap())
-    };
-    let query = Query {
-        model: Some("历史".into()),
-        ..Query::default()
-    };
-    let (n, result) = export(&query, None);
-    assert_eq!(n, 1);
-    assert!(result.contains("历史汇总,1970-01-01,,历史日期（偏移未知）"));
-    assert!(result.contains(",3,,,,99,,,,3.000000000000,,,,,3.000000000000,"));
-    assert_eq!(export(&query, Some(false)).0, 0);
-    let (n, details) = export(&Query::default(), Some(false));
-    assert_eq!(n, 2);
-    assert!(!details.contains("1970-01-01"));
-    assert_eq!(export(&Query::default(), None).0, 3);
 }
 
 #[test]

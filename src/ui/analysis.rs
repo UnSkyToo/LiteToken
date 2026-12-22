@@ -353,9 +353,6 @@ pub(super) fn action(code: i32) {
                     return;
                 }
                 let Some(row) = data.rows.get(i) else { return };
-                if row.key == Bucket::History {
-                    return;
-                }
                 state.parents.push(state.selection.clone());
                 if state.selection.dimension == Dimension::Directory {
                     state.selection.directory = Some(row.key.clone());
@@ -429,7 +426,6 @@ fn display_title(
                 format!("{} · {short}", alias.unwrap_or("工作目录"))
             }
         }
-        Bucket::History => "仅历史汇总".into(),
         Bucket::Unknown => "未归属".into(),
         Bucket::Conflict => "归属冲突".into(),
     };
@@ -788,9 +784,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
             .iter()
             .map(|item| {
                 let source = item.source.as_deref().map_or("多来源", app_label);
-                let span = if item.key == Bucket::History {
-                    "历史日汇总无法还原逐条归属".to_owned()
-                } else if item.first == item.last {
+                let span = if item.first == item.last {
                     when(item.first)
                 } else {
                     format!("{} 至 {}", when(item.first), when(item.last))
@@ -810,7 +804,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                         .into(),
                     tokens: token_count(item.totals.total).into(),
                     cost: amount(&item.totals).into(),
-                    enabled: item.key != Bucket::History,
+                    enabled: true,
                 }
             })
             .collect()

@@ -5,6 +5,15 @@ use rusqlite::Connection;
 
 #[test]
 fn price_changes_rebuild_all_cost_summaries() -> rusqlite::Result<()> {
+    check_rebuild("1:2026-12-12")
+}
+
+#[test]
+fn policy_reset_rebuilds_summaries_with_the_same_prices() -> rusqlite::Result<()> {
+    check_rebuild(&format!("5:{PRICE_TABLE_DATE}"))
+}
+
+fn check_rebuild(stale_policy: &str) -> rusqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("价格升级 样本.sqlite3");
     let cursor = Cursor {
@@ -53,56 +62,44 @@ fn price_changes_rebuild_all_cost_summaries() -> rusqlite::Result<()> {
 
     let db = Connection::open(&path)?;
     let schema: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let (policy_version, tables): (_, &[&str]) = match schema {
-        15 => (4, &["report_hourly"]),
-        16 => (5, &["report_hourly", "report_overview"]),
-        _ => panic!("check pricing policy for schema {schema}"),
+    assert_eq!(schema, 1);
+    let expected_policy = format!("1:{PRICE_TABLE_DATE}");
+    let policy = || {
+        db.query_row("SELECT policy FROM report_policy", [], |r| {
+            r.get::<_, String>(0)
+        })
     };
-    for previous in 15..=schema {
-        for table in tables {
-            db.execute(&format!("UPDATE {table} SET cost_units='1'"), [])?;
-        }
-        if previous < schema {
-            // Format 15 can already have the new price table, but no overview.
-            db.execute_batch(
-                "PRAGMA user_version=15; DROP TABLE report_overview;
-                 UPDATE report_policy SET policy='4:' || substr(policy,3);",
-            )?;
-        } else {
-            // A rate update alone must invalidate every summary on this schema.
-            db.execute(
-                "UPDATE report_policy SET policy=?1",
-                [format!("{policy_version}:2026-12-12")],
-            )?;
-        }
-        db.execute_batch(
-            "UPDATE report_price_ranges SET low=x'', high=x'', luna_low=x'', luna_high=x'';",
-        )?;
-        let mut store = Store::open(&path)?;
-        assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            schema
-        );
-        assert_eq!(store.report(&Query::default())?.totals, expected);
-        assert_eq!(store.refresh_rollups()?, 1);
-        let policy: String = db.query_row("SELECT policy FROM report_policy", [], |r| r.get(0))?;
-        assert_eq!(policy, format!("{policy_version}:{PRICE_TABLE_DATE}"));
-        for table in tables {
-            let query = format!(
-                "SELECT sum(records),sum(priced),sum(CAST(cost_units AS INTEGER)) FROM {table}"
-            );
-            let row: (i64, i64, i64) =
-                db.query_row(&query, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            assert_eq!(row, (4, 4, 7_067_200_000), "{table}");
-        }
-        let high: Vec<u8> =
-            db.query_row("SELECT high FROM report_price_ranges", [], |r| r.get(0))?;
-        assert_eq!(high, 5_460_000_000u128.to_be_bytes());
-        assert_eq!(store.cursor("fixture")?.as_ref(), Some(&cursor));
-        drop(store);
-        let mut reopened = Store::open(&path)?;
-        assert_eq!(reopened.refresh_rollups()?, 0);
-        assert_eq!(reopened.report(&Query::default())?.totals, expected);
+    assert_eq!(policy()?, expected_policy);
+    let tables = ["report_hourly", "report_overview"];
+    for table in tables {
+        db.execute(&format!("UPDATE {table} SET cost_units='1'"), [])?;
     }
+    db.execute("UPDATE report_policy SET policy=?1", [stale_policy])?;
+    db.execute_batch(
+        "UPDATE report_price_ranges SET low=x'', high=x'', luna_low=x'', luna_high=x'';",
+    )?;
+    let mut store = Store::open(&path)?;
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+        schema
+    );
+    assert_eq!(store.report(&Query::default())?.totals, expected);
+    assert_eq!(store.refresh_rollups()?, 1);
+    assert_eq!(policy()?, expected_policy);
+    for table in tables {
+        let query = format!(
+            "SELECT sum(records),sum(priced),sum(CAST(cost_units AS INTEGER)) FROM {table}"
+        );
+        let row: (i64, i64, i64) =
+            db.query_row(&query, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        assert_eq!(row, (4, 4, 7_067_200_000), "{table}");
+    }
+    let high: Vec<u8> = db.query_row("SELECT high FROM report_price_ranges", [], |r| r.get(0))?;
+    assert_eq!(high, 5_460_000_000u128.to_be_bytes());
+    assert_eq!(store.cursor("fixture")?.as_ref(), Some(&cursor));
+    drop(store);
+    let mut reopened = Store::open(&path)?;
+    assert_eq!(reopened.refresh_rollups()?, 0);
+    assert_eq!(reopened.report(&Query::default())?.totals, expected);
     Ok(())
 }

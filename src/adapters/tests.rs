@@ -560,28 +560,18 @@ fn codex_fork_skips_proven_inherited_ordinals_and_establishes_baseline() {
 }
 
 #[test]
-fn previous_claude_and_codex_checkpoints_deserialize() {
-    let checkpoint = r#"{
-        "claude":{"key":"message:msg_a","model":"retained-model",
-            "usage":{"input":4,"output":1,"total":null,"cache_read":2,"cache_write":0}},
-        "codex":{"thread":"saved-thread","modern":{"id":"saved-response",
-            "usage":{"input":4,"output":1,"total":5,"cache_read":2,"cache_write":null}}}
-    }"#;
-    let mut claude = Parser::new(Source::Claude, "rollout", Some(checkpoint));
-    let event = parse(
-        &mut claude,
-        100,
-        assistant("msg_a", None, json!({"output_tokens":3})),
-    )
-    .unwrap();
-    assert_eq!(event.model.as_deref(), Some("retained-model"));
-    assert_eq!(event.tokens.total, Some(9));
-    assert_eq!(event.tokens.cache_write_extended, None);
-
-    let mut codex = Parser::new(Source::Codex, "rollout", Some(checkpoint));
-    let mut duplicate = snapshot("2026-01-02T00:00:01Z", Value::Null, counters(4, 1, 2, None));
-    duplicate["payload"]["response_id"] = "saved-response".into();
-    assert!(parse(&mut codex, 100, duplicate).is_none());
+fn partial_checkpoints_cannot_authorize_a_nonzero_seek() {
+    for source in [Source::Claude, Source::Codex] {
+        let parser = Parser::new(source, "file", None);
+        let checkpoint = parser.checkpoint();
+        assert!(Parser::valid_checkpoint(source, &checkpoint));
+        let mut damaged: Value = serde_json::from_str(&checkpoint).unwrap();
+        damaged["codex"]
+            .as_object_mut()
+            .unwrap()
+            .remove("missing_thread");
+        assert!(!Parser::valid_checkpoint(source, &damaged.to_string()));
+    }
 }
 
 #[test]

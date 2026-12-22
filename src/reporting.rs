@@ -63,7 +63,6 @@ pub(crate) fn event_totals(
         unpriced,
         records: 1,
         incomplete: tokens.input.is_none() || tokens.output.is_none() || tokens.total.is_none(),
-        ..Totals::default()
     }
 }
 
@@ -123,8 +122,6 @@ impl ReportBuilder {
                     .review_priced_records
                     .saturating_add(usage.priced_records);
                 &mut self.fees.review_usd
-            } else if usage.historical_records != 0 {
-                &mut self.fees.historical_usd
             } else if usage.recorded_cost_records != 0 {
                 &mut self.fees.recorded_usd
             } else {
@@ -198,9 +195,6 @@ pub(crate) fn merge_totals(total: &mut Totals, item: &Totals) {
     total.recorded_cost_records = total
         .recorded_cost_records
         .saturating_add(item.recorded_cost_records);
-    total.historical_records = total
-        .historical_records
-        .saturating_add(item.historical_records);
     total.unpriced.merge(&item.unpriced);
     total.incomplete |= item.incomplete;
     if let Some(cost) = item.estimated_usd {

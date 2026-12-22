@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    MAX_MESSAGE_BYTES, SourceStats, databases, is_json, legacy_data, message_root, open_database,
+    MAX_MESSAGE_BYTES, SourceStats, databases, is_json, json_data, message_root, open_database,
     roots, table, visit_directory,
 };
 use crate::domain::{Source, fingerprint};
@@ -84,7 +84,7 @@ pub(in crate::collect) fn directory_paths(
         if let Some(messages) = messages {
             let mut visit = |path: PathBuf, _: &mut SourceStats| {
                 if should_yield()
-                    || (is_json(&path) && legacy_cwd(&path).as_deref().is_some_and(&mut offer))
+                    || (is_json(&path) && json_cwd(&path).as_deref().is_some_and(&mut offer))
                 {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -136,7 +136,7 @@ fn read_paths(
     Ok(false)
 }
 
-fn legacy_cwd(path: &Path) -> Option<String> {
-    let message = legacy_data(File::open(path).ok()?).ok().flatten()?;
+fn json_cwd(path: &Path) -> Option<String> {
+    let message = json_data(File::open(path).ok()?).ok().flatten()?;
     cwd(&message)
 }

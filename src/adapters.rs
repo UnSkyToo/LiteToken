@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::domain::{Source, Tokens, UsageEvent};
-use crate::ingestion::{Evidence, IngestRecord, PriorEvent, has_usage, scoped_key};
+use crate::ingestion::{Evidence, IngestRecord, has_usage, scoped_key};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParseError {
@@ -34,7 +34,6 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 #[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
 struct State {
     claude: Option<ClaudeFragment>,
     codex: CodexState,
@@ -114,9 +113,8 @@ struct CacheCreation {
 pub struct Parser {
     source: Source,
     namespace: String,
-    legacy_namespace: Option<(String, String)>,
-    legacy_prefix: Option<(u64, Option<String>)>,
-    prior_codex: Option<(u64, CodexState)>,
+    file_prefix: String,
+    previous_scope: Option<String>,
     state: State,
 }
 
@@ -125,38 +123,21 @@ impl Parser {
         Self {
             source,
             namespace: file_namespace.to_owned(),
-            legacy_namespace: None,
-            legacy_prefix: None,
-            prior_codex: None,
+            file_prefix: format!("{}:{file_namespace}:", file_namespace.len()),
+            previous_scope: None,
             state: checkpoint
                 .and_then(|saved| serde_json::from_str(saved).ok())
                 .unwrap_or_default(),
         }
     }
 
-    pub(crate) fn with_legacy_namespace(mut self, namespace: String) -> Self {
-        let prefix = format!("{}:{}:", self.namespace.len(), self.namespace);
-        self.legacy_namespace = Some((prefix, namespace));
+    pub(crate) fn with_previous_scope(mut self, scope: Option<&str>) -> Self {
+        self.previous_scope = scope.map(str::to_owned);
         self
     }
 
     pub(crate) fn uses_file_namespace(&self) -> bool {
         self.state.used_file_namespace
-    }
-
-    // Run the former interpretation only over bytes covered by the old
-    // checkpoint. No shadow counters are saved to the new cursor.
-    pub(crate) fn compare_codex_prefix(&mut self, limit: u64) {
-        self.prior_codex = Some((limit, CodexState::default()));
-    }
-
-    pub(crate) fn with_verified_legacy_prefix(
-        mut self,
-        length: u64,
-        scope: Option<String>,
-    ) -> Self {
-        self.legacy_prefix = Some((length, scope));
-        self
     }
 
     pub fn checkpoint(&self) -> String {
@@ -178,9 +159,8 @@ impl Parser {
         .expect("serialize verified parser state")
     }
 
-    // Public Parser::new accepts partial historical context. A nonzero
-    // seek, however, must never proceed from a defaulted parser.
-    pub(crate) fn valid_checkpoint(source: Source, json: &str, current: bool) -> bool {
+    // A nonzero seek requires a complete checkpoint.
+    pub(crate) fn valid_checkpoint(source: Source, json: &str) -> bool {
         #[derive(Deserialize)]
         struct Saved {
             codex: CodexState,
@@ -188,35 +168,28 @@ impl Parser {
             #[serde(rename = "used_file_namespace")]
             _used: bool,
         }
-        if current || source == Source::Codex {
-            // Option<T> otherwise silently accepts a dropped field. A
-            // deliberately null thread is valid for an anonymous rollout.
-            let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
-                return false;
-            };
-            let core = ["thread", "model", "cumulative", "modern"];
-            let required: &[&str] = if current {
-                &[
-                    "thread",
-                    "model",
-                    "cumulative",
-                    "modern",
-                    "snapshot",
-                    "snapshots_by_source",
-                    "inherited_before",
-                    "inherited_thread",
-                    "needs_baseline",
-                ]
-            } else {
-                &core
-            };
-            if (current && root.get("claude").is_none())
-                || !required
-                    .iter()
-                    .all(|field| root["codex"].get(field).is_some())
-            {
-                return false;
-            }
+        // Option<T> otherwise silently accepts a dropped field. A
+        // deliberately null thread is valid for an anonymous rollout.
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
+            return false;
+        };
+        let required = &[
+            "thread",
+            "model",
+            "cumulative",
+            "modern",
+            "snapshot",
+            "snapshots_by_source",
+            "inherited_before",
+            "inherited_thread",
+            "needs_baseline",
+        ];
+        if root.get("claude").is_none()
+            || !required
+                .iter()
+                .all(|field| root["codex"].get(field).is_some())
+        {
+            return false;
         }
         serde_json::from_str::<Saved>(json).is_ok_and(|state| match source {
             Source::Codex => state.claude.is_none() && state.codex.valid_checkpoint(),
@@ -255,53 +228,23 @@ impl Parser {
         }
         let line = std::str::from_utf8(line).map_err(|_| ParseError::Json)?;
         let row: LogLine = serde_json::from_str(line).map_err(json_error)?;
-        let previous = if self
-            .prior_codex
-            .as_ref()
-            .is_some_and(|(limit, _)| offset < *limit)
-        {
-            let (limit, mut old) = self.prior_codex.take().unwrap();
-            std::mem::swap(&mut self.state.codex, &mut old);
-            let prior = self.codex(offset, &row, true).ok().flatten();
-            std::mem::swap(&mut self.state.codex, &mut old);
-            self.prior_codex = Some((limit, old));
-            prior
-        } else {
-            None
-        };
         let mut record = match self.source {
             Source::Claude if row.kind == "assistant" => {
                 self.claude(offset, &row, line)?.map(IngestRecord::Usage)
             }
-            Source::Codex => self.codex(offset, &row, false)?,
+            Source::Codex => self.codex(offset, &row)?,
             _ => None,
         };
         if let Some(IngestRecord::Usage(record)) = &mut record
-            && let Some((prefix, legacy)) = &self.legacy_namespace
             && let Some((kind, scoped)) = record.event.key.split_once(':')
-            && let Some(key) = scoped.strip_prefix(prefix)
+            && let Some(key) = scoped.strip_prefix(&self.file_prefix)
         {
             self.state.used_file_namespace = true;
-            record.prior_event = Some(match &self.legacy_prefix {
-                Some((length, scope)) if offset.saturating_add(line.len() as u64) <= *length => {
-                    match scope {
-                        Some(scope) => PriorEvent::File(scoped_key(kind, scope, key)),
-                        None => PriorEvent::DeferredLegacy,
-                    }
-                }
-                _ => PriorEvent::File(scoped_key(kind, legacy, key)),
-            });
-        }
-        if let Some(IngestRecord::Usage(old)) = previous
-            && !matches!(&record, Some(IngestRecord::Usage(new)) if old.event == new.event)
-        {
-            return Ok(Some(IngestRecord::CodexRepair {
-                previous: Box::new(old.event),
-                replacement: match record {
-                    Some(IngestRecord::Usage(new)) => Some(Box::new(new)),
-                    _ => None,
-                },
-            }));
+            // When a verified archive later matches a plain file, move its offset keys.
+            record.prior_event = self
+                .previous_scope
+                .as_ref()
+                .map(|scope| scoped_key(kind, scope, key));
         }
         Ok(record)
     }

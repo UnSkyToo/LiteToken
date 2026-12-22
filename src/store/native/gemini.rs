@@ -8,23 +8,7 @@ use crate::ingestion::gemini::{Decision, Observation, projection};
 use crate::store::{Store, UsageBatch, decode_count, encode_count};
 
 mod attribution;
-mod migration;
-pub(in crate::store) use migration::upgrade_gemini;
-
 impl Store {
-    // A displaced JSONL can return without a cursor. Its own history must
-    // then take precedence over any legacy cursor at the destination. An
-    // empty shell left by a path-key migration has no history to preserve.
-    pub(crate) fn has_gemini_head(&self, file: &str) -> rusqlite::Result<bool> {
-        self.connection
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM gemini_heads h WHERE h.file_key=?1 AND (
-                 EXISTS(SELECT 1 FROM gemini_observations WHERE cursor_key=h.layer_key)
-              OR EXISTS(SELECT 1 FROM gemini_parents p WHERE p.layer_key=h.layer_key)))",
-            )?
-            .query_row([file], |row| row.get(0))
-    }
-
     pub(crate) fn gemini_conflicts(&self) -> rusqlite::Result<u64> {
         self.connection
             .query_row("SELECT count(*) FROM gemini_conflicts", [], |row| {
@@ -34,10 +18,9 @@ impl Store {
     }
 }
 
-// The prefix is a read accelerator, never the revision authority for v7+
+// The prefix is a read accelerator, never the revision authority for
 // JSONL. Keep the physical head and its ancestors so replay after a move
-// cannot date unchanged observations by the file's new mtime. A path can
-// have aliases, and legacy guard-only cursors still carry revision evidence.
+// cannot date unchanged observations by the file's new mtime.
 fn discard_detached_cursor(db: &Connection, file: &str) -> rusqlite::Result<()> {
     db.prepare_cached(
         "DELETE FROM sync_cursors WHERE cursor_key=?1 AND cursor_key GLOB 'gemini:file:*'
@@ -46,16 +29,6 @@ fn discard_detached_cursor(db: &Connection, file: &str) -> rusqlite::Result<()> 
          AND NOT EXISTS(SELECT 1 FROM gemini_locations WHERE file_key=?1)",
     )?
     .execute([file])?;
-    Ok(())
-}
-
-pub(in crate::store) fn compact_gemini_cursors(db: &Connection) -> rusqlite::Result<()> {
-    let mut files =
-        db.prepare("SELECT file_key FROM gemini_heads WHERE file_key GLOB 'gemini:file:*'")?;
-    let mut rows = files.query([])?;
-    while let Some(row) = rows.next()? {
-        discard_detached_cursor(db, &row.get::<_, String>(0)?)?;
-    }
     Ok(())
 }
 
@@ -160,12 +133,7 @@ fn bypass_empty_layer(db: &Connection, layer: &str) -> rusqlite::Result<()> {
 }
 
 impl UsageBatch<'_> {
-    pub(crate) fn bind_gemini_location(
-        &self,
-        path: &str,
-        key: &str,
-        inherit: Option<&str>,
-    ) -> rusqlite::Result<()> {
+    pub(crate) fn bind_gemini_location(&self, path: &str, key: &str) -> rusqlite::Result<()> {
         let db = &self.0;
         let binding: Option<(String, String)> = db
             .query_row(
@@ -189,26 +157,13 @@ impl UsageBatch<'_> {
                 "WITH RECURSIVE chain(layer) AS (
                     VALUES(?1) UNION ALL SELECT parent_key FROM gemini_parents JOIN chain ON layer_key=layer
                  ) INSERT OR IGNORE INTO temp.gemini_recheck
-                   SELECT event_key FROM chain JOIN gemini_observations ON cursor_key=layer
-                   WHERE timestamp IS NOT NULL",
+SELECT event_key FROM chain JOIN gemini_observations ON cursor_key=layer",
                 [layer],
             )?;
         }
         // Physical identity wins on a move. A newly arrived file inherits
         // the layer last *seen here*, never the old file's mutable head.
-        let mut layer = head(db, key)?;
-        if frozen.is_none()
-            && inherit == Some(path)
-            && path != key
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM gemini_observations WHERE cursor_key=?1)",
-                [path],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            // Upgrade a legacy path-based cursor with no physical binding.
-            layer = Some(path.to_owned());
-        }
+        let layer = head(db, key)?;
         let layer = layer.or(frozen).unwrap_or_else(|| key.to_owned());
         set_head(db, key, &layer)?;
         db.execute(
@@ -294,15 +249,10 @@ impl UsageBatch<'_> {
         while let Some(row) = rows.next()? {
             let mut next = observation(row)?;
             let mut previous = prior.query(params![direct, next.event.key])?;
-            if let Some(old) = previous.next()? {
-                if old.get::<_, Option<i64>>(3)?.is_none() {
-                    if old.get::<_, i64>(1)? == next.raw {
-                        next.event.revision = old.get(2)?;
-                        next.model_revision = next.event.model.as_ref().and(next.event.revision);
-                    }
-                } else if !next.reconcile(&observation(old)?, row.get(11)?) {
-                    continue;
-                }
+            if let Some(old) = previous.next()?
+                && !next.reconcile(&observation(old)?, row.get(11)?)
+            {
+                continue;
             }
             drop(previous);
             if writable.is_none() {
@@ -323,24 +273,6 @@ impl UsageBatch<'_> {
                 encode_count(t.total),
                 encode_count(t.cache_read),
                 encode_count(t.cache_write),
-            ])?;
-            db.prepare_cached(
-                "DELETE FROM gemini_observations WHERE cursor_key='legacy' AND event_key=?1
-                 AND (revision IS NULL OR revision<?2 OR
-                      (revision=?2 AND (timestamp,input_tokens,output_tokens,total_tokens,
-                         coalesce(cache_read_tokens,?9)) IS (?4,?5,?6,?7,coalesce(?8,?9))))
-                 AND (model IS NULL OR model_revision<=?3)",
-            )?
-            .execute(params![
-                event.key,
-                event.revision,
-                next.model_revision,
-                event.timestamp,
-                encode_count(t.input),
-                encode_count(t.output),
-                encode_count(t.total),
-                encode_count(t.cache_read),
-                encode_count(Some(0))
             ])?;
             db.prepare_cached("INSERT OR IGNORE INTO temp.gemini_recheck VALUES (?1)")?
                 .execute([&event.key])?;
@@ -379,7 +311,7 @@ impl UsageBatch<'_> {
         let mut statement = self.0.prepare_cached(
             "SELECT event_key,projection,revision,timestamp,model,model_revision,
                 input_tokens,output_tokens,total_tokens,cache_read_tokens,cache_write_tokens
-             FROM gemini_observations o WHERE event_key=?1 AND timestamp IS NOT NULL
+FROM gemini_observations o WHERE event_key=?1
              AND EXISTS (
                 WITH RECURSIVE visible(layer) AS (
                     SELECT o.cursor_key

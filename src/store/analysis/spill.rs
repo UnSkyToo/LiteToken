@@ -26,7 +26,6 @@ fn key(bucket: &Bucket) -> (i64, &str) {
         Bucket::Known(s) => (0, s),
         Bucket::Unknown => (1, ""),
         Bucket::Conflict => (2, ""),
-        Bucket::History => (3, ""),
     }
 }
 

@@ -29,7 +29,7 @@ pub use sync::{SyncStatus, SyncSummary};
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 // SQLite's user_version carries the schema version. All readers, the writer
 // and pending restores must agree on the same stable filename.
-const DATABASE_NAME: &str = "usage.sqlite3";
+const DATABASE_NAME: &str = "litetoken.sqlite3";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Backend {
@@ -147,7 +147,7 @@ impl Backend {
         thread::Builder::new()
             .name("litetoken-report".into())
             .spawn(move || {
-                // Wait for database creation and migrations, then read independently of sync.
+                // Wait for database initialization, then read independently of sync.
                 if initialized_rx.recv().is_ok() {
                     run_reports(
                         &database,

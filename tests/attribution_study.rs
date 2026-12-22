@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 const TIME: &str = "2026-06-01T01:02:03Z";
 const A: &str = r"C:\中文 示例\api";
 const B: &str = r"D:\other\api";
-const DB: &str = "LiteToken/usage.sqlite3";
+const DB: &str = "LiteToken/litetoken.sqlite3";
 
 fn paths(root: &Path) -> SourcePaths {
     let name = |source: &str| root.join(source).to_str().unwrap().to_owned();

@@ -4,7 +4,6 @@ pub(super) use summaries::workspaces;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,8 +13,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Batch, Edit, Fingerprint, LegacySnapshot, READ_BUFFER, ScanError, SnapshotReader, date_time,
-    disjoint_tokens, home, lines, read_line, usable_model,
+    Batch, Edit, Fingerprint, READ_BUFFER, ScanError, SnapshotReader, date_time, disjoint_tokens,
+    home, lines, read_line, usable_model,
 };
 use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::scoped_key;
@@ -85,21 +84,18 @@ pub(super) struct Session<'a> {
     folder: Option<&'a str>,
     conversation: Option<&'a str>,
     file: &'a str,
-    legacy: Option<(&'a str, LegacySnapshot)>,
     model_prefix: Option<(u64, i64, ModelContext)>,
 }
 
 pub(super) fn folder_session(path: &Path) -> Option<&str> {
     let system = path.parent()?.parent()?;
-    // The old importer compared the directory name exactly. Treating new
-    // spellings as a session would strand the corresponding legacy keys.
     if system.file_name()? != ".system_generated" {
         return None;
     }
     system.parent()?.file_name()?.to_str()
 }
 
-// The broad legacy scope above also matches arbitrary exports. Only the
+// A folder can also be an arbitrary export. Only the
 // documented brain/<conversationId> layout with a UUID identifies a session.
 // A move must never relabel a file whose original deduplication scope differs.
 fn conversation_id<'a>(path: &Path, folder: Option<&'a str>) -> Option<&'a str> {
@@ -123,14 +119,12 @@ impl<'a> Session<'a> {
         path: &'a Path,
         file: &'a str,
         folder: Option<&'a str>,
-        legacy: Option<LegacySnapshot>,
         model_prefix: Option<(u64, i64, ModelContext)>,
     ) -> Self {
         Self {
             folder,
             conversation: conversation_id(path, folder),
             file,
-            legacy: path.file_stem().and_then(|name| name.to_str()).zip(legacy),
             model_prefix,
         }
     }
@@ -191,7 +185,7 @@ pub(super) fn transcript(
 ) -> Result<u64, ScanError> {
     models.layout_checked = session.conversation.is_some();
     if offset == 0 {
-        models.inferred_through = Some(BTreeMap::new());
+        models.inferred_through.clear();
         models.last_response = None;
     }
     lines(reader, length, offset, batch, |line, end, batch| {
@@ -216,12 +210,11 @@ pub(super) fn transcript(
         let model = explicit.clone().or_else(|| models.at(id, step));
         if explicit.is_none() {
             models.last_response = Some(models.last_response.map_or(step, |last| last.max(step)));
-            if let Some(through) = &mut models.inferred_through {
-                let last = through
-                    .entry(id.unwrap_or_default().to_owned())
-                    .or_default();
-                *last = (*last).max(step);
-            }
+            let last = models
+                .inferred_through
+                .entry(id.unwrap_or_default().to_owned())
+                .or_default();
+            *last = (*last).max(step);
         }
         let number = step.to_string();
         let event = UsageEvent {
@@ -253,17 +246,6 @@ pub(super) fn transcript(
             }
             return Ok(());
         }
-        if id.is_none()
-            && let Some((stem, prior)) = session.legacy
-            && end <= prior.end
-        {
-            batch.chunk.edits.push(Edit::Retire(
-                scoped_key("step", stem, &number),
-                prior.revision,
-                prior.incremental,
-                batch.chunk.events.len(),
-            ));
-        }
         let session_id = if row.session_id.is_empty() {
             session.conversation.unwrap_or_default()
         } else {
@@ -285,13 +267,9 @@ impl ModelContext {
         !self.layout_checked && conversation_id(path, folder).is_some()
     }
 
-    pub(super) fn needs_model_replay(&self) -> bool {
-        self.sessions.is_none() && !self.switches.is_empty()
-    }
-
     fn at(&self, id: Option<&str>, step: u64) -> Option<String> {
         let scoped = id
-            .and_then(|id| self.sessions.as_ref()?.get(id))
+            .and_then(|id| self.sessions.get(id))
             .and_then(|switches| switches.range(..=step).next_back());
         self.switches
             .range(..=step)
@@ -329,20 +307,18 @@ impl ModelContext {
                     && let Some(model) = settings_model(&content)
                 {
                     let model = model_id(model);
-                    let last = match &self.inferred_through {
-                        Some(sessions) if !row.session_id.is_empty() => {
-                            sessions.get(&row.session_id).copied()
-                        }
-                        _ => self.last_response,
+                    let last = if row.session_id.is_empty() {
+                        self.last_response
+                    } else {
+                        self.inferred_through.get(&row.session_id).copied()
                     };
                     if prefix > 0 && before.is_none() && previous.is_none() {
                         before = Some(self.clone());
                     }
-                    let sessions = self.sessions.get_or_insert_with(BTreeMap::new);
                     let switches = if row.session_id.is_empty() {
                         &mut self.switches
                     } else {
-                        sessions.entry(row.session_id).or_default()
+                        self.sessions.entry(row.session_id).or_default()
                     };
                     // A late switch can precede a committed response by step number.
                     if last.is_some_and(|last| step <= last)

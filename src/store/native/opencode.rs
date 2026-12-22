@@ -35,14 +35,6 @@ fn compatible(a: &UsageEvent, b: &UsageEvent) -> bool {
     a.timestamp == b.timestamp && counts(a.tokens) == counts(b.tokens)
 }
 
-fn explains(event: &UsageEvent, projection: &UsageEvent) -> bool {
-    compatible(event, projection)
-        && event.model == projection.model
-        && event.recorded_cost == projection.recorded_cost
-        && (event.tokens.cache_read == projection.tokens.cache_read
-            || projection.tokens.cache_read == Some(0))
-}
-
 // Prefer a whole observation. Use stable content, never directory traversal,
 // file mtimes or a sum of components from disagreeing messages, to break ties.
 fn rank(event: &UsageEvent, layout: u8) -> impl Ord + '_ {
@@ -65,14 +57,10 @@ impl UsageBatch<'_> {
         &self,
         origin: &str,
         records: &[(IngestEvent, u8)],
-        labels_only: bool,
     ) -> rusqlite::Result<usize> {
         let mut writer = EventWriter::new(&self.0)?;
         let mut live = self.0.prepare_cached(
-            "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
-                    cache_read_tokens,cache_write_tokens,cache_write_extended_tokens,
-                    recorded_cost_units,source_revision
-               FROM usage_events WHERE source='opencode' AND event_key=?1",
+            "SELECT source_revision FROM usage_events WHERE source='opencode' AND event_key=?1",
         )?;
         let mut save = self.0.prepare_cached(
             "INSERT INTO opencode_observations VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
@@ -88,40 +76,18 @@ impl UsageBatch<'_> {
             "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
                     cache_read_tokens,cache_write_tokens,NULL,recorded_cost_units,source_revision,layout
              FROM opencode_observations WHERE event_key=?1 AND source_revision=?2")?;
-        let mut local = self.0.prepare_cached(
-            "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
-                    cache_read_tokens,cache_write_tokens,NULL,recorded_cost_units,source_revision
-             FROM opencode_observations WHERE event_key=?1 AND origin=?2 AND source_revision=?3",
-        )?;
         let mut changes = 0;
         for (item, layout) in records {
             let e = &item.event;
-            let previous = live.query_row([&e.key], read).optional()?;
-            if labels_only && previous.is_none() {
-                continue;
-            }
+            let previous: Option<i64> =
+                live.query_row([&e.key], |r| r.get(0)).optional()?.flatten();
             if item.attribution.session.is_some() {
                 self.merge_attribution(Source::OpenCode, &e.key, &item.attribution)?;
             }
-            if previous
-                .as_ref()
-                .is_some_and(|old| old.revision > e.revision)
-            {
+            if previous > e.revision {
                 continue;
             }
             let tokens = e.tokens;
-            // A real same-revision edit to the owning copy may have
-            // displaced the old projection before we inspect its peers.
-            let mut known = if let Some(prior) = &previous
-                && prior.revision == e.revision
-            {
-                local
-                    .query_row(params![e.key, origin, e.revision], read)
-                    .optional()?
-                    .is_some_and(|old| explains(&old, prior))
-            } else {
-                false
-            };
             if save.execute(params![
                 e.key,
                 origin,
@@ -147,7 +113,6 @@ impl UsageBatch<'_> {
             while let Some(row) = rows.next()? {
                 let other = read(row)?;
                 let layout = row.get(11)?;
-                known |= previous.as_ref().is_some_and(|old| explains(&other, old));
                 conflict |= !compatible(&other, e);
                 if let Some(name) = &other.model {
                     conflict |= model.get_or_insert_with(|| name.clone()) != name;
@@ -161,13 +126,7 @@ impl UsageBatch<'_> {
             }
             drop(rows);
             let mut winner = winner.0;
-            // An old database may contain a peer we haven't seen yet. Keep
-            // the existing equal-version projection until a copy proves it.
-            let unverified = !known
-                && previous
-                    .as_ref()
-                    .is_some_and(|old| old.revision == e.revision);
-            if conflict || unverified {
+            if conflict {
                 self.0
                     .prepare_cached("INSERT OR IGNORE INTO opencode_conflicts VALUES (?1)")?
                     .execute([&e.key])?;
@@ -175,9 +134,6 @@ impl UsageBatch<'_> {
                 self.0
                     .prepare_cached("DELETE FROM opencode_conflicts WHERE event_key=?1")?
                     .execute([&e.key])?;
-            }
-            if unverified {
-                continue;
             }
             if winner.tokens.cache_read.is_none() {
                 let mut rows = peers.query(params![e.key, e.revision])?;

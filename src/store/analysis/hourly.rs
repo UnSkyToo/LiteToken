@@ -1,5 +1,5 @@
 //! Reuse the exact dashboard sums only when a slice is indivisible for
-//! the requested list. No inferences or historical preferences are stored.
+//! the requested list. Inferences are evaluated when reading.
 use super::{Analysis, Bucket, Dimension, Groups, Inference, SINGLE_DIRECTORY, Scan, read};
 use crate::reporting::merge_totals;
 use crate::store::rollups;
@@ -259,7 +259,7 @@ impl Scan<'_> {
                 merge_totals(&mut result.direct, &totals);
             }
             let entry = groups.entry(db, &mut result.rows, key, source)?;
-            entry.include(source, Some(row.get(18)?), &totals);
+            entry.include(source, row.get(18)?, &totals);
             if inferred.is_some() {
                 entry.inferred_records += totals.records;
                 entry.inference_counts[method as usize] += totals.records;

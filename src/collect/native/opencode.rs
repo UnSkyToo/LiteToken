@@ -158,7 +158,7 @@ fn database_stamp(path: &Path) -> std::io::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(format!("sqlite:fees-v5:{base}:{wal}"))
+    Ok(format!("sqlite:{base}:{wal}"))
 }
 
 fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -167,18 +167,6 @@ fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
         [name],
         |row| row.get(0),
     )
-}
-
-pub(super) fn same_legacy_file(saved: &Cursor, current: &str) -> bool {
-    let Some((prefix, stamp)) = current.split_once("fees-v5:") else {
-        return false;
-    };
-    let Some(legacy) = saved.guard.strip_prefix(prefix) else {
-        return false;
-    };
-    ["fees-v3:", "fees-v4:"]
-        .iter()
-        .any(|tag| legacy.strip_prefix(tag) == Some(stamp))
 }
 
 fn open_database(
@@ -338,11 +326,9 @@ fn scan_database(
     let key = file_key(Source::OpenCode, path);
     let saved = store.cursor(&key)?;
     let before = marker(path);
-    // Matching bytes only prove that a block was parsed under the same
-    // fee policy if its cursor also carries the current fee version.
     let prior = saved
         .as_ref()
-        .filter(|cursor| cursor.guard.starts_with("sqlite:fees-v5:"))
+        .filter(|cursor| cursor.guard.starts_with("sqlite:"))
         .and_then(super::MessageProof::read);
     if !stats.verify_contents
         && saved.as_ref().is_some_and(|c| c.guard == stamp)
@@ -355,9 +341,6 @@ fn scan_database(
     {
         return Ok(());
     }
-    let upgrade = saved.as_ref().filter(|cursor| {
-        same_legacy_file(cursor, &stamp) || (cursor.state.is_empty() && cursor.guard == stamp)
-    });
     let source_error = |_| ScanError::File;
     let connection = open_database(path, None).map_err(source_error)?;
     let layouts = (
@@ -366,12 +349,11 @@ fn scan_database(
     );
     // Dual layouts must be merged by logical message before comparing
     // revisions. Keep their original full stream and all unknown schemas.
-    let selective = upgrade.is_none()
-        && match layouts {
-            (true, false) => stable_order(&connection, "message"),
-            (false, true) => stable_order(&connection, "session_message"),
-            _ => false,
-        };
+    let selective = match layouts {
+        (true, false) => stable_order(&connection, "message"),
+        (false, true) => stable_order(&connection, "session_message"),
+        _ => false,
+    };
     let query = match layouts {
         (true, true) => {
             format!("{V1} UNION ALL {V2} ORDER BY id, session_id, layout DESC")
@@ -385,11 +367,7 @@ fn scan_database(
     let mut events = Vec::with_capacity(BATCH_EVENTS);
     let flush = |store: &mut Store, cursor: &Cursor, events: &[(IngestEvent, u8)]| {
         let batch = store.begin_batch()?;
-        let changes = batch.write_opencode(&key, events, upgrade.is_some())?;
-        // Preserve the old guard through partial chunks and retries.
-        let cursor = upgrade
-            .filter(|_| cursor.guard.is_empty())
-            .unwrap_or(cursor);
+        let changes = batch.write_opencode(&key, events)?;
         batch.commit(&key, cursor)?;
         Ok::<_, rusqlite::Error>(changes)
     };
@@ -735,8 +713,8 @@ fn model_identifier(raw: &RawValue) -> Option<Identity> {
     }
 }
 
-// Legacy files contain one message. Bound both ingestion and display lookups.
-fn legacy_data(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+// OpenCode JSON files contain one message. Bound both ingestion and display lookups.
+fn json_data(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
     let mut data = Vec::new();
     reader
         .take((MAX_MESSAGE_BYTES + 1) as u64)
@@ -744,13 +722,12 @@ fn legacy_data(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
     Ok((data.len() <= MAX_MESSAGE_BYTES).then_some(data))
 }
 
-pub(super) fn legacy(
+pub(super) fn json_message(
     reader: &mut impl BufRead,
     path: &Path,
     batch: &mut Batch<'_>,
-    labels_only: bool,
 ) -> Result<bool, ScanError> {
-    let Some(data) = legacy_data(reader)? else {
+    let Some(data) = json_data(reader)? else {
         batch.skip();
         return Ok(true);
     };
@@ -780,7 +757,7 @@ pub(super) fn legacy(
         {
             record.attribution = message.v1_attribution(&data, session, id);
         }
-        batch.legacy = Some((record, labels_only));
+        batch.json_message = Some(record);
     }
     Ok(true)
 }
