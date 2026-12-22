@@ -79,7 +79,7 @@ def verify(root):
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite integrity check failed")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != 15:
+        if version != 16:
             raise ValueError(f"Unexpected usage database version {version}")
         if db.execute("SELECT 1 FROM report_dirty LIMIT 1").fetchone():
             raise ValueError("Incomplete hourly maintenance")
@@ -103,6 +103,14 @@ def verify(root):
         ))
         if costs != expected_costs:
             raise ValueError(f"Expected costs {expected_costs}, got {costs}")
+        overview = db.execute(
+            "SELECT source, sum(records), sum(total_tokens - (-9223372036854775808)), "
+            "sum(CAST(cost_units AS INTEGER)) FROM report_overview GROUP BY source ORDER BY source"
+        ).fetchall()
+        if overview != [(*row, expected_costs[row[0]]) for row in expected]:
+            raise ValueError(f"Incorrect overview totals: {overview}")
+        if not db.execute("SELECT 1 FROM report_policy WHERE policy LIKE '5:%'").fetchone():
+            raise ValueError("Unexpected hourly policy")
         ownership = db.execute(
             "SELECT source, sum(events), sum(linked) FROM report_owners "
             "GROUP BY source ORDER BY source"

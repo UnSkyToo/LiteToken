@@ -77,6 +77,18 @@ CREATE TABLE IF NOT EXISTS report_hourly (
     PRIMARY KEY (hour, source, model, basis)
 ) WITHOUT ROWID;
 
+-- Same pricing and sample semantics, independent of owner cardinality.
+CREATE TABLE IF NOT EXISTS report_overview (
+    hour INTEGER NOT NULL, source TEXT NOT NULL, model TEXT NOT NULL,
+    basis INTEGER NOT NULL, records INTEGER NOT NULL, priced INTEGER NOT NULL,
+    input_tokens INTEGER, fresh_input INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+    cache_read INTEGER, cache_write INTEGER, cost_units TEXT,
+    unknown_model INTEGER NOT NULL, missing_counts INTEGER NOT NULL,
+    invalid_counts INTEGER NOT NULL, missing_rate INTEGER NOT NULL,
+    incomplete INTEGER NOT NULL,
+    PRIMARY KEY (hour, source, model, basis)
+) WITHOUT ROWID;
+
 CREATE TRIGGER IF NOT EXISTS report_event_added AFTER INSERT ON usage_events
 BEGIN
     UPDATE report_version SET generation = generation + 1 WHERE singleton = 1;

@@ -197,6 +197,8 @@ fn invalid_or_newer_databases_never_replace_live_usage() {
 fn restored_projection_is_rebuilt_from_events_without_touching_the_source() {
     let dir = tempfile::tempdir().unwrap();
     for (i, sql) in [
+        "DELETE FROM report_overview",
+        "UPDATE report_overview SET records=88",
         "DELETE FROM report_hourly",
         "UPDATE report_hourly SET records=88",
         "DELETE FROM report_price_ranges",
@@ -591,4 +593,34 @@ fn malformed_text_unreadable_by_real_reports_is_rejected() {
     assert!(stage_restore(&target, &copy).is_err());
     assert!(!pending(&target));
     assert!(!target.exists());
+}
+
+#[test]
+fn v15_upgrades_and_restores_rebuild_both_projections_without_changing_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("旧格式 15.sqlite3");
+    let live = dir.path().join("使用库.sqlite3");
+    let mut old = fixture(&source, 123);
+    old.refresh_rollups().unwrap();
+    old.connection.execute_batch("DROP TABLE report_overview; UPDATE report_policy SET policy='4:old'; PRAGMA user_version=15").unwrap();
+    drop(old);
+    let bytes = fs::read(&source).unwrap();
+    stage_restore(&live, &source).unwrap();
+    apply_pending(&live).unwrap();
+    assert_eq!(bytes, fs::read(&source).unwrap());
+    for path in [&source, &live] {
+        check(path, 123);
+        let mut writer = Store::open(path).unwrap();
+        assert_eq!(writer.refresh_rollups().unwrap(), 1);
+        assert_eq!(
+            writer
+                .connection
+                .query_row("SELECT sum(records) FROM report_overview", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(writer.refresh_rollups().unwrap(), 0);
+        check(path, 123);
+    }
 }

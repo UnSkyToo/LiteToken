@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-pub(super) const VERSION: u32 = 15;
+pub(super) const VERSION: u32 = 16;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -106,7 +106,15 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
         )?;
     }
     // Run repairs before enabling the generation counter for new databases.
+    let missing_overview = !fresh
+        && !batch
+            .0
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='report_overview'")?
+            .exists([])?;
     batch.0.execute_batch(include_str!("report_version.sql"))?;
+    if missing_overview {
+        batch.0.execute("DELETE FROM report_policy", [])?;
+    }
     // Retiring Gemini evidence can advance the report version, even when
     // SQLite is only preparing a legacy repair that deletes other sources.
     batch.0.execute_batch(super::workspaces::SCHEMA)?;

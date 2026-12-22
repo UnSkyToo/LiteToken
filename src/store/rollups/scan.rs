@@ -100,14 +100,14 @@ impl Read {
             }
             let mut stmt = db.prepare_cached(match self {
                 Self::Coverage => {
-                    "SELECT hour,source,model,basis FROM report_hourly
+                    "SELECT hour,source,model,basis FROM report_overview
                         WHERE hour BETWEEN ?1 AND ?2 ORDER BY hour"
                 }
                 Self::Usage { .. } => {
                     "SELECT hour,source,model,basis,records,priced,input_tokens,
                         fresh_input,output_tokens,total_tokens,cache_read,cache_write,cost_units,
                         unknown_model,missing_counts,invalid_counts,missing_rate,incomplete
-                        FROM report_hourly WHERE hour BETWEEN ?1 AND ?2 ORDER BY hour"
+                        FROM report_overview WHERE hour BETWEEN ?1 AND ?2 ORDER BY hour"
                 }
             })?;
             let mut rows = stmt.query(*bounds)?;

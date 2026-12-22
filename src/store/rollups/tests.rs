@@ -544,3 +544,31 @@ fn sparse_or_high_cardinality_data_uses_bounded_fallback_and_can_yield() {
     assert_eq!(store.refresh_rollups().unwrap(), 301);
     assert_eq!(count(&store.connection, "report_hourly"), 0);
 }
+
+#[test]
+fn many_owners_share_one_overview_even_when_the_owner_hour_is_raw() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<2500)
+        INSERT INTO usage_events(source,event_key,timestamp,model,recorded_cost_units)
+        SELECT 'codex',i,1,'synthetic','5' FROM ids;
+        INSERT INTO event_attribution SELECT source,event_key,event_key,NULL FROM usage_events;",
+        )
+        .unwrap();
+    let raw = store.report(&Query::default()).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 1);
+    assert_eq!(count(&store.connection, "report_overview"), 1);
+    assert!(
+        store
+            .connection
+            .prepare("SELECT 1 FROM report_hourly WHERE basis=-1")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let totals = store.report(&Query::default()).unwrap().totals;
+    assert_eq!(totals.estimated_usd, Some(12500));
+    assert_eq!(totals, raw.totals);
+}

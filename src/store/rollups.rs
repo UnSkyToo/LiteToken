@@ -32,7 +32,7 @@ pub(super) const PART_SHIFT: u32 = 3;
 // The rate table has a published date. Advance the format tag when changing
 // calculation semantics independently of a rate update.
 fn policy() -> String {
-    format!("4:{PRICE_TABLE_DATE}")
+    format!("5:{PRICE_TABLE_DATE}")
 }
 
 pub(super) fn current(db: &Connection) -> rusqlite::Result<bool> {
@@ -57,7 +57,7 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(
-                "DELETE FROM report_hourly;
+                "DELETE FROM report_hourly; DELETE FROM report_overview;
                  DELETE FROM report_price_ranges;
                  DELETE FROM report_owners;
                  INSERT OR IGNORE INTO report_dirty
@@ -134,6 +134,9 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
     let (lo, hi) = limits(hour);
     let mut slices = BTreeMap::new();
     let mut groups = 0;
+    let mut overview = BTreeMap::<(String, String, i64), Totals>::new();
+    let mut overview_bytes = 0;
+    let mut raw_owners = false;
     let mut select = db.prepare_cached(&format!(
         "SELECT {EVENT_COLUMNS},a.event_key IS NOT NULL,a.session_key,a.directory_key
          FROM usage_events INDEXED BY usage_by_timestamp
@@ -158,24 +161,28 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
             row.get::<_, Option<String>>(12)?,
         );
         let part = if linked { slices.len() as i64 + 1 } else { 0 };
-        let slice = slices
-            .entry(key)
-            .or_insert_with_key(|(source, model, _, session, dir)| {
-                key_bytes += source.len()
-                    + model.len()
-                    + session.as_ref().map_or(0, String::len)
-                    + dir.as_ref().map_or(0, String::len);
-                Slice {
-                    part,
-                    first: timestamp,
-                    last: timestamp,
-                    events: 0,
-                    totals: BTreeMap::new(),
-                }
-            });
-        slice.events += 1;
-        slice.first = slice.first.min(timestamp);
-        slice.last = slice.last.max(timestamp);
+        let mut slice = (!raw_owners).then(|| {
+            slices
+                .entry(key)
+                .or_insert_with_key(|(source, model, _, session, dir)| {
+                    key_bytes += source.len()
+                        + model.len()
+                        + session.as_ref().map_or(0, String::len)
+                        + dir.as_ref().map_or(0, String::len);
+                    Slice {
+                        part,
+                        first: timestamp,
+                        last: timestamp,
+                        events: 0,
+                        totals: BTreeMap::new(),
+                    }
+                })
+        });
+        if let Some(slice) = &mut slice {
+            slice.events += 1;
+            slice.first = slice.first.min(timestamp);
+            slice.last = slice.last.max(timestamp);
+        }
         let mut oversized = false;
         let mut add = |basis, usage: &Totals| {
             let basis = if usage.cache_sample.records != 0 {
@@ -183,14 +190,25 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
             } else {
                 basis
             };
-            let group = slice.totals.entry(basis).or_insert_with(|| {
-                groups += 1;
-                Totals::default()
-            });
-            merge_totals(group, usage);
-            // The persisted input column is u64. Re-read exceptional hours
-            // from the raw rows rather than losing the exact denominator.
-            oversized |= group.cache_sample.input > u128::from(u64::MAX);
+            if let Some(slice) = slice.as_mut() {
+                let group = slice.totals.entry(basis).or_insert_with(|| {
+                    groups += 1;
+                    Totals::default()
+                });
+                merge_totals(group, usage);
+            }
+            let compact = overview
+                .entry((
+                    source.to_owned(),
+                    model.unwrap_or_default().to_owned(),
+                    basis,
+                ))
+                .or_insert_with_key(|(tool, model, _)| {
+                    overview_bytes += tool.len() + model.len();
+                    Totals::default()
+                });
+            merge_totals(compact, usage);
+            oversized |= compact.cache_sample.input > u128::from(u64::MAX);
         };
         luna.add(totals.estimated_usd);
         if !price.basis.is_review() {
@@ -208,12 +226,9 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
         }
         // Do not grow a second event table for a log that uses one long or
         // distinct model name per entry. Fall back for this hour only.
-        if oversized || groups > 2048 || key_bytes > 512 * 1024 {
-            // The unvisited tail can contain any price.
-            for range in [&mut free, &mut luna] {
-                range.add(None);
-                range.add(Some(u128::MAX));
-            }
+        let raw_overview = oversized || overview.len() > 2048 || overview_bytes > 512 * 1024;
+        if raw_overview || (!raw_owners && (groups > 2048 || key_bytes > 512 * 1024)) {
+            raw_owners = true;
             slices.clear();
             slices.insert(
                 (String::new(), String::new(), false, None, None),
@@ -225,7 +240,16 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
                     totals: BTreeMap::from([(RAW, Totals::default())]),
                 },
             );
-            break;
+            if raw_overview {
+                // An unvisited tail could contain any price.
+                for range in [&mut free, &mut luna] {
+                    range.add(None);
+                    range.add(Some(u128::MAX));
+                }
+                overview.clear();
+                overview.insert((String::new(), String::new(), RAW), Totals::default());
+                break;
+            }
         }
     }
     drop(rows);
@@ -246,13 +270,16 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
     }
     db.prepare_cached("DELETE FROM report_hourly WHERE hour=?1")?
         .execute([hour])?;
-    let mut insert = db.prepare_cached(
-        "INSERT INTO report_hourly (
-            hour,source,model,basis,records,priced,input_tokens,fresh_input,output_tokens,
-            total_tokens,cache_read,cache_write,cost_units,unknown_model,missing_counts,
-            invalid_counts,missing_rate,incomplete)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+    db.prepare_cached("DELETE FROM report_overview WHERE hour=?1")?
+        .execute([hour])?;
+    let mut insert = db
+        .prepare_cached("INSERT INTO report_hourly VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+    let mut compact = db.prepare_cached(
+        "INSERT INTO report_overview VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?;
+    for ((source, model, basis), t) in overview {
+        insert_totals(&mut compact, hour, &source, &model, basis, &t)?;
+    }
     // Record counts are bounded by the SQLite row count. Token counts are not.
     let mut insert_owner =
         db.prepare_cached("INSERT INTO report_owners VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,0)")?;
@@ -273,30 +300,42 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
         }
         for (basis, t) in slice.totals {
             let basis = basis | (slice.part << PART_SHIFT);
-            insert.execute(params![
-                hour,
-                source,
-                model,
-                basis,
-                t.records as i64,
-                t.priced_records as i64,
-                encode_count(t.input),
-                encode_count(t.fresh_input),
-                encode_count(t.output),
-                encode_count(t.total),
-                encode_count(t.cache_read),
-                encode_count(t.cache_write),
-                t.estimated_usd.map(|v| v.to_string()),
-                t.unpriced.unknown_model as i64,
-                t.unpriced.missing_counts as i64,
-                t.unpriced.invalid_counts as i64,
-                t.unpriced.missing_rate as i64,
-                t.incomplete
-            ])?;
+            insert_totals(&mut insert, hour, &source, &model, basis, &t)?;
         }
     }
     db.prepare_cached("DELETE FROM report_dirty WHERE hour=?1")?
         .execute([hour])?;
+    Ok(())
+}
+
+fn insert_totals(
+    insert: &mut rusqlite::Statement<'_>,
+    hour: i64,
+    source: &str,
+    model: &str,
+    basis: i64,
+    t: &Totals,
+) -> rusqlite::Result<()> {
+    insert.execute(params![
+        hour,
+        source,
+        model,
+        basis,
+        t.records as i64,
+        t.priced_records as i64,
+        encode_count(t.input),
+        encode_count(t.fresh_input),
+        encode_count(t.output),
+        encode_count(t.total),
+        encode_count(t.cache_read),
+        encode_count(t.cache_write),
+        t.estimated_usd.map(|v| v.to_string()),
+        t.unpriced.unknown_model as i64,
+        t.unpriced.missing_counts as i64,
+        t.unpriced.invalid_counts as i64,
+        t.unpriced.missing_rate as i64,
+        t.incomplete
+    ])?;
     Ok(())
 }
 
