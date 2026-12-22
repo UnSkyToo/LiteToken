@@ -55,6 +55,218 @@ fn directories() -> Selection {
 }
 
 #[test]
+fn five_tools_with_the_same_id_keep_titles_scoped_across_pages_and_backups() {
+    use crate::domain::{UsageOptions, UsagePosition, UsageSort};
+    use crate::store::{analysis::Inference, backup};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("五来源 测试");
+    let db = tmp.path().join("usage.sqlite3");
+    let logs = root.join("codex/sessions");
+    let agy = root.join("antigravity-cli");
+    let brain = agy.join("brain");
+    let chats = root.join("gemini/chats");
+    for dir in [&logs, &brain, &chats] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let paths = SourcePaths {
+        claude: root.join("session.jsonl").display().to_string(),
+        codex: logs.display().to_string(),
+        opencode: root.join("opencode.db").display().to_string(),
+        gemini: chats.display().to_string(),
+        antigravity: brain.display().to_string(),
+    };
+    let path = r"C:\中文 示例\demo";
+    let when = "2026-12-01T10:00:00Z";
+    let write = |file: &Path, rows: &[serde_json::Value]| {
+        fs::write(
+            file,
+            rows.iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    };
+    write(
+        Path::new(&paths.claude),
+        &[
+            json!({"type":"assistant","timestamp":when,"sessionId":"same","cwd":path,
+               "message":{"id":"a","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+            json!({"type":"custom-title","sessionId":"same","customTitle":"Claude 合成标题"}),
+        ],
+    );
+    write(
+        &logs.join("test.jsonl"),
+        &[
+            json!({"type":"session_meta","payload":{"id":"same"}}),
+            json!({"type":"turn_context","payload":{"cwd":path}}),
+            json!({"type":"token_usage_record","timestamp":when,"payload":{"response_id":"a","model":"gpt-5.4","usage":{"input_tokens":10,"output_tokens":2}}}),
+        ],
+    );
+    write(
+        &root.join("codex/session_index.jsonl"),
+        &[json!({"id":"same","thread_name":"Codex 合成标题"})],
+    );
+    let open = Connection::open(&paths.opencode).unwrap();
+    open.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT);
+        INSERT INTO session VALUES ('same','OpenCode 合成标题');").unwrap();
+    open.execute(
+        "INSERT INTO message VALUES('a','same',1781000000000,1781000000010,?1)",
+        [
+            json!({"role":"assistant","modelID":"gpt-5.4","time":{"completed":1781000000010_i64},
+            "tokens":{"input":10,"output":2},"path":{"cwd":path}})
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    fs::write(chats.parent().unwrap().join(".project_root"), path).unwrap();
+    write(
+        &chats.join("session-one.jsonl"),
+        &[
+            json!({"sessionId":"same","projectHash":"e134087958dd4ccc0c00d61b2c014e9a30369564b8ca8447f5ae63d140ad745e"}),
+            json!({"type":"gemini","id":"a","timestamp":when,"tokens":{"input":10,"output":2}}),
+            json!({"$set":{"summary":"Gemini 合成标题"}}),
+        ],
+    );
+    let index = Connection::open(agy.join("conversation_summaries.db")).unwrap();
+    index.execute_batch(r#"CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT);
+        INSERT INTO conversation_summaries VALUES ('same','AGY 合成标题','["file:///C:/中文%20示例/demo"]');"#).unwrap();
+    write(
+        &brain.join("transcript_full.jsonl"),
+        &[
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"session_id":"same",
+                "created_at":when,"input_tokens":10,"output_tokens":2}),
+        ],
+    );
+    let names = [
+        (Source::Claude, "Claude 合成标题"),
+        (Source::Codex, "Codex 合成标题"),
+        (Source::OpenCode, "OpenCode 合成标题"),
+        (Source::Gemini, "Gemini 合成标题"),
+        (Source::Antigravity, "AGY 合成标题"),
+    ];
+    let mut writer = Store::open(&db).unwrap();
+    synchronize(&mut writer, &paths, |_, _| {}).unwrap();
+    let q = Query::default();
+    let reference = writer.report(&q).unwrap();
+    for entry in &reference.sources {
+        assert_eq!(entry.totals.total, Some(12), "{entry:?}");
+    }
+    assert_eq!(
+        (reference.totals.records, reference.totals.total),
+        (5, Some(60))
+    );
+    let reader = ReportReader::open(&db).unwrap();
+    let version = reader
+        .report_interruptible(&q, false, || false)
+        .unwrap()
+        .unwrap()
+        .0;
+    for refreshed in [false, true] {
+        if refreshed {
+            writer.refresh_rollups().unwrap();
+            synchronize(&mut writer, &paths, |_, _| {}).unwrap();
+            assert_eq!(
+                reader
+                    .report_interruptible(&q, false, || false)
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                version
+            );
+        }
+        let list = page(&db, &paths, Selection::default());
+        assert_eq!(list.identified, reference.totals);
+        assert_eq!(list.session_names.len(), 5);
+        let dirs = page(&db, &paths, directories());
+        assert_eq!(dirs.direct.records, 3);
+        let expected_workspaces = if cfg!(windows) { 2 } else { 1 };
+        assert_eq!(
+            dirs.inference_totals[Inference::Workspace as usize].records,
+            expected_workspaces
+        );
+        assert_eq!(dirs.matched, reference.totals);
+        let direct = page(
+            &db,
+            &paths,
+            Selection {
+                confirmed_only: true,
+                ..directories()
+            },
+        );
+        assert_eq!(direct.identified.records, 3);
+        assert_eq!(direct.matched, dirs.matched);
+        for (source, name) in names {
+            let key = bucket(source, "same");
+            assert_eq!(list.session_names[&key], name);
+            let dir = directory(source, path);
+            if cfg!(windows) || source != Source::Gemini {
+                assert_eq!(dirs.directory_paths[&dir], path);
+            }
+            let selection = Selection {
+                session: Some(key),
+                ..Default::default()
+            };
+            let card = page(&db, &paths, selection);
+            assert_eq!(card.events.len(), 1);
+            assert_eq!(
+                card.events[0].session.as_ref().unwrap().title.as_deref(),
+                Some(name)
+            );
+        }
+        for sort in [UsageSort::Time, UsageSort::Cost, UsageSort::Tokens] {
+            let mut details = reader
+                .usage_page(
+                    &q,
+                    UsageOptions {
+                        sort,
+                        ..Default::default()
+                    },
+                    &UsagePosition::FirstAt(version),
+                    false,
+                )
+                .unwrap();
+            titles::load_usage(&reader, &paths, &mut details, || false);
+            assert_eq!(details.rows.len(), 5);
+            for (source, name) in names {
+                let row = details
+                    .rows
+                    .iter()
+                    .find(|row| row.cursor.source == source.id())
+                    .unwrap();
+                assert_eq!(row.session.as_ref().unwrap().title.as_deref(), Some(name));
+            }
+            titles::load_usage(&reader, &absent_sources(tmp.path()), &mut details, || false);
+            assert!(
+                details
+                    .rows
+                    .iter()
+                    .all(|row| row.session.as_ref().unwrap().title.is_none())
+            );
+        }
+    }
+    let snapshot = tmp.path().join("合成备份.sqlite3");
+    backup::create(&db, &snapshot).unwrap();
+    let bytes = fs::read(&snapshot).unwrap();
+    for raw in ["合成标题", path] {
+        assert!(!bytes.windows(raw.len()).any(|w| w == raw.as_bytes()));
+    }
+    let restored = tmp.path().join("恢复.sqlite3");
+    backup::stage_restore(&restored, &snapshot).unwrap();
+    backup::apply_pending(&restored).unwrap();
+    assert_eq!(
+        Store::open(&restored).unwrap().report(&q).unwrap(),
+        reference
+    );
+    assert_eq!(
+        page(&restored, &paths, Selection::default())
+            .session_names
+            .len(),
+        5
+    );
+}
+
+#[test]
 fn opencode_titles_follow_committed_renames_without_syncing_or_storing_them() {
     let root = tempfile::tempdir().unwrap();
     let usage = root.path().join("usage.sqlite3");
