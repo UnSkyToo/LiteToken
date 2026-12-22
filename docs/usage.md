@@ -38,7 +38,7 @@
 
 - **会话名**　五个工具的已归属记录都会在模型下方显示会话名。点开「单条费用」可查看较长的名称。「会话与目录」和明细优先使用本机别名，其次使用上游名称或 Gemini CLI 已有的会话摘要。名称不可用时显示短标识。上游改名后重新打开列表即可，缺少归属的记录不显示猜测的名称。
 - **单条计价**　点击记录查看金额来源、计费数量、单价和小计。总输入包含新增输入、缓存读取和缓存写入，核对总 Token 时不要重复加上缓存。缓存读取显示「—」表示未上报，`0` 表示明确未命中。
-- **费用来源**　OpenCode 的正金额和已知免费渠道的零金额按日志保留。其余可计价模型按内置短上下文 API 参考价估算，DeepSeek 使用高峰参考价。具体匹配规则见[费率表](../src/pricing.rs)。
+- **费用来源**　OpenCode 的正金额和已知免费渠道的零金额按日志保留。其余可计价模型按内置短上下文 API 参考价估算，DeepSeek 使用高峰参考价。模型 ID、缓存读写单价、适用范围和厂商出处见[模型与参考单价](pricing.md)。
 - **自动审查**　Codex 的 `codex-auto-review` 默认估算为 0 美元。在「费用详情」勾选「按 GPT-5.6 Luna 估算」会重算历史和当前审查费用，日志中的有效金额仍优先。
 - **未计价**　点概览底栏的「费用详情」查看计价覆盖率、数据覆盖范围和未计价原因。模型未知、计数缺失或冲突、缺少费率都可能导致未计价。点「查看未计价明细」或在明细页勾选「只看未计价」可逐条核对。旧库中仅有日汇总的用量计入概览，单列金额，不参与明细覆盖率计算。
 
@@ -46,7 +46,7 @@
 
 概览和托盘只合计已上报的缓存读取量。全部缺失时显示「—」，明确上报零时显示「0」。部分工具未上报缓存读取时，仍可按其计价规则估算费用。
 
-参考定价见 [OpenAI](https://developers.openai.com/api/docs/pricing?context-length=short)、[Claude](https://platform.claude.com/docs/en/about-claude/pricing)、[Gemini](https://ai.google.dev/gemini-api/docs/pricing)、[Kimi](https://platform.kimi.ai/docs/pricing/chat)、[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/)、[Z.AI](https://docs.z.ai/guides/overview/pricing) 和 [MiniMax](https://platform.minimax.io/docs/pricing/overview)。
+升级价表后，历史明细会使用新参考价估算。首次同步会重新核对可访问的 OpenCode 日志。确认属于 [Console 专用渠道](pricing.md#opencode-console-专用渠道)的模型会带上 `opencode/` 前缀。原始文件离线时保留已有记录，重新可用后再核对。
 
 ## 会话与工作目录
 

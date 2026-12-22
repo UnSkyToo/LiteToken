@@ -169,7 +169,7 @@ fn scan_file(
     let stamp = archive_stamp(&file)?;
     let length = file.metadata()?.len();
     let prefix = match format {
-        Format::OpenCodeJson => "snapshot:opencode-fees-v4:",
+        Format::OpenCodeJson => "snapshot:opencode-fees-v5:",
         _ => "snapshot:",
     };
     let stamp = format!("{prefix}{stamp}");
@@ -178,7 +178,7 @@ fn scan_file(
     let labels_only = matches!(format, Format::OpenCodeJson)
         && saved
             .as_ref()
-            .is_some_and(|cursor| opencode::same_v3_file(cursor, &stamp));
+            .is_some_and(|cursor| opencode::same_legacy_file(cursor, &stamp));
     let mut observation = None;
     let mut revision = 0;
     if matches!(format, Format::GeminiJson) {

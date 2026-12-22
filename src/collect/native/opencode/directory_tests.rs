@@ -195,7 +195,7 @@ fn unchanged_sources_replay_old_cursors_and_conflicting_copies_do_not_reassign_u
     reader
         .execute_batch(
             "DELETE FROM event_attribution;
-         UPDATE sync_cursors SET guard=replace(guard,'fees-v4:', 'fees-v3:');",
+         UPDATE sync_cursors SET guard=replace(guard,'fees-v5:', 'fees-v3:');",
         )
         .unwrap();
     let mut store = Store::open(&usage).unwrap();
@@ -231,6 +231,64 @@ fn amount(reader: &Connection, id: &str) -> (String, i64) {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap()
+}
+
+#[test]
+fn console_fees_replay_v4_snapshots_without_duplicating_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let messages = root.path().join("合成 用量/storage/message/s");
+    fs::create_dir_all(&messages).unwrap();
+    let path = root.path().join("合成 用量");
+    let db = Connection::open(path.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);",
+    ).unwrap();
+    let mut free = message(A);
+    free["providerID"] = json!("opencode");
+    free["modelID"] = json!("deepseek-v4.1-flash-free");
+    free["cost"] = json!(0);
+    db.execute(
+        "INSERT INTO message VALUES('free','s',1000,3000,?1)",
+        [free.to_string()],
+    )
+    .unwrap();
+    let mut fast = message(A);
+    fast["id"] = json!("fast");
+    fast["sessionID"] = json!("s");
+    fast["model"] = json!({"id":"kimi-k3.1-pro-fast", "providerID":"opencode"});
+    fs::write(messages.join("加速 版.json"), fast.to_string()).unwrap();
+
+    let usage = root.path().join("usage.sqlite");
+    let mut store = Store::open(&usage).unwrap();
+    let reader = Connection::open(&usage).unwrap();
+    assert_eq!(scan(&path, &mut store).changes, 2);
+    // The old adapter discarded the zero and stored only the bare route ID.
+    reader.execute_batch(
+        "UPDATE sync_cursors SET guard=replace(guard,'fees-v5:', 'fees-v4:');
+         UPDATE usage_events SET recorded_cost_units=NULL,model=replace(model,'opencode/','');
+         UPDATE opencode_observations SET recorded_cost_units=NULL,model=replace(model,'opencode/','');",
+    ).unwrap();
+    store.refresh_rollups().unwrap();
+    assert_eq!(
+        store
+            .report(&Query::default())
+            .unwrap()
+            .totals
+            .priced_records,
+        0
+    );
+    assert_eq!(scan(&path, &mut store).changes, 2);
+    assert_eq!(amount(&reader, "free").0, "0");
+    let report = store.report(&Query::default()).unwrap();
+    assert_eq!(report.totals.records, 2);
+    assert_eq!(report.totals.total, Some(24));
+    assert_eq!(report.totals.priced_records, 2);
+    assert_eq!(report.totals.recorded_cost_records, 1);
+    // 10 uncached inputs at $4/M and 2 outputs at $20/M.
+    assert_eq!(report.totals.estimated_usd, Some(80_000_000));
+    store.refresh_rollups().unwrap();
+    assert_eq!(scan(&path, &mut store).changes, 0);
+    assert_eq!(store.report(&Query::default()).unwrap(), report);
 }
 
 #[test]
@@ -271,7 +329,7 @@ fn evidence_upgrade_never_reprices_an_unchanged_copy_when_its_peer_is_offline() 
         reader
             .execute_batch(
                 "DELETE FROM event_attribution;
-            UPDATE sync_cursors SET guard=replace(guard,'fees-v4:', 'fees-v3:');",
+            UPDATE sync_cursors SET guard=replace(guard,'fees-v5:', 'fees-v3:');",
             )
             .unwrap();
         assert_eq!(scan(&sources[0], &mut store).changes, 0);

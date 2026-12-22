@@ -158,7 +158,7 @@ fn database_stamp(path: &Path) -> std::io::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(format!("sqlite:fees-v4:{base}:{wal}"))
+    Ok(format!("sqlite:fees-v5:{base}:{wal}"))
 }
 
 fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -169,8 +169,16 @@ fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
     )
 }
 
-pub(super) fn same_v3_file(saved: &Cursor, current: &str) -> bool {
-    saved.guard.contains("fees-v3:") && saved.guard.replacen("fees-v3:", "fees-v4:", 1) == current
+pub(super) fn same_legacy_file(saved: &Cursor, current: &str) -> bool {
+    let Some((prefix, stamp)) = current.split_once("fees-v5:") else {
+        return false;
+    };
+    let Some(legacy) = saved.guard.strip_prefix(prefix) else {
+        return false;
+    };
+    ["fees-v3:", "fees-v4:"]
+        .iter()
+        .any(|tag| legacy.strip_prefix(tag) == Some(stamp))
 }
 
 fn open_database(
@@ -289,7 +297,9 @@ fn scan_database(
     {
         return Ok(());
     }
-    let upgrade = saved.filter(|cursor| same_v3_file(cursor, &stamp) || cursor.guard == stamp);
+    let upgrade = saved.as_ref().filter(|cursor| {
+        same_legacy_file(cursor, &stamp) || (cursor.state.is_empty() && cursor.guard == stamp)
+    });
     let source_error = |_| ScanError::File;
     let connection = open_database(path, None).map_err(source_error)?;
     let query = match (
@@ -311,7 +321,6 @@ fn scan_database(
         let changes = batch.write_opencode(&key, events, upgrade.is_some())?;
         // Preserve the old guard through partial chunks and retries.
         let cursor = upgrade
-            .as_ref()
             .filter(|_| cursor.guard.is_empty())
             .unwrap_or(cursor);
         batch.commit(&key, cursor)?;
@@ -526,20 +535,46 @@ impl Message<'_> {
             value.time.completed.unwrap_or(millis).saturating_mul(1_000)
         };
         let identity = value.model.and_then(model_identifier);
-        let model = value
+        let mut model = value
             .model_id
             .clone()
             .or_else(|| identity.as_ref().map(|model| model.id.clone()))
             .filter(|value| usable_model(value).is_some());
-        // Zero is often a placeholder. These exact OpenCode Zen routes advertised free usage.
         let provider = value.provider_id.as_deref().or_else(|| {
             let nested = identity.as_ref()?;
             (model.as_ref() == Some(&nested.id))
                 .then_some(nested.provider_id.as_deref())
                 .flatten()
         });
+        // Only retain the provider prefix where it distinguishes a
+        // Console-specific reference price from an unpriced vendor ID.
+        if provider == Some("opencode")
+            && let Some(id) = model.as_mut()
+            && crate::pricing::opencode_console_rates(id).is_some()
+        {
+            id.insert_str(0, "opencode/");
+        }
+        // Zero is often a placeholder. Verify the exact free route instead
+        // of inferring one from a suffix or from a missing cost.
         let free_route = provider == Some("opencode")
-            && matches!(model.as_deref(), Some("big-pickle" | "mimo-v2-pro-free"));
+            && matches!(
+                model.as_deref(),
+                Some(
+                    "big-pickle"
+                        | "mimo-v2-pro-free"
+                        | "muse-ember-1.1-free"
+                        | "tidepool-alpha-free"
+                        | "iceman-free"
+                        | "deepseek-v4.1-flash-free"
+                        | "flint-v1.1-free"
+                        | "hy4-flash-free"
+                        | "mimo-v2.6-flash-free"
+                        | "nemotron-3.5-lightning-free"
+                        | "nemotron-3.5-super-vl-free"
+                        | "subq-savant-1.4-free"
+                        | "jev-1.13-free"
+                )
+            );
         let recorded_cost = value
             .cost
             .and_then(|value| cost_units(value.get()))
@@ -691,6 +726,17 @@ mod tests {
         };
         assert_eq!(recorded("opencode", "mimo-v2-pro-free", 0.into()), Some(0));
         assert_eq!(recorded("opencode", "big-pickle", 0.into()), Some(0));
+        for id in [
+            "mimo-v2.6-flash-free",
+            "muse-ember-1.1-free",
+            "hy4-flash-free",
+        ] {
+            assert_eq!(recorded("opencode", id, 0.into()), Some(0));
+            assert_eq!(recorded("custom", id, 0.into()), None);
+            assert_eq!(recorded("opencode", id, serde_json::Value::Null), None);
+            assert_eq!(recorded("opencode", id, 1.into()), Some(1_000_000_000_000));
+        }
+        assert_eq!(recorded("opencode", "custom-free", 0.into()), None);
         assert_eq!(recorded("custom", "big-pickle", 0.into()), None);
         assert_eq!(recorded("opencode", "kimi-k3", 0.into()), None);
         assert_eq!(
