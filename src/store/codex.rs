@@ -2,11 +2,11 @@ use std::collections::{BTreeSet, HashSet};
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{UsageBatch, encode_count, rollouts::read_rollout_event};
+use super::{Store, UsageBatch, encode_count, rollouts::read_rollout_event};
 use crate::domain::{Source, UsageEvent};
 use crate::ingestion::{
-    Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestRecord, PriorEvent,
-    monotonic_merge, scoped_key,
+    Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord,
+    PriorEvent, monotonic_merge, scoped_key,
 };
 
 const OBSERVED: &str = "event_key, timestamp, model, input_tokens, output_tokens, total_tokens,
@@ -17,6 +17,16 @@ struct Observation {
     response: String,
     legacy: bool,
     event: UsageEvent,
+}
+
+impl Store {
+    pub(crate) fn codex_replay_conflicts(&self) -> rusqlite::Result<u64> {
+        self.connection
+            .query_row("SELECT count(*) FROM codex_replay_conflicts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|count| count as u64)
+    }
 }
 
 impl CodexResponse {
@@ -38,6 +48,196 @@ impl CodexResponse {
 }
 
 impl UsageBatch<'_> {
+    /// A downward correction needs a unique physical writer and an unchanged
+    /// logical slot. Once another file or offset contributes we cannot safely
+    /// subtract its counters, even if that copy later goes offline.
+    pub(crate) fn write_codex_file(
+        &self,
+        records: &[IngestRecord],
+        origin: &str,
+        replay: bool,
+    ) -> rusqlite::Result<usize> {
+        let mut changes = 0;
+        let mut remember = self.0.prepare_cached(
+            "INSERT INTO codex_event_origins VALUES(?1,
+                CASE WHEN EXISTS (SELECT 1 FROM usage_events WHERE source='codex' AND event_key=?1)
+                     THEN '' ELSE ?2 END,?3)
+             ON CONFLICT(event_key) DO UPDATE SET origin=''
+             WHERE origin<>'' AND (origin<>?2 OR byte_offset<>?3)",
+        )?;
+        for record in records {
+            let IngestRecord::Usage(current) = record else {
+                continue;
+            };
+            let key = &current.event.key;
+            if current.prior_event.is_some()
+                || !(key.starts_with("response:") || key.starts_with("event:"))
+            {
+                continue;
+            }
+            let offset = current.offset as i64;
+            if replay
+                && let Some(old) = self
+                    .0
+                    .prepare_cached(&format!(
+                        "SELECT {OBSERVED} FROM usage_events WHERE source='codex' AND event_key=?1
+                 AND EXISTS (SELECT 1 FROM codex_event_origins
+                     WHERE event_key=?1 AND origin=?2 AND byte_offset=?3)"
+                    ))?
+                    .query_row(params![key, origin, offset], |r| {
+                        read_rollout_event(Source::Codex, r)
+                    })
+                    .optional()?
+                && old != current.event
+                && old.timestamp == current.event.timestamp
+                && old
+                    .model
+                    .as_ref()
+                    .is_none_or(|_| current.event.model.is_some())
+                && crate::ingestion::counter_values(old.tokens)
+                    .into_iter()
+                    .zip(crate::ingestion::counter_values(current.event.tokens))
+                    .all(|(a, b)| a.is_none() || b.is_some())
+            {
+                changes += self
+                    .reconcile_codex_replay(&old, Some(current), origin)?
+                    .unwrap_or(0);
+            }
+            remember.execute(params![key, origin, offset])?;
+        }
+        Ok(changes + self.write_ingested(records, Some(origin))?)
+    }
+
+    // A pre-v15 foreign snapshot had no attribution of its own. Require
+    // the exact former projection before retiring that alias. A conflicting
+    // local response or an unexplained amount must survive the upgrade.
+    pub(super) fn reconcile_codex_replay(
+        &self,
+        old: &UsageEvent,
+        new: Option<&IngestEvent>,
+        origin: &str,
+    ) -> rusqlite::Result<Option<usize>> {
+        let prior = self
+            .0
+            .prepare_cached(&format!(
+                "SELECT {OBSERVED} FROM usage_events WHERE source='codex' AND event_key=?1"
+            ))?
+            .query_row([&old.key], |r| read_rollout_event(Source::Codex, r))
+            .optional()?;
+        let Some(prior) = prior else {
+            return Ok(Some(0));
+        };
+        let defer = || -> rusqlite::Result<Option<usize>> {
+            self.0
+                .prepare_cached("INSERT OR REPLACE INTO codex_replay_conflicts VALUES (?1,?2)")?
+                .execute(params![
+                    old.key,
+                    new.filter(|r| r.event.key != old.key).map(|r| scoped_key(
+                        "copy",
+                        origin,
+                        &r.event.key
+                    ))
+                ])?;
+            Ok(None)
+        };
+        let Some(new) = new else { return defer() };
+        if prior == new.event {
+            return Ok(Some(0));
+        }
+        if prior != *old {
+            return defer();
+        }
+        let moved = old.key != new.event.key;
+        let observed = self
+            .0
+            .prepare_cached("SELECT 1 FROM codex_response_observations WHERE event_key=?1")?
+            .exists([&old.key])?;
+        if moved {
+            if observed
+                || self
+                    .0
+                    .prepare_cached(
+                        "SELECT 1 FROM event_attribution WHERE source='codex' AND event_key=?1
+                 UNION ALL SELECT 1 FROM codex_attribution WHERE observation_key=?1",
+                    )?
+                    .exists([&old.key])?
+            {
+                return defer();
+            }
+            let target = self
+                .0
+                .prepare_cached(&format!(
+                    "SELECT {OBSERVED} FROM usage_events WHERE source='codex' AND event_key=?1"
+                ))?
+                .query_row([&new.event.key], |r| read_rollout_event(Source::Codex, r))
+                .optional()?;
+            if let Some(target) = target
+                && (target.timestamp != new.event.timestamp
+                    || target.tokens != new.event.tokens
+                    || target
+                        .model
+                        .as_ref()
+                        .zip(new.event.model.as_ref())
+                        .is_some_and(|(a, b)| a != b))
+            {
+                return defer();
+            }
+            self.0.execute(
+                "DELETE FROM codex_replay_conflicts WHERE event_key=?1",
+                [&old.key],
+            )?;
+            return self
+                .0
+                .execute(
+                    "DELETE FROM usage_events WHERE source='codex' AND event_key=?1",
+                    [&old.key],
+                )
+                .map(Some);
+        }
+        if let Evidence::Codex(response) = &new.evidence {
+            // Correct a model inherited from the foreign snapshot in
+            // the observation as well, or a later rebuild would undo it.
+            let key = response.observation_key();
+            let raw = self
+                .0
+                .prepare_cached(&format!(
+                    "SELECT {OBSERVED} FROM codex_response_observations
+                 WHERE observation_key=?1 AND legacy=0 AND origin=?2"
+                ))?
+                .query_row(params![key, response.thread], |r| {
+                    read_rollout_event(Source::Codex, r)
+                })
+                .optional()?;
+            if raw.as_ref() != Some(old) {
+                return defer();
+            }
+            self.record_observation(&key, &response.thread, response, false, &new.event)?;
+            return Ok(Some(0));
+        }
+        if observed || self.0.prepare_cached(
+            "SELECT 1 FROM event_attribution WHERE source='codex' AND event_key=?1 AND session_key IS NOT ?2"
+        )?.exists(params![old.key,new.attribution.session])? {
+            return defer();
+        }
+        let t = new.event.tokens;
+        self.0
+            .execute(
+                "UPDATE usage_events SET model=?2,input_tokens=?3,output_tokens=?4,
+            total_tokens=?5,cache_read_tokens=?6,cache_write_tokens=?7
+            WHERE source='codex' AND event_key=?1",
+                params![
+                    old.key,
+                    new.event.model,
+                    encode_count(t.input),
+                    encode_count(t.output),
+                    encode_count(t.total),
+                    encode_count(t.cache_read),
+                    encode_count(t.cache_write)
+                ],
+            )
+            .map(Some)
+    }
+
     // Once two valid paths have been observed, even a later switch back
     // cannot establish that the entire session used only one directory.
     pub(super) fn record_codex_context(&self, context: &CodexDirectory) -> rusqlite::Result<()> {
@@ -79,6 +279,7 @@ impl UsageBatch<'_> {
         ))?;
         for record in records {
             let item = match record {
+                IngestRecord::CodexRepair { .. } => continue,
                 IngestRecord::CodexContext { directory, .. } => {
                     if let Some(directory) = directory {
                         self.record_codex_context(directory)?;

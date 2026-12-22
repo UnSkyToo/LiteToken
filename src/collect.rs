@@ -147,6 +147,7 @@ pub(crate) fn synchronize_cached(
         if source == Source::Claude {
             stats.conflicts = store.claude_conflicts()?;
         } else if source == Source::Codex {
+            stats.conflicts = store.codex_replay_conflicts()?;
             codex_inference::sync(store, &paths.codex, &files, stats, &mut report)?;
             if verify_contents {
                 lineage.clear()
@@ -364,11 +365,7 @@ fn scan_file(
     let path = &entry.path;
     let file_key = entry.key.as_str();
     let file = File::open(path)?;
-    let claude_stamp = if source == Source::Claude {
-        change::stamp(&file)
-    } else {
-        None
-    };
+    let stamp = change::stamp(&file);
     let metadata = file.metadata()?;
     let size = metadata.len();
     let created = metadata.created().ok();
@@ -376,8 +373,17 @@ fn scan_file(
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Plain)?;
     let mut reader = BufReader::with_capacity(READ_BUFFER, file);
     let mut cursor = store.cursor(file_key)?.unwrap_or_default();
+    if cursor.offset != 0 && !valid_rollout_cursor(source, &cursor) {
+        return Err(ScanError::File);
+    }
     let codex_history = source == Source::Codex && codex::needs_backfill(&cursor);
     let current_format = cursor.state.starts_with(rollout_cursor_prefix(source)) || codex_history;
+    let prior_offset = cursor.offset;
+    let old_codex = (source == Source::Codex
+        && current_format
+        && cursor.offset != 0
+        && codex::Verified::read(&cursor).is_none())
+    .then_some(cursor.offset);
     let legacy = if source == Source::Codex {
         verified_legacy_cursor(store, &mut reader, size, created)?
     } else {
@@ -416,7 +422,7 @@ fn scan_file(
                         progress,
                     )?)
                 } else {
-                    let reusable = claude_stamp.as_deref().filter(|_| cursor.offset == size);
+                    let reusable = stamp.as_deref().filter(|_| cursor.offset == size);
                     claude::verify_prefix(&mut reader, &cursor, reusable, stats)?
                 };
                 if checked_prefix.is_none() {
@@ -429,7 +435,7 @@ fn scan_file(
                     .uses_file_namespace();
                 cursor = Cursor::default();
             } else if cursor.offset == complete_line_end(&mut reader, cursor.offset, size)? {
-                if let Some(stamp) = claude_stamp {
+                if let Some(stamp) = stamp {
                     cursor.guard = change::verified(&stamp);
                     store.begin_batch()?.commit(file_key, &cursor)?;
                 }
@@ -447,6 +453,47 @@ fn scan_file(
         codex::plain(store, &mut reader, &rollout, file_key, &mut cursor, || {
             progress(stats)
         })?;
+    } else if cursor.offset != 0 {
+        if let Some(saved) = codex::Verified::read(&cursor)
+            && let Some(prefix) = saved.prefix
+        {
+            if !stats.verify_contents
+                && cursor.offset == size
+                && let (Some(now), Some(prior)) = (&stamp, &saved.change)
+                && change::reusable(prior, now)
+                && change::stamp(reader.get_ref()) == stamp
+            {
+                return Ok(());
+            }
+            let actual = Fingerprint::default().through(&mut reader, cursor.offset)?;
+            if actual == prefix
+                && (!rollout.has_prefix_at(cursor.offset) || rollout.matches_saved_prefix(actual))
+            {
+                if cursor.offset == size
+                    && let Some(now) = &stamp
+                    && change::stamp(reader.get_ref()) == stamp
+                    && !saved
+                        .change
+                        .as_ref()
+                        .is_some_and(|s| change::reusable(s, now))
+                {
+                    let parser = Parser::new(source, "", Some(parser_state(source, &cursor)));
+                    cursor.state = codex::Verified {
+                        change: Some(change::verified(now)),
+                        ..saved
+                    }
+                    .save(&parser);
+                    store.begin_batch()?.commit(file_key, &cursor)?;
+                }
+            } else {
+                cursor = Cursor::default();
+            }
+            checked_prefix = Some(actual);
+        } else {
+            // Pre-digest v7: the edge guard cannot authenticate the middle.
+            // Reconstruct state and reconcile stable keys once, in log order.
+            cursor = Cursor::default();
+        }
     }
     let complete_size = complete_line_end(&mut reader, cursor.offset, size)?;
     if cursor.offset == complete_size {
@@ -515,7 +562,13 @@ fn scan_file(
         }
         None => None,
     };
-    let mut fingerprint = rollout.verified_prefix(cursor.offset);
+    let fingerprint = match checked_prefix.filter(|p| p.length() == cursor.offset) {
+        Some(prefix) => prefix,
+        None if source == Source::Codex && !rollout.has_prefix_at(cursor.offset) => {
+            Fingerprint::default().through(&mut reader, cursor.offset)?
+        }
+        None => rollout.verified_prefix(cursor.offset),
+    };
     reader.seek(SeekFrom::Start(cursor.offset))?;
     let mut parser = Parser::new(
         source,
@@ -529,7 +582,7 @@ fn scan_file(
     if source == Source::Claude {
         return claude::Log {
             reader,
-            stamp: claude_stamp,
+            stamp,
             complete_size,
             rollout,
             file_key,
@@ -538,23 +591,98 @@ fn scan_file(
         .scan(store, parser, fingerprint, stats, progress);
     }
     let mut saved_offset = cursor.offset;
+    let replay = prior_offset != 0 && cursor.offset == 0;
+    let origin = rollout.physical_id().unwrap_or(file_key);
+    let mut reader = rollouts::DigestReader {
+        inner: &mut reader,
+        digest: fingerprint,
+    };
+    if let Some(limit) = old_codex
+        && cursor.offset == 0
+        && legacy.is_none()
+    {
+        // Do not publish a new parser checkpoint in the middle of a
+        // migration: retrying must also compare the remaining old aliases.
+        parser.compare_codex_prefix(limit);
+        let batch = store.begin_batch()?;
+        let mut changes = 0;
+        let mut skipped = 0;
+        let (end, parser) = scan_lines(
+            &mut reader,
+            complete_size,
+            parser,
+            0,
+            |_, _, _, records, count| {
+                changes += batch.write_codex_file(records, origin, false)?;
+                skipped += count;
+                progress(stats);
+                Ok(())
+            },
+        )?;
+        if end != complete_size
+            || reader.digest.length() != end
+            || ((stamp.is_none() || change::stamp(reader.inner.get_ref()) != stamp)
+                && Fingerprint::default().through(reader.inner, end)? != reader.digest)
+        {
+            return Err(ScanError::File);
+        }
+        if parser.uses_file_namespace() {
+            batch.record_rollout(
+                file_key,
+                &rollout.name,
+                false,
+                &rollout.identity(reader.digest),
+            )?;
+        }
+        let cursor = Cursor {
+            offset: end,
+            state: codex::Verified {
+                offset: end,
+                prefix: Some(reader.digest),
+                change: stamp.as_deref().map(change::verified),
+            }
+            .save(&parser),
+            guard: guard(reader.inner, end, created)?,
+        };
+        batch.commit(file_key, &cursor)?;
+        stats.changes += changes;
+        stats.skipped += skipped;
+        return Ok(());
+    }
     scan_lines(
         &mut reader,
         complete_size,
         parser,
         cursor.offset,
         |reader, offset, parser, events, skipped| {
+            if reader.digest.length() != offset {
+                return Err(ScanError::File);
+            }
             if offset != saved_offset {
-                let mut cursor = versioned_checkpoint(source, parser, offset);
-                let identity = if parser.uses_file_namespace() {
-                    fingerprint = fingerprint.through(reader, offset)?;
-                    Some(rollout.identity(fingerprint))
-                } else {
-                    None
+                let identity = parser
+                    .uses_file_namespace()
+                    .then(|| rollout.identity(reader.digest));
+                let mut change = None;
+                if offset == complete_size {
+                    if stamp.is_some() && change::stamp(reader.inner.get_ref()) == stamp {
+                        change = stamp.as_deref().map(change::verified);
+                    } else if Fingerprint::default().through(reader.inner, offset)? != reader.digest
+                    {
+                        return Err(ScanError::File);
+                    }
+                }
+                let cursor = Cursor {
+                    offset,
+                    state: codex::Verified {
+                        offset,
+                        prefix: Some(reader.digest),
+                        change,
+                    }
+                    .save(parser),
+                    guard: guard(reader.inner, offset, created)?,
                 };
-                cursor.guard = guard(reader, offset, created)?;
                 let batch = store.begin_batch()?;
-                let changes = batch.write_ingested(events, None)?;
+                let changes = batch.write_codex_file(events, origin, replay)?;
                 if let Some(identity) = identity.as_ref() {
                     batch.record_rollout(file_key, &rollout.name, false, identity)?;
                 }
@@ -612,6 +740,9 @@ fn scan_archive(
     let pending_guard = format!("zstd:pending:{stamp}");
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
     let mut cursor = store.cursor(file_key)?.unwrap_or_default();
+    if !valid_rollout_cursor(Source::Codex, &cursor) {
+        return Err(ScanError::File);
+    }
     let codex_history = codex::needs_backfill(&cursor);
     let current_format = (cursor
         .state
@@ -619,7 +750,10 @@ fn scan_archive(
         || codex_history)
         && rollout.cursor_matches_handle();
     let legacy = store.legacy_archive_cursor(&complete_guard)?;
-    let unchanged = current_format && cursor.guard == complete_guard && legacy.is_none();
+    let unchanged = current_format
+        && cursor.guard == complete_guard
+        && legacy.is_none()
+        && (codex_history || codex::Verified::read(&cursor).is_some());
     let size = file.metadata()?.len();
     let plain = rollout.matching_plain_copy(store, path, catalog, unchanged, |requested| {
         archive_digest(&file, size, requested)
@@ -685,6 +819,13 @@ fn scan_archive(
         (offset != 0).then_some(parser_state(Source::Codex, &cursor)),
     )
     .with_legacy_namespace(rollout.replay_scope(legacy_namespace));
+    if offset == 0
+        && current_format
+        && cursor.offset != 0
+        && codex::Verified::read(&cursor).is_none()
+    {
+        parser.compare_codex_prefix(cursor.offset);
+    }
     if let Some(old) = &legacy {
         parser = parser.with_verified_legacy_prefix(old.length, legacy_scope.clone());
     }
@@ -700,7 +841,8 @@ fn scan_archive(
         parser,
         offset,
         |_, _, _, events, batch_skipped| {
-            changes += batch.write_ingested(events, None)?;
+            changes +=
+                batch.write_codex_file(events, rollout.physical_id().unwrap_or(file_key), false)?;
             skipped += batch_skipped;
             progress(stats);
             Ok(())
@@ -719,8 +861,16 @@ fn scan_archive(
     if archive_stamp(&file)? != stamp {
         return Err(ScanError::File);
     }
-    let mut cursor = versioned_checkpoint(Source::Codex, &parser, offset);
-    cursor.guard = complete_guard;
+    let cursor = Cursor {
+        offset,
+        state: codex::Verified {
+            offset,
+            prefix: None,
+            change: None,
+        }
+        .save(&parser),
+        guard: complete_guard,
+    };
     finish_legacy_prefix(&batch, legacy.as_ref(), legacy_scope.as_deref(), 0, offset)?;
     batch.commit(file_key, &cursor)?;
     stats.changes += changes;
@@ -803,6 +953,26 @@ fn old_claude_state(state: &str) -> Option<&str> {
     state
         .strip_prefix("rollout-v4:")
         .or_else(|| state.strip_prefix("claude-v5:"))
+}
+
+fn valid_rollout_cursor(source: Source, cursor: &Cursor) -> bool {
+    let Some((version, json)) = cursor.state.split_once(':') else {
+        return !cursor.state.starts_with("rollout-") && !cursor.state.starts_with("claude-");
+    };
+    let recognized = match source {
+        Source::Codex => matches!(version, "rollout-v5" | "rollout-v6" | "rollout-v7"),
+        Source::Claude => matches!(version, "rollout-v4" | "claude-v5" | "claude-v6"),
+        _ => false,
+    };
+    if !recognized {
+        // Other legacy cursors only participate in a full replay.
+        return true;
+    }
+    Parser::valid_checkpoint(
+        source,
+        json,
+        cursor.state.starts_with(rollout_cursor_prefix(source)),
+    ) && (source != Source::Codex || codex::valid_proof(cursor, json))
 }
 
 fn rollout_cursor_prefix(source: Source) -> &'static str {

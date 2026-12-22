@@ -3,7 +3,7 @@ use rusqlite::{CachedStatement, Connection, params};
 
 use super::{UsageBatch, encode_count};
 use crate::domain::{Cursor, Source, UsageEvent};
-use crate::ingestion::{Evidence, IngestRecord, PriorEvent};
+use crate::ingestion::{Evidence, IngestRecord, PriorEvent, scoped_key};
 
 const UPSERT_EVENT: &str = "
 INSERT INTO usage_events (
@@ -152,15 +152,38 @@ impl UsageBatch<'_> {
     pub(crate) fn write_ingested(
         &self,
         records: &[IngestRecord],
-        claude_origin: Option<&str>,
+        file_origin: Option<&str>,
     ) -> rusqlite::Result<usize> {
         if records.is_empty() {
             return Ok(0);
         }
         let mut writer = EventWriter::new(&self.0)?;
         let mut changed = 0;
+        let mut unresolved = self
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM codex_replay_conflicts WHERE replacement IS NOT NULL LIMIT 1",
+            )?
+            .exists([])?;
         for record in records {
             let ingest = match record {
+                IngestRecord::CodexRepair {
+                    previous,
+                    replacement,
+                } => {
+                    let Some(repaired) = self.reconcile_codex_replay(
+                        previous,
+                        replacement.as_deref(),
+                        file_origin.unwrap_or_default(),
+                    )?
+                    else {
+                        unresolved = true;
+                        continue;
+                    };
+                    changed += repaired;
+                    let Some(new) = replacement else { continue };
+                    new.as_ref()
+                }
                 IngestRecord::CodexContext { fork, directory } => {
                     if let Some(fork) = fork {
                         changed += self.record_codex_fork(fork)?;
@@ -173,6 +196,21 @@ impl UsageBatch<'_> {
                 IngestRecord::Usage(ingest) => ingest,
             };
             let event = &ingest.event;
+            // Repeated snapshots or a later rewrite of the same file must
+            // not publish a second key for a still-unexplained old alias.
+            if unresolved
+                && event.source == Source::Codex
+                && let Some(origin) = file_origin
+                && self
+                    .0
+                    .prepare_cached(
+                        "SELECT 1 FROM codex_replay_conflicts c WHERE replacement=?1 AND EXISTS
+                    (SELECT 1 FROM usage_events WHERE source='codex' AND event_key=c.event_key)",
+                    )?
+                    .exists([scoped_key("copy", origin, &event.key)])?
+            {
+                continue;
+            }
             let prior = ingest.prior_event.as_ref();
             if matches!(prior, Some(PriorEvent::DeferredLegacy)) {
                 continue;
@@ -186,7 +224,7 @@ impl UsageBatch<'_> {
                 Evidence::Claude(usage) => {
                     let (origin, legacy) = match prior {
                         Some(PriorEvent::File(key)) => ("anonymous", Some(key.as_str())),
-                        _ => (claude_origin.unwrap_or("unknown"), None),
+                        _ => (file_origin.unwrap_or("unknown"), None),
                     };
                     changed += self.observe_claude(
                         &mut writer,

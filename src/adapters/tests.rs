@@ -293,6 +293,52 @@ fn codex_state_reader_observes_committed_wal_and_leaves_closed_database_alone() 
 }
 
 #[test]
+fn codex_foreign_snapshots_and_settings_keep_separate_baselines_across_restarts() {
+    let mut parser = Parser::new(Source::Codex, "log", None);
+    parse(
+        &mut parser,
+        0,
+        json!({"type":"session_meta","payload":{"id":"parent","model":"gpt-5"}}),
+    );
+    let sample = |thread: &str, input| {
+        let mut row = snapshot(
+            "2026-12-02T03:00:00Z",
+            counters(input, 0, 0, None),
+            Value::Null,
+        );
+        row["payload"]["thread_id"] = json!(thread);
+        row
+    };
+    assert_eq!(
+        parse(&mut parser, 1, sample("parent", 100))
+            .unwrap()
+            .tokens
+            .total,
+        Some(100)
+    );
+    parse(
+        &mut parser,
+        2,
+        json!({"type":"event_msg","payload":{"type":"thread_settings_applied",
+        "thread_id":"child","thread_settings":{"model":"gpt-5-mini"}}}),
+    );
+    assert!(parse(&mut parser, 3, sample("child", 300)).is_none());
+    let mut parser = Parser::new(Source::Codex, "log", Some(&parser.checkpoint()));
+    let child = parse(&mut parser, 4, sample("child", 310)).unwrap();
+    assert!(child.key.starts_with("snapshot:5:child:"));
+    assert_eq!(
+        (child.tokens.total, child.model.as_deref()),
+        (Some(10), Some("gpt-5-mini"))
+    );
+    let parent = parse(&mut parser, 5, sample("parent", 120)).unwrap();
+    assert_eq!(
+        (parent.tokens.total, parent.model.as_deref()),
+        (Some(20), Some("gpt-5"))
+    );
+    assert!(parse(&mut parser, 6, sample("child", 310)).is_none());
+}
+
+#[test]
 fn codex_explicit_matching_response_id_still_identifies_a_child_replay() {
     let mut parser = Parser::new(Source::Codex, "log", None);
     parse(

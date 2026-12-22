@@ -132,6 +132,7 @@ impl Parser {
             usage,
         });
         Ok(Some(IngestEvent {
+            offset,
             attribution,
             event: UsageEvent {
                 source: Source::Claude,

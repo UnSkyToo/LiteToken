@@ -23,6 +23,7 @@ impl GeminiFormat {
 }
 
 pub(crate) struct IngestEvent {
+    pub offset: u64,
     pub event: UsageEvent,
     pub attribution: Attribution,
     pub evidence: Evidence,
@@ -74,6 +75,11 @@ pub(crate) enum Evidence {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum IngestRecord {
     Usage(IngestEvent),
+    // Only emitted while reconciling the pre-thread-isolation checkpoint.
+    CodexRepair {
+        previous: Box<UsageEvent>,
+        replacement: Option<Box<IngestEvent>>,
+    },
     CodexContext {
         fork: Option<CodexFork>,
         directory: Option<CodexDirectory>,
@@ -110,6 +116,7 @@ pub(crate) enum PriorEvent {
 impl From<UsageEvent> for IngestEvent {
     fn from(event: UsageEvent) -> Self {
         Self {
+            offset: 0,
             event,
             attribution: Attribution::default(),
             evidence: Evidence::Direct,

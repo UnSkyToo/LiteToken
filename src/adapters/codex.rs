@@ -18,6 +18,7 @@ pub(crate) mod lineage;
 const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
 const SNAPSHOT_SOURCE_LIMIT: usize = 8;
 const SNAPSHOT_SOURCE_NAME_LIMIT: usize = 128;
+const FOREIGN_THREAD_LIMIT: usize = 8;
 
 pub(crate) fn index_name(line: &[u8]) -> Option<(String, String)> {
     #[derive(Deserialize)]
@@ -119,6 +120,11 @@ pub(super) struct CodexState {
     inherited_before: Option<u64>,
     inherited_thread: Option<String>,
     needs_baseline: bool,
+    // A rollout can interleave another thread's events with its own.
+    // Only the root has children. Do not evict a known baseline to make
+    // room for an unbounded stream of unrelated thread identifiers.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    foreign: BTreeMap<String, CodexState>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -195,6 +201,7 @@ impl Parser {
         &mut self,
         offset: u64,
         row: &LogLine,
+        prior: bool,
     ) -> Result<Option<IngestRecord>, ParseError> {
         let kind = row.kind.as_str();
         match kind {
@@ -209,6 +216,42 @@ impl Parser {
             state.missing_thread = true;
         }
         let payload: LogPayload = decode(row.payload)?.ok_or(ParseError::Record)?;
+        let mut temporary = CodexState::default();
+        let foreign = text(&payload.thread_id).filter(|&thread| {
+            !prior
+                && state.thread.as_deref() != Some(thread)
+                && (kind == "event_msg" || (kind == "token_usage_record" && state.thread.is_some()))
+        });
+        let state = if let Some(thread) = foreign {
+            let child = if state.foreign.len() < FOREIGN_THREAD_LIMIT
+                || state.foreign.contains_key(thread)
+            {
+                if !state.foreign.contains_key(thread)
+                    && kind == "event_msg"
+                    && !matches!(
+                        text(&payload.kind),
+                        Some("thread_settings_applied" | "token_count")
+                    )
+                {
+                    return Ok(None);
+                }
+                state.foreign.entry(thread.to_owned()).or_default()
+            } else {
+                &mut temporary
+            };
+            if child.thread.is_none() {
+                child.thread = Some(thread.to_owned());
+                child.needs_baseline = true;
+            }
+            if state.thread.is_none()
+                && state.modern.as_ref().and_then(|r| r.thread.as_deref()) == Some(thread)
+            {
+                child.modern = state.modern.take();
+            }
+            child
+        } else {
+            state
+        };
         match kind {
             "session_meta" => {
                 let thread = text(&payload.thread_id).or_else(|| text(&payload.id));
@@ -317,9 +360,11 @@ impl Parser {
                     Ok(None)
                 }
                 Some("token_count") => {
-                    let event = state.snapshot(&self.namespace, row, &payload)?;
+                    let event =
+                        state.snapshot(&self.namespace, row, &payload, foreign.is_some())?;
                     Ok(event.map(|event| {
                         let mut ingest = IngestEvent::from(event);
+                        ingest.offset = offset;
                         if let Some(thread) = &state.thread
                             && text(&payload.thread_id).is_none_or(|id| id == thread)
                         {
@@ -359,6 +404,17 @@ impl Parser {
 }
 
 impl CodexState {
+    pub(super) fn valid_checkpoint(&self) -> bool {
+        self.thread.as_ref().is_none_or(|id| !id.trim().is_empty())
+            && self.snapshots_by_source.len() <= SNAPSHOT_SOURCE_LIMIT
+            && self.foreign.len() <= FOREIGN_THREAD_LIMIT
+            && self.foreign.iter().all(|(thread, state)| {
+                state.foreign.is_empty()
+                    && state.thread.as_ref() == Some(thread)
+                    && state.valid_checkpoint()
+            })
+    }
+
     fn attribution(&self, thread: &str, row: &LogLine, explicit: bool) -> Attribution {
         if !explicit
             && (self.missing_thread
@@ -436,6 +492,7 @@ impl CodexState {
             thread_total: payload.thread_token_usage.and_then(|raw| tokens(raw).ok()),
         });
         Ok(Some(IngestEvent {
+            offset,
             attribution: if former_thread == namespace {
                 Attribution::default()
             } else {
@@ -486,6 +543,7 @@ impl CodexState {
         namespace: &str,
         row: &LogLine,
         payload: &LogPayload,
+        foreign: bool,
     ) -> Result<Option<UsageEvent>, ParseError> {
         let Some(info): Option<SnapshotInfo> = decode(payload.info)? else {
             // Rate-limit-only events may carry null info.
@@ -500,6 +558,18 @@ impl CodexState {
             return Ok(None);
         }
         let response_id = text(&payload.response_id).or_else(|| text(&info.response_id));
+        // A replay without a thread can cite an explicit response from the
+        // child. This is not a snapshot of the enclosing thread's counters.
+        if text(&payload.thread_id).is_none()
+            && let Some(id) = response_id
+            && self.modern.as_ref().and_then(|r| r.id.as_deref()) != Some(id)
+            && let Some(child) = self
+                .foreign
+                .values_mut()
+                .find(|child| child.modern.as_ref().and_then(|r| r.id.as_deref()) == Some(id))
+        {
+            return child.snapshot(namespace, row, payload, true);
+        }
         let event_id = text(&payload.event_id).or_else(|| text(&row.id));
         let mut repeated = false;
         let anchored_delta = cumulative
@@ -542,7 +612,9 @@ impl CodexState {
             return Ok(None);
         }
         let response = self.modern.take();
-        if inherited || (establishing_baseline && last.is_none() && response_id.is_none()) {
+        if inherited
+            || (establishing_baseline && last.is_none() && (foreign || response_id.is_none()))
+        {
             return Ok(None);
         }
         let time = event_time(&row.timestamp, &payload.timestamp)?;
