@@ -251,9 +251,7 @@ impl Scan<'_> {
             {
                 merge_totals(&mut result.direct, &totals);
             }
-            let Some(entry) = groups.entry(&mut result.rows, key, source) else {
-                return Ok(Outcome::Events);
-            };
+            let entry = groups.entry(db, &mut result.rows, key, source)?;
             entry.include(source, Some(row.get(18)?), &totals);
             if inferred.is_some() {
                 entry.inferred_records += totals.records;

@@ -14,6 +14,7 @@ use crate::pricing::PagePricing;
 use crate::reporting::{event_totals, merge_totals};
 
 mod hourly;
+pub(super) mod spill;
 #[cfg(test)]
 mod tests;
 
@@ -61,7 +62,9 @@ impl Inference {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd,
+)]
 pub enum Bucket {
     /// Opaque selector. The fingerprint comes first for short display labels.
     Known(String),
@@ -127,7 +130,7 @@ pub struct Selection {
     pub page: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
     pub key: Bucket,
     pub source: Option<String>,
@@ -326,6 +329,31 @@ impl ReportReader {
             return Ok((!should_yield()).then_some(page));
         }
         *cache = None;
+        let mut disk = self.analysis_spill.borrow_mut();
+        if let Some(list) = disk.as_mut()
+            && list.changes == changes
+            && list.version == version
+            && &list.query == query
+            && list.selection == selection.list_key()
+        {
+            if list.sorted != Some(selection.cost)
+                && !spill::rank(&db, selection.cost, &mut should_yield)?
+            {
+                return Ok(None);
+            }
+            let page = list.disk_page(&db, selection)?;
+            let writes = db.total_changes();
+            if should_yield() {
+                return Ok(None);
+            }
+            db.commit()?;
+            list.changes.0 = writes;
+            list.sorted = Some(selection.cost);
+            return Ok(Some(page));
+        }
+        // DDL is transactional. Keep the previous descriptor alive until
+        // commit, including during cancellation, SQL errors and interruption.
+        spill::clear(&db)?;
         let saved = if history::has_saved_history(&db)? {
             history::saved_history(&db, query)?
         } else {
@@ -371,9 +399,17 @@ impl ReportReader {
                 )?
                 .query_row([], |r| r.get(0))?;
         }
-        let Some((mut result, complete_list)) = scan.run(&db, &mut should_yield)? else {
-            return Ok(None);
+        let mut result = Analysis {
+            page: selection.page,
+            ..Default::default()
         };
+        let mut groups = Groups::default();
+        if should_yield()
+            || !scan.visit(&db, &mut result, &mut groups, &mut should_yield)?
+            || should_yield()
+        {
+            return Ok(None);
+        }
         if schema >= 12 && selection.dimension == Dimension::Directory {
             result.pending_reviews = db.query_row(
                 "SELECT count(*) FROM codex_review WHERE confirmed=0",
@@ -381,22 +417,43 @@ impl ReportReader {
                 |r| r.get(0),
             )?;
         }
-        db.commit()?;
-        if complete_list {
+        if selection.session.is_none() {
+            let spilled = groups.overflow.is_some();
+            if spilled {
+                if !groups.finish_spill(&db, &mut result, selection.cost, &mut should_yield)? {
+                    return Ok(None);
+                }
+            } else {
+                Groups::finish(&mut result);
+            }
             let mut list = CachedList {
                 query: query.clone(),
                 version,
-                changes,
+                changes: (db.total_changes(), changes.1),
                 selection: selection.list_key(),
                 data: result,
-                sorted: None,
+                sorted: spilled.then_some(selection.cost),
             };
-            let page = list.page(selection);
+            result = if spilled {
+                list.disk_page(&db, selection)?
+            } else {
+                list.page(selection)
+            };
             if should_yield() {
                 return Ok(None);
             }
-            *cache = Some(list);
-            result = page;
+            db.commit()?;
+            if spilled {
+                *disk = Some(list)
+            } else {
+                *disk = None;
+                *cache = Some(list)
+            }
+        } else {
+            result.has_next =
+                selection.page.saturating_add(1).saturating_mul(PAGE_SIZE) < result.group_count;
+            db.commit()?;
+            *disk = None;
         }
         Ok(Some(result))
     }
@@ -451,6 +508,12 @@ impl CachedList {
             .saturating_mul(PAGE_SIZE)
             .min(list.group_count);
         let end = (start + PAGE_SIZE).min(list.group_count);
+        let rows = list.rows[start..end].to_vec();
+        self.with_rows(selection, rows)
+    }
+
+    fn with_rows(&self, selection: &Selection, rows: Vec<Entry>) -> Analysis {
+        let list = &self.data;
         Analysis {
             pending_reviews: list.pending_reviews,
             matched: list.matched.clone(),
@@ -460,8 +523,8 @@ impl CachedList {
             inference_totals: list.inference_totals.clone(),
             group_count: list.group_count,
             page: selection.page,
-            has_next: end < list.group_count,
-            rows: list.rows[start..end].to_vec(),
+            has_next: selection.page.saturating_add(1).saturating_mul(PAGE_SIZE) < list.group_count,
+            rows,
             ..Analysis::default()
         }
     }
@@ -472,6 +535,7 @@ const MAX_LABEL_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Groups {
+    overflow: Option<Entry>,
     indices: HashMap<Bucket, usize>,
     bytes: usize,
     last: usize,
@@ -481,17 +545,18 @@ impl Groups {
     fn finish(result: &mut Analysis) {
         let rows = std::mem::take(&mut result.rows);
         for entry in &rows {
-            Ranking::count(entry, result);
+            Self::count(entry, result);
         }
         result.rows = rows;
     }
 
     fn entry<'a>(
-        &mut self,
+        &'a mut self,
+        db: &Connection,
         rows: &'a mut Vec<Entry>,
         key: Option<&str>,
         source: &str,
-    ) -> Option<&'a mut Entry> {
+    ) -> rusqlite::Result<&'a mut Entry> {
         if !rows
             .get(self.last)
             .is_some_and(|row| row.key.matches(key, source))
@@ -500,37 +565,25 @@ impl Groups {
             if let Some(index) = self.indices.get(&key) {
                 self.last = *index;
             } else {
-                self.bytes += source.len()
+                let bytes = source.len()
                     + match &key {
                         Bucket::Known(value) => value.len(),
                         _ => 0,
                     };
-                if rows.len() >= MAX_GROUPS || self.bytes > MAX_LABEL_BYTES {
-                    return None;
+                if rows.len() >= MAX_GROUPS
+                    || self.bytes.saturating_add(bytes) > MAX_LABEL_BYTES
+                    || self.overflow.is_some()
+                {
+                    return self.spill(db, key, source);
                 }
+                self.bytes += bytes;
                 self.last = rows.len();
                 self.indices.insert(key.clone(), self.last);
                 rows.push(Entry::new(key, source));
             }
         }
-        Some(&mut rows[self.last])
+        Ok(&mut rows[self.last])
     }
-}
-
-// Rank by the exact amount, including amounts wider than SQLite integers.
-// Retain only the requested prefix. For unusually deep pages resume after a
-// bounded batch on the same snapshot, so even a distinct key per event cannot
-// turn the list into a second in-memory copy of the database.
-type Rank = (Reverse<Option<u128>>, Bucket);
-const MAX_PREFIX: usize = 256 * PAGE_SIZE;
-
-struct Ranking {
-    after: Option<Rank>,
-    limit: usize,
-    best: BTreeMap<Rank, Entry>,
-}
-
-impl Ranking {
     fn count(entry: &Entry, result: &mut Analysis) {
         result.group_count += 1;
         merge_totals(&mut result.matched, &entry.totals);
@@ -538,25 +591,11 @@ impl Ranking {
             merge_totals(&mut result.identified, &entry.totals);
         }
     }
-    fn include(&mut self, entry: Entry, cost: bool, result: &mut Analysis) {
-        Self::count(&entry, result);
-        let rank = (entry.value(cost), entry.key.clone());
-        if self.after.as_ref().is_some_and(|after| rank <= *after) {
-            return;
-        }
-        if self.best.len() == self.limit {
-            if self
-                .best
-                .last_key_value()
-                .is_some_and(|(last, _)| rank >= *last)
-            {
-                return;
-            }
-            self.best.pop_last();
-        }
-        self.best.insert(rank, entry);
-    }
 }
+
+// Historical page boundary used for regression coverage.
+#[cfg(test)]
+const MAX_PREFIX: usize = 256 * PAGE_SIZE;
 
 struct Scan<'a> {
     query: &'a Query,
@@ -566,12 +605,6 @@ struct Scan<'a> {
     schema: u32,
     infer: bool,
     workspace: bool,
-}
-
-enum Visit {
-    Done,
-    Cancelled,
-    TooManyGroups,
 }
 
 // Evaluate uniqueness over the entire snapshot before date/model filters.
@@ -614,65 +647,10 @@ pub(super) const EXTRA_DIRECTORIES: &str = "
        AND event_key=hint_event AND session_key=hint_session";
 
 impl Scan<'_> {
-    fn run(
-        &self,
-        db: &Connection,
-        should_yield: &mut impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<(Analysis, bool)>> {
-        let page = self.selection.page;
-        let offset = page.saturating_mul(PAGE_SIZE);
-        let mut skip = offset;
-        let mut ranking = Ranking {
-            after: None,
-            limit: 0,
-            best: BTreeMap::new(),
-        };
-        let mut grouped = self.selection.session.is_none();
-        loop {
-            let mut result = Analysis {
-                page,
-                ..Analysis::default()
-            };
-            ranking.limit = skip.saturating_add(PAGE_SIZE).min(MAX_PREFIX);
-            if should_yield() {
-                return Ok(None);
-            }
-            match self.visit(db, &mut result, &mut ranking, grouped, should_yield)? {
-                Visit::Cancelled => return Ok(None),
-                Visit::TooManyGroups => {
-                    // Discard the partial pass and stream a disk-sortable
-                    // ordered query from the very same read transaction.
-                    grouped = false;
-                    continue;
-                }
-                Visit::Done => {}
-            }
-            if should_yield() {
-                return Ok(None);
-            }
-            if grouped {
-                return Ok(Some((result, true)));
-            }
-            let end = offset.saturating_add(PAGE_SIZE);
-            result.has_next = end < result.group_count;
-            if self.selection.session.is_some() || offset >= result.group_count {
-                return Ok(Some((result, false)));
-            }
-            if skip + PAGE_SIZE <= MAX_PREFIX {
-                result.rows = ranking.best.into_values().skip(skip).collect();
-                return Ok(Some((result, false)));
-            }
-            ranking.after = ranking.best.pop_last().map(|(last, _)| last);
-            ranking.best.clear();
-            skip -= MAX_PREFIX;
-        }
-    }
-
     fn event_query<'a>(
         &'a self,
         bounds: &'a (i64, i64),
         all_models: bool,
-        grouped: bool,
         ranges: &'a [(i64, i64)],
     ) -> (String, Vec<&'a dyn ToSql>) {
         let selection = self.selection;
@@ -794,8 +772,6 @@ impl Scan<'_> {
         // it before the first row. Only one group's totals are live at a time.
         if details {
             sql.push_str(" ORDER BY timestamp DESC, source DESC, event_key DESC");
-        } else if self.schema >= 9 && !grouped {
-            sql.push_str(&format!(" ORDER BY {column}, source"));
         }
         (sql, args)
     }
@@ -804,10 +780,9 @@ impl Scan<'_> {
         &self,
         db: &Connection,
         result: &mut Analysis,
-        ranking: &mut Ranking,
-        grouped: bool,
+        groups: &mut Groups,
         should_yield: &mut impl FnMut() -> bool,
-    ) -> rusqlite::Result<Visit> {
+    ) -> rusqlite::Result<bool> {
         let selection = self.selection;
         let details = selection.session.is_some();
         let global = !details && selection.directory.is_none();
@@ -818,22 +793,23 @@ impl Scan<'_> {
         let mut local_days = BTreeSet::new();
         let bounds = read::timestamp_bounds(self.query);
         let interior = interior(bounds);
-        let mut groups = Groups::default();
         let mut ranges = Vec::new();
         if details && self.schema >= 13 {
             ranges = self.detail_ranges(db, bounds)?;
-        } else if grouped && self.schema >= 13 && self.saved.is_empty() {
-            match self.hourly(db, result, &mut groups, should_yield)? {
+        } else if !details && self.schema >= 13 && self.saved.is_empty() {
+            match self.hourly(db, result, groups, should_yield)? {
                 hourly::Outcome::Complete(hours) if hours.is_empty() => {
-                    Groups::finish(result);
-                    return Ok(Visit::Done);
+                    return Ok(true);
                 }
                 hourly::Outcome::Complete(hours) => {
                     ranges.extend(hours.into_iter().map(super::rollups::limits));
                 }
-                hourly::Outcome::Cancelled => return Ok(Visit::Cancelled),
+                hourly::Outcome::Cancelled => return Ok(false),
                 hourly::Outcome::Events => {
-                    groups = Groups::default();
+                    if groups.overflow.is_some() {
+                        spill::clear(db)?;
+                    }
+                    *groups = Groups::default();
                     *result = Analysis {
                         page: selection.page,
                         ..Default::default()
@@ -841,16 +817,15 @@ impl Scan<'_> {
                 }
             }
         }
-        let (sql, args) = self.event_query(&bounds, all_models, grouped, &ranges);
+        let (sql, args) = self.event_query(&bounds, all_models, &ranges);
         let mut statement = db.prepare_cached(&sql)?;
         let mut rows = statement.query(args.as_slice())?;
-        let mut current: Option<Entry> = None;
         let mut pricing = PagePricing::new(self.version.review_luna);
         let mut scanned = 0usize;
         while let Some(row) = rows.next()? {
             scanned += 1;
             if scanned.is_multiple_of(128) && should_yield() {
-                return Ok(Visit::Cancelled);
+                return Ok(false);
             }
             let source = row.get_ref(1)?.as_str()?;
             let timestamp = row.get(0)?;
@@ -944,35 +919,18 @@ impl Scan<'_> {
                 continue;
             }
             let key = row.get_ref(10)?.as_str_or_null()?;
-            let entry = if grouped {
-                let Some(entry) = groups.entry(&mut result.rows, key, source) else {
-                    return Ok(Visit::TooManyGroups);
-                };
-                entry
-            } else {
-                if current
-                    .as_ref()
-                    .is_some_and(|entry| !entry.key.matches(key, source))
-                    && let Some(entry) = current.take()
-                {
-                    ranking.include(entry, selection.cost, result);
-                }
-                current.get_or_insert_with(|| Entry::new(Bucket::from_key(key, source), source))
-            };
+            let entry = groups.entry(db, &mut result.rows, key, source)?;
             entry.include(source, Some(timestamp), &totals);
             if let Some(method) = method {
                 entry.inferred_records += 1;
                 entry.inference_counts[method as usize] += 1;
             }
         }
-        if let Some(entry) = current {
-            ranking.include(entry, selection.cost, result);
-        }
         if global {
             let mut history = None;
             for (index, day) in self.saved.iter().enumerate() {
                 if index.is_multiple_of(128) && should_yield() {
-                    return Ok(Visit::Cancelled);
+                    return Ok(false);
                 }
                 if !local_days.contains(&(day.date, day.app.as_str()))
                     && self.query.model.as_ref().is_none_or(|m| m == &day.model)
@@ -983,16 +941,9 @@ impl Scan<'_> {
                 }
             }
             if let Some(history) = history {
-                if grouped {
-                    result.rows.push(history);
-                } else {
-                    ranking.include(history, selection.cost, result);
-                }
+                result.rows.push(history);
             }
         }
-        if grouped {
-            Groups::finish(result);
-        }
-        Ok(Visit::Done)
+        Ok(true)
     }
 }

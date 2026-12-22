@@ -50,6 +50,7 @@ impl ReportReader {
     pub(super) fn from_connection(connection: Connection) -> Self {
         Self {
             connection,
+            analysis_spill: Default::default(),
             analysis_cache: Default::default(),
         }
     }
@@ -177,6 +178,8 @@ impl ReportReader {
 
     pub(crate) fn release_cache(&self) {
         self.analysis_cache.take();
+        self.analysis_spill.take();
+        let _ = super::analysis::spill::clear(&self.connection);
         self.connection.flush_prepared_statement_cache();
         let _ = self.connection.release_memory();
     }

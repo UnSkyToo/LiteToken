@@ -321,3 +321,58 @@ fn query_latency() {
         eprintln!("records={limit} times(us) all/today/coverage/time-page/token-page: {medians:?}");
     }
 }
+
+#[test]
+#[ignore = "large synthetic sparse and contiguous session distributions"]
+fn interleaved_session_pages() {
+    use super::analysis::Selection;
+    for (records, groups, spread) in [
+        (100000, 12288, true),
+        (100000, 12289, true),
+        (500000, 12500, false),
+        (500000, 12500, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("分组 性能.sqlite3");
+        let mut writer = Store::open(&path).unwrap();
+        writer.connection.execute("WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?1)
+             INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
+             SELECT 'codex',printf('%08d',i),i*60,'synthetic',-9223372036854775787,'60500000' FROM ids",[records]).unwrap();
+        writer.connection.execute("INSERT INTO event_attribution SELECT source,event_key,printf('%032x',CASE WHEN ?1 THEN CAST(event_key AS INTEGER)%?2 ELSE CAST(event_key AS INTEGER)/40 END),NULL FROM usage_events",rusqlite::params![spread,groups as i64]).unwrap();
+        writer.refresh_rollups().unwrap();
+        let r = ReportReader::open(&path).unwrap();
+        let start = Instant::now();
+        let (version, report) = r
+            .report_interruptible(&Query::default(), false, || false)
+            .unwrap()
+            .unwrap();
+        let overview = start.elapsed().as_micros();
+        assert_eq!(report.totals.total, Some(records as u64 * 21));
+        assert_eq!(
+            report.totals.estimated_usd,
+            Some(records as u128 * 60500000)
+        );
+        let times = [0, 1, 256, 1024].map(|page| {
+            let start = Instant::now();
+            let list = r
+                .analysis(
+                    &Query::default(),
+                    version,
+                    &Selection {
+                        page,
+                        ..Default::default()
+                    },
+                    || false,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(list.matched, report.totals);
+            assert_eq!(list.group_count, groups);
+            assert_eq!(list.rows.len(), 7);
+            start.elapsed().as_micros()
+        });
+        eprintln!(
+            "records={records} groups={groups} interleaved={spread} overview(us)={overview} pages(us)={times:?}"
+        );
+    }
+}

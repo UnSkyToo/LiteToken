@@ -35,6 +35,7 @@ pub struct Store {
 
 pub(crate) struct ReportReader {
     connection: Connection,
+    analysis_spill: std::cell::RefCell<Option<analysis::CachedList>>,
     analysis_cache: std::cell::RefCell<Option<analysis::CachedList>>,
 }
 

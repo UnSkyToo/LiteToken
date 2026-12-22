@@ -263,14 +263,14 @@ impl ReviewExemption {
 }
 
 /// Sums over the same records. Missing cache information is not a cache miss.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheSample {
     pub input: u128,
     pub read: u128,
     pub records: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Totals {
     pub cache_sample: CacheSample,
     pub input: Option<u64>,
@@ -288,7 +288,7 @@ pub struct Totals {
     pub incomplete: bool,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, Eq, PartialEq)]
 pub struct UnpricedCounts {
     pub unknown_model: u64,
     pub missing_counts: u64,
