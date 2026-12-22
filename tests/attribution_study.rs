@@ -392,11 +392,8 @@ fn production(events: &Events, counts: &Counts, evidence: &Stored) {
     let mut values = BTreeMap::new();
     for (key, event) in events {
         for (dimension, candidates) in [&event.sessions, &event.projects].into_iter().enumerate() {
-            let supported = if dimension == 0 {
-                event.format != "OpenCode JSON"
-            } else {
-                matches!(event.format, "Claude" | "Codex response" | "Codex snapshot")
-            };
+            let supported = dimension == 0
+                || matches!(event.format, "Claude" | "Codex response" | "Codex snapshot");
             let status = match evidence[key][dimension].as_deref() {
                 None => 0,
                 Some("") => 2,
@@ -422,7 +419,7 @@ fn production(events: &Events, counts: &Counts, evidence: &Stored) {
         }
     }
     println!("production (session, directory) {totals:?}");
-    assert_eq!(totals[0], [(8, 130), (11, 360), (1, 10)]);
+    assert_eq!(totals[0], [(7, 110), (12, 380), (1, 10)]);
     assert_eq!(totals[1], [(14, 300), (5, 180), (1, 20)]);
 }
 

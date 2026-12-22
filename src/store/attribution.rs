@@ -185,14 +185,25 @@ impl UsageBatch<'_> {
         key: &str,
         attribution: &Attribution,
     ) -> rusqlite::Result<()> {
+        self.merge_attribution(Source::Codex, key, attribution)
+    }
+
+    // Evidence from different OpenCode layouts and copies can corroborate
+    // a directory or contradict it. An absent field has no vote.
+    pub(super) fn merge_attribution(
+        &self,
+        source: Source,
+        key: &str,
+        attribution: &Attribution,
+    ) -> rusqlite::Result<()> {
         let mut combined = self.0.prepare_cached(
-            "SELECT session_key, directory_key FROM event_attribution WHERE source='codex' AND event_key=?1"
-        )?.query_row([key], |row| Ok(Attribution {
+            "SELECT session_key, directory_key FROM event_attribution WHERE source=?1 AND event_key=?2"
+        )?.query_row([source.id(), key], |row| Ok(Attribution {
             session: row.get(0)?,
             directory: row.get(1)?,
         })).optional()?.unwrap_or_default();
         combined.merge(attribution.clone());
-        self.project_attribution(Source::Codex, key, &combined)
+        self.project_attribution(source, key, &combined)
     }
 }
 

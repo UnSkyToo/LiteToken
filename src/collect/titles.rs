@@ -155,6 +155,12 @@ impl<'a> Names<'a> {
         }
         let configured = configured.trim();
         let source = self.source;
+        let directory = |value: &str| {
+            let key = fingerprint(source, "directory", value);
+            if self.directories.contains(key.as_str()) {
+                self.paths.insert(key, value.to_owned());
+            }
+        };
         match source {
             Source::Codex => self.codex(reader, configured, should_yield),
             Source::Claude => self.claude(reader, configured, should_yield),
@@ -174,6 +180,12 @@ impl<'a> Names<'a> {
                         }
                     },
                     &mut *should_yield,
+                );
+                super::native::opencode::directory_paths(
+                    configured,
+                    &self.directories,
+                    directory,
+                    should_yield,
                 );
             }
         }

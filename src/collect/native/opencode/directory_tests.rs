@@ -1,0 +1,336 @@
+use super::*;
+use crate::domain::Query;
+use rusqlite::params;
+use serde_json::{Value, json};
+
+const A: &str = r"C:\合成 样本\仓库\子项目";
+const B: &str = r"\\server\工作树\目录 B";
+const DB: &str = "
+    CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+    CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+    CREATE TABLE session(id TEXT, directory TEXT);
+    CREATE TABLE session_v2(id TEXT, directory TEXT);
+    INSERT INTO session VALUES('s','/live');
+    INSERT INTO session_v2 VALUES('s','/another');";
+
+fn message(cwd: &str) -> Value {
+    json!({
+        "role":"assistant","time":{"created":1000,"completed":2000},
+        "tokens":{"input":10,"output":2},"path":{"cwd":cwd, "root":"/repo"}
+    })
+}
+
+fn scan(path: &Path, store: &mut Store) -> SourceStats {
+    let mut stats = SourceStats::default();
+    sync(path.to_str().unwrap(), store, &mut stats, &mut |_| {}).unwrap();
+    assert_eq!(stats.io_errors, 0);
+    stats
+}
+
+fn observed(reader: &Connection, id: &str) -> Attribution {
+    reader
+        .query_row(
+            "SELECT session_key,directory_key FROM usage_events LEFT JOIN event_attribution
+         USING(source,event_key) WHERE source='opencode' AND event_key=?1",
+            [scoped_key("message", "s", id)],
+            |row| {
+                Ok(Attribution {
+                    session: row.get(0)?,
+                    directory: row.get(1)?,
+                })
+            },
+        )
+        .unwrap()
+}
+
+fn expected(cwd: Option<&str>) -> Attribution {
+    let mut attribution = Attribution::session(Source::OpenCode, "s");
+    attribution.directory = cwd.map(|path| fingerprint(Source::OpenCode, "directory", path));
+    attribution
+}
+
+fn labels(path: &Path, directories: &[&str]) -> BTreeSet<String> {
+    let keys: Vec<_> = directories
+        .iter()
+        .map(|cwd| fingerprint(Source::OpenCode, "directory", cwd))
+        .collect();
+    let mut paths = BTreeSet::new();
+    directory_paths(
+        path.to_str().unwrap(),
+        &keys.iter().map(String::as_str).collect(),
+        |cwd| assert!(paths.insert(cwd.to_owned())),
+        || false,
+    );
+    paths
+}
+
+#[test]
+fn mixed_layout_uses_only_historical_message_cwd_and_preserves_v2_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("合成 会话.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(DB).unwrap();
+    for (id, cwd) in [("old", A), ("next", B)] {
+        db.execute(
+            "INSERT INTO message VALUES(?1,'s',1000,2000,?2)",
+            params![id, message(cwd).to_string()],
+        )
+        .unwrap();
+    }
+    let mut v2 = message("/not-a-v2-field");
+    v2["tokens"]["input"] = json!(20);
+    v2["cost"] = json!(0.125);
+    for id in ["old", "only-v2"] {
+        db.execute(
+            "INSERT INTO session_message VALUES(?1,'s','assistant',1000,3000,?2)",
+            params![id, v2.to_string()],
+        )
+        .unwrap();
+    }
+    let usage = root.path().join("usage.sqlite");
+    let mut store = Store::open(&usage).unwrap();
+    let reader = Connection::open(&usage).unwrap();
+    assert_eq!(scan(&path, &mut store).changes, 3);
+    let totals = store.report(&Query::default()).unwrap().totals;
+    assert_eq!((totals.records, totals.total), (3, Some(56)));
+    assert_eq!(amount(&reader, "old"), ("125000000000".into(), 3_000_001));
+    db.execute_batch(
+        "UPDATE session SET directory='/new'; UPDATE session_v2 SET directory='/moved';",
+    )
+    .unwrap();
+    scan(&path, &mut store);
+    assert_eq!(observed(&reader, "old"), expected(Some(A)));
+    assert_eq!(observed(&reader, "next"), expected(Some(B)));
+    assert_eq!(observed(&reader, "only-v2"), expected(None));
+    assert_eq!(labels(&path, &[A, B]), BTreeSet::from([A.into(), B.into()]));
+    assert_eq!(
+        labels(&path, &["/moved"]),
+        BTreeSet::from(["/moved".into()])
+    );
+    directory_paths(
+        path.to_str().unwrap(),
+        &BTreeSet::from([expected(Some(A)).directory.as_deref().unwrap()]),
+        |_| panic!("cancelled"),
+        || true,
+    );
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(labels(&path, &[A]).is_empty());
+    db.execute_batch("ROLLBACK").unwrap();
+    let absent = root.path().join("offline.db");
+    assert!(labels(&absent, &[A]).is_empty());
+    assert!(!absent.exists());
+}
+
+#[test]
+fn bad_locations_do_not_hide_counts_or_accept_the_project_root() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(DB).unwrap();
+    let fields = [
+        r#""path":{"root":"/repo"}"#,
+        r#""path":{"cwd":"relative"}"#,
+        r#""path":{"cwd":3}"#,
+        r#""path":{"cwd":"/a","cwd":"/a"}"#,
+        r#""path":{"cwd":"/a"},"path":{"cwd":"/b"}"#,
+        r#""path":{"cwd":"/a\nb"}"#,
+        r#""path":{"cwd":"/a"},"sessionID":"other""#,
+        r#""path":{"cwd":"/a"},"id":"other""#,
+        r#""cwd":"/a","path":"invalid""#,
+    ];
+    for (i, field) in fields.iter().enumerate() {
+        let body = format!(
+            r#"{{"role":"assistant","time":{{"completed":2000}},"tokens":{{"input":1,"output":2}},{field}}}"#
+        );
+        db.execute(
+            "INSERT INTO message VALUES(?1,'s',1000,2000,?2)",
+            params![i.to_string(), body],
+        )
+        .unwrap();
+    }
+    let usage = root.path().join("usage.sqlite");
+    let mut store = Store::open(&usage).unwrap();
+    let reader = Connection::open(&usage).unwrap();
+    let stats = scan(&path, &mut store);
+    assert_eq!(stats.skipped, 0);
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(27)
+    );
+    for i in 0..fields.len() {
+        assert_eq!(observed(&reader, &i.to_string()), expected(None));
+    }
+}
+
+#[test]
+fn unchanged_sources_replay_old_cursors_and_conflicting_copies_do_not_reassign_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let messages = root.path().join("storage/message/s");
+    fs::create_dir_all(&messages).unwrap();
+    let path = root.path().join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(DB).unwrap();
+    db.execute(
+        "INSERT INTO message VALUES('db','s',1000,3000,?1)",
+        [message(A).to_string()],
+    )
+    .unwrap();
+    let mut old = message(B);
+    old["sessionID"] = json!("s");
+    old["id"] = json!("m");
+    old["cost"] = json!(0.03);
+    let file = messages.join("移动 后.json");
+    fs::write(&file, json!({"message":old}).to_string()).unwrap();
+    old["id"] = Value::Null;
+    fs::write(messages.join("no-id.json"), old.to_string()).unwrap();
+    old["id"] = json!("no-session");
+    old["sessionID"] = Value::Null;
+    fs::write(messages.join("other.json"), old.to_string()).unwrap();
+    let usage = root.path().join("usage.sqlite");
+    let reader = Connection::open(&usage).unwrap();
+    {
+        let mut store = Store::open(&usage).unwrap();
+        assert_eq!(scan(root.path(), &mut store).changes, 4);
+    }
+    reader
+        .execute_batch(
+            "DELETE FROM event_attribution;
+         UPDATE sync_cursors SET guard=replace(guard,'fees-v4:', 'fees-v3:');",
+        )
+        .unwrap();
+    let mut store = Store::open(&usage).unwrap();
+    scan(root.path(), &mut store);
+    assert_eq!(observed(&reader, "db"), expected(Some(A)));
+    assert_eq!(observed(&reader, "m"), expected(Some(B)));
+    assert_eq!(amount(&reader, "m"), ("30000000000".into(), 2_000_000));
+    for id in ["no-id", "no-session"] {
+        assert_eq!(observed(&reader, id), Attribution::default());
+    }
+    assert_eq!(labels(&file, &[B]), BTreeSet::from([B.into()]));
+    assert_eq!(
+        labels(root.path(), &[A, B]),
+        BTreeSet::from([A.into(), B.into()])
+    );
+    old["sessionID"] = json!("s");
+    old["id"] = json!("db");
+    fs::write(messages.join("copy.json"), old.to_string()).unwrap();
+    scan(root.path(), &mut store);
+    assert_eq!(observed(&reader, "db").directory, Some(String::new()));
+    assert_eq!(observed(&reader, "db").session, expected(None).session);
+    assert_eq!(scan(root.path(), &mut store).changes, 0);
+    let totals = store.report(&Query::default()).unwrap().totals;
+    assert_eq!((totals.records, totals.total), (4, Some(48)));
+}
+
+fn amount(reader: &Connection, id: &str) -> (String, i64) {
+    reader
+        .query_row(
+            "SELECT recorded_cost_units,source_revision FROM usage_events
+         WHERE source='opencode' AND event_key=?1",
+            [scoped_key("message", "s", id)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn evidence_upgrade_never_reprices_an_unchanged_copy_when_its_peer_is_offline() {
+    for sqlite in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let usage = root.path().join("usage.sqlite");
+        let mut store = Store::open(&usage).unwrap();
+        let reader = Connection::open(&usage).unwrap();
+        let mut sources = Vec::new();
+        for (name, input, cost) in [("a", 10, 0.01), ("b", 20, 0.02)] {
+            let path = root
+                .path()
+                .join(name)
+                .with_extension(if sqlite { "db" } else { "json" });
+            let mut row = message(A);
+            row["id"] = json!("m");
+            row["sessionID"] = json!("s");
+            row["tokens"]["input"] = json!(input);
+            row["cost"] = json!(cost);
+            if sqlite {
+                let db = Connection::open(&path).unwrap();
+                db.execute_batch(DB).unwrap();
+                db.execute(
+                    "INSERT INTO message VALUES('m','s',1000,3000,?1)",
+                    [row.to_string()],
+                )
+                .unwrap();
+            } else {
+                fs::write(&path, row.to_string()).unwrap();
+            }
+            scan(&path, &mut store);
+            sources.push(path);
+        }
+        let before = store.report(&Query::default()).unwrap();
+        assert_eq!(before.totals.total, Some(22));
+        let cost = amount(&reader, "m");
+        reader
+            .execute_batch(
+                "DELETE FROM event_attribution;
+            UPDATE sync_cursors SET guard=replace(guard,'fees-v4:', 'fees-v3:');",
+            )
+            .unwrap();
+        assert_eq!(scan(&sources[0], &mut store).changes, 0);
+        assert_eq!(store.report(&Query::default()).unwrap(), before);
+        assert_eq!(amount(&reader, "m"), cost);
+        assert_eq!(observed(&reader, "m"), expected(Some(A)));
+        assert_eq!(scan(&sources[0], &mut store).changes, 0);
+    }
+}
+
+#[test]
+fn conflicting_envelopes_cannot_supply_identity_and_replays_keep_the_database_fee() {
+    for json_first in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("opencode.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(DB).unwrap();
+        let mut current = message(A);
+        current["cost"] = json!(0.125);
+        db.execute(
+            "INSERT INTO message VALUES('m','s',1000,3000,?1)",
+            [current.to_string()],
+        )
+        .unwrap();
+        let file = root.path().join("旧版 消息.json");
+        let mut old = message(B);
+        old["id"] = json!("m");
+        old["sessionID"] = json!("s");
+        old["cost"] = json!(0.01);
+        old["tokens"]["input"] = json!(99);
+        fs::write(&file, old.to_string()).unwrap();
+        let usage = root.path().join("usage.sqlite");
+        let mut store = Store::open(&usage).unwrap();
+        let reader = Connection::open(&usage).unwrap();
+        let order = if json_first {
+            [&file, &path]
+        } else {
+            [&path, &file]
+        };
+        for source in order {
+            scan(source, &mut store);
+        }
+        let moved = root.path().join("改名.json");
+        fs::rename(&file, &moved).unwrap();
+        scan(&moved, &mut store);
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (1, Some(12)));
+        assert_eq!(amount(&reader, "m"), ("125000000000".into(), 3_000_001));
+        let mut conflict = expected(None);
+        conflict.directory = Some(String::new());
+        assert_eq!(observed(&reader, "m"), conflict);
+
+        for (id, field) in [("nested-1", "id"), ("nested-2", "sessionID")] {
+            old["id"] = json!(id);
+            let wrapper = json!({field: "other", "message":old});
+            fs::write(&file, wrapper.to_string()).unwrap();
+            scan(&file, &mut store);
+            assert_eq!(observed(&reader, id), Attribution::default());
+            assert_eq!(amount(&reader, id), ("10000000000".into(), 2_000_000));
+        }
+    }
+}

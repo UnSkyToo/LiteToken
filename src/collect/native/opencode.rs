@@ -16,6 +16,11 @@ use crate::domain::{Cursor, Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::{Attribution, IngestEvent, IngestRecord, scoped_key};
 use crate::store::Store;
 
+mod directories;
+pub(in crate::collect) use directories::directory_paths;
+#[cfg(test)]
+mod directory_tests;
+
 const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
 
 fn roots(configured: &str) -> Vec<PathBuf> {
@@ -64,6 +69,19 @@ fn is_json(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
+fn message_root(root: &Path, configured: &str, databases: &[PathBuf]) -> PathBuf {
+    let messages = root.join("storage").join("message");
+    if messages.is_dir() || configured.is_empty() || !databases.is_empty() {
+        return messages;
+    }
+    let direct = root.join("message");
+    if direct.is_dir() {
+        direct
+    } else {
+        root.to_owned()
+    }
+}
+
 pub(super) fn sync(
     configured: &str,
     store: &mut Store,
@@ -95,13 +113,7 @@ pub(super) fn sync(
                 stats.io_errors += 1;
                 continue;
             };
-            let mut messages = root.join("storage").join("message");
-            if !messages.is_dir() && !configured.is_empty() && databases.is_empty() {
-                messages = root.join("message");
-                if !messages.is_dir() {
-                    messages = root;
-                }
-            }
+            let messages = message_root(&root, configured, &databases);
             if messages.is_dir() {
                 let mut discover = |entry: PathBuf, stats: &mut SourceStats| {
                     if is_json(&entry) {
@@ -145,7 +157,7 @@ fn database_stamp(path: &Path) -> std::io::Result<String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
-    Ok(format!("sqlite:fees-v3:{base}:{wal}"))
+    Ok(format!("sqlite:fees-v4:{base}:{wal}"))
 }
 
 fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -154,6 +166,10 @@ fn table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
         [name],
         |row| row.get(0),
     )
+}
+
+pub(super) fn same_v3_file(saved: &Cursor, current: &str) -> bool {
+    saved.guard.contains("fees-v3:") && saved.guard.replacen("fees-v3:", "fees-v4:", 1) == current
 }
 
 fn open_database(
@@ -268,12 +284,11 @@ fn scan_database(
 ) -> Result<(), ScanError> {
     let stamp = database_stamp(path)?;
     let key = file_key(Source::OpenCode, path);
-    if store
-        .cursor(&key)?
-        .is_some_and(|cursor| cursor.guard == stamp)
-    {
+    let saved = store.cursor(&key)?;
+    if saved.as_ref().is_some_and(|cursor| cursor.guard == stamp) {
         return Ok(());
     }
+    let upgrade = saved.filter(|cursor| same_v3_file(cursor, &stamp));
     let source_error = |_| ScanError::File;
     let connection = open_database(path, None).map_err(source_error)?;
     let query = match (
@@ -292,7 +307,12 @@ fn scan_database(
     let mut events = Vec::with_capacity(BATCH_EVENTS);
     let flush = |store: &mut Store, cursor: &Cursor, events: &[IngestRecord]| {
         let batch = store.begin_batch()?;
-        let changes = batch.write_ingested(events, None)?;
+        let changes = batch.write_opencode(events, upgrade.is_some())?;
+        // Preserve the old guard through partial chunks and retries.
+        let cursor = upgrade
+            .as_ref()
+            .filter(|_| cursor.guard.is_empty())
+            .unwrap_or(cursor);
         batch.commit(&key, cursor)?;
         Ok::<_, rusqlite::Error>(changes)
     };
@@ -324,11 +344,16 @@ fn scan_database(
             if let Some(event) = value.event(kind.as_deref(), &session, &id, created, updated, true)
             {
                 let mut record = IngestEvent::from(event);
-                record.attribution = Attribution::session(Source::OpenCode, &session);
+                record.attribution = if kind.is_none() {
+                    value.v1_attribution(data.as_bytes(), &session, &id)
+                } else {
+                    Attribution::session(Source::OpenCode, &session)
+                };
                 if let Some(prior) = &mut pending
                     && prior.event.key == record.event.key
                 {
                     merge_layouts(&mut prior.event, record.event);
+                    prior.attribution.merge(record.attribution);
                     continue;
                 }
                 if let Some(ready) = pending.replace(record) {
@@ -427,6 +452,29 @@ struct Message<'a> {
 }
 
 impl Message<'_> {
+    fn consistent_with(&self, session: &str, id: &str) -> bool {
+        self.session.as_deref().is_none_or(|s| s == session)
+            && self.id.as_deref().is_none_or(|i| i == id)
+    }
+
+    // Session and message columns are authoritative for SQLite. A copied
+    // payload identifying another message cannot establish this one's cwd.
+    fn v1_attribution(&self, data: &[u8], session: &str, id: &str) -> Attribution {
+        let mut attribution = Attribution::session(Source::OpenCode, session);
+        if attribution.session.is_some()
+            && !id.trim().is_empty()
+            && self.consistent_with(session, id)
+            && self
+                .message
+                .as_ref()
+                .is_none_or(|m| m.consistent_with(session, id))
+            && let Some(cwd) = directories::cwd(data)
+        {
+            attribution.directory = Some(fingerprint(Source::OpenCode, "directory", &cwd));
+        }
+        attribution
+    }
+
     fn event(
         &self,
         kind: Option<&str>,
@@ -531,20 +579,25 @@ fn model_identifier(raw: &RawValue) -> Option<Identity> {
     }
 }
 
-pub(super) fn legacy(
-    reader: &mut impl BufRead,
-    path: &Path,
-    batch: &mut Batch<'_>,
-) -> Result<bool, ScanError> {
-    // A legacy file has one message. Borrow only the metadata from its bounded buffer.
+// Legacy files contain one message. Bound both ingestion and display lookups.
+fn legacy_data(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
     let mut data = Vec::new();
     reader
         .take((MAX_MESSAGE_BYTES + 1) as u64)
         .read_to_end(&mut data)?;
-    if data.len() > MAX_MESSAGE_BYTES {
+    Ok((data.len() <= MAX_MESSAGE_BYTES).then_some(data))
+}
+
+pub(super) fn legacy(
+    reader: &mut impl BufRead,
+    path: &Path,
+    batch: &mut Batch<'_>,
+    labels_only: bool,
+) -> Result<bool, ScanError> {
+    let Some(data) = legacy_data(reader)? else {
         batch.skip();
         return Ok(true);
-    }
+    };
     let Ok(message) = serde_json::from_slice::<Message<'_>>(&data) else {
         batch.skip();
         return Ok(false);
@@ -561,7 +614,19 @@ pub(super) fn legacy(
         .or_else(|| path.parent()?.file_name()?.to_str())
         .unwrap_or("");
     if let Some(event) = message.event(None, session, id, 0, 0, false) {
-        batch.push(event)?;
+        let mut record = IngestEvent::from(event);
+        // Keep filename fallbacks for the existing usage key only. Moving
+        // an anonymous file must not give it a different session or cwd.
+        if value.session.is_some()
+            && value.id.is_some()
+            && !id.trim().is_empty()
+            && message.consistent_with(session, id)
+        {
+            record.attribution = message.v1_attribution(&data, session, id);
+        }
+        batch.pending_changes += batch
+            .transaction
+            .write_opencode(&[IngestRecord::Usage(record)], labels_only)?;
     }
     Ok(true)
 }

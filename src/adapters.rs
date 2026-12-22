@@ -233,7 +233,7 @@ pub(crate) fn logged_directory(source: Source, line: &[u8]) -> Option<String> {
     }
 }
 
-fn directory_path(object: &str) -> Option<String> {
+pub(crate) fn directory_path(object: &str) -> Option<String> {
     // An optional, duplicate or malformed cwd must never invalidate usage.
     #[derive(Deserialize)]
     struct Context {

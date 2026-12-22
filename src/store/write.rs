@@ -131,6 +131,32 @@ impl UsageBatch<'_> {
         Ok(changed)
     }
 
+    /// A v3 cursor already committed these revisions. Replaying an equal
+    /// revision from an online copy could otherwise undo a later import
+    /// from an offline peer. Only attach evidence to surviving events.
+    pub(crate) fn write_opencode(
+        &self,
+        records: &[IngestRecord],
+        labels_only: bool,
+    ) -> rusqlite::Result<usize> {
+        if !labels_only {
+            return self.write_ingested(records, None);
+        }
+        let mut live = self.0.prepare_cached(
+            "SELECT 1 FROM usage_events WHERE source='opencode' AND event_key=?1",
+        )?;
+        for record in records {
+            if let IngestRecord::Usage(row) = record
+                && row.event.source == Source::OpenCode
+                && row.attribution.session.is_some()
+                && live.exists([&row.event.key])?
+            {
+                self.merge_attribution(Source::OpenCode, &row.event.key, &row.attribution)?;
+            }
+        }
+        Ok(0)
+    }
+
     pub(crate) fn write_ingested(
         &self,
         records: &[IngestRecord],
@@ -192,7 +218,7 @@ impl UsageBatch<'_> {
             if event.source == Source::Codex {
                 self.attribute_direct_codex(event, &ingest.attribution)?;
             } else if ingest.attribution.session.is_some() {
-                self.project_attribution(event.source, &event.key, &ingest.attribution)?;
+                self.merge_attribution(event.source, &event.key, &ingest.attribution)?;
             }
             if let Some(PriorEvent::Inherited(key)) = prior
                 && key != &event.key
