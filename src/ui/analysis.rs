@@ -18,6 +18,8 @@ pub(super) struct State {
     filter: Option<ChangeFilter>,
     parents: Vec<Selection>,
     pending: Option<u64>,
+    labels_id: Option<u64>,
+    receipt: litetoken::app::LabelReceipt,
     version: Option<ReportVersion>,
     dates: Option<super::DateBounds>,
     result: Option<Box<Analysis>>,
@@ -90,10 +92,49 @@ impl State {
             }
             Some(data) => {
                 self.selection.page = data.page;
+                self.labels_id = Some(id);
                 self.result = Some(data);
             }
         }
         false
+    }
+
+    pub(super) fn labels(&mut self, id: u64, labels: litetoken::app::Labels) -> bool {
+        if self.labels_id != Some(id) {
+            return false;
+        }
+        let Some(page) = self.result.as_mut() else {
+            return false;
+        };
+        self.receipt = labels.receipt.clone();
+        labels.apply_analysis(page);
+        true
+    }
+
+    pub(super) fn recheck_labels(&mut self) {
+        self.receipt = Default::default();
+    }
+
+    pub(super) fn refresh_labels(
+        &mut self,
+        backend: &litetoken::app::Backend,
+        id: u64,
+        keep: bool,
+    ) {
+        if let (Some(version), Some(page)) = (self.version, self.result.as_mut()) {
+            self.labels_id = Some(id);
+            if !keep {
+                self.receipt = Default::default();
+                litetoken::app::Labels::default().apply_analysis(page);
+            }
+            backend.refresh_analysis_labels(
+                id,
+                version,
+                &self.selection,
+                page,
+                self.receipt.clone(),
+            );
+        }
     }
 
     fn current(&self) -> Option<&Bucket> {
@@ -124,6 +165,8 @@ pub(super) fn reload(ui: &mut Ui) {
     state.selected_review = None;
     ui.next_request = ui.next_request.wrapping_add(1);
     state.result = None;
+    state.labels_id = None;
+    state.receipt = Default::default();
     state.error = false;
     state.pending = Some(ui.next_request);
     ui.backend.request_analysis(

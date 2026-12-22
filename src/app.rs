@@ -21,6 +21,7 @@ use reads::{ReadQueue, run_reports};
 use settings::{SettingsState, load_preferences, load_sync_state};
 use sync::{SyncRequests, SyncWorker};
 
+pub use crate::collect::titles::{LabelReceipt, Labels};
 pub use data::DataJob;
 pub use settings::{SourceSync, Theme};
 pub use sync::{SyncStatus, SyncSummary};
@@ -50,6 +51,12 @@ pub enum ReportTarget {
 
 pub enum Update {
     LabelSaved(bool),
+    Labels {
+        request_id: u64,
+        version: crate::domain::ReportVersion,
+        paths_generation: u64,
+        labels: Labels,
+    },
     DirectoryReviewed(Result<bool, String>),
     Analysis {
         request_id: u64,
@@ -263,7 +270,23 @@ impl Backend {
     }
 
     pub fn try_recv(&self) -> Option<Update> {
-        self.updates.try_recv().ok()
+        loop {
+            let update = self.updates.try_recv().ok()?;
+            if let Update::Labels {
+                paths_generation,
+                version,
+                ..
+            } = &update
+            {
+                let state = self.settings.lock().unwrap();
+                if *paths_generation != state.paths_generation
+                    || version.review_luna != state.preferences.codex_review_luna
+                {
+                    continue;
+                }
+            }
+            return Some(update);
+        }
     }
 }
 

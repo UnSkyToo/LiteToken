@@ -328,18 +328,63 @@ pub(in crate::collect) fn labels(
     if (wanted.is_empty() && directories.is_empty()) || should_yield() {
         return;
     }
+    let mut names = BTreeMap::new();
+    for (path, jsonl) in label_files(reader, configured, wanted, directories, &mut should_yield) {
+        if should_yield() {
+            return;
+        }
+        let Some(label) = read_labels(&path, jsonl, &mut should_yield) else {
+            continue;
+        };
+        if !directories.is_empty()
+            && let Some(raw) = label
+                .workspace
+                .or_else(|| label.scope.marker(&path).map(|(_, root)| root))
+            && let Some(key) = label.scope.match_path(&raw)
+            && directories.contains(key.as_str())
+        {
+            offer_directory(&raw);
+        }
+        if let (Some(id), Some(key), Some(title)) =
+            (label.session, label.scope.session, label.title)
+            && wanted.contains(key.as_str())
+        {
+            // A JSONL upgrade supersedes its JSON snapshot. Explicitly
+            // cleared summaries must also win over older copies.
+            let rank = (jsonl, path.metadata().and_then(|m| m.modified()).ok(), path);
+            let candidate = (rank, id, title);
+            if names.get(&key).is_none_or(|old| &candidate > old) {
+                names.insert(key, candidate);
+            }
+        }
+    }
+    for (_, id, title) in names.into_values() {
+        if !title.trim().is_empty() {
+            offer(&id, &title);
+        }
+    }
+}
+
+pub(in crate::collect) fn label_files(
+    reader: &ReportReader,
+    configured: &str,
+    wanted: &BTreeSet<&str>,
+    directories: &BTreeSet<&str>,
+    should_yield: &mut impl FnMut() -> bool,
+) -> Vec<(std::path::PathBuf, bool)> {
+    let mut found = Vec::new();
     let Ok(mut files) = reader.gemini_label_files(wanted, directories) else {
-        return;
+        return found;
     };
     if files.is_empty() {
-        return;
+        return found;
     }
     let roots = if configured.trim().is_empty() {
         roots()
     } else {
         vec![configured.trim().into()]
     };
-    let mut names = BTreeMap::new();
+
     for root in roots {
         let explicit = root.is_file();
         let mut visit = |path: std::path::PathBuf, _: &mut SourceStats| {
@@ -353,30 +398,7 @@ pub(in crate::collect) fn labels(
                 return Ok(());
             }
             let jsonl = matches!(format, Format::GeminiJsonl);
-            let Some(label) = read_labels(&path, jsonl, &mut should_yield) else {
-                return Ok(());
-            };
-            if !directories.is_empty()
-                && let Some(raw) = label
-                    .workspace
-                    .or_else(|| label.scope.marker(&path).map(|(_, root)| root))
-                && let Some(key) = label.scope.match_path(&raw)
-                && directories.contains(key.as_str())
-            {
-                offer_directory(&raw);
-            }
-            if let (Some(id), Some(key), Some(title)) =
-                (label.session, label.scope.session, label.title)
-                && wanted.contains(key.as_str())
-            {
-                // A JSONL upgrade supersedes its JSON snapshot. Explicitly
-                // cleared summaries must also win over older copies.
-                let rank = (jsonl, path.metadata().and_then(|m| m.modified()).ok(), path);
-                let candidate = (rank, id, title);
-                if names.get(&key).is_none_or(|old| &candidate > old) {
-                    names.insert(key, candidate);
-                }
-            }
+            found.push((path, jsonl));
             Ok(())
         };
         let mut stats = SourceStats::default();
@@ -389,9 +411,5 @@ pub(in crate::collect) fn labels(
             break;
         }
     }
-    for (_, id, title) in names.into_values() {
-        if !title.trim().is_empty() {
-            offer(&id, &title);
-        }
-    }
+    found
 }

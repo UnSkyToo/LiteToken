@@ -5,7 +5,8 @@ use std::sync::{Mutex, mpsc::Receiver};
 use chrono::NaiveDate;
 
 use super::{Backend, ReportTarget, SettingsState, Update, UpdateSender};
-use crate::domain::{Query, UsageOptions, UsagePosition};
+use crate::collect::titles::Visible;
+use crate::domain::{Query, ReportVersion, UsageOptions, UsagePosition};
 use crate::store::ReportReader;
 use crate::store::analysis::Selection;
 
@@ -18,6 +19,8 @@ enum Slot {
 }
 
 enum ReadTarget {
+    Refresh,
+    Labels(Slot, ReportVersion, Visible),
     Report(ReportTarget),
     Coverage,
     Analysis(crate::domain::ReportVersion, Selection),
@@ -27,6 +30,8 @@ enum ReadTarget {
 impl ReadTarget {
     fn slot(&self) -> Slot {
         match self {
+            Self::Refresh => Slot::Report(ReportTarget::Main),
+            Self::Labels(slot, ..) => *slot,
             Self::Report(target) => Slot::Report(*target),
             Self::Coverage => Slot::Coverage,
             Self::Analysis(..) => Slot::Analysis,
@@ -65,13 +70,15 @@ impl ReadRequest {
                     request_id,
                     result: Some(Box::new(result)),
                 }),
-            ReadTarget::Report(target) => match target {
-                ReportTarget::Main => {
+            ReadTarget::Labels(..) => unreachable!(),
+            ReadTarget::Refresh | ReadTarget::Report(_) => match self.target.slot() {
+                Slot::Report(ReportTarget::Main) => {
                     reader.comparison_report_interruptible(&self.query, review_luna, should_yield)
                 }
-                ReportTarget::Quick => {
+                Slot::Report(ReportTarget::Quick) => {
                     reader.tray_report_interruptible(&self.query, review_luna, should_yield)
                 }
+                _ => unreachable!(),
             }?
             .map(|(version, report)| Update::Report {
                 version,
@@ -113,7 +120,8 @@ impl ReadRequest {
                 request_id,
                 result: None,
             },
-            ReadTarget::Report(_) => Update::ReportError { request_id },
+            ReadTarget::Labels(..) => unreachable!(),
+            ReadTarget::Refresh | ReadTarget::Report(_) => Update::ReportError { request_id },
             ReadTarget::Coverage => Update::Coverage {
                 request_id,
                 coverage: None,
@@ -157,7 +165,7 @@ impl ReadQueue {
 
     fn push(&mut self, request: ReadRequest) {
         let slot = request.target.slot();
-        if slot == Slot::Report(ReportTarget::Main) {
+        if matches!(request.target, ReadTarget::Report(ReportTarget::Main)) {
             self.cancel(Slot::UsagePage);
             self.cancel(Slot::Analysis);
         }
@@ -172,7 +180,12 @@ impl ReadQueue {
     }
 
     fn next(&mut self) -> Option<ReadRequest> {
-        let request = self.pending.pop_front()?;
+        let at = self
+            .pending
+            .iter()
+            .position(|r| !matches!(r.target, ReadTarget::Labels(..)))
+            .unwrap_or(0);
+        let request = self.pending.remove(at)?;
         self.active = Some(request.target.slot());
         Some(request)
     }
@@ -192,7 +205,35 @@ impl ReadQueue {
     ) -> Option<Update> {
         self.active.take()?;
         match result {
-            Ok(Some(update)) => Some(update),
+            Ok(Some(update)) => {
+                let visible = match (&request.target, &update) {
+                    (
+                        ReadTarget::Analysis(version, selection),
+                        Update::Analysis {
+                            result: Some(page), ..
+                        },
+                    ) if !page.stale => Some((*version, Visible::analysis(selection, page))),
+                    (
+                        _,
+                        Update::UsagePage {
+                            page: Some(page), ..
+                        },
+                    ) => page
+                        .rows
+                        .iter()
+                        .find(|r| r.session.is_some())
+                        .map(|r| (r.cursor.version, Visible::usage(page))),
+                    _ => None,
+                };
+                if let Some((version, keys)) = visible {
+                    self.pending.push_back(ReadRequest {
+                        target: ReadTarget::Labels(request.target.slot(), version, keys),
+                        ..request
+                    });
+                }
+                Some(update)
+            }
+            Err(_) if matches!(request.target, ReadTarget::Labels(..)) => None,
             Err(error)
                 if error.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted) =>
             {
@@ -209,6 +250,43 @@ impl ReadQueue {
 }
 
 impl Backend {
+    pub fn refresh_main(&self, request_id: u64, query: Query) {
+        self.request_read(ReadTarget::Refresh, request_id, query);
+    }
+
+    pub fn refresh_usage_labels(
+        &self,
+        id: u64,
+        version: ReportVersion,
+        page: &crate::domain::UsagePage,
+        receipt: super::LabelReceipt,
+    ) {
+        let mut visible = Visible::usage(page);
+        visible.receipt = receipt;
+        self.request_read(
+            ReadTarget::Labels(Slot::UsagePage, version, visible),
+            id,
+            Query::default(),
+        );
+    }
+
+    pub fn refresh_analysis_labels(
+        &self,
+        id: u64,
+        version: ReportVersion,
+        selection: &Selection,
+        page: &crate::store::analysis::Analysis,
+        receipt: super::LabelReceipt,
+    ) {
+        let mut visible = Visible::analysis(selection, page);
+        visible.receipt = receipt;
+        self.request_read(
+            ReadTarget::Labels(Slot::Analysis, version, visible),
+            id,
+            Query::default(),
+        );
+    }
+
     pub fn request_analysis(
         &self,
         request_id: u64,
@@ -305,7 +383,10 @@ pub(super) fn run_reports(
         };
         let Some(request) = next else {
             if release_cache {
-                if let Some(reader) = &reader {
+                // Closing also returns SQLite's private temp file, including
+                // pages from previously dropped or rolled-back rankings.
+                reports.lock().unwrap().interrupt = None;
+                if let Some(reader) = reader.take() {
                     reader.release_cache();
                 }
                 updates.publish(Update::ReportCacheReleased);
@@ -322,47 +403,57 @@ pub(super) fn run_reports(
                 reader = Some(opened);
             }
             let reader = reader.as_ref().unwrap();
-            let review_luna = settings.lock().unwrap().preferences.codex_review_luna;
-            let should_yield = || reports.lock().unwrap().should_yield();
-            let mut update = request.execute(reader, review_luna, should_yield)?;
-            // Fetch labels only after the usage snapshot closes. Discard the
-            // whole page if a new source configuration superseded this read.
-            let labels = || {
-                let state = settings.lock().unwrap();
-                (!state.config_error)
-                    .then(|| (state.preferences.paths.clone(), state.paths_generation))
-            };
-            let generation = match (&request.target, &mut update) {
-                (
-                    ReadTarget::Analysis(_, selection),
-                    Some(Update::Analysis {
-                        result: Some(page), ..
-                    }),
-                ) => {
-                    let Some((paths, generation)) = labels() else {
-                        return Ok(update);
-                    };
-                    crate::collect::titles::load(reader, &paths, selection, page, should_yield);
-                    generation
+            if let ReadTarget::Labels(_, version, visible) = &request.target {
+                let (paths, generation, broken) = {
+                    let state = settings.lock().unwrap();
+                    (
+                        state.preferences.paths.clone(),
+                        state.paths_generation,
+                        state.config_error,
+                    )
+                };
+                let should_yield = || {
+                    let q = reports.lock().unwrap();
+                    q.active.is_none()
+                        || q.pending
+                            .iter()
+                            .any(|r| !matches!(r.target, ReadTarget::Labels(..)))
+                        || settings.lock().unwrap().paths_generation != generation
+                };
+                let labels = if broken {
+                    Default::default()
+                } else {
+                    visible.resolve(
+                        reader,
+                        &paths,
+                        |key| {
+                            settings
+                                .lock()
+                                .unwrap()
+                                .preferences
+                                .analysis_names
+                                .contains_key(key)
+                        },
+                        should_yield,
+                    )
+                };
+                if should_yield() {
+                    return Ok(None);
                 }
-                (
-                    _,
-                    Some(Update::UsagePage {
-                        page: Some(page), ..
-                    }),
-                ) if page.rows.iter().any(|record| record.session.is_some()) => {
-                    let Some((paths, generation)) = labels() else {
-                        return Ok(update);
-                    };
-                    crate::collect::titles::load_usage(reader, &paths, page, should_yield);
-                    generation
+                if !reader.matches_version(*version) {
+                    return Err(rusqlite::Error::InvalidQuery);
                 }
-                _ => return Ok(update),
-            };
-            if should_yield() || settings.lock().unwrap().paths_generation != generation {
-                return Ok(None);
+                return Ok(Some(Update::Labels {
+                    request_id: request.id,
+                    version: *version,
+                    paths_generation: generation,
+                    labels,
+                }));
             }
-            Ok(update)
+            let review_luna = settings.lock().unwrap().preferences.codex_review_luna;
+            request.execute(reader, review_luna, || {
+                reports.lock().unwrap().should_yield()
+            })
         })();
         if result.is_err() {
             // Reopen after SQLite errors, including a forcibly interrupted
@@ -517,6 +608,27 @@ mod tests {
             ));
             assert!(queue.next().is_none());
         }
+    }
+
+    #[test]
+    fn background_refresh_preserves_page_requests_but_user_navigation_cancels_them() {
+        let mut q = ReadQueue::default();
+        q.push(request(
+            1,
+            ReadTarget::Analysis(Default::default(), Selection::default()),
+        ));
+        q.push(request(
+            2,
+            ReadTarget::UsagePage(Default::default(), UsagePosition::First),
+        ));
+        let _active = q.next().unwrap();
+        q.push(request(3, ReadTarget::Refresh));
+        assert!(!q.should_yield());
+        assert_eq!(q.pending.len(), 2);
+        q.push(request(4, ReadTarget::Report(ReportTarget::Main)));
+        assert!(q.should_yield());
+        assert_eq!(q.next().unwrap().id, 4);
+        assert!(q.pending.is_empty());
     }
 
     #[test]

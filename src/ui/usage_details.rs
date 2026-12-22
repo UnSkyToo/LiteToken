@@ -17,6 +17,8 @@ pub(super) struct Details {
     period: Option<(NaiveDate, NaiveDate)>,
     options: UsageOptions,
     page: UsagePage,
+    labels_id: Option<u64>,
+    receipt: litetoken::app::LabelReceipt,
     number: usize,
     pending: Option<(u64, usize)>,
     failed: bool,
@@ -48,6 +50,8 @@ impl Details {
     pub(super) fn cancel(&mut self) {
         // Page cursors are only meaningful for the report that supplied them.
         self.pending = None;
+        self.labels_id = None;
+        self.receipt = Default::default();
         self.restarted |= self.number > 1;
         self.waiting_for_sync = false;
         self.page = UsagePage::default();
@@ -76,6 +80,8 @@ impl Details {
             self.page = UsagePage::default();
             self.number = 0;
         }
+        self.labels_id = None;
+        self.receipt = Default::default();
         self.pending = Some((id, number));
         self.failed = false;
     }
@@ -99,6 +105,7 @@ impl Details {
         self.pending = None;
         self.failed = true;
         if let Some(page) = page.filter(|page| number == 1 || !page.rows.is_empty()) {
+            self.labels_id = Some(id);
             self.page = page;
             self.number = number;
             self.restarted &= number == 1;
@@ -108,6 +115,36 @@ impl Details {
             self.number = 1;
         }
         true
+    }
+
+    pub(super) fn labels(&mut self, id: u64, labels: &litetoken::app::Labels) -> bool {
+        if self.labels_id != Some(id) {
+            return false;
+        }
+        self.receipt = labels.receipt.clone();
+        labels.apply_usage(&mut self.page);
+        true
+    }
+
+    pub(super) fn recheck_labels(&mut self) {
+        self.receipt = Default::default();
+    }
+
+    pub(super) fn refresh_labels(
+        &mut self,
+        backend: &litetoken::app::Backend,
+        id: u64,
+        version: crate::domain::ReportVersion,
+        keep: bool,
+    ) {
+        if self.labels_id.is_some() {
+            self.labels_id = Some(id);
+            if !keep {
+                self.receipt = Default::default();
+                litetoken::app::Labels::default().apply_usage(&mut self.page);
+            }
+            backend.refresh_usage_labels(id, version, &self.page, self.receipt.clone());
+        }
     }
 
     fn step(&self, direction: i32) -> Option<(UsagePosition, usize)> {
@@ -519,6 +556,24 @@ mod tests {
         check(&main, None, "会话 · abcd1234");
         main.usage_details.page.rows[0].session = None;
         check(&main, None, "");
+    }
+
+    #[test]
+    fn unchanged_refresh_keeps_page_and_rejects_obsolete_labels() {
+        let mut main = Main::new();
+        let query = main.query();
+        main.apply_report(query.clone(), Box::default(), Default::default());
+        main.usage_details.open_at(None);
+        main.usage_details.number = 3;
+        main.usage_details.labels_id = Some(7);
+        assert!(main.retains_page(&query, Default::default()));
+        main.apply_report(query.clone(), Box::default(), Default::default());
+        assert_eq!(main.usage_details.number, 3);
+        assert!(!main.retains_page(&Query { end: None, ..query }, Default::default()));
+        let labels = litetoken::app::Labels::default();
+        assert!(main.usage_details.labels(7, &labels));
+        main.usage_details.begin(8, 4);
+        assert!(!main.usage_details.labels(7, &labels));
     }
 
     #[test]

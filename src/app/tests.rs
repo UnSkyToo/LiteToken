@@ -649,6 +649,20 @@ fn receive(backend: &Backend) -> Update {
         .unwrap()
 }
 
+fn receive_labels(backend: &Backend, id: u64, expected: crate::domain::ReportVersion) -> Labels {
+    let Update::Labels {
+        request_id,
+        version,
+        labels,
+        ..
+    } = receive(backend)
+    else {
+        panic!("missing second-stage labels")
+    };
+    assert_eq!((request_id, version), (id, expected));
+    labels
+}
+
 #[test]
 fn opencode_labels_follow_the_visible_page_and_stay_out_of_exports() {
     use crate::domain::{UsageOptions, UsagePosition};
@@ -689,11 +703,18 @@ fn opencode_labels_follow_the_visible_page_and_stay_out_of_exports() {
     let get = |position| {
         backend.request_usage_page(2, query.clone(), UsageOptions::default(), position);
         let Update::UsagePage {
-            page: Some(page), ..
+            page: Some(mut page),
+            ..
         } = receive(&backend)
         else {
             panic!()
         };
+        assert!(
+            page.rows
+                .iter()
+                .all(|r| r.session.as_ref().unwrap().title.is_none())
+        );
+        receive_labels(&backend, 2, version).apply_usage(&mut page);
         page
     };
     let first = get(UsagePosition::FirstAt(version));
@@ -722,14 +743,35 @@ fn opencode_labels_follow_the_visible_page_and_stay_out_of_exports() {
     );
     backend.request_analysis(3, query.clone(), version, Selection::default());
     let Update::Analysis {
-        result: Some(grouped),
+        result: Some(mut grouped),
         ..
     } = receive(&backend)
     else {
         panic!()
     };
+    assert!(grouped.session_names.is_empty() && grouped.directory_paths.is_empty());
+    receive_labels(&backend, 3, version).apply_analysis(&mut grouped);
     assert_eq!(grouped.session_names[&grouped.rows[0].key], "修改名称");
     assert_eq!(grouped.matched, report.totals);
+    let selector = format!(
+        "{}:opencode",
+        first.rows[0].session.as_ref().unwrap().fingerprint
+    );
+    backend
+        .set_analysis_label(selector.clone(), "本机别名")
+        .unwrap();
+    backend.flush_preferences().unwrap();
+    assert!(matches!(receive(&backend), Update::LabelSaved(true)));
+    let alias = get(UsagePosition::FirstAt(version));
+    assert!(
+        alias
+            .rows
+            .iter()
+            .all(|row| row.session.as_ref().unwrap().title.is_none())
+    );
+    backend.set_analysis_label(selector, "").unwrap();
+    backend.flush_preferences().unwrap();
+    assert!(matches!(receive(&backend), Update::LabelSaved(true)));
     source.execute_batch("BEGIN EXCLUSIVE;").unwrap();
     let locked = get(UsagePosition::FirstAt(version));
     assert_eq!(locked.rows[0].totals, first.rows[0].totals);
@@ -787,11 +829,14 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
     };
     backend.request_analysis(2, q.clone(), version, selection.clone());
     let Update::Analysis {
-        result: Some(dirs), ..
+        result: Some(mut dirs),
+        ..
     } = receive(&backend)
     else {
         panic!("missing directories")
     };
+    assert!(dirs.session_names.is_empty() && dirs.directory_paths.is_empty());
+    receive_labels(&backend, 2, version).apply_analysis(&mut dirs);
     assert_eq!(dirs.matched, report.totals);
     assert_eq!(dirs.rows.len(), 1);
     let dir = &dirs.rows[0].key;
@@ -817,12 +862,14 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
         },
     );
     let Update::Analysis {
-        result: Some(sessions),
+        result: Some(mut sessions),
         ..
     } = receive(&backend)
     else {
         panic!("missing sessions")
     };
+    assert!(sessions.session_names.is_empty() && sessions.directory_paths.is_empty());
+    receive_labels(&backend, 3, version).apply_analysis(&mut sessions);
     assert_eq!(sessions.rows.len(), 2);
     assert_eq!(sessions.directory_paths, dirs.directory_paths);
     assert_eq!(sessions.rows[0].totals.total, Some(200));
@@ -841,12 +888,14 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
         },
     );
     let Update::Analysis {
-        result: Some(details),
+        result: Some(mut details),
         ..
     } = receive(&backend)
     else {
         panic!("missing events")
     };
+    assert!(details.session_names.is_empty() && details.directory_paths.is_empty());
+    receive_labels(&backend, 4, version).apply_analysis(&mut details);
     assert_eq!(details.events.len(), 1);
     assert_eq!(details.events[0].totals.total, Some(200));
     assert_eq!(details.session_names, sessions.session_names);
@@ -1214,4 +1263,82 @@ fn newer_database_is_reported_at_initialization_and_manual_retry() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, i32::MAX);
+}
+
+#[test]
+fn late_labels_never_cross_pages_versions_or_path_configurations() {
+    use crate::domain::UsagePosition;
+    let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let log = backend.paths().claude;
+    fs::write(&log,concat!(
+        "{\"type\":\"assistant\",\"timestamp\":\"2026-12-13T04:00:00Z\",\"sessionId\":\"id\",\"message\":{\"id\":\"one\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n",
+        "{\"type\":\"custom-title\",\"sessionId\":\"id\",\"customTitle\":\"old name\"}\n"
+    )).unwrap();
+    backend.sync(true);
+    finish_sync(&backend, None);
+    // The sender publishes before waking. Install the gate before the
+    // first report so its wake always consumes exactly one permit.
+    let step = step_worker(&backend, "litetoken-report");
+    backend.request_report(ReportTarget::Main, 1, Query::default());
+    let Update::Report {
+        request_id: 1,
+        version,
+        ..
+    } = receive(&backend)
+    else {
+        panic!()
+    };
+    step.send(()).unwrap();
+    let page = |id| {
+        backend.request_usage_page(
+            id,
+            Query::default(),
+            Default::default(),
+            UsagePosition::FirstAt(version),
+        );
+        let Update::UsagePage {
+            request_id,
+            page: Some(page),
+        } = receive(&backend)
+        else {
+            panic!()
+        };
+        assert_eq!(request_id, id);
+        assert!(page.rows[0].session.as_ref().unwrap().title.is_none());
+    };
+    page(2);
+    backend.cancel_usage_page();
+    step.send(()).unwrap();
+    page(3);
+    let db = rusqlite::Connection::open(dir.path().join(DATABASE_NAME)).unwrap();
+    db.execute("UPDATE usage_events SET timestamp=timestamp+1", [])
+        .unwrap();
+    step.send(()).unwrap();
+    backend.request_report(ReportTarget::Main, 4, Query::default());
+    let Update::Report {
+        version: current, ..
+    } = receive(&backend)
+    else {
+        panic!()
+    };
+    assert_ne!(version, current);
+    step.send(()).unwrap();
+    backend.request_usage_page(
+        5,
+        Query::default(),
+        Default::default(),
+        UsagePosition::FirstAt(current),
+    );
+    assert!(matches!(
+        receive(&backend),
+        Update::UsagePage { request_id: 5, .. }
+    ));
+    step.send(()).unwrap();
+    // A response may already be in the UI mailbox at a settings commit.
+    let labels = receive(&backend);
+    assert!(matches!(labels, Update::Labels { request_id: 5, .. }));
+    drop(step);
+    backend.settings.lock().unwrap().paths_generation += 1;
+    backend.preferences.updates.publish(labels);
+    assert!(backend.try_recv().is_none());
 }

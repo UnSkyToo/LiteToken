@@ -12,99 +12,170 @@ use crate::domain::{Source, SourcePaths, UsagePage, fingerprint};
 use crate::store::ReportReader;
 use crate::store::analysis::{Analysis, Bucket, Dimension, Selection};
 
+/// Only opaque selectors are kept in the read queue. Resolved text belongs
+/// to the requesting page, never to the database or the list cache.
+#[derive(Default)]
+pub(crate) struct Visible {
+    pub(crate) receipt: LabelReceipt,
+    sessions: BTreeSet<Bucket>,
+    directories: BTreeSet<Bucket>,
+}
+
+/// Bound to the visible page. A receipt contains no labels or paths.
+#[derive(Default, Clone)]
+pub struct LabelReceipt(Vec<(Source, String)>);
+
+#[derive(Default)]
+pub struct Labels {
+    pub receipt: LabelReceipt,
+    keep: Vec<Source>,
+    sessions: BTreeMap<Bucket, String>,
+    directories: BTreeMap<Bucket, String>,
+}
+
+impl Visible {
+    pub(crate) fn analysis(selection: &Selection, page: &Analysis) -> Self {
+        let mut keys = Self::default();
+        if !page.stale {
+            keys.sessions.extend(selection.session.iter().cloned());
+            keys.directories.extend(selection.directory.iter().cloned());
+            keys.directories
+                .extend(page.reviews.iter().map(|r| r.directory.clone()));
+            let list = match selection.dimension {
+                Dimension::Directory => &mut keys.directories,
+                Dimension::Session => &mut keys.sessions,
+            };
+            list.extend(page.rows.iter().map(|r| r.key.clone()));
+        }
+        keys
+    }
+
+    pub(crate) fn usage(page: &UsagePage) -> Self {
+        Self {
+            sessions: page
+                .rows
+                .iter()
+                .filter_map(|r| {
+                    r.session.as_ref().map(|session| {
+                        Bucket::from_key(Some(&session.fingerprint), &r.cursor.source)
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        reader: &ReportReader,
+        paths: &SourcePaths,
+        aliased: impl Fn(&str) -> bool,
+        mut should_yield: impl FnMut() -> bool,
+    ) -> Labels {
+        let mut labels = Labels::default();
+        for source in Source::ALL {
+            let sessions = self
+                .sessions
+                .iter()
+                .filter(|key| matches!(key,Bucket::Known(selector) if !aliased(selector)))
+                .filter_map(|b| b.key_for(source))
+                .collect();
+            // Directory paths are also used to verify manual confirmations.
+            let directories = self
+                .directories
+                .iter()
+                .filter_map(|b| b.key_for(source))
+                .collect();
+            let mut names = Names::new(source, sessions, directories);
+            let configured = paths.get(source);
+            let mark = names.mark(reader, configured, &mut should_yield);
+            if let Some(current) = &mark
+                && let Some((_, previous)) = self.receipt.0.iter().find(|(tool, _)| *tool == source)
+                && super::change::reusable(previous, current)
+            {
+                labels.keep.push(source);
+                labels.receipt.0.push((source, previous.clone()));
+                continue;
+            }
+            names.resolve(reader, configured, &mut should_yield);
+            if let Some(mark) = mark
+                && names.found.len() == names.wanted.len()
+                && names.mark(reader, configured, &mut should_yield).as_ref() == Some(&mark)
+            {
+                labels
+                    .receipt
+                    .0
+                    .push((source, super::change::verified(&mark)));
+            }
+            for (key, (_, name)) in names.found {
+                labels
+                    .sessions
+                    .insert(Bucket::from_key(Some(&key), source.id()), name);
+            }
+            for (key, path) in names.paths {
+                labels
+                    .directories
+                    .insert(Bucket::from_key(Some(&key), source.id()), path);
+            }
+        }
+        labels
+    }
+}
+
+impl Labels {
+    fn apply_rows(&self, rows: &mut [crate::domain::UsageDetail]) {
+        for row in rows {
+            if self.keep.iter().any(|s| s.id() == row.cursor.source) {
+                continue;
+            }
+            if let Some(session) = &mut row.session {
+                session.title = self
+                    .sessions
+                    .get(&Bucket::from_key(
+                        Some(&session.fingerprint),
+                        &row.cursor.source,
+                    ))
+                    .cloned();
+            }
+        }
+    }
+
+    pub fn apply_usage(&self, page: &mut UsagePage) {
+        self.apply_rows(&mut page.rows);
+    }
+
+    pub fn apply_analysis(self, page: &mut Analysis) {
+        self.apply_rows(&mut page.events);
+        page.session_names
+            .retain(|key, _| self.keep.iter().any(|s| key.key_for(*s).is_some()));
+        page.session_names.extend(self.sessions);
+        page.directory_paths = self.directories;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn load(
     reader: &ReportReader,
     paths: &SourcePaths,
     selection: &Selection,
     page: &mut Analysis,
-    mut should_yield: impl FnMut() -> bool,
+    should_yield: impl FnMut() -> bool,
 ) {
-    page.session_names.clear();
-    page.directory_paths.clear();
-    if page.stale {
-        return;
-    }
-    for source in Source::ALL {
-        let visible = |dimension| {
-            let selected = match dimension {
-                Dimension::Session => &selection.session,
-                Dimension::Directory => &selection.directory,
-            };
-            selected
-                .iter()
-                .chain(
-                    page.rows
-                        .iter()
-                        .filter(|_| selection.dimension == dimension)
-                        .map(|row| &row.key),
-                )
-                .chain(
-                    page.reviews
-                        .iter()
-                        .filter(|_| dimension == Dimension::Directory)
-                        .map(|r| &r.directory),
-                )
-                .filter_map(|bucket| bucket.key_for(source))
-                .collect()
-        };
-        let mut names = Names::new(
-            source,
-            visible(Dimension::Session),
-            visible(Dimension::Directory),
-        );
-        names.resolve(reader, paths.get(source), &mut should_yield);
-        for (key, (_, name)) in names.found {
-            page.session_names
-                .insert(Bucket::from_key(Some(&key), source.id()), name);
-        }
-        for (key, path) in names.paths {
-            page.directory_paths
-                .insert(Bucket::from_key(Some(&key), source.id()), path);
-        }
-    }
-    if let Some(key) = &selection.session {
-        for session in page
-            .events
-            .iter_mut()
-            .filter_map(|row| row.session.as_mut())
-        {
-            session.title = page.session_names.get(key).cloned();
-        }
-    }
+    Visible::analysis(selection, page)
+        .resolve(reader, paths, |_| false, should_yield)
+        .apply_analysis(page);
 }
 
-/// Keep lookups scoped to the distinct sessions in the displayed page. No
-/// source is opened in the overview, tray, ranking scan or export path.
+#[cfg(test)]
 pub(crate) fn load_usage(
     reader: &ReportReader,
     paths: &SourcePaths,
     page: &mut UsagePage,
-    mut should_yield: impl FnMut() -> bool,
+    should_yield: impl FnMut() -> bool,
 ) {
-    for source in Source::ALL {
-        let keys = page
-            .rows
-            .iter()
-            .filter(|row| row.cursor.source == source.id())
-            .filter_map(|row| row.session.as_ref().map(|s| s.fingerprint.as_str()))
-            .collect::<BTreeSet<_>>();
-        if keys.is_empty() {
-            continue;
-        }
-        let mut names = Names::new(source, keys, BTreeSet::new());
-        names.resolve(reader, paths.get(source), &mut should_yield);
-        let titles = names.found;
-        for session in page
-            .rows
-            .iter_mut()
-            .filter(|row| row.cursor.source == source.id())
-            .filter_map(|row| row.session.as_mut())
-        {
-            session.title = titles
-                .get(&session.fingerprint)
-                .map(|(_, title)| title.clone());
-        }
-    }
+    Visible::usage(page)
+        .resolve(reader, paths, |_| false, should_yield)
+        .apply_usage(page);
 }
 
 // Keep names single-line, including when read from an untrusted copy.
@@ -142,6 +213,54 @@ impl<'a> Names<'a> {
             found: BTreeMap::new(),
             paths: BTreeMap::new(),
         }
+    }
+
+    // Refresh a visible page without replaying unchanged large logs.
+    // The evidence set, aliases, physical identities and OS change markers
+    // must all agree. Never apply this shortcut to a review or a path.
+    fn mark(
+        &self,
+        reader: &ReportReader,
+        configured: &str,
+        should_yield: &mut impl FnMut() -> bool,
+    ) -> Option<String> {
+        use siphasher::sip128::{Hasher128, SipHasher24};
+        use std::hash::{Hash, Hasher};
+        if self.wanted.is_empty() || !self.directories.is_empty() || should_yield() {
+            return None;
+        }
+        let mut hash = SipHasher24::new();
+        configured.hash(&mut hash);
+        self.wanted.hash(&mut hash);
+        let mut mark = |file: &Path| -> Option<()> {
+            file.hash(&mut hash);
+            let stamp = super::change::stamp(&File::open(file).ok()?)?;
+            hash.write(stamp.as_bytes());
+            if self.source == Source::Claude {
+                sidecar(file, file.file_stem()?.to_str()?).hash(&mut hash);
+            }
+            Some(())
+        };
+        match self.source {
+            Source::Claude => {
+                for file in self.claude_files(reader, configured, should_yield) {
+                    mark(&file)?;
+                }
+            }
+            Source::Gemini => {
+                for (file, _) in super::native::gemini::label_files(
+                    reader,
+                    configured,
+                    &self.wanted,
+                    &self.directories,
+                    should_yield,
+                ) {
+                    mark(&file)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(format!("{:032x}", hash.finish128().as_u128()))
     }
 
     fn resolve(
@@ -319,12 +438,12 @@ impl<'a> Names<'a> {
         }
     }
 
-    fn claude(
-        &mut self,
+    fn claude_files(
+        &self,
         reader: &ReportReader,
         configured: &str,
         should_yield: &mut impl FnMut() -> bool,
-    ) {
+    ) -> Vec<PathBuf> {
         let keys = self.wanted.iter().copied().collect::<Vec<_>>();
         let dirs = self.directories.iter().copied().collect::<Vec<_>>();
         let hints = reader.claude_label_files(&keys, &dirs).unwrap_or_default();
@@ -356,7 +475,16 @@ impl<'a> Names<'a> {
         // newer file at equal priority, with a stable tie-break on the path.
         files.sort();
         files.sort_by_cached_key(|file| file.metadata().and_then(|m| m.modified()).ok());
-        for file in files {
+        files
+    }
+
+    fn claude(
+        &mut self,
+        reader: &ReportReader,
+        configured: &str,
+        should_yield: &mut impl FnMut() -> bool,
+    ) {
+        for file in self.claude_files(reader, configured, should_yield) {
             if should_yield() || (self.wanted.is_empty() && self.directories.is_empty()) {
                 break;
             }
@@ -462,4 +590,85 @@ fn scan(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::domain::{Query, UsagePosition};
+    use crate::store::Store;
+
+    #[test]
+    fn visible_session_receipts_skip_unchanged_logs_and_recheck_renames_and_disappearance() {
+        for source in [Source::Gemini, Source::Claude] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("会话 标题.jsonl");
+            let db = dir.path().join("用量.db");
+            let absent = dir.path().join("absent").display().to_string();
+            let mut paths = SourcePaths {
+                codex: absent.clone(),
+                opencode: absent.clone(),
+                gemini: absent.clone(),
+                antigravity: absent.clone(),
+                claude: absent,
+            };
+            let log = if source == Source::Gemini {
+                paths.gemini = path.display().to_string();
+                concat!(
+                    "{\"sessionId\":\"s\"}\n",
+                    "{\"type\":\"gemini\",\"id\":\"m\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"tokens\":{\"input\":1,\"output\":2}}\n",
+                    "{\"$set\":{\"summary\":\"before\"}}\n"
+                )
+            } else {
+                paths.claude = path.display().to_string();
+                concat!(
+                    "{\"type\":\"assistant\",\"sessionId\":\"s\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n",
+                    "{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"before\"}\n"
+                )
+            };
+            std::fs::write(&path, log).unwrap();
+            let mut writer = Store::open(&db).unwrap();
+            crate::collect::synchronize(&mut writer, &paths, |_, _| {}).unwrap();
+            let r = ReportReader::open(&db).unwrap();
+            let mut page = r
+                .usage_page(
+                    &Query::default(),
+                    Default::default(),
+                    &UsagePosition::First,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(page.rows.len(), 1);
+            let mut keys = Visible::usage(&page);
+            let first = keys.resolve(&r, &paths, |_| false, || false);
+            first.apply_usage(&mut page);
+            assert_eq!(
+                page.rows[0].session.as_ref().unwrap().title.as_deref(),
+                Some("before")
+            );
+            keys.receipt = first.receipt;
+            let second = keys.resolve(&r, &paths, |_| false, || false);
+            if !keys.receipt.0.is_empty() {
+                assert_eq!(second.keep, [source]);
+                assert!(second.sessions.is_empty());
+            }
+            second.apply_usage(&mut page);
+            assert_eq!(
+                page.rows[0].session.as_ref().unwrap().title.as_deref(),
+                Some("before")
+            );
+            std::fs::write(&path, log.replace("before", "after!")).unwrap();
+            let renamed = keys.resolve(&r, &paths, |_| false, || false);
+            renamed.apply_usage(&mut page);
+            assert_eq!(
+                page.rows[0].session.as_ref().unwrap().title.as_deref(),
+                Some("after!")
+            );
+            keys.receipt = renamed.receipt;
+            std::fs::rename(&path, dir.path().join("offline")).unwrap();
+            keys.resolve(&r, &paths, |_| false, || false)
+                .apply_usage(&mut page);
+            assert!(page.rows[0].session.as_ref().unwrap().title.is_none());
+        }
+    }
 }

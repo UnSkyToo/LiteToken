@@ -54,6 +54,10 @@ impl ReportReader {
         }
     }
 
+    pub(crate) fn matches_version(&self, expected: ReportVersion) -> bool {
+        snapshot_version(&self.connection, expected.review_luna) == Ok(expected)
+    }
+
     pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
         self.connection.get_interrupt_handle()
     }
@@ -250,6 +254,44 @@ pub(super) fn report_in_timezone(
     .map(|report| report.expect("uninterrupted report").1)
 }
 
+// A timezone switch can change historical dates even with the same current
+// UTC offset. Bind cursors, cache entries and exports to the Windows zone.
+fn local_zone() -> u64 {
+    #[cfg(windows)]
+    {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        use windows_sys::Win32::System::Time::{
+            DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
+        };
+        let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        let mut hash = DefaultHasher::new();
+        // SAFETY: zone is an initialized, writable structure for this
+        // synchronous Win32 query. No borrowed pointer escapes the call.
+        unsafe { GetDynamicTimeZoneInformation(&mut zone) }.hash(&mut hash);
+        zone.TimeZoneKeyName.hash(&mut hash);
+        zone.DynamicDaylightTimeDisabled.hash(&mut hash);
+        (zone.Bias, zone.StandardBias, zone.DaylightBias).hash(&mut hash);
+        for date in [zone.StandardDate, zone.DaylightDate] {
+            (
+                date.wYear,
+                date.wMonth,
+                date.wDayOfWeek,
+                date.wDay,
+                date.wHour,
+                date.wMinute,
+                date.wSecond,
+                date.wMilliseconds,
+            )
+                .hash(&mut hash);
+        }
+        hash.finish()
+    }
+    #[cfg(not(windows))]
+    {
+        Local::now().offset().local_minus_utc() as u64
+    }
+}
+
 pub(super) fn snapshot_version(
     db: &Connection,
     review_luna: bool,
@@ -269,6 +311,7 @@ pub(super) fn snapshot_version(
         )
     };
     Ok(ReportVersion {
+        zone: local_zone(),
         database,
         generation,
         review_luna,

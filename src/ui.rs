@@ -135,6 +135,7 @@ struct Main {
     rank_page: usize,
     calendar_month: Option<NaiveDate>,
     report: Option<DisplayedReport>,
+    refreshing: Option<u64>,
     usage_details: usage_details::Details,
 }
 
@@ -152,6 +153,7 @@ impl Main {
             rank_page: 0,
             calendar_month: None,
             report: None,
+            refreshing: None,
             usage_details: usage_details::Details::default(),
         }
     }
@@ -215,6 +217,14 @@ impl Main {
         self.report
             .as_ref()
             .map_or(self.group, |shown| shown.query.group)
+    }
+
+    fn retains_page(&self, query: &Query, version: ReportVersion) -> bool {
+        self.surface.load == ReportLoad::Idle
+            && self
+                .report
+                .as_ref()
+                .is_some_and(|old| old.query == *query && old.version == version)
     }
 
     fn apply_report(&mut self, query: Query, data: Box<Report>, version: ReportVersion) {
@@ -490,6 +500,10 @@ fn close_report_window(kind: Kind) {
 }
 
 fn request(kind: Kind) {
+    request_view(kind, false)
+}
+
+fn request_view(kind: Kind, background: bool) {
     let requested = with_ui(|ui| {
         if !ui.is_open(kind) {
             return false;
@@ -498,8 +512,21 @@ fn request(kind: Kind) {
         let id = ui.next_request;
         let query = match kind {
             Kind::Main => {
+                ui.main.refreshing = None;
+                let query = ui.main.query();
+                if background
+                    && ui.main.surface.load == ReportLoad::Idle
+                    && ui.main.report.is_some()
+                {
+                    ui.main.refreshing = Some(id);
+                    ui.backend.refresh_main(id, query.clone());
+                    if ui.sync_details.is_some() {
+                        sync_details::request(ui, (query.start, query.end));
+                    }
+                    return true;
+                }
                 ui.main.usage_details.cancel();
-                ui.main.query()
+                query
             }
             Kind::Quick => {
                 let (start, end) = ui.quick.range.bounds();
@@ -526,10 +553,25 @@ fn request(kind: Kind) {
     }
 }
 
+fn refresh_labels(ui: &mut Ui, keep: bool) {
+    let Some(report) = ui.main.report.as_ref() else {
+        return;
+    };
+    ui.next_request = ui.next_request.wrapping_add(1);
+    ui.main
+        .usage_details
+        .refresh_labels(&ui.backend, ui.next_request, report.version, keep);
+    if let Some(state) = ui.analysis.as_mut() {
+        ui.next_request = ui.next_request.wrapping_add(1);
+        state.refresh_labels(&ui.backend, ui.next_request, keep);
+    }
+}
+
 fn drain_updates() {
-    let Some((surfaces, request_report, details_changed, usage_reload, usage_changed)) =
+    let Some((surfaces, request_report, background, details_changed, usage_reload, usage_changed)) =
         with_ui(|ui| {
             let mut refresh = false;
+            let mut background = false;
             let mut main_changed = false;
             let mut quick_changed = false;
             let mut details_changed = false;
@@ -544,13 +586,22 @@ fn drain_updates() {
                         report,
                         version,
                     } => {
+                        let soft = ui.main.refreshing == Some(request_id);
                         if ui.is_open(Kind::Main)
-                            && ui.main.surface.load == ReportLoad::Pending(request_id)
+                            && (soft || ui.main.surface.load == ReportLoad::Pending(request_id))
                         {
+                            ui.main.refreshing = None;
+                            let keep = soft && ui.main.retains_page(&query, version);
                             ui.main.apply_report(query, report, version);
-                            analysis::reload(ui);
+                            if keep {
+                                refresh_labels(ui, true);
+                            } else {
+                                ui.main.usage_details.cancel();
+                                ui.backend.cancel_usage_page();
+                                analysis::reload(ui);
+                                usage_reload = true;
+                            }
                             main_changed = true;
-                            usage_reload = true;
                         } else if ui.is_open(Kind::Quick)
                             && ui.quick.surface.load == ReportLoad::Pending(request_id)
                         {
@@ -564,6 +615,11 @@ fn drain_updates() {
                         }
                     }
                     Update::ReportError { request_id } => {
+                        if ui.main.refreshing == Some(request_id) {
+                            ui.main.refreshing = None;
+                            ui.main.surface.load = ReportLoad::Failed;
+                            main_changed = true;
+                        }
                         for (kind, changed) in [
                             (Kind::Main, &mut main_changed),
                             (Kind::Quick, &mut quick_changed),
@@ -618,11 +674,35 @@ fn drain_updates() {
                         details_changed |= ui.sync_details.is_some()
                             && (ui.sync.busy() != status.busy() || !status.busy());
                         ui.sync = status;
-                        refresh |= finished;
+                        background |= finished;
                         main_changed = true;
                         quick_changed = true;
                     }
+                    Update::Labels {
+                        request_id,
+                        version,
+                        labels,
+                        ..
+                    } => {
+                        if ui.is_open(Kind::Main)
+                            && ui.main.surface.load == ReportLoad::Idle
+                            && ui
+                                .main
+                                .report
+                                .as_ref()
+                                .is_some_and(|r| r.version == version)
+                        {
+                            if ui.main.usage_details.labels(request_id, &labels) {
+                                usage_changed = true;
+                            } else if let Some(state) = ui.analysis.as_mut() {
+                                main_changed |= state.labels(request_id, labels);
+                            }
+                        }
+                    }
                     Update::LabelSaved(saved) => {
+                        if saved {
+                            refresh_labels(ui, false);
+                        }
                         if let Some(state) = ui.analysis.as_mut() {
                             state.saved(saved);
                         }
@@ -658,6 +738,9 @@ fn drain_updates() {
                             .is_some_and(|settings| settings.request_id == request_id)
                         {
                             ui.pending_settings = None;
+                            if saved {
+                                refresh_labels(ui, false);
+                            }
                             ui.settings_error = (!saved).then_some(SettingsError::Save);
                             main_changed = true;
                             quick_changed = true;
@@ -681,7 +764,8 @@ fn drain_updates() {
             }
             (
                 [(Kind::Main, main_changed), (Kind::Quick, quick_changed)],
-                refresh,
+                refresh || background,
+                background && !refresh,
                 details_changed,
                 usage_reload,
                 usage_changed,
@@ -692,7 +776,7 @@ fn drain_updates() {
     };
     for (kind, changed) in surfaces {
         if request_report {
-            request(kind);
+            request_view(kind, background);
         } else if changed {
             refresh(kind);
         }
@@ -700,7 +784,7 @@ fn drain_updates() {
     if details_changed && !request_report {
         slint_main::refresh_sync_details();
     }
-    if usage_reload && !request_report {
+    if usage_reload && (!request_report || background) {
         usage_details::first_page();
     } else if usage_changed {
         slint_main::refresh_usage_details();
@@ -718,7 +802,13 @@ fn handle_action(kind: Kind, action: Action) {
     match action {
         Action::Settings => slint_dialogs::show_settings(),
         Action::Sync => {
-            with_ui(|ui| ui.backend.sync(true));
+            with_ui(|ui| {
+                ui.main.usage_details.recheck_labels();
+                if let Some(state) = ui.analysis.as_mut() {
+                    state.recheck_labels();
+                }
+                ui.backend.sync(true);
+            });
         }
         Action::SyncDetails => {
             sync_details::open();

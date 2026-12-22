@@ -169,6 +169,7 @@ pub struct UsageOptions {
 /// Distinct from UI request IDs, which only order work for a particular view.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ReportVersion {
+    pub(crate) zone: u64,
     pub(crate) database: i64,
     pub(crate) generation: i64,
     pub(crate) review_luna: bool,
