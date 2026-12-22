@@ -115,25 +115,22 @@ fn read_page(
     let mut rows = Vec::<UsageDetail>::with_capacity(PAGE_SIZE + 1);
     let mut pricing = PagePricing::new(codex_review_luna);
     let mut scanned = 0;
-    let mut hours =
-        if options.sort == UsageSort::Cost && matches!(scans, [Scan::Ranked] | [Scan::Time]) {
-            price_hours(
-                connection,
-                bounds,
-                codex_review_luna,
-                options.unpriced_only,
-                reverse,
-            )?
-        } else {
-            None
-        };
+    let mut hours = if (options.sort == UsageSort::Cost || options.unpriced_only)
+        && !matches!(scans, [Scan::SmallSourceModel] | [Scan::SmallTimeRange])
+    {
+        price_hours(connection, bounds, codex_review_luna, options, reverse)?
+    } else {
+        None
+    };
     let mut ranges = hours
         .as_mut()
         .map(|statement| {
             statement.query(rusqlite::params![
                 bounds.0.div_euclid(3600),
                 bounds.1.div_euclid(3600),
-                cursor.map(|c| rollups::cost_key(c.value)),
+                cursor
+                    .filter(|_| options.sort == UsageSort::Cost)
+                    .map(|c| rollups::cost_key(c.value)),
             ])
         })
         .transpose()?;
@@ -145,7 +142,11 @@ fn read_page(
                 return Ok(None);
             }
             let hour: i64 = range.get(0)?;
-            if let Some(last) = rows.get(PAGE_SIZE) {
+            // Token values have no time or price ordering. Every candidate
+            // hour must compete, on both sides of the keyset cursor.
+            if options.sort != UsageSort::Tokens
+                && let Some(last) = rows.get(PAGE_SIZE)
+            {
                 let edge = range.get_ref(1)?.as_blob()?;
                 let limit = rollups::cost_key(last.cursor.value);
                 let cutoff = (limit.as_slice(), last.cursor.timestamp.div_euclid(3600));
@@ -296,7 +297,7 @@ fn price_hours(
     db: &Connection,
     bounds: (i64, i64),
     luna: bool,
-    unpriced: bool,
+    options: UsageOptions,
     reverse: bool,
 ) -> rusqlite::Result<Option<rusqlite::CachedStatement<'_>>> {
     if migrations::schema_version(db)? < 13
@@ -314,6 +315,18 @@ fn price_hours(
     } else {
         ("low", "high")
     };
+    let unpriced = options.unpriced_only;
+    // For dense gaps, prefer seeking directly on the Token index.
+    if options.sort == UsageSort::Tokens
+        && db
+            .prepare_cached(&format!(
+                "SELECT 1 FROM report_price_ranges WHERE hour BETWEEN ?1 AND ?2
+          AND {low}=x'' LIMIT 1 OFFSET 256"
+            ))?
+            .exists([bounds.0.div_euclid(3600), bounds.1.div_euclid(3600)])?
+    {
+        return Ok(None);
+    }
     let (edge, condition, order) = if reverse {
         (low, format!("{high}>=?3"), "ASC")
     } else {

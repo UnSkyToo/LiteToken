@@ -177,7 +177,7 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_
         };
         db.execute(
             "INSERT INTO usage_events (source,event_key,timestamp,model,input_tokens,output_tokens,
-            cache_read_tokens,recorded_cost_units) VALUES (?,?,?,?,?,?,?,?)",
+            cache_read_tokens,recorded_cost_units,total_tokens) VALUES (?,?,?,?,?,?,?,?,?)",
             params![
                 if i % 4 == 0 { "opencode" } else { "codex" },
                 format!("事件 {i:03}"),
@@ -186,7 +186,8 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_
                 encode_count(Some(30)),
                 encode_count(Some(i as u64 % 6)),
                 encode_count(Some(1)),
-                cost.map(|c| c.to_string())
+                cost.map(|c| c.to_string()),
+                encode_count((i % 5 != 0).then_some((i as u64 * 13) % 11))
             ],
         )
         .unwrap();
@@ -202,7 +203,12 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_
             },
         ] {
             for luna in [false, true] {
-                for unpriced_only in [false, true] {
+                for (sort, unpriced_only) in [
+                    (UsageSort::Cost, false),
+                    (UsageSort::Cost, true),
+                    (UsageSort::Time, true),
+                    (UsageSort::Tokens, true),
+                ] {
                     let read = |pos| {
                         page(
                             db,
@@ -210,7 +216,7 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_history_and_policy_
                             &tz,
                             UsageOptions {
                                 unpriced_only,
-                                ..COST
+                                sort,
                             },
                             &pos,
                             luna,

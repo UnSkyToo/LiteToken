@@ -52,6 +52,8 @@ fn detail_latency() {
             (&rare, UsageSort::Tokens, false),
             (&rare, UsageSort::Cost, false),
             (&all, UsageSort::Cost, true),
+            (&all, UsageSort::Time, true),
+            (&all, UsageSort::Tokens, true),
         ] {
             let reader = ReportReader::open(&path).unwrap();
             let options = UsageOptions {
