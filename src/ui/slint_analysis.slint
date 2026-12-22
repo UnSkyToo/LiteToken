@@ -1,7 +1,7 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Appearance, CloseIcon, Label, Panel } from "slint_controls.slint";
+import { Appearance, CloseIcon, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Tab } from "slint_dashboard.slint";
-import { ActionButton, Caption, Divider, OptionCheck, Pager, Rule, SortHeading, SummaryBand, SummaryValue } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, SummaryBand, SummaryValue, TableHeading } from "slint_surfaces.slint";
 
 export struct AnalysisLine {
     title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
@@ -39,8 +39,8 @@ component BrowserRow inherits PressTarget {
                     text: root.item.short-id; font-size: 11px; width: 64px; horizontal-alignment: right;
                 }
                 if root.item.evidence != "" : Rectangle {
-                    background: root.item.inferred ? Appearance.selection : Appearance.canvas;
-                    border-radius: 5px; width: min(badge.preferred-width + 14px, root.compact ? 138px : 196px);
+                    background: root.item.inferred ? Appearance.selection : SurfaceColors.plate;
+                    border-radius: 6px; width: min(badge.preferred-width + 14px, root.compact ? 138px : 196px);
                     height: 20px;
                     badge := Caption {
                         text: root.item.evidence; font-size: 11px;
@@ -115,8 +115,8 @@ export component AnalysisPanel inherits Panel {
                 if root.view.can-back : Label {
                     text: root.view.parent-title; horizontal-stretch: 1; font-size: 18px; font-weight: 600;
                 }
-                if !root.view.can-back : HorizontalLayout {
-                    width: 149px; spacing: 12px;
+                if !root.view.can-back : SegmentGroup {
+                    width: 149px;
                     Tab { text: "会话"; width: 53px; primary: true; selected: !root.view.directory;
                         activate => { if root.view.directory { root.navigate(3); } } }
                     Tab { text: "工作目录"; primary: true; selected: root.view.directory;
@@ -187,9 +187,10 @@ export component AnalysisPanel inherits Panel {
                     activate => { root.save-name(alias.text); root.leave-editor(); }
                 }
             }
-            if root.view.reviewing : SummaryBand {
+            if root.view.reviewing : Region {
                 height: 66px;
                 VerticalLayout {
+                    padding-left: 14px; padding-right: 14px; padding-top: 8px; padding-bottom: 8px;
                     Label { text: root.view.total; font-size: 16px; font-weight: 600; }
                     Caption { text: root.view.coverage; wrap: word-wrap; }
                 }
@@ -197,12 +198,10 @@ export component AnalysisPanel inherits Panel {
             if !root.view.reviewing && root.view.total != "" && !(root.height < 490px && (root.editing || root.checking)) : SummaryBand {
                 height: root.view.share-note != "" || root.view.missing != "" ? 84px : 66px;
                 SummaryValue { caption: "总 Token"; value: root.view.total; emphasize: !root.view.cost; }
-                Divider { }
                 SummaryValue {
                     caption: "预估费用 · USD"; value: root.view.amount; emphasize: root.view.cost;
                     note: root.view.missing; warn: root.view.missing != "";
                 }
-                Divider { }
                 SummaryValue {
                     caption: root.view.events ? "明细记录" : root.view.share-note == "" ? "会话分组" : "Token 归属覆盖";
                     value: root.view.share;
@@ -213,8 +212,7 @@ export component AnalysisPanel inherits Panel {
                 text: root.view.coverage + (root.view.extra-coverage == "" ? "" : "\n" + root.view.extra-coverage);
                 wrap: word-wrap; height: self.preferred-height;
             }
-            Rectangle {
-                height: 34px; background: Appearance.canvas; border-radius: 7px;
+            TableHeading {
                 HorizontalLayout {
                     padding-left: 10px; padding-right: 30px; spacing: 8px;
                     Caption {

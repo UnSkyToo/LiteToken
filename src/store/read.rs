@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags, Row, ToSql, params_from_iter};
 
 use super::{
@@ -15,7 +15,13 @@ use crate::domain::{
     Totals, UsageOptions, UsagePage, UsagePosition, UsagePrice,
 };
 use crate::pricing::usage_price;
-use crate::reporting::{ReportBuilder, event_totals};
+use crate::reporting::{ReportBuilder, event_totals, merge_totals};
+
+pub(super) enum ReportMode {
+    Standard,
+    Tray,
+    Compare(NaiveDateTime),
+}
 
 pub(super) const EVENT_COLUMNS: &str =
     "timestamp, source, model, input_tokens, output_tokens, total_tokens,
@@ -52,6 +58,27 @@ impl ReportReader {
         self.connection.get_interrupt_handle()
     }
 
+    pub(crate) fn tray_report_interruptible(
+        &self,
+        query: &Query,
+        codex_review_luna: bool,
+        should_yield: impl FnMut() -> bool,
+    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
+        let mode = if query.start.is_some() && query.start == query.end {
+            ReportMode::Tray
+        } else {
+            ReportMode::Standard
+        };
+        report_snapshot(
+            &self.connection,
+            query,
+            &Local,
+            codex_review_luna,
+            mode,
+            should_yield,
+        )
+    }
+
     pub(crate) fn report_interruptible(
         &self,
         query: &Query,
@@ -63,7 +90,7 @@ impl ReportReader {
             query,
             &Local,
             codex_review_luna,
-            None,
+            ReportMode::Standard,
             should_yield,
         )
     }
@@ -79,7 +106,7 @@ impl ReportReader {
             query,
             &Local,
             codex_review_luna,
-            Some(Local::now().naive_local()),
+            ReportMode::Compare(Local::now().naive_local()),
             should_yield,
         )
     }
@@ -212,9 +239,14 @@ pub(super) fn report_in_timezone(
     timezone: &impl TimeZone,
     codex_review_luna: bool,
 ) -> rusqlite::Result<Report> {
-    report_snapshot(connection, query, timezone, codex_review_luna, None, || {
-        false
-    })
+    report_snapshot(
+        connection,
+        query,
+        timezone,
+        codex_review_luna,
+        ReportMode::Standard,
+        || false,
+    )
     .map(|report| report.expect("uninterrupted report").1)
 }
 
@@ -248,7 +280,7 @@ pub(super) fn report_snapshot(
     query: &Query,
     timezone: &impl TimeZone,
     codex_review_luna: bool,
-    compare_at: Option<NaiveDateTime>,
+    mode: ReportMode,
     should_yield: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
     // Keep historical precedence, local events, and filter options on one WAL snapshot.
@@ -259,7 +291,7 @@ pub(super) fn report_snapshot(
         query,
         timezone,
         codex_review_luna,
-        compare_at,
+        mode,
         should_yield,
     )?;
     snapshot.commit()?;
@@ -279,7 +311,7 @@ pub(super) fn read_report(
         query,
         timezone,
         codex_review_luna,
-        None,
+        ReportMode::Standard,
         should_yield,
     )
 }
@@ -289,13 +321,21 @@ fn read_range(
     query: &Query,
     timezone: &impl TimeZone,
     codex_review_luna: bool,
-    compare_at: Option<NaiveDateTime>,
+    mode: ReportMode,
     mut should_yield: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<Report>> {
     if should_yield() {
         return Ok(None);
     }
-    let mut comparison = compare_at.map(|now| Windows::new(query, timezone, now));
+    let mut hourly = Vec::new();
+    let mut comparison = match mode {
+        ReportMode::Standard => None,
+        ReportMode::Compare(now) => Some(Windows::new(query, timezone, now)),
+        ReportMode::Tray => {
+            hourly.resize(24, Totals::default());
+            None
+        }
+    };
     let mut windows = comparison.as_mut().and_then(|result| result.as_mut().ok());
     let extended;
     let mut cutoffs = Vec::new();
@@ -321,6 +361,7 @@ fn read_range(
     let preferences = day_preferences(&history);
     let mut local_days = BTreeSet::new();
     let mut result = ReportBuilder::new(codex_review_luna);
+    let by_hour = !hourly.is_empty();
     let mut include = |date, timestamp, app: &str, model: &str, totals: &Totals, review| {
         if let Some(pair) = &mut windows {
             pair.add(date, timestamp, app, model, totals);
@@ -328,10 +369,19 @@ fn read_range(
                 return;
             }
         }
+        if !hourly.is_empty() {
+            if let Some(local) = timestamp.and_then(|ts| timezone.timestamp_opt(ts, 0).single()) {
+                merge_totals(&mut hourly[local.hour() as usize], totals);
+            } else {
+                // Never distribute an undated daily sum across clock hours.
+                hourly.clear();
+            }
+        }
         result.add(date, app, model, totals, review);
     };
     let usage = rollups::Read::Usage {
         review_luna: codex_review_luna,
+        by_hour,
         // A local model hidden by the filter can still supersede a saved day.
         all_models: !history.is_empty(),
     };
@@ -375,6 +425,7 @@ fn read_range(
     let (model_names, source_names) =
         available_names(connection, has_saved_history, query.source.as_deref())?;
     let mut report = result.finish(query.group, model_names, source_names);
+    report.hourly = hourly;
     if let Some(comparison) = comparison {
         report.comparison = Some(Box::new(Windows::finish(comparison, timezone)));
     }

@@ -1,5 +1,5 @@
 import { LineEdit } from "std-widgets.slint";
-import { Appearance, Label } from "slint_controls.slint";
+import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
 import { ActionButton, Caption, Rule, Sheet } from "slint_surfaces.slint";
 
@@ -71,8 +71,8 @@ export component SettingsEditor inherits Sheet {
                 accessible-label: name;
                 accessible-description: self.selected ? "已选中" : "预览配色";
                 border-color: self.selected || self.focused ? Appearance.accent : Appearance.border;
-                border-width: self.focused ? 2px : 1px; border-radius: 8px;
-                background: self.selected ? Appearance.selection : self.hovered ? Appearance.soft : Appearance.panel;
+                border-width: self.focused ? 2px : self.selected || Appearance.high-contrast ? 1px : 0px; border-radius: 10px;
+                background: self.selected ? Appearance.selection : self.hovered ? SurfaceColors.hover : SurfaceColors.plate;
                 Rectangle {
                     x: 14px; y: (parent.height - self.height) / 2;
                     width: 18px; height: 18px; border-radius: 9px;

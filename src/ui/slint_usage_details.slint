@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
-import { Appearance, Label, Panel } from "slint_controls.slint";
+import { Appearance, Label, Panel, Region } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
-import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, TableHeading } from "slint_surfaces.slint";
 
 export struct UsageDetailView {
     date: string, time: string, tool: string, model: string, session: string, total: string, input: string, output: string,
@@ -163,9 +163,8 @@ export component UsageDetailsPanel inherits Panel {
             }
             if root.data.notice != "" : Caption { text: root.data.notice; color: Appearance.accent; height: 18px; }
             if root.data.has-history : Caption { text: "概览含历史日汇总，此处只列逐条用量。"; height: 18px; }
-            Rectangle {
+            TableHeading {
                 height: rows.visible-width < 836px ? 44px : 34px;
-                background: Appearance.canvas; border-radius: 7px;
                 DetailLine {
                     x: 0px; width: rows.visible-width;
                     heading: true; has-sessions: root.data.has-sessions; sort: root.data.sort; available: !root.report-pending;
@@ -258,8 +257,8 @@ export component RecordFeePanel inherits Sheet {
         height: 30px; text: root.data.model;
         font-size: 14px; font-weight: 600; wrap: char-wrap;
     }
-    Rectangle {
-        height: 82px; background: Appearance.canvas; border-radius: 9px;
+    Region {
+        height: 82px;
         VerticalLayout {
             padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
             Label {
@@ -270,8 +269,8 @@ export component RecordFeePanel inherits Sheet {
         }
     }
     if root.data.parts.length > 0 : VerticalLayout {
-        Rectangle {
-            height: 30px; background: Appearance.canvas; border-radius: 6px;
+        TableHeading {
+            height: 30px;
             RecordFeeLine {
                 heading: true;
                 part: { label: "计费分项", count: "Token", rate: "USD / 百万 Token", subtotal: "小计 · USD" };

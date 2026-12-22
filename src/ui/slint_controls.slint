@@ -58,8 +58,6 @@ export global Appearance {
     out property <color> soft: high-contrast ? canvas : colors.soft;
     out property <color> warning: high-contrast ? ink : dark ? #ffbea7 : #923d29;
     out property <color> bar: high-contrast ? selection : colors.bar;
-    out property <color> column: high-contrast ? ink : bar.with-alpha(0.58);
-    out property <color> active: high-contrast ? selection : panel;
     out property <color> active-ink: high-contrast ? selected-ink : ink;
     out property <color> heat-low: high-contrast ? ink.with-alpha(0.20) : colors.heat-low;
     out property <color> heat-mid: high-contrast ? ink.with-alpha(0.38) : colors.heat-mid;
@@ -67,6 +65,24 @@ export global Appearance {
     out property <color> heat-peak: high-contrast ? selection : colors.heat-peak;
     out property <color> on-heat-peak: high-contrast ? selected-ink : colors.on-heat-peak;
     out property <color> scrim: palette-index == 2 ? #10232866 : #12151c66;
+}
+
+export global SurfaceColors {
+    out property <color> plate: Appearance.high-contrast ? Appearance.canvas
+        : Appearance.palette-index == 0 ? (Appearance.dark ? #30343c : #e9ebef)
+        : Appearance.dark ? Appearance.soft : Appearance.panel.darker(0.06);
+    out property <color> track: Appearance.high-contrast ? Appearance.canvas
+        : Appearance.dark ? Appearance.canvas.darker(0.13) : SurfaceColors.plate.darker(0.025);
+    out property <color> thumb: Appearance.high-contrast ? Appearance.selection
+        : Appearance.dark ? SurfaceColors.plate.brighter(0.35) : Appearance.panel;
+    out property <color> grid: Appearance.high-contrast ? Appearance.ink
+        : Appearance.dark ? SurfaceColors.plate.brighter(0.42) : SurfaceColors.plate.darker(0.07);
+    out property <color> graph: Appearance.high-contrast ? Appearance.ink
+        : Appearance.palette-index == 0 ? (Appearance.dark ? #87b0fc : #5b92ed) : Appearance.bar;
+    out property <color> shadow: Appearance.high-contrast ? transparent : Appearance.dark ? #050b1660 : #15274326;
+    out property <color> hover: Appearance.high-contrast ? Appearance.canvas
+        : Appearance.dark ? SurfaceColors.plate.brighter(0.13) : SurfaceColors.plate.darker(0.035);
+    out property <color> warning: Appearance.high-contrast ? Appearance.ink : Appearance.dark ? #efbd76 : #ad6a20;
 }
 
 export component Label inherits Text {
@@ -77,18 +93,22 @@ export component Label inherits Text {
 }
 
 export component Panel inherits Rectangle {
-    border-radius: 11px;
-    border-width: 1px;
+    border-radius: 12px;
+    border-width: Appearance.high-contrast ? 1px : 0px;
     border-color: Appearance.border;
     background: Appearance.panel;
 }
 
+export component Region inherits Panel {
+    background: SurfaceColors.plate;
+}
+
 export component SegmentGroup inherits Rectangle {
-    border-radius: 8px;
-    background: Appearance.soft;
+    border-radius: 9px;
+    background: SurfaceColors.track;
     HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
+        padding: 3px;
+        spacing: 0px;
         @children
     }
 }
@@ -100,13 +120,18 @@ export component Choice inherits Rectangle {
     min-height: 24px;
     min-width: 32px;
     horizontal-stretch: 1;
-    border-radius: 6px;
+    border-radius: 7px;
     border-width: focus.has-focus ? 1px : 0px;
     border-color: Appearance.accent;
-    background: root.selected ? Appearance.active : pointer.has-hover ? Appearance.canvas : transparent;
+    background: root.selected ? SurfaceColors.thumb : pointer.has-hover ? Appearance.panel.with-alpha(0.4) : transparent;
+    drop-shadow-color: root.selected ? SurfaceColors.shadow : transparent;
+    drop-shadow-offset-y: 1px;
+    drop-shadow-blur: 2px;
     animate background { duration: 110ms; easing: ease-out; enabled: Appearance.motion-enabled; }
     accessible-role: button;
     accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
     accessible-action-default => { root.chosen(); }
     Label {
         text: root.text;

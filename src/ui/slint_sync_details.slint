@@ -1,5 +1,5 @@
 import { TextEdit } from "std-widgets.slint";
-import { Appearance, Choice, Label, SegmentGroup } from "slint_controls.slint";
+import { Appearance, Choice, Label, Region, SegmentGroup } from "slint_controls.slint";
 import { ActionButton, Caption, Sheet } from "slint_surfaces.slint";
 
 export struct SyncDetailsView {
@@ -42,8 +42,7 @@ export component SyncDetailsPanel inherits Sheet {
             chosen => { root.select-tool(index); }
         }
     }
-    Rectangle {
-        background: Appearance.canvas; border-radius: 9px;
+    Region {
         height: root.view.counts == "" ? 42px : 66px;
         VerticalLayout {
             padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;

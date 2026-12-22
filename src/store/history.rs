@@ -84,7 +84,10 @@ pub(super) fn saved_history(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Store, encode_count, read::report_snapshot};
+    use crate::store::{
+        Store, encode_count,
+        read::{ReportMode, report_snapshot},
+    };
     use chrono::Utc;
 
     #[test]
@@ -122,10 +125,21 @@ mod tests {
             end: Some("2026-06-04".parse().unwrap()),
             ..Default::default()
         };
-        let now = "2026-06-05T08:00:00".parse().unwrap();
-        let (_, report) = report_snapshot(db, &query, &Utc, false, Some(now), || false)
+        let day = Query {
+            end: query.start,
+            ..query.clone()
+        };
+        let (_, tray) = report_snapshot(db, &day, &Utc, false, ReportMode::Tray, || false)
             .unwrap()
             .unwrap();
+        assert!(tray.hourly.is_empty());
+        assert_eq!(tray.totals.historical_records, 3);
+        assert_eq!(tray.totals.total, Some(50));
+        let now = "2026-06-05T08:00:00".parse().unwrap();
+        let (_, report) =
+            report_snapshot(db, &query, &Utc, false, ReportMode::Compare(now), || false)
+                .unwrap()
+                .unwrap();
         let pair = report.comparison.unwrap();
         assert_eq!(report.totals.records, 7);
         assert_eq!(report.totals.priced_records, 4);

@@ -1,7 +1,10 @@
 use super::*;
 use crate::domain::{Cursor, Report, Source, Tokens, UsageEvent};
 use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD};
-use crate::store::{ReportReader, Store, read::report_snapshot};
+use crate::store::{
+    ReportReader, Store,
+    read::{ReportMode, report_snapshot},
+};
 use chrono::{FixedOffset, LocalResult, Utc};
 use std::path::Path;
 
@@ -31,10 +34,17 @@ fn query(now: NaiveDateTime, days: u64) -> Query {
 }
 
 fn report(store: &Store, query: &Query, now: NaiveDateTime, luna: bool) -> Report {
-    report_snapshot(&store.connection, query, &Utc, luna, Some(now), || false)
-        .unwrap()
-        .unwrap()
-        .1
+    report_snapshot(
+        &store.connection,
+        query,
+        &Utc,
+        luna,
+        ReportMode::Compare(now),
+        || false,
+    )
+    .unwrap()
+    .unwrap()
+    .1
 }
 
 #[test]
@@ -107,12 +117,19 @@ fn calendar_windows_ignore_bucketing_and_use_local_dates() {
         store.refresh_rollups().unwrap();
         for group in [GroupBy::Day, GroupBy::Week, GroupBy::Month] {
             let q = Query { group, ..q.clone() };
-            let cmp = report_snapshot(&store.connection, &q, &tz, false, Some(now), || false)
-                .unwrap()
-                .unwrap()
-                .1
-                .comparison
-                .unwrap();
+            let cmp = report_snapshot(
+                &store.connection,
+                &q,
+                &tz,
+                false,
+                ReportMode::Compare(now),
+                || false,
+            )
+            .unwrap()
+            .unwrap()
+            .1
+            .comparison
+            .unwrap();
             assert_eq!(cmp.status, Ready);
             assert_eq!(cmp.previous.end, previous.parse::<NaiveDateTime>().unwrap());
             assert_eq!(

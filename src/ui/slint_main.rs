@@ -1246,6 +1246,15 @@ mod tests {
         use crate::domain::{Period, Report, Totals};
         use crate::pricing::UNITS_PER_USD;
 
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let app = Overview::new().unwrap();
+        let window = app.window();
+        window.set_size(PhysicalSize::new(680, 520));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let drilled = Rc::new(Cell::new(None));
+        let out = drilled.clone();
+        app.on_drill_usage(move |a, b| out.set(Some((a, b))));
+
         let start = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
         let next = start.succ_opt().unwrap();
         let end = start + Days::new(59);
@@ -1257,17 +1266,23 @@ mod tests {
                 ..Query::default()
             },
             Box::new(Report {
-                series: [(start, 3), (next, 5), (end, 7)]
-                    .into_iter()
-                    .map(|(date, count)| Period {
-                        date,
-                        totals: Totals {
-                            total: Some(count),
-                            estimated_usd: Some(u128::from(count) * UNITS_PER_USD),
-                            ..Totals::default()
-                        },
-                    })
-                    .collect(),
+                series: [
+                    (start, 3),
+                    (next, 5),
+                    (start + Days::new(20), 1),
+                    (start + Days::new(40), 2),
+                    (end, 7),
+                ]
+                .into_iter()
+                .map(|(date, count)| Period {
+                    date,
+                    totals: Totals {
+                        total: Some(count),
+                        estimated_usd: Some(u128::from(count) * UNITS_PER_USD),
+                        ..Totals::default()
+                    },
+                })
+                .collect(),
                 ..Report::default()
             }),
             Default::default(),
@@ -1294,6 +1309,39 @@ mod tests {
             assert_eq!(first.ratio, 1.0);
             assert!(first.selected);
             assert!(!state.bars.row_data(57).unwrap().selected);
+            // Edge tooltips must stay within the plot and leave drilling intact.
+            state.cost = metric == Metric::Cost;
+            state.unit = metric.unit().into();
+            app.set_data(state);
+            window.take_snapshot().unwrap();
+            for (x, range, edge) in [
+                (108., Some((start, next)), "first"),
+                (374., None, "empty"),
+                (639., Some((end, end)), "last"),
+            ] {
+                window.dispatch_event(WindowEvent::PointerMoved {
+                    position: LogicalPosition::new(x, 389.),
+                });
+                capture_window(window, &format!("dense-{}-{edge}", metric.unit()));
+                if range.is_none() {
+                    // Scan the date strip independently of the font's exact glyph widths.
+                    let frame = window.take_snapshot().unwrap();
+                    for left in [104, 248, 426, 570] {
+                        let visible = frame
+                            .as_slice()
+                            .chunks_exact(frame.width() as usize)
+                            .skip(435)
+                            .take(19)
+                            .any(|row| row[left..left + 74].iter().any(|p| p.r < 175));
+                        assert!(visible, "missing date tick near x={left}");
+                    }
+                }
+                press(window, x, 389.);
+                assert_eq!(
+                    drilled.take(),
+                    range.map(|(a, b)| (a.num_days_from_ce(), b.num_days_from_ce()))
+                );
+            }
         }
     }
 
@@ -1451,7 +1499,7 @@ mod tests {
         capture_window(window, "calendar-narrow");
 
         let quick = tray.window();
-        quick.set_size(PhysicalSize::new(344, 414));
+        quick.set_size(PhysicalSize::new(344, 460));
         quick.dispatch_event(WindowEvent::WindowActiveChanged(true));
         tray.set_data(QuickData {
             period: 1,
@@ -1467,8 +1515,8 @@ mod tests {
             price_note: data.price_note,
             peak: data.axis_peak,
             zero: data.axis_zero,
-            start: "12/15".into(),
-            end: "12/21".into(),
+            middle: data.axis_middle,
+            labels: list((15..=21).map(|d| format!("12/{d}").into()).collect()),
             bars: list(
                 volumes
                     .map(|n| QuickBar {
@@ -1858,7 +1906,7 @@ mod tests {
             ..OverviewData::default()
         });
         let tray = QuickPanel::new().unwrap();
-        tray.window().set_size(PhysicalSize::new(344, 414));
+        tray.window().set_size(PhysicalSize::new(344, 460));
         tray.set_data(QuickData {
             bars: list(vec![QuickBar {
                 ratio: 0.7,

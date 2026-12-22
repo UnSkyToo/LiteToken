@@ -23,7 +23,10 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
-use crate::{domain::Period, pricing::usd};
+use crate::{
+    domain::{Period, Report},
+    pricing::usd,
+};
 
 use super::slint_main::{
     Appearance, QuickBar, QuickData, QuickPanel, apply_appearance, list, native_handle,
@@ -37,7 +40,7 @@ use super::{
     with_ui,
 };
 
-const POPUP_SIZE: (i32, i32) = (344, 414);
+pub(super) const POPUP_SIZE: (i32, i32) = (344, 460);
 const MAX_BARS: usize = 32;
 const RANGES: [Range; 4] = [Range::Today, Range::Week, Range::Month, Range::All];
 
@@ -269,54 +272,106 @@ fn snapshot(ui: &Ui) -> QuickData {
             .into(),
         spent: usd(totals.and_then(|total| total.estimated_usd)).into(),
         price_note: price_note(totals).into(),
+        unpriced: totals.is_some_and(|t| t.records > t.priced_records),
         input: token_count(totals.and_then(|total| total.fresh_input)).into(),
         output: token_count(totals.and_then(|total| total.output)).into(),
         cache_read: token_count(totals.and_then(|total| total.cache_read)).into(),
         cache_write: token_count(totals.and_then(|total| total.cache_write)).into(),
         ..QuickData::default()
     };
-    let series = report.map_or(&[][..], |report| report.series.as_slice());
-    if let Some(empty) = empty_trend(series, quick.metric) {
+    if let Some(report) = report {
+        fill_chart(&mut data, report, quick.displayed_dates(), quick.metric);
+    } else {
         data.empty = if quick.surface.failed() {
             "报表读取失败"
-        } else if quick.surface.pending() && report.is_none() {
-            "正在读取用量…"
         } else {
-            empty
+            "正在读取用量…"
         }
         .into();
-        return data;
     }
+    data
+}
 
-    let dates = quick.displayed_dates();
-    let points = chart_columns(series, dates, quick.metric);
+fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: Metric) {
+    let series = &report.series;
+    data.hourly = report.hourly.len() == 24;
+    data.daily_only =
+        report.totals.historical_records > 0 && dates.0.is_some() && dates.0 == dates.1;
+    if let Some(empty) = empty_trend(series, metric) {
+        data.empty = empty.into();
+        return;
+    }
+    let first = dates.0.unwrap_or(series[0].date);
+    let last = dates.1.unwrap_or(series[series.len() - 1].date);
+    let points = if data.hourly {
+        report
+            .hourly
+            .iter()
+            .map(|hour| {
+                (hour.records != 0).then(|| TrendBar {
+                    start: first,
+                    end: first,
+                    value: metric.value(hour),
+                })
+            })
+            .collect()
+    } else {
+        chart_columns(series, dates, metric)
+    };
     let peak = points
         .iter()
         .flatten()
         .filter_map(|bar| bar.value)
         .max()
         .unwrap_or(0);
-    data.peak = quick.metric.tick(peak).into();
-    data.zero = quick.metric.tick(0).into();
-    data.start = short_date(dates.0.unwrap_or(series[0].date)).into();
-    data.end = short_date(dates.1.unwrap_or(series[series.len() - 1].date)).into();
+    data.peak = metric.tick(peak).into();
+    data.zero = metric.tick(0).into();
+    let middle = metric.tick(peak / 2);
+    if middle != data.peak.as_str() && middle != data.zero.as_str() {
+        data.middle = middle.into();
+    }
+    data.labels = if data.hourly {
+        list((0..=4).map(|i| format!("{:02}:00", i * 6).into()).collect())
+    } else {
+        let span = (last - first).num_days().max(0);
+        let ticks = if span < 7 { span + 1 } else { 4 };
+        list(
+            (0..ticks)
+                .map(|i| {
+                    let day = first + chrono::Days::new((span * i / (ticks - 1).max(1)) as u64);
+                    short_date(day).into()
+                })
+                .collect(),
+        )
+    };
     data.bars = list(
         points
             .into_iter()
-            .map(|point| {
-                point.map_or_else(QuickBar::default, |bar| {
-                    let (date, value) = bar.tooltip(quick.metric);
-                    QuickBar {
-                        ratio: (bar.value.unwrap_or(0) as f64 / peak.max(1) as f64) as f32,
-                        date: date.into(),
-                        value: value.into(),
-                        present: true,
-                    }
-                })
+            .enumerate()
+            .map(|(index, point)| {
+                let Some(bar) = point else {
+                    return QuickBar::default();
+                };
+                let (date, value) = if data.hourly {
+                    let date = format!("{index:02}:00 – {:02}:00", index + 1);
+                    let value = if metric == Metric::Cost && bar.value.is_none() {
+                        "未计价".into()
+                    } else {
+                        metric.detail_value(bar.value)
+                    };
+                    (date, value)
+                } else {
+                    bar.tooltip(metric)
+                };
+                QuickBar {
+                    ratio: (bar.value.unwrap_or(0) as f64 / peak.max(1) as f64) as f32,
+                    date: date.into(),
+                    value: value.into(),
+                    present: true,
+                }
             })
             .collect(),
     );
-    data
 }
 
 fn chart_columns(series: &[Period], dates: DateBounds, metric: Metric) -> Vec<Option<TrendBar>> {
@@ -348,4 +403,55 @@ fn chart_columns(series: &[Period], dates: DateBounds, metric: Metric) -> Vec<Op
             })
         })
         .collect()
+}
+
+#[test]
+fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
+    use crate::domain::Totals;
+    use crate::pricing::UNITS_PER_USD;
+    use slint::Model;
+
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+    let dates = (Some(date), Some(date));
+    let mut hours = vec![Totals::default(); 24];
+    for (i, amount) in [(0, None), (8, Some(0)), (23, Some(UNITS_PER_USD))] {
+        hours[i].records = 1;
+        hours[i].estimated_usd = amount;
+        hours[i].priced_records = u64::from(amount.is_some());
+    }
+    let mut report = Report {
+        totals: Totals {
+            records: 3,
+            priced_records: 2,
+            estimated_usd: Some(UNITS_PER_USD),
+            ..Default::default()
+        },
+        hourly: hours,
+        ..Default::default()
+    };
+    report.series.push(Period {
+        date,
+        totals: report.totals.clone(),
+    });
+
+    let mut data = QuickData::default();
+    fill_chart(&mut data, &report, dates, Metric::Cost);
+    assert!(data.hourly && !data.daily_only);
+    assert_eq!(data.labels.row_count(), 5);
+    assert_eq!(data.bars.row_count(), 24);
+    let bar = |i| data.bars.row_data(i).unwrap();
+    assert_eq!(bar(0).date, "00:00 – 01:00");
+    assert_eq!(bar(0).value, "未计价");
+    assert!(!bar(7).present);
+    assert_eq!(bar(8).value, "$0.00");
+    assert_eq!(bar(23).date, "23:00 – 24:00");
+    assert_eq!(bar(23).ratio, 1.0);
+
+    report.hourly.clear();
+    report.totals.historical_records = 1;
+    let mut data = QuickData::default();
+    fill_chart(&mut data, &report, dates, Metric::Cost);
+    assert!(!data.hourly && data.daily_only);
+    assert_eq!(data.bars.row_count(), 1);
+    assert_eq!(data.bars.row_data(0).unwrap().value, "$1.00");
 }

@@ -1,4 +1,4 @@
-import { Appearance, Label, Panel, CloseIcon } from "slint_controls.slint";
+import { Appearance, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
 
 // Keep Escape and the close control consistent. The parent handles
@@ -8,7 +8,9 @@ export component Sheet inherits Panel {
     in property <string> subtitle;
     in property <bool> take-focus: true;
     callback close(bool);
-    border-radius: 14px;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: Appearance.high-contrast ? Appearance.ink : SurfaceColors.shadow;
     init => { if root.take-focus { keys.focus(); } }
     keys := FocusScope {
         key-pressed(event) => {
@@ -45,18 +47,21 @@ export component ActionButton inherits PressTarget {
     in property <string> text;
     in property <bool> primary;
     in property <bool> quiet;
+    in property <bool> on-region;
     min-height: 28px;
     min-width: 30px;
     preferred-width: caption.preferred-width + 24px;
     preferred-height: 32px;
-    border-radius: 7px;
+    border-radius: 8px;
     accessible-label: root.text;
     opacity: root.available || Appearance.high-contrast ? 1 : 0.55;
     background: root.primary ? (Appearance.high-contrast ? Appearance.selection :
         root.down || root.hovered ? Appearance.accent : Appearance.bar)
         : root.down && !Appearance.high-contrast ? Appearance.selection
-        : root.hovered ? Appearance.soft : root.quiet ? transparent : Appearance.panel;
-    border-width: root.focused ? 2px : (root.primary || root.quiet) && !Appearance.high-contrast ? 0px : 1px;
+        : root.quiet ? (root.hovered ? Appearance.soft : transparent)
+        : root.on-region && !Appearance.high-contrast ? (root.hovered ? Appearance.panel : SurfaceColors.thumb)
+        : root.hovered ? SurfaceColors.hover : SurfaceColors.plate;
+    border-width: root.focused ? 2px : Appearance.high-contrast ? 1px : 0px;
     border-color: root.focused ? Appearance.accent : Appearance.border;
     caption := Label {
         text: root.text;
@@ -135,46 +140,43 @@ export component Pager inherits HorizontalLayout {
     }
 }
 
-export component SummaryValue inherits VerticalLayout {
+export component SummaryValue inherits Region {
     in property <string> caption;
     in property <string> value;
     in property <string> note;
     in property <bool> emphasize;
     in property <bool> warn;
-    horizontal-stretch: 1;
-    spacing: 2px;
-    alignment: start;
-    Label { text: root.caption; height: 18px; color: Appearance.muted; font-size: 12px; }
-    Label {
-        text: root.value; height: 28px; font-size: 20px; font-weight: 600;
-        color: root.warn ? Appearance.warning : root.emphasize ? Appearance.accent : Appearance.ink;
-    }
-    if root.note != "" : Label {
-        text: root.note; font-size: 12px; height: 17px;
-        color: root.warn ? Appearance.warning : Appearance.muted;
+    min-width: 90px; preferred-width: 140px; horizontal-stretch: 1;
+    border-radius: 10px;
+    VerticalLayout {
+        padding-left: 13px; padding-right: 13px;
+        padding-top: 8px; padding-bottom: 8px;
+        spacing: 2px;
+        alignment: start;
+        Label { text: root.caption; height: 18px; color: Appearance.muted; font-size: 12px; }
+        Label {
+            text: root.value; height: 28px; font-size: 20px; font-weight: 600;
+            color: root.warn ? Appearance.warning : root.emphasize ? Appearance.accent : Appearance.ink;
+        }
+        if root.note != "" : Label {
+            text: root.note; font-size: 12px; height: 17px;
+            color: root.warn ? Appearance.warning : Appearance.muted;
+        }
     }
 }
 
-export component SummaryBand inherits Rectangle {
-    background: Appearance.canvas;
-    border-radius: 9px;
-    height: 72px;
-    HorizontalLayout {
-        padding-left: 14px; padding-right: 14px;
-        padding-top: 8px; padding-bottom: 8px;
-        spacing: 14px;
-        @children
-    }
+export component SummaryBand inherits HorizontalLayout {
+    spacing: 8px;
+}
+
+export component TableHeading inherits Region {
+    height: 34px;
+    border-radius: 8px;
 }
 
 export component Rule inherits Rectangle {
     background: Appearance.grid;
     height: 1px;
-}
-
-export component Divider inherits Rectangle {
-    background: Appearance.border;
-    width: 1px;
 }
 
 export component Caption inherits Label {

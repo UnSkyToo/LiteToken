@@ -70,7 +70,7 @@ impl ReadRequest {
                     reader.comparison_report_interruptible(&self.query, review_luna, should_yield)
                 }
                 ReportTarget::Quick => {
-                    reader.report_interruptible(&self.query, review_luna, should_yield)
+                    reader.tray_report_interruptible(&self.query, review_luna, should_yield)
                 }
             }?
             .map(|(version, report)| Update::Report {

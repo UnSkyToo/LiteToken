@@ -527,10 +527,10 @@ mod tests {
             right: -24,
             bottom: 1312,
         };
-        let rect = quick_window_rect(bottom, work, (344, 414), 144);
+        let rect = quick_window_rect(bottom, work, slint_quick::POPUP_SIZE, 144);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
-            (-540, 647, -24, 1268)
+            (-540, 578, -24, 1268)
         );
 
         let top = RECT {
@@ -539,10 +539,10 @@ mod tests {
             right: -24,
             bottom: 240,
         };
-        let rect = quick_window_rect(top, work, (344, 414), 144);
+        let rect = quick_window_rect(top, work, slint_quick::POPUP_SIZE, 144);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
-            (-540, 252, -24, 873)
+            (-540, 252, -24, 942)
         );
     }
 }

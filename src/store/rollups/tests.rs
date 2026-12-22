@@ -31,6 +31,66 @@ fn count(db: &Connection, table: &str) -> i64 {
 }
 
 #[test]
+fn tray_local_hours_match_the_day_before_and_after_maintenance() {
+    use crate::store::read::{ReportMode, report_snapshot};
+
+    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let q = Query {
+        start: Some(day),
+        end: Some(day),
+        ..Default::default()
+    };
+    for offset in [0, 8 * 3600, 19_800, -12_600] {
+        let tz = FixedOffset::east_opt(offset).unwrap();
+        let midnight = tz
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+            .unwrap()
+            .timestamp();
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let records = [
+            event("prior", midnight - 1, "gpt-5.4"),
+            event("first", midnight, "gpt-5.4"),
+            event("before", midnight + 3599, "gpt-5.4"),
+            event("next", midnight + 3600, CODEX_AUTO_REVIEW_MODEL),
+            event("last", midnight + 86_399, "missing"),
+            event("tomorrow", midnight + 86_400, "gpt-5.4"),
+        ];
+        store
+            .apply_batch("file", &Cursor::default(), &records)
+            .unwrap();
+        for maintained in [false, true] {
+            if maintained {
+                store.refresh_rollups().unwrap();
+            }
+            for luna in [false, true] {
+                let (_, tray) =
+                    report_snapshot(&store.connection, &q, &tz, luna, ReportMode::Tray, || false)
+                        .unwrap()
+                        .unwrap();
+                let plain = report_in_timezone(&store.connection, &q, &tz, luna).unwrap();
+                assert!(plain.hourly.is_empty());
+                assert_eq!(tray.totals, plain.totals);
+                assert_eq!(tray.hourly.len(), 24);
+                assert_eq!(tray.hourly[0].total, Some(24));
+                assert_eq!(
+                    tray.hourly[1].estimated_usd,
+                    Some(if luna { 4_220_000 } else { 0 })
+                );
+                assert_eq!(tray.hourly[23].total, Some(12));
+                assert_eq!(tray.hourly[23].estimated_usd, None);
+                assert_eq!(tray.hourly[12].records, 0);
+                assert_eq!(tray.totals.total, Some(48));
+                let mut sum = Totals::default();
+                for hour in &tray.hourly {
+                    merge_totals(&mut sum, hour);
+                }
+                assert_eq!(sum, plain.totals);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "release comparison of 432 queries before and after hourly maintenance"]
 fn history_and_live_edits_agree_for_every_report_filter_combination() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();

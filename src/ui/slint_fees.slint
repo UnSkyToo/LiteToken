@@ -1,13 +1,13 @@
 import { ScrollView } from "std-widgets.slint";
 import { Appearance, Label } from "slint_controls.slint";
-import { ActionButton, Caption, Divider, OptionCheck, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export component FeeDetailsButton inherits Rectangle {
     callback clicked();
-    border-radius: 5px;
+    border-radius: 7px;
     border-width: focus.has-focus ? 1px : 0px;
     border-color: Appearance.accent;
-    background: pointer.has-hover ? Appearance.selection : Appearance.soft;
+    background: pointer.has-hover ? Appearance.selection : Appearance.panel.with-alpha(0.55);
     accessible-role: button;
     accessible-label: "费用详情";
     accessible-action-default => { root.clicked(); }
@@ -19,13 +19,13 @@ export component FeeDetailsButton inherits Rectangle {
         height: 16px;
         border-radius: 2px;
         border-width: 1.1px;
-        border-color: Appearance.accent;
+        border-color: pointer.has-hover ? Appearance.accent : Appearance.muted;
         for line in [0, 1, 2] : Rectangle {
             x: 3px;
             y: 4px + line * 3px;
             width: line == 2 ? 4px : 7px;
             height: 1px;
-            background: Appearance.accent;
+            background: pointer.has-hover ? Appearance.accent : Appearance.muted;
         }
     }
     focus := FocusScope {
@@ -87,9 +87,7 @@ export component FeeDetailsPanel inherits Sheet {
     if root.data.available : SummaryBand {
         height: 88px;
         SummaryValue { caption: "预估费用 · USD"; value: root.data.total; emphasize: true; note: "以实际账单为准"; }
-        Divider { }
         SummaryValue { caption: "计价覆盖率"; value: root.data.coverage; note: root.data.priced-note; }
-        Divider { }
         SummaryValue {
             caption: "未计价记录"; value: root.data.unpriced;
             note: root.data.has-unpriced-details ? "下方可查看明细" : "";

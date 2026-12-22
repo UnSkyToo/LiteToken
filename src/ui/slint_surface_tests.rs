@@ -30,6 +30,127 @@ fn app(width: u32, height: u32) -> Overview {
     app
 }
 
+#[test]
+fn overview_filters_still_open_and_accept_keyboard_selection() {
+    let app = app(1120, 664);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.sources = list(vec!["全部工具".into(), "OpenCode".into()]);
+    data.models = list(vec!["全部模型".into(), "gpt-5.4".into()]);
+    app.set_data(data);
+    let selection = Rc::new(Cell::new(-1));
+    let out = selection.clone();
+    app.on_select_source(move |index| out.set(index));
+    let out = selection.clone();
+    app.on_select_model(move |index| out.set(10 + index));
+    for (x, expected) in [(810., 1), (1078., 11)] {
+        w.take_snapshot().unwrap();
+        press(w, x, 83.);
+        w.take_snapshot().unwrap();
+        let text: SharedString = Key::DownArrow.into();
+        w.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        w.dispatch_event(WindowEvent::KeyReleased { text });
+        assert_eq!(selection.replace(-1), expected);
+        escape(w);
+    }
+}
+
+#[test]
+fn overview_actions_and_chart_remain_reachable_across_scales() {
+    let app = app(1120, 664);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.total = "244.2".into();
+    data.total_unit = "亿".into();
+    data.spent = "$15,482.16".into();
+    data.records = "98,124 条用量记录".into();
+    data.price_note = "2,489 条未计价".into();
+    data.fees.has_unpriced_details = true;
+    data.unit = "Token".into();
+    data.axis_peak = "52.0亿".into();
+    data.axis_middle = "26.0亿".into();
+    data.axis_zero = "0".into();
+    data.bars = list(
+        [274, 326, 485, 520, 232, 460, 145]
+            .into_iter()
+            .enumerate()
+            .map(|(index, n)| {
+                let date = NaiveDate::from_ymd_opt(2026, 12, 15 + index as u32).unwrap();
+                PlotBar {
+                    present: true,
+                    selected: n == 520,
+                    label: period_label(date, GroupBy::Day).into(),
+                    detail: format!("{date} · {:.1}亿 Token", n as f32 / 10.).into(),
+                    ratio: n as f32 / 520.,
+                    start_day: date.num_days_from_ce(),
+                    end_day: date.num_days_from_ce(),
+                }
+            })
+            .collect(),
+    );
+    app.set_data(data.clone());
+    let action = Rc::new(Cell::new(-1));
+    let out = action.clone();
+    app.on_select_range(move |i| out.set(i));
+    let out = action.clone();
+    app.on_custom_range(move || out.set(4));
+    let out = action.clone();
+    app.on_select_group(move |i| out.set(5 + i));
+    let out = action.clone();
+    app.on_select_calendar(move |calendar| out.set(if calendar { 9 } else { 8 }));
+    let out = action.clone();
+    app.on_select_ranking(move |model| out.set(if model { 10 } else { 11 }));
+    let out = action.clone();
+    app.on_sync_now(move || out.set(12));
+    let out = action.clone();
+    app.on_settings(move || out.set(13));
+    let out = action.clone();
+    app.on_load_data(move || out.set(14));
+    let out = action.clone();
+    app.on_drill_usage(move |a, b| {
+        assert_eq!(a, b);
+        out.set(NaiveDate::from_num_days_from_ce_opt(a).unwrap().day() as i32);
+    });
+    let check = |x, y, expected| {
+        press(w, x, y);
+        assert_eq!(action.replace(-1), expected, "coordinate {x},{y}");
+    };
+    for (scale_factor, width, height, name) in [
+        (1., 1120, 664, "overview-hover"),
+        (1.5, 1680, 996, "overview-150"),
+        (2., 2240, 1328, "overview-200"),
+    ] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        w.set_size(PhysicalSize::new(width, height));
+        w.take_snapshot().unwrap();
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(401., 351.),
+        });
+        capture_window(w, name);
+        check(401., 351., 18);
+        for (i, x) in [49., 111., 179., 245., 318.].into_iter().enumerate() {
+            check(x, 82., i as i32);
+        }
+        for (i, x) in [474., 517., 560., 618., 670., 1005., 1061.]
+            .into_iter()
+            .enumerate()
+        {
+            check(x, 268., 5 + i as i32);
+        }
+        check(889., 27., 12);
+        check(1068., 27., 13);
+        check(988., 27., 14);
+        assert!(app.get_manage_open());
+        app.set_manage_open(false);
+    }
+    data.busy = true;
+    data.pending = true;
+    app.set_data(data);
+    w.take_snapshot().unwrap();
+    check(889., 27., -1);
+    check(401., 351., -1);
+}
+
 fn escape(window: &slint::Window) {
     let text: SharedString = Key::Escape.into();
     window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -488,4 +609,130 @@ fn startup_error_remains_dismissible_without_a_dashboard() {
     capture_window(window, "startup-error");
     escape(window);
     assert!(dismissed.get());
+}
+
+#[test]
+fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
+    set_platform(Box::new(OffscreenPlatform)).unwrap();
+    let tray = QuickPanel::new().unwrap();
+    let window = tray.window();
+    let (width, height) = crate::ui::slint_quick::POPUP_SIZE;
+    window.set_size(PhysicalSize::new(width as u32, height as u32));
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let pressed = Rc::new(Cell::new(-1));
+    let out = pressed.clone();
+    tray.on_select_range(move |i| out.set(i));
+    let out = pressed.clone();
+    tray.on_select_cost(move |cost| out.set(if cost { 5 } else { 4 }));
+    let out = pressed.clone();
+    tray.on_sync_now(move || out.set(6));
+    let out = pressed.clone();
+    tray.on_open_main(move || out.set(7));
+    let out = pressed.clone();
+    tray.on_quit(move || out.set(8));
+    let check = |x, y, expected| {
+        press(window, x, y);
+        assert_eq!(pressed.replace(-1), expected, "coordinate {x},{y}");
+    };
+    let amounts = [
+        0, 1, 2, 3, 1, 0, 0, 1, 0, 2, 1, 0, 1, 0, 0, 0, 2, 3, 6, 42, 45, 19, 70, 37, 210, 72, 124,
+        520, 356, 182, 331, 411,
+    ];
+    let mut data = QuickData {
+        period: 3,
+        activity: "14:32 已检查".into(),
+        total: "244.2".into(),
+        total_unit: "亿".into(),
+        records: "98,124 条记录".into(),
+        spent: "$15,482.16".into(),
+        price_note: "2,489 条未计价".into(),
+        unpriced: true,
+        input: "7.5亿".into(),
+        output: "6430.0万".into(),
+        cache_read: "235.9亿".into(),
+        cache_write: "1170.0万".into(),
+        peak: "52.0亿".into(),
+        middle: "26.0亿".into(),
+        zero: "0".into(),
+        labels: list(["3/24", "6/23", "9/22", "12/22"].map(Into::into).to_vec()),
+        bars: list(
+            amounts
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let first = NaiveDate::from_ymd_opt(2026, 3, 24).unwrap();
+                    let edge = |slot: usize| first + Days::new((slot * 274).div_ceil(32) as u64);
+                    let (date, value) = TrendBar {
+                        start: edge(i),
+                        end: edge(i + 1).pred_opt().unwrap(),
+                        value: Some(n as u128 * 10_000_000),
+                    }
+                    .tooltip(Metric::Tokens);
+                    QuickBar {
+                        ratio: n as f32 / 520.0,
+                        present: n > 0,
+                        date: date.into(),
+                        value: value.into(),
+                    }
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    tray.set_data(data.clone());
+    capture_window(window, "tray-all");
+    let plain = window.take_snapshot().unwrap();
+    let point = slint::LogicalPosition::new(278., 332.);
+    window.dispatch_event(WindowEvent::PointerMoved { position: point });
+    capture_window(window, "tray-hover");
+    assert!(plain.as_bytes() != window.take_snapshot().unwrap().as_bytes());
+    press(window, point.x, point.y);
+    window.dispatch_event(WindowEvent::PointerExited);
+    assert!(plain.as_bytes() != window.take_snapshot().unwrap().as_bytes());
+    press(window, point.x, point.y);
+    window.dispatch_event(WindowEvent::PointerExited);
+    assert!(plain.as_bytes() == window.take_snapshot().unwrap().as_bytes());
+    for (index, x) in [52., 130., 208., 288.].into_iter().enumerate() {
+        check(x, 63., index as i32);
+    }
+    for (x, y, action) in [
+        (55., 138., 4),
+        (266., 136., 5),
+        (234., 277., 4),
+        (293., 277., 5),
+        (263., 25., 6),
+        (61., 434., 7),
+        (294., 436., 8),
+    ] {
+        check(x, y, action);
+    }
+    for (scale_factor, w, h, name) in [
+        (1.5, 516, 690, "tray-150"),
+        (2., 688, 920, "tray-200"),
+        (1., 344, 460, "tray-100"),
+    ] {
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        window.set_size(PhysicalSize::new(w, h));
+        window.dispatch_event(WindowEvent::PointerExited);
+        capture_window(window, name);
+        check(52., 63., 0);
+        check(293., 277., 5);
+        check(263., 25., 6);
+        check(294., 436., 8);
+    }
+    data.busy = true;
+    data.activity = "正在同步…".into();
+    tray.set_data(data.clone());
+    window.dispatch_event(WindowEvent::PointerExited);
+    tray.global::<Appearance>().set_dark(true);
+    capture_window(window, "tray-all-dark");
+    check(284., 23., -1);
+    data.busy = false;
+    data.activity = "日志读取异常".into();
+    tray.set_data(data);
+    window.set_size(PhysicalSize::new(250, 350));
+    capture_window(window, "tray-compact");
+    check(208., 16., 6);
+    check(44., 329., 7);
+    check(211., 329., 8);
 }

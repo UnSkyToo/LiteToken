@@ -1,4 +1,4 @@
-import { Appearance, Label } from "slint_controls.slint";
+import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export struct DataView {
@@ -71,7 +71,7 @@ export component DataPanel inherits Sheet {
         }
     }
     Rectangle {
-        vertical-stretch: 1; border-radius: 7px; background: Appearance.canvas;
+        vertical-stretch: 1; border-radius: 9px; background: SurfaceColors.plate;
         Caption {
             x: 12px; width: parent.width - 24px;
             text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :

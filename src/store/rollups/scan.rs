@@ -16,7 +16,11 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy)]
 pub(in crate::store) enum Read {
     Coverage,
-    Usage { review_luna: bool, all_models: bool },
+    Usage {
+        review_luna: bool,
+        all_models: bool,
+        by_hour: bool,
+    },
 }
 
 enum Plan {
@@ -121,7 +125,11 @@ impl Read {
                         continue;
                     }
                     if row.get::<_, i64>(3)? != RAW
-                        && let Some(date) = whole_day(tz, hour)
+                        && let Some(date) = whole_period(
+                            tz,
+                            hour,
+                            matches!(self, Self::Usage { by_hour: true, .. }),
+                        )
                     {
                         day = in_range(query, date).then_some(date);
                     } else {
@@ -229,8 +237,16 @@ impl Read {
 // A clock rollback just after midnight can put both endpoints on one
 // date and a minute in between on the next. Compare the offsets too.
 pub(in crate::store) fn whole_day(tz: &impl TimeZone, hour: i64) -> Option<NaiveDate> {
+    whole_period(tz, hour, false)
+}
+
+fn whole_period(tz: &impl TimeZone, hour: i64, by_hour: bool) -> Option<NaiveDate> {
     let (first, last) = limits(hour);
     let start = local_date_and_offset(tz, first)?;
+    // UTC rollups straddle two local hours in fractional-offset time zones.
+    if by_hour && start.1.local_minus_utc().rem_euclid(3600) != 0 {
+        return None;
+    }
     (local_date_and_offset(tz, last)? == start).then_some(start.0)
 }
 
@@ -253,6 +269,7 @@ mod tests {
         let read = Read::Usage {
             review_luna: false,
             all_models: false,
+            by_hour: false,
         };
         let day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
         let query = Query {

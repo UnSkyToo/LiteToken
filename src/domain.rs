@@ -355,6 +355,9 @@ pub struct FeeGap {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Report {
     pub totals: Totals,
+    /// Local clock hours 0..23 for a single-day tray query. Empty when a
+    /// saved daily total cannot be placed in an hour.
+    pub hourly: Vec<Totals>,
     pub series: Vec<Period>,
     pub daily: Vec<Period>,
     pub models: Vec<Breakdown>,

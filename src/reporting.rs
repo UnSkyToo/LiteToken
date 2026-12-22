@@ -165,6 +165,7 @@ impl ReportBuilder {
             .sort_by_key(|gap| std::cmp::Reverse(gap.reasons.count()));
         Report {
             comparison: None,
+            hourly: Vec::new(),
             totals: self.totals,
             series,
             daily,
