@@ -354,7 +354,7 @@ pub(super) fn run_reports(
                     let Some((paths, generation)) = labels() else {
                         return Ok(update);
                     };
-                    crate::collect::titles::load_usage(&paths, page, should_yield);
+                    crate::collect::titles::load_usage(reader, &paths, page, should_yield);
                     generation
                 }
                 _ => return Ok(update),

@@ -69,11 +69,15 @@ pub enum Bucket {
 
 impl Bucket {
     pub(crate) fn key_for(&self, source: Source) -> Option<&str> {
+        self.key_for_id(source.id())
+    }
+
+    fn key_for_id(&self, source: &str) -> Option<&str> {
         let Self::Known(selector) = self else {
             return None;
         };
         let (key, tool) = selector.rsplit_once(':')?;
-        (tool == source.id()).then_some(key)
+        (tool == source).then_some(key)
     }
 
     /// Compare the exact logged path, without resolving or retaining the user's input.
@@ -89,7 +93,7 @@ impl Bucket {
             .any(|source| source.id() == tool && fingerprint(source, "directory", value) == key)
     }
 
-    pub(super) fn from_key(key: Option<&str>, source: &str) -> Self {
+    pub(crate) fn from_key(key: Option<&str>, source: &str) -> Self {
         match key {
             None => Self::Unknown,
             Some("") => Self::Conflict,
@@ -889,7 +893,7 @@ impl Scan<'_> {
                         session: selection
                             .session
                             .as_ref()
-                            .and_then(|bucket| bucket.key_for(Source::OpenCode))
+                            .and_then(|bucket| bucket.key_for_id(source))
                             .map(|key| UsageSession {
                                 fingerprint: key.to_owned(),
                                 title: None,

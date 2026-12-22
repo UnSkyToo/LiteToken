@@ -24,7 +24,7 @@ pub(crate) fn load(
     if page.stale {
         return;
     }
-    for source in [Source::Codex, Source::Claude, Source::OpenCode] {
+    for source in Source::ALL {
         let visible = |dimension| {
             let selected = match dimension {
                 Dimension::Session => &selection.session,
@@ -44,88 +44,67 @@ pub(crate) fn load(
                         .filter(|_| dimension == Dimension::Directory)
                         .map(|r| &r.directory),
                 )
-                .filter_map(|bucket| Some((bucket.key_for(source)?, bucket)))
-                .collect::<BTreeMap<_, _>>()
+                .filter_map(|bucket| bucket.key_for(source))
+                .collect()
         };
-        let wanted = visible(Dimension::Session);
-        let directories = visible(Dimension::Directory);
-        if (wanted.is_empty() && directories.is_empty()) || should_yield() {
-            continue;
-        }
-        if source == Source::OpenCode {
-            let titles =
-                opencode_titles(&paths.opencode, wanted.keys().copied(), &mut should_yield);
-            for (key, title) in titles {
-                if let Some(bucket) = wanted.get(key.as_str()) {
-                    page.session_names.insert((*bucket).clone(), title);
-                }
-            }
-            if let Some(bucket) = &selection.session {
-                for session in page
-                    .events
-                    .iter_mut()
-                    .filter_map(|row| row.session.as_mut())
-                {
-                    session.title = page.session_names.get(bucket).cloned();
-                }
-            }
-            continue;
-        }
-        let mut names = Names {
+        let mut names = Names::new(
             source,
-            wanted,
-            found: BTreeMap::new(),
-            directories,
-            paths: &mut page.directory_paths,
-        };
-        match source {
-            Source::Codex => names.codex(reader, &paths.codex, &mut should_yield),
-            Source::Claude => names.claude(reader, &paths.claude, &mut should_yield),
-            _ => unreachable!(),
-        }
+            visible(Dimension::Session),
+            visible(Dimension::Directory),
+        );
+        names.resolve(reader, paths.get(source), &mut should_yield);
         for (key, (_, name)) in names.found {
-            page.session_names.insert(key.clone(), name);
+            page.session_names
+                .insert(Bucket::from_key(Some(&key), source.id()), name);
+        }
+        for (key, path) in names.paths {
+            page.directory_paths
+                .insert(Bucket::from_key(Some(&key), source.id()), path);
+        }
+    }
+    if let Some(key) = &selection.session {
+        for session in page
+            .events
+            .iter_mut()
+            .filter_map(|row| row.session.as_mut())
+        {
+            session.title = page.session_names.get(key).cloned();
         }
     }
 }
 
+/// Keep lookups scoped to the distinct sessions in the displayed page. No
+/// source is opened in the overview, tray, ranking scan or export path.
 pub(crate) fn load_usage(
+    reader: &ReportReader,
     paths: &SourcePaths,
     page: &mut UsagePage,
-    should_yield: impl FnMut() -> bool,
+    mut should_yield: impl FnMut() -> bool,
 ) {
-    let keys = page.rows.iter().filter_map(|row| {
-        row.session
-            .as_ref()
-            .map(|session| session.fingerprint.as_str())
-    });
-    let titles = opencode_titles(&paths.opencode, keys, should_yield);
-    for session in page.rows.iter_mut().filter_map(|row| row.session.as_mut()) {
-        session.title = titles.get(&session.fingerprint).cloned();
+    for source in Source::ALL {
+        let keys = page
+            .rows
+            .iter()
+            .filter(|row| row.cursor.source == source.id())
+            .filter_map(|row| row.session.as_ref().map(|s| s.fingerprint.as_str()))
+            .collect::<BTreeSet<_>>();
+        if keys.is_empty() {
+            continue;
+        }
+        let mut names = Names::new(source, keys, BTreeSet::new());
+        names.resolve(reader, paths.get(source), &mut should_yield);
+        let titles = names.found;
+        for session in page
+            .rows
+            .iter_mut()
+            .filter(|row| row.cursor.source == source.id())
+            .filter_map(|row| row.session.as_mut())
+        {
+            session.title = titles
+                .get(&session.fingerprint)
+                .map(|(_, title)| title.clone());
+        }
     }
-}
-
-fn opencode_titles<'a>(
-    configured: &str,
-    keys: impl Iterator<Item = &'a str>,
-    should_yield: impl FnMut() -> bool,
-) -> BTreeMap<String, String> {
-    let wanted = keys.collect::<BTreeSet<_>>();
-    let mut found = BTreeMap::new();
-    super::native::opencode::session_titles(
-        configured,
-        &wanted,
-        |key, value, updated, v2| {
-            let rank = (updated, v2);
-            if found.get(key).is_none_or(|(prior, _)| rank >= *prior)
-                && let Some(title) = clean_title(value)
-            {
-                found.insert(key.to_owned(), (rank, title));
-            }
-        },
-        should_yield,
-    );
-    found.into_iter().map(|(k, (_, v))| (k, v)).collect()
 }
 
 // Keep names single-line, including when read from an untrusted copy.
@@ -146,33 +125,77 @@ fn clean_title(value: &str) -> Option<String> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-struct Names<'a, 'out> {
+struct Names<'a> {
     source: Source,
-    wanted: BTreeMap<&'a str, &'a Bucket>,
-    found: BTreeMap<&'a Bucket, (bool, String)>,
-    directories: BTreeMap<&'a str, &'a Bucket>,
-    paths: &'out mut BTreeMap<Bucket, String>,
+    wanted: BTreeSet<&'a str>,
+    found: BTreeMap<String, (bool, String)>,
+    directories: BTreeSet<&'a str>,
+    paths: BTreeMap<String, String>,
 }
 
-impl Names<'_, '_> {
+impl<'a> Names<'a> {
+    fn new(source: Source, wanted: BTreeSet<&'a str>, directories: BTreeSet<&'a str>) -> Self {
+        Self {
+            source,
+            wanted,
+            directories,
+            found: BTreeMap::new(),
+            paths: BTreeMap::new(),
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        reader: &ReportReader,
+        configured: &str,
+        should_yield: &mut impl FnMut() -> bool,
+    ) {
+        if (self.wanted.is_empty() && self.directories.is_empty()) || should_yield() {
+            return;
+        }
+        let configured = configured.trim();
+        let source = self.source;
+        match source {
+            Source::Codex => self.codex(reader, configured, should_yield),
+            Source::Claude => self.claude(reader, configured, should_yield),
+            Source::Gemini | Source::Antigravity => {}
+            Source::OpenCode => {
+                let mut ranks = BTreeMap::new();
+                super::native::opencode::session_titles(
+                    configured,
+                    &self.wanted,
+                    |key, value, updated, v2| {
+                        let rank = (updated, v2);
+                        if ranks.get(key).is_none_or(|prior| rank >= *prior)
+                            && let Some(name) = clean_title(value)
+                        {
+                            ranks.insert(key.to_owned(), rank);
+                            self.found.insert(key.to_owned(), (true, name));
+                        }
+                    },
+                    &mut *should_yield,
+                );
+            }
+        }
+    }
+
     fn offer_directory(&mut self, path: &str) {
         let key = fingerprint(self.source, "directory", path);
-        if let Some(bucket) = self.directories.remove(key.as_str()) {
-            self.paths.insert(bucket.clone(), path.to_owned());
+        if self.directories.remove(key.as_str()) {
+            self.paths.insert(key, path.to_owned());
         }
     }
 
     fn offer(&mut self, id: &str, value: &str, preferred: bool) {
         let key = fingerprint(self.source, "session", id.trim());
-        let Some(&bucket) = self.wanted.get(key.as_str()) else {
+        if !self.wanted.contains(key.as_str()) {
             return;
         };
-        if id.trim().is_empty() || (!preferred && matches!(self.found.get(bucket), Some((true, _))))
-        {
+        if id.trim().is_empty() || (!preferred && matches!(self.found.get(&key), Some((true, _)))) {
             return;
         }
         if let Some(name) = clean_title(value) {
-            self.found.insert(bucket, (preferred, name));
+            self.found.insert(key, (preferred, name));
         }
     }
 
@@ -211,7 +234,7 @@ impl Names<'_, '_> {
         if self.directories.is_empty() || should_yield() {
             return;
         }
-        let keys = self.directories.keys().copied().collect::<Vec<_>>();
+        let keys = self.directories.iter().copied().collect::<Vec<_>>();
         let hints = reader
             .codex_directory_files(&keys, should_yield)
             .unwrap_or_default();
@@ -265,8 +288,8 @@ impl Names<'_, '_> {
         configured: &str,
         should_yield: &mut impl FnMut() -> bool,
     ) {
-        let keys = self.wanted.keys().copied().collect::<Vec<_>>();
-        let dirs = self.directories.keys().copied().collect::<Vec<_>>();
+        let keys = self.wanted.iter().copied().collect::<Vec<_>>();
+        let dirs = self.directories.iter().copied().collect::<Vec<_>>();
         let hints = reader.claude_label_files(&keys, &dirs).unwrap_or_default();
         let mut files = Vec::new();
         for root in roots(Source::Claude, configured) {
@@ -284,7 +307,7 @@ impl Names<'_, '_> {
                     && (hints.contains(&RolloutFile::name_key("claude", &path, kind))
                         || path.file_stem().and_then(|s| s.to_str()).is_some_and(|id| {
                             self.wanted
-                                .contains_key(fingerprint(Source::Claude, "session", id).as_str())
+                                .contains(fingerprint(Source::Claude, "session", id).as_str())
                         }))
                 {
                     files.push(path);
@@ -318,7 +341,7 @@ impl Names<'_, '_> {
             if let Some(id) = file.file_stem().and_then(|s| s.to_str())
                 && self
                     .wanted
-                    .contains_key(fingerprint(Source::Claude, "session", id).as_str())
+                    .contains(fingerprint(Source::Claude, "session", id).as_str())
                 && let Some(name) = sidecar(&file, id)
             {
                 self.offer(id, &name, true);
