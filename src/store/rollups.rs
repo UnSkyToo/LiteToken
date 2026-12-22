@@ -32,7 +32,7 @@ pub(super) const PART_SHIFT: u32 = 3;
 // The rate table has a published date. Advance the format tag when changing
 // calculation semantics independently of a rate update.
 fn policy() -> String {
-    format!("3:{PRICE_TABLE_DATE}")
+    format!("4:{PRICE_TABLE_DATE}")
 }
 
 pub(super) fn current(db: &Connection) -> rusqlite::Result<bool> {

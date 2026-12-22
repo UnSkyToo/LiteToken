@@ -824,6 +824,9 @@ fn v8_native_cache_zero_upgrade_preserves_prices_revisions_conflicts_and_cursors
     let mut expected = store.report(&Query::default()).unwrap().totals;
     assert_eq!(expected.cache_sample.records, 3);
     expected.cache_sample = Default::default();
+    // The pre-v9 zeroes are unverified. Keep pricing and fresh input,
+    // but don't turn this absence into a measured zero in the overview.
+    expected.cache_read = None;
     store.refresh_rollups().unwrap();
     drop(store);
     db.execute_batch("PRAGMA user_version=8").unwrap();

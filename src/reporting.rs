@@ -53,7 +53,9 @@ pub(crate) fn event_totals(
         fresh_input,
         output: tokens.output,
         total: tokens.total,
-        cache_read: tokens.cache_read,
+        // Pricing and fresh input can use an adapter's effective zero.
+        // Only an observed count belongs in the displayed aggregate.
+        cache_read: tokens.cache_read.filter(|_| reported_read),
         cache_write: tokens.cache_write,
         estimated_usd: price.ok(),
         priced_records: u64::from(price.is_ok()),

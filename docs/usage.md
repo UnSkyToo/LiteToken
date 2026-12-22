@@ -44,6 +44,8 @@
 
 **缓存读取比例** = 有效样本的缓存读取量之和 ÷ 同批样本的总输入量之和。仅计入总输入大于零、明确报告读取量且分项有效的记录。零读取计入，缺失值和旧库中无法判断的零值排除。无有效样本时无法计算。这个比例不能直接换算成节省的金额。
 
+概览和托盘只合计已上报的缓存读取量。全部缺失时显示「—」，明确上报零时显示「0」。部分工具未上报缓存读取时，仍可按其计价规则估算费用。
+
 参考定价见 [OpenAI](https://developers.openai.com/api/docs/pricing?context-length=short)、[Claude](https://platform.claude.com/docs/en/about-claude/pricing)、[Gemini](https://ai.google.dev/gemini-api/docs/pricing)、[Kimi](https://platform.kimi.ai/docs/pricing/chat)、[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/)、[Z.AI](https://docs.z.ai/guides/overview/pricing) 和 [MiniMax](https://platform.minimax.io/docs/pricing/overview)。
 
 ## 会话与工作目录
