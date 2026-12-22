@@ -13,7 +13,7 @@ use super::{
     usable_model, visit_directory,
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent, fingerprint};
-use crate::ingestion::{Attribution, IngestEvent, IngestRecord, scoped_key};
+use crate::ingestion::{Attribution, IngestEvent, scoped_key};
 use crate::store::Store;
 
 mod directories;
@@ -135,6 +135,7 @@ pub(super) fn sync(
             }
         }
     }
+    stats.conflicts = store.opencode_conflicts()?;
     Ok(())
 }
 
@@ -282,10 +283,13 @@ fn scan_database(
     let stamp = database_stamp(path)?;
     let key = file_key(Source::OpenCode, path);
     let saved = store.cursor(&key)?;
-    if saved.as_ref().is_some_and(|cursor| cursor.guard == stamp) {
+    if saved
+        .as_ref()
+        .is_some_and(|cursor| cursor.guard == stamp && cursor.state == "copies-v1")
+    {
         return Ok(());
     }
-    let upgrade = saved.filter(|cursor| same_v3_file(cursor, &stamp));
+    let upgrade = saved.filter(|cursor| same_v3_file(cursor, &stamp) || cursor.guard == stamp);
     let source_error = |_| ScanError::File;
     let connection = open_database(path, None).map_err(source_error)?;
     let query = match (
@@ -302,9 +306,9 @@ fn scan_database(
     // The source database already supplies a consistent read transaction.
     // Keep committing independent chunks during a long-running live import.
     let mut events = Vec::with_capacity(BATCH_EVENTS);
-    let flush = |store: &mut Store, cursor: &Cursor, events: &[IngestRecord]| {
+    let flush = |store: &mut Store, cursor: &Cursor, events: &[(IngestEvent, u8)]| {
         let batch = store.begin_batch()?;
-        let changes = batch.write_opencode(events, upgrade.is_some())?;
+        let changes = batch.write_opencode(&key, events, upgrade.is_some())?;
         // Preserve the old guard through partial chunks and retries.
         let cursor = upgrade
             .as_ref()
@@ -313,7 +317,7 @@ fn scan_database(
         batch.commit(&key, cursor)?;
         Ok::<_, rusqlite::Error>(changes)
     };
-    let mut pending: Option<IngestEvent> = None;
+    let mut pending: Option<(IngestEvent, u8)> = None;
     let mut buffered_bytes = 0;
     {
         let mut statement = connection.prepare(&query).map_err(source_error)?;
@@ -346,17 +350,21 @@ fn scan_database(
                 } else {
                     Attribution::session(Source::OpenCode, &session)
                 };
-                if let Some(prior) = &mut pending
+                let layout = if kind.is_some() { 2 } else { 1 };
+                if let Some((prior, prior_layout)) = &mut pending
                     && prior.event.key == record.event.key
                 {
+                    if record.event.revision > prior.event.revision {
+                        *prior_layout = layout;
+                    }
                     merge_layouts(&mut prior.event, record.event);
                     prior.attribution.merge(record.attribution);
                     continue;
                 }
-                if let Some(ready) = pending.replace(record) {
-                    buffered_bytes +=
-                        ready.event.key.len() + ready.event.model.as_ref().map_or(0, String::len);
-                    events.push(IngestRecord::Usage(ready));
+                if let Some(ready) = pending.replace((record, layout)) {
+                    buffered_bytes += ready.0.event.key.len()
+                        + ready.0.event.model.as_ref().map_or(0, String::len);
+                    events.push(ready);
                     if events.len() >= BATCH_EVENTS || buffered_bytes >= BATCH_BYTES as usize {
                         stats.changes += flush(store, &Cursor::default(), &events)?;
                         events.clear();
@@ -370,11 +378,11 @@ fn scan_database(
     connection.execute_batch("COMMIT").map_err(source_error)?;
     drop(connection);
     if let Some(ready) = pending {
-        events.push(IngestRecord::Usage(ready));
+        events.push(ready);
     }
     let cursor = (database_stamp(path)? == stamp).then(|| Cursor {
         offset: 0,
-        state: String::new(),
+        state: "copies-v1".into(),
         guard: stamp,
     });
     if cursor.is_some() || !events.is_empty() {
@@ -621,9 +629,10 @@ pub(super) fn legacy(
         {
             record.attribution = message.v1_attribution(&data, session, id);
         }
-        batch.pending_changes += batch
-            .transaction
-            .write_opencode(&[IngestRecord::Usage(record)], labels_only)?;
+        batch.pending_changes +=
+            batch
+                .transaction
+                .write_opencode(&batch.key, &[(record, 0)], labels_only)?;
     }
     Ok(true)
 }

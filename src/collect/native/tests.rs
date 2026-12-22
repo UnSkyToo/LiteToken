@@ -1633,6 +1633,7 @@ fn gemini_moved_copy_does_not_inherit_the_replacement_files_revisions() {
 
 mod gemini_policy;
 pub(super) mod incremental;
+mod revisions;
 
 #[test]
 fn csv_preserves_cache_absence_and_reconciles_effective_samples() {

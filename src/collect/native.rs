@@ -218,7 +218,13 @@ fn scan_file(
         }
         revision = GeminiFormat::Snapshot.revision(revision);
         observation = Some((identity, previous));
-    } else if saved.is_some_and(|saved| saved.guard == stamp) {
+    } else if let Some(saved) = saved
+        && saved.guard == stamp
+        && saved.offset == length
+        && let Ok(prefix) = serde_json::from_str::<Fingerprint>(&saved.state)
+        && prefix.length() == length
+        && prefix == fingerprint(&mut file, length)?
+    {
         return Ok(());
     }
     file.seek(SeekFrom::Start(0))?;
@@ -263,7 +269,15 @@ fn scan_file(
         })
         .map_err(io::Error::other)?
     } else {
-        String::new()
+        let prefix = reader.get_ref().fingerprint;
+        // Oversized messages are skipped without reading unbounded input.
+        if prefix.length() != length {
+            return Ok(());
+        }
+        if fingerprint(&mut current, length)? != prefix {
+            return Err(ScanError::File);
+        }
+        serde_json::to_string(&prefix).map_err(io::Error::other)?
     };
     batch.finish(Cursor {
         offset: length,

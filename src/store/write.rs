@@ -47,7 +47,7 @@ INSERT INTO usage_events (
     ELSE ?8 END, ?9, ?10, ?11, ?12)
 ON CONFLICT (source, event_key) DO UPDATE SET
     timestamp = excluded.timestamp,
-    model = COALESCE(excluded.model, usage_events.model),
+    model = CASE WHEN ?1='opencode' THEN excluded.model ELSE COALESCE(excluded.model, usage_events.model) END,
     input_tokens = excluded.input_tokens,
     output_tokens = excluded.output_tokens,
     total_tokens = excluded.total_tokens,
@@ -61,7 +61,8 @@ WHERE (usage_events.source_revision IS NULL OR excluded.source_revision >= usage
          usage_events.total_tokens, usage_events.cache_read_tokens, usage_events.cache_write_tokens,
          usage_events.cache_write_extended_tokens, usage_events.recorded_cost_units, usage_events.source_revision)
         IS NOT
-        (excluded.timestamp, COALESCE(excluded.model, usage_events.model), excluded.input_tokens, excluded.output_tokens,
+        (excluded.timestamp, CASE WHEN ?1='opencode' THEN excluded.model ELSE COALESCE(excluded.model, usage_events.model) END,
+         excluded.input_tokens, excluded.output_tokens,
          excluded.total_tokens, excluded.cache_read_tokens, excluded.cache_write_tokens,
          excluded.cache_write_extended_tokens, excluded.recorded_cost_units, excluded.source_revision);
 ";
@@ -129,32 +130,6 @@ impl UsageBatch<'_> {
             changed += writer.save(event)?;
         }
         Ok(changed)
-    }
-
-    /// A v3 cursor already committed these revisions. Replaying an equal
-    /// revision from an online copy could otherwise undo a later import
-    /// from an offline peer. Only attach evidence to surviving events.
-    pub(crate) fn write_opencode(
-        &self,
-        records: &[IngestRecord],
-        labels_only: bool,
-    ) -> rusqlite::Result<usize> {
-        if !labels_only {
-            return self.write_ingested(records, None);
-        }
-        let mut live = self.0.prepare_cached(
-            "SELECT 1 FROM usage_events WHERE source='opencode' AND event_key=?1",
-        )?;
-        for record in records {
-            if let IngestRecord::Usage(row) = record
-                && row.event.source == Source::OpenCode
-                && row.attribution.session.is_some()
-                && live.exists([&row.event.key])?
-            {
-                self.merge_attribution(Source::OpenCode, &row.event.key, &row.attribution)?;
-            }
-        }
-        Ok(0)
     }
 
     pub(crate) fn write_ingested(

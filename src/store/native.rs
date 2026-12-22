@@ -1,4 +1,5 @@
 mod gemini;
+mod opencode;
 
 pub(super) use gemini::{compact_gemini_cursors, upgrade_gemini};
 use rusqlite::{OptionalExtension, params};
