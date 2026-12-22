@@ -132,7 +132,7 @@ fn opencode_reads_mixed_database_and_committed_wal_without_double_counting() {
             params![created, created + 3, pending.to_string()],
         )
         .unwrap();
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let first = collect(Source::OpenCode, &db_path, &mut store);
     assert_eq!(
         (first.files, first.io_errors, first.skipped, first.changes),
@@ -165,7 +165,7 @@ fn opencode_reads_mixed_database_and_committed_wal_without_double_counting() {
 }
 
 #[test]
-fn gemini_unifies_legacy_json_checkpoints_and_updated_jsonl_messages() {
+fn gemini_deduplicates_json_snapshots_and_jsonl_updates() {
     let work = tempfile::tempdir().unwrap();
     let chats = work.path().join("合成 Gemini/chats");
     std::fs::create_dir_all(&chats).unwrap();
@@ -175,9 +175,9 @@ fn gemini_unifies_legacy_json_checkpoints_and_updated_jsonl_messages() {
         "content":"synthetic text",
         "tokens":{"input":100,"cached":70,"output":11,"thoughts":9,"tool":6}
     });
-    let legacy = chats.join("session-old.json");
+    let snapshot_file = chats.join("session-snapshot.json");
     std::fs::write(
-        &legacy,
+        &snapshot_file,
         json!({"sessionId":"sample","messages":[message.clone()]}).to_string(),
     )
     .unwrap();
@@ -186,7 +186,7 @@ fn gemini_unifies_legacy_json_checkpoints_and_updated_jsonl_messages() {
     updated["tokens"]["input"] = 90.into();
     let checkpoint = json!({"$set":{"messages":[message.clone()]}});
     std::fs::write(&stream, format!("{checkpoint}\n{updated}\n")).unwrap();
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let first = collect(Source::Gemini, &chats, &mut store);
     assert_eq!((first.files, first.skipped, first.io_errors), (2, 0, 0));
     let summary = report(&store, Source::Gemini);
@@ -203,10 +203,10 @@ fn gemini_unifies_legacy_json_checkpoints_and_updated_jsonl_messages() {
     assert_eq!(summary.models[0].name, "gemini-2.5-flash");
     assert_eq!(collect(Source::Gemini, &chats, &mut store).changes, 0);
 
-    // A copied legacy snapshot can look newer on disk without changing its messages.
+    // A copied JSON snapshot can look newer on disk without changing its messages.
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&legacy)
+        .open(&snapshot_file)
         .unwrap()
         .set_times(
             std::fs::FileTimes::new()
@@ -240,7 +240,7 @@ fn gemini_touching_a_stale_jsonl_copy_keeps_the_newer_message() {
         let work = tempfile::tempdir().unwrap();
         let old = work.path().join("session-stale.jsonl");
         let new = work.path().join("session-current.jsonl");
-        let database = work.path().join("usage.sqlite3");
+        let database = work.path().join("litetoken.sqlite3");
         let stale = json!({
             "id":"shared","type":"gemini","timestamp":"2026-07-04T11:00:00Z",
             "model":"gemini-2.5-flash","tokens":{"input":100,"output":10}
@@ -291,7 +291,7 @@ fn gemini_touching_a_stale_jsonl_copy_keeps_the_newer_message() {
 fn gemini_append_reuses_the_committed_prefix() {
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("追加 usage.jsonl");
-    let database = work.path().join("usage.sqlite3");
+    let database = work.path().join("litetoken.sqlite3");
     let row = |id| {
         json!({
             "id":format!("sample-{id}"),"type":"gemini","timestamp":"2026-07-04T11:00:00Z",
@@ -327,7 +327,7 @@ fn gemini_append_reuses_the_committed_prefix() {
 #[test]
 fn missing_core_token_counts_stay_unknown_and_logged_amounts_are_kept() {
     let work = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let created = 1_781_000_000_000_i64;
     let fixtures = [
         (
@@ -463,7 +463,7 @@ fn antigravity_keeps_finished_steps_and_uses_explicit_model_switches() {
         format!("{stale}\n{switch}\n{final_row}\n{pending}\n"),
     )
     .unwrap();
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let result = collect(Source::Antigravity, &path, &mut store);
     assert_eq!((result.files, result.io_errors, result.skipped), (1, 0, 0));
     let usage = report(&store, Source::Antigravity);
@@ -483,7 +483,7 @@ fn antigravity_keeps_finished_steps_and_uses_explicit_model_switches() {
 fn antigravity_appends_one_row_and_reevaluates_a_late_model_switch() {
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("transcript_full.jsonl");
-    let database = work.path().join("usage.sqlite3");
+    let database = work.path().join("litetoken.sqlite3");
     let row = |step| {
         json!({
             "type":"PLANNER_RESPONSE","status":"DONE","step_index":step,"session_id":"sample",
@@ -658,7 +658,7 @@ fn native_cache_zero_reopen_preserves_prices_revisions_conflicts_and_cursors() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("usage.db");
     let mut store = Store::open(&path).unwrap();
-    let file = root.path().join("session-old.jsonl");
+    let file = root.path().join("session-snapshot.jsonl");
     let mut row = gemini_message("shared", 100);
     row["tokens"]["cached"] = json!(0);
     write_at(&file, &format!("{row}\n"), 1);
@@ -763,9 +763,9 @@ fn gemini_replay_compares_only_the_final_message_across_batches_and_checkpoints(
     use std::time::{Duration, SystemTime};
 
     let work = tempfile::tempdir().unwrap();
-    let old = work.path().join("session-old.jsonl");
+    let old = work.path().join("session-snapshot.jsonl");
     let current = work.path().join("session-new.jsonl");
-    let database = work.path().join("usage.sqlite3");
+    let database = work.path().join("litetoken.sqlite3");
     let write = |path: &Path, data: &str, seconds: u64| {
         fs::write(path, data).unwrap();
         OpenOptions::new()
@@ -808,8 +808,8 @@ fn gemini_replay_compares_only_the_final_message_across_batches_and_checkpoints(
 #[test]
 fn gemini_malformed_documents_and_checkpoints_never_publish_partial_messages() {
     let work = tempfile::tempdir().unwrap();
-    let path = work.path().join("session-old.json");
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let path = work.path().join("session-snapshot.json");
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let token = gemini_message("partial", 100);
     let key = file_key(Source::Gemini, &path);
     let many = vec![token.clone(); BATCH_EVENTS + 1];
@@ -853,7 +853,7 @@ fn gemini_malformed_documents_and_checkpoints_never_publish_partial_messages() {
 fn gemini_snapshot_changed_during_import_rolls_back_every_batch() {
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("session-修改 测试.json");
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let many = (0..=BATCH_EVENTS)
         .map(|n| gemini_message(&n.to_string(), 1))
         .collect::<Vec<_>>();
@@ -902,7 +902,7 @@ fn antigravity_anonymous_steps_follow_the_file_across_moves() {
     use std::fs;
 
     let work = tempfile::tempdir().unwrap();
-    let database = work.path().join("usage.sqlite3");
+    let database = work.path().join("litetoken.sqlite3");
     let root = work.path().join("合成 报表");
     let mut store = Store::open(&database).unwrap();
     let mut files = Vec::new();
@@ -941,7 +941,7 @@ fn gemini_inflight_append_requires_the_previously_read_bytes_to_match() {
     for rewrite in [false, true] {
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("追加 usage.jsonl");
-        let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+        let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
         let initial = format!("{}\n", gemini_message("first", 1)).repeat(BATCH_EVENTS);
         fs::write(&path, &initial).unwrap();
         let mut changed = false;
@@ -989,7 +989,7 @@ fn gemini_inflight_append_requires_the_previously_read_bytes_to_match() {
 #[test]
 fn antigravity_preserves_a_matching_explicit_session_from_another_revision() {
     let work = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&work.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&work.path().join("litetoken.sqlite3")).unwrap();
     let source = Source::Antigravity;
     let path = work.path().join("transcript_full.jsonl");
     let explicit = work.path().join("explicit.jsonl");
@@ -1068,10 +1068,10 @@ fn gemini_missing_model_has_the_same_price_in_full_incremental_and_checkpoint_im
 fn gemini_moved_stale_file_keeps_prior_observations_after_append_and_rewrite() {
     use std::fs;
     let root = tempfile::tempdir().unwrap();
-    let old = root.path().join("session-old.jsonl");
+    let old = root.path().join("session-snapshot.jsonl");
     let current = root.path().join("session-current.jsonl");
     let moved = root.path().join("session-已移动 文件.jsonl");
-    let database = root.path().join("usage.sqlite3");
+    let database = root.path().join("litetoken.sqlite3");
     let stale = format!(
         "{}\n{}\n",
         gemini_message("shared", 70),
@@ -1148,7 +1148,7 @@ fn native_attribution_uses_database_sessions_and_explicit_steps_only_after_moves
     let old = json!({"role":"assistant","id":"old","time":{"created":1000,"completed":2000},
         "tokens":{"input":10,"output":0}});
     std::fs::write(&old_json, old.to_string()).unwrap();
-    let database = root.path().join("usage.sqlite3");
+    let database = root.path().join("litetoken.sqlite3");
     {
         let mut store = Store::open(&database).unwrap();
         collect(Source::Antigravity, &transcript, &mut store);
@@ -1177,7 +1177,7 @@ fn native_attribution_uses_database_sessions_and_explicit_steps_only_after_moves
 fn antigravity_step_scope_survives_moves_into_and_out_of_the_standard_layout() {
     for into_standard in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        let database = root.path().join("usage.sqlite3");
+        let database = root.path().join("litetoken.sqlite3");
         let folder = root.path().join("合成 会话/.system_generated/logs");
         std::fs::create_dir_all(&folder).unwrap();
         let standard = folder.join("transcript_full.jsonl");
@@ -1270,8 +1270,8 @@ fn gemini_skips_the_whole_checkpoint_when_a_usage_record_is_invalid() {
 fn gemini_path_evidence_survives_atomic_replacement_and_in_place_rewrite() {
     for rewrite in [false, true] {
         let work = tempfile::tempdir().unwrap();
-        let db = work.path().join("usage.sqlite3");
-        let old = work.path().join("session-old.jsonl");
+        let db = work.path().join("litetoken.sqlite3");
+        let old = work.path().join("session-snapshot.jsonl");
         let current = work.path().join("session-current.jsonl");
         let stale = gemini_message("shared", 100);
         write_at(&old, &format!("{stale}\n"), 1);
@@ -1320,7 +1320,7 @@ fn antigravity_keeps_folder_case_and_explicit_session_spelling() {
     );
     let explicit = anonymous_step(1).replacen('{', "{\"session_id\":\" \",", 1);
     write_at(&file, &explicit, 1);
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let mut store = Store::open(&db).unwrap();
     collect(Source::Antigravity, &file, &mut store);
     let conn = Connection::open(&db).unwrap();
@@ -1336,7 +1336,7 @@ fn gemini_moved_copy_does_not_inherit_the_replacement_files_revisions() {
         let work = tempfile::tempdir().unwrap();
         let path = work.path().join("session-a.jsonl");
         let moved = work.path().join("session-b.jsonl");
-        let db = work.path().join("usage.sqlite3");
+        let db = work.path().join("litetoken.sqlite3");
         let stale = gemini_message("shared", 100);
         write_at(&path, &format!("{stale}\n"), 1);
         if file_id(&File::open(&path).unwrap()).is_none() {
@@ -1373,7 +1373,7 @@ mod revisions;
 #[test]
 fn csv_preserves_cache_absence_and_reconciles_effective_samples() {
     let d = tempfile::tempdir().unwrap();
-    let usage = d.path().join("usage.sqlite3");
+    let usage = d.path().join("litetoken.sqlite3");
     let path = d.path().join("log.jsonl");
     let mut store = Store::open(&usage).unwrap();
     let row = |id: &str, counts: serde_json::Value| {

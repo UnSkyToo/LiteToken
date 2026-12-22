@@ -152,7 +152,7 @@ fn rotated_generation_matches_a_later_archive_and_keeps_independent_same_name_co
     for (arrives_late, replace_handle) in [(false, true), (true, true), (false, false)] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let database = root.join("usage.sqlite3");
+        let database = root.join("litetoken.sqlite3");
         let live = root.join("usage.jsonl");
         let archive = root.join("usage.jsonl.zst");
         let original = call(1, 10);
@@ -215,7 +215,7 @@ fn archive_longer_than_plain_merges_prefix_across_discovery_orders_and_offline_a
     for first in ["plain", "archive", "both", "archive-offline"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let database = root.join("usage.sqlite3");
+        let database = root.join("litetoken.sqlite3");
         let plain = root.join("raw/usage.jsonl");
         let archive = root.join("zipped/usage.jsonl.zst");
         fs::create_dir(plain.parent().unwrap()).unwrap();
@@ -258,7 +258,7 @@ fn an_appended_plain_tail_must_match_the_scope_it_was_attached_to() {
     {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let database = root.join("usage.sqlite3");
+        let database = root.join("litetoken.sqlite3");
         let archive = root.join("usage.jsonl.zst");
         let plain = root.join("usage.jsonl");
         let archived = [call(1, 10), call(2, 20)];
@@ -324,7 +324,7 @@ fn offline_archive_matching_ignores_the_plain_files_unterminated_tail() {
     for archive_online in [true, false] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let database = root.join("usage.sqlite3");
+        let database = root.join("litetoken.sqlite3");
         let plain = root.join("usage.jsonl");
         let archive = root.join("usage.jsonl.zst");
         let calls = [call(1, 10), call(2, 20)];
@@ -412,7 +412,7 @@ fn conflicting_response_ids_restore_the_nameless_observation_in_every_order() {
         for split_and_reopen in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
-            let database = root.join("usage.sqlite3");
+            let database = root.join("litetoken.sqlite3");
             let log = root.join("responses.jsonl");
             let mut writer = File::create(&log).unwrap();
             writeln!(
@@ -447,7 +447,7 @@ fn late_ancestry_and_conflicting_response_ids_rebuild_each_projection() {
     for order in RESPONSE_ORDERS {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let database = root.join("usage.sqlite3");
+        let database = root.join("litetoken.sqlite3");
         for index in order {
             let current = threads[index];
             let mut metadata = json!({"type": "session_meta", "payload": {"id": current}});

@@ -38,7 +38,7 @@ impl Fixture {
             CREATE TABLE thread_spawn_edges(child_thread_id TEXT,parent_thread_id TEXT);",
             )
             .unwrap();
-        let store = Store::open(&dir.path().join("usage.sqlite3")).unwrap();
+        let store = Store::open(&dir.path().join("litetoken.sqlite3")).unwrap();
         Self {
             dir,
             paths,
@@ -58,7 +58,7 @@ impl Fixture {
         log
     }
     fn db(&self) -> PathBuf {
-        self.dir.path().join("usage.sqlite3")
+        self.dir.path().join("litetoken.sqlite3")
     }
     fn sync(&mut self) {
         let stats = synchronize(&mut self.store, &self.paths, |_, _| {}).unwrap();

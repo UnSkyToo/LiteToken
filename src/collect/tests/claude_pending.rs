@@ -25,7 +25,7 @@ fn append(log: &Path, line: &str) -> u64 {
 fn nonzero_replay_waits_for_components_then_drops_the_prior_reported_total() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("记录 重放.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let msg = |session: &str, usage: serde_json::Value| {
         serde_json::json!({
             "type":"assistant","sessionId":session,"timestamp":"2026-12-02T03:00:00Z",
@@ -150,7 +150,7 @@ fn a_missing_stamp_checks_the_whole_prefix_even_with_an_empty_saved_guard() {
 fn interrupted_scan_resumes_the_unread_batch_with_an_unchanged_file_stamp() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("未完成 批次.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let prefix = format!("{}\n", claude("a", 11)).repeat(BATCH_EVENTS);
     let tail = format!("{}\n", claude("b", 12));
     replace_claude_log(&log, &format!("{prefix}{tail}"), 1);
@@ -184,7 +184,7 @@ fn interrupted_scan_resumes_the_unread_batch_with_an_unchanged_file_stamp() {
 fn pending_rebuilds_once_then_only_parses_appends_even_with_an_absent_message() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("待核对 分片.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let pad = serde_json::json!({"type":"user","text":"x".repeat(512 * 1024)});
     let previous = format!(
         "{pad}\n{}\n{}\n{}\n",
@@ -246,7 +246,7 @@ fn pending_rebuilds_once_then_only_parses_appends_even_with_an_absent_message() 
 fn missing_fields_can_decrease_on_append_and_rollback_with_the_cursor() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("缺失 分项.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     replace_claude_log(&log, &format!("{}\n", claude("a", 99)), 1);
     scan(&db, &log, 116);
     let partial = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"a","usage":{"input_tokens":10}}}"#;
@@ -292,7 +292,7 @@ fn returning_to_an_old_path_cannot_apply_the_same_fragments_twice() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("原 文件.jsonl");
     let moved = temp.path().join("移动 后.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     replace_claude_log(&log, &format!("{}\n", claude("a", 99)), 1);
     scan(&db, &log, 116);
     fs::rename(&log, &moved).unwrap();
@@ -320,7 +320,7 @@ fn returning_over_an_identical_copy_rebuilds_the_original_pending_fragment() {
         let temp = tempfile::tempdir().unwrap();
         let log = temp.path().join("原 路径.jsonl");
         let moved = temp.path().join("移出 记录.jsonl");
-        let db = temp.path().join("usage.sqlite3");
+        let db = temp.path().join("litetoken.sqlite3");
         let previous = format!("{}\n{}\n", claude("a", 99), claude("a", 98));
         let partial = format!("{}\n", claude("a", 10));
         replace_claude_log(&log, &previous, 1);

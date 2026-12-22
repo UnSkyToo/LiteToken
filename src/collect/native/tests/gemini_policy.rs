@@ -172,9 +172,9 @@ fn count(db: &Connection, sql: &str) -> i64 {
 fn replacements_share_the_base_and_isolate_both_branches_after_they_move() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("替换 版本.jsonl");
-    let moved = root.path().join("移走 旧版.jsonl");
+    let moved = root.path().join("移走 副本.jsonl");
     let temp = root.path().join("new.tmp");
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let mut store = Store::open(&db).unwrap();
     let conn = Connection::open(&db).unwrap();
     let original = (0..512)
@@ -219,7 +219,7 @@ fn repeated_replacements_keep_only_deltas_and_the_bound_cursor() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("多轮 替换.jsonl");
     let temp = root.path().join("replace.tmp");
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let mut store = Store::open(&db).unwrap();
     let conn = Connection::open(&db).unwrap();
     let base = (0..255)
@@ -296,7 +296,7 @@ fn repeated_replacements_keep_only_deltas_and_the_bound_cursor() {
 #[test]
 fn detached_cursor_cleanup_preserves_aliases_and_moved_evidence() {
     let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let p = root.path().join("已替换.jsonl");
     let alias = root.path().join("别名.jsonl");
     let offline = root.path().join("离线.jsonl");
@@ -398,7 +398,7 @@ fn live_models_and_offline_winners_survive_a_touch() {
 fn model_only_change_cannot_revive_an_older_usage_revision() {
     for ext in ["jsonl", "json"] {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("usage.sqlite3");
+        let db = dir.path().join("litetoken.sqlite3");
         let old = dir.path().join(format!("旧 副本.{ext}"));
         let new = dir.path().join(format!("更新.{ext}"));
         write_at(&old, &data(ext, &[message(100, Some(A))]), 1);
@@ -423,7 +423,7 @@ fn rollback_recomputes_the_winner_and_model_evidence_has_its_own_revision() {
     let root = tempfile::tempdir().unwrap();
     let first = root.path().join("session-first.jsonl");
     let other = root.path().join("session-other.jsonl");
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let mut store = Store::open(&db).unwrap();
     let history = data("jsonl", &[message(100, Some(A)), message(100, None)]);
     write_at(&first, &history, 1);
@@ -447,7 +447,7 @@ fn rollback_recomputes_the_winner_and_model_evidence_has_its_own_revision() {
 #[test]
 fn failed_cursor_commit_rolls_back_the_conflict_and_all_evidence() {
     let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let first = root.path().join("one.jsonl");
     let second = root.path().join("two.jsonl");
     write_at(&first, &data("jsonl", &[message(10, Some(A))]), 1);
@@ -488,7 +488,7 @@ fn failed_cursor_commit_rolls_back_the_conflict_and_all_evidence() {
 #[test]
 fn a_frozen_message_is_pruned_only_after_the_last_file_overrides_it() {
     let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let path = root.path().join("one.jsonl");
     let moved = root.path().join("moved.jsonl");
     let mut store = Store::open(&db).unwrap();
@@ -514,7 +514,7 @@ fn missing_last_model_keeps_its_old_rank_across_replay_and_atomic_replace() {
     for ext in ["jsonl", "json"] {
         for replace in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let db = root.path().join("usage.sqlite3");
+            let db = root.path().join("litetoken.sqlite3");
             let p = root.path().join(format!("p.{ext}"));
             let other = root.path().join(format!("other.{ext}"));
             let tmp = root.path().join("new.tmp");
@@ -554,7 +554,7 @@ fn changed_moved_file_and_reused_path_commute_when_the_old_path_reappears() {
     for ext in ["jsonl", "json"] {
         for moved_first in [true, false] {
             let root = tempfile::tempdir().unwrap();
-            let db = root.path().join("usage.sqlite3");
+            let db = root.path().join("litetoken.sqlite3");
             let p = root.path().join(format!("p.{ext}"));
             let m = root.path().join(format!("m.{ext}"));
             let old = data(ext, &[message(100, Some(A))]);
@@ -587,7 +587,7 @@ fn changed_moved_file_and_reused_path_commute_when_the_old_path_reappears() {
 #[test]
 fn interior_repair_uses_current_stamp_even_if_the_edges_match() {
     let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("usage.sqlite3");
+    let db = root.path().join("litetoken.sqlite3");
     let p = root.path().join("p.jsonl");
     let other = root.path().join("other.jsonl");
     let log = |input| {
@@ -612,7 +612,7 @@ fn interior_repair_uses_current_stamp_even_if_the_edges_match() {
 fn alternating_moves_release_unreferenced_layers_without_voting_for_old_models() {
     for ext in ["jsonl", "json"] {
         let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("usage.sqlite3");
+        let db = root.path().join("litetoken.sqlite3");
         let mut p = root.path().join(format!("p.{ext}"));
         let mut m = root.path().join(format!("m.{ext}"));
         let mut store = Store::open(&db).unwrap();

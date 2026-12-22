@@ -136,7 +136,7 @@ fn cancellation_and_empty_destination_do_not_create_orphan_databases() {
 #[test]
 fn never_overwrites_destination_sidecars_or_source_alias() {
     let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("usage.sqlite3");
+    let live = dir.path().join("litetoken.sqlite3");
     let save = dir.path().join("alias.sqlite3");
     drop(fixture(&live, 45));
     fs::hard_link(&live, &save).unwrap();
@@ -155,9 +155,9 @@ fn never_overwrites_destination_sidecars_or_source_alias() {
 }
 
 #[test]
-fn invalid_or_newer_databases_never_replace_live_usage() {
+fn invalid_backups_never_replace_live_usage() {
     let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("usage.sqlite3");
+    let live = dir.path().join("litetoken.sqlite3");
     drop(fixture(&live, 35));
     let bad = dir.path().join("bad.db");
     fs::write(&bad, b"non-sqlite").unwrap();
@@ -188,10 +188,6 @@ fn invalid_or_newer_databases_never_replace_live_usage() {
         "DROP INDEX codex_directory_gaps",
         "DROP TABLE codex_directory_context",
         "PRAGMA application_id=0",
-        "PRAGMA user_version=0",
-        "PRAGMA user_version=2",
-        "PRAGMA user_version=16",
-        "PRAGMA user_version=9999",
     ]
     .iter()
     .enumerate()
@@ -286,7 +282,7 @@ fn rollback_preserves_invalid_cost_in_the_original_without_importing_it() {
 #[test]
 fn substituted_staging_and_inert_files_are_never_applied() {
     let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("usage.sqlite3");
+    let live = dir.path().join("litetoken.sqlite3");
     let save = dir.path().join("external.sqlite3");
     drop(fixture(&live, 44));
     drop(fixture(&save, 88));
@@ -364,7 +360,7 @@ fn incomplete_write_rolls_back_the_destination_transaction() {
 #[test]
 fn malformed_request_is_disarmed_and_does_not_block_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("usage.sqlite3");
+    let live = dir.path().join("litetoken.sqlite3");
     let save = dir.path().join("backup.sqlite3");
     drop(fixture(&live, 52));
     drop(fixture(&save, 83));

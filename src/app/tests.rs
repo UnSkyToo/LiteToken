@@ -16,15 +16,14 @@ fn theme_settings_keep_paths_and_apply_without_syncing_them() {
         ..SourcePaths::default()
     };
     let settings = directory.path().join("settings.json");
-    let mut previous = serde_json::json!({ "paths": &paths, "codex_review_luna": true });
-    previous["source_sync"] = serde_json::json!({ "codex": { "checked_at": "损坏" } });
-    fs::write(&settings, previous.to_string()).unwrap();
+    let mut prefs = serde_json::json!({ "paths": &paths, "codex_review_luna": true });
+    fs::write(&settings, prefs.to_string()).unwrap();
     let (loaded, error) = load_preferences(directory.path());
     assert!(!error);
     assert_eq!(loaded.theme, Theme::NeutralBlue);
 
-    previous["theme"] = "future-theme".into();
-    fs::write(&settings, previous.to_string()).unwrap();
+    prefs["theme"] = "invalid-theme".into();
+    fs::write(&settings, prefs.to_string()).unwrap();
     let backend = Backend::open_in(directory.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
     assert_eq!(backend.settings(), (paths.clone(), Theme::NeutralBlue));
     for (index, theme) in [
@@ -147,12 +146,21 @@ fn broken_diagnostics_do_not_reset_preferences_on_sync() {
         antigravity: absent,
     };
     let contents = serde_json::json!({
-        "paths": &paths, "theme": "classic-teal", "codex_review_luna": true,
-        "source_sync": { "codex": { "checked_at": "invalid" } }
+        "paths": &paths, "theme": "classic-teal", "codex_review_luna": true
     })
     .to_string();
     let settings = directory.path().join(PREFERENCES_NAME);
     fs::write(&settings, &contents).unwrap();
+    drop(Store::open(&directory.path().join(DATABASE_NAME)).unwrap());
+    save_json(
+        directory.path(),
+        SYNC_STATE_NAME,
+        &serde_json::json!({
+            "configured_paths": &paths,
+            "source_sync": { "codex": { "checked_at": "invalid" } }
+        }),
+    )
+    .unwrap();
     let backend = Backend::open_in(directory.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
     assert_eq!(backend.settings(), (paths, Theme::ClassicTeal));
     assert!(backend.codex_review_luna());
@@ -453,7 +461,7 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
 }
 
 #[test]
-fn sync_status_uses_only_structured_diagnostics_from_its_own_file() {
+fn sync_status_uses_valid_sources_when_another_diagnostic_is_broken() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let paths = SourcePaths::default();
@@ -465,10 +473,9 @@ fn sync_status_uses_only_structured_diagnostics_from_its_own_file() {
             "found": true, "files": 3, "compressed_files": 1, "skipped": 4, "io_errors": 2, "conflicts": 0
         }
     });
-    save_json(root, PREFERENCES_NAME, &saved).unwrap();
-    assert!(load_sync_state(root, &paths).restored_status().is_none());
     save_json(root, SYNC_STATE_NAME, &saved).unwrap();
     let state = load_sync_state(root, &paths);
+    assert!(!state.source_sync.contains_key("claude"));
     assert_eq!(state.source_sync["codex"].last_success_at, Some(100));
     assert_eq!(
         state.restored_status(),
@@ -481,7 +488,6 @@ fn sync_status_uses_only_structured_diagnostics_from_its_own_file() {
             conflicts: 0,
         }))
     );
-    assert!(serde_json::to_value(state).unwrap().get("status").is_none());
 }
 
 #[test]
@@ -543,7 +549,7 @@ fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_cha
     let directory = tempfile::tempdir().unwrap();
     fs::write(
         directory.path().join("settings.json"),
-        r#"{"paths":{"codex":"合成 归档"},"status":null}"#,
+        r#"{"paths":{"codex":"合成 归档"}}"#,
     )
     .unwrap();
     let (preferences, error) = load_preferences(directory.path());
@@ -930,7 +936,7 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
 }
 
 #[test]
-fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
+fn settings_and_imported_usage_survive_restart() {
     assert_eq!(DATABASE_NAME, "litetoken.sqlite3");
     assert_eq!(SYNC_STATE_NAME, "sync-state.json");
     let dir = tempfile::tempdir().unwrap();
@@ -954,33 +960,6 @@ fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
         },
     )
     .unwrap();
-    let old = root.join("usage.sqlite3");
-    let mut store = Store::open(&old).unwrap();
-    store
-        .apply_batch(
-            "obsolete",
-            &Cursor {
-                offset: 1000,
-                ..Default::default()
-            },
-            &[event(Source::Claude, "offline", 9999)],
-        )
-        .unwrap();
-    drop(store);
-    rusqlite::Connection::open(&old)
-        .unwrap()
-        .execute_batch("PRAGMA user_version=16")
-        .unwrap();
-    let files = [
-        "usage.sqlite3-wal",
-        "usage.sqlite3-shm",
-        "usage.sqlite3.restore-pending",
-        "archive-state.json",
-    ];
-    for file in files {
-        fs::write(root.join(file), b"keep").unwrap();
-    }
-    let previous = fs::read(&old).unwrap();
     let settings = fs::read(root.join(PREFERENCES_NAME)).unwrap();
     let line = serde_json::json!({
         "type":"assistant","timestamp":"2026-12-13T04:00:00Z",
@@ -988,8 +967,9 @@ fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
         "cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
     })
     .to_string();
-    fs::write(&log, format!("{line}\n{line}")).unwrap();
-    for count in [20, 20] {
+    // Reopening with an empty log must still show the previously imported event.
+    for contents in [format!("{line}\n{line}\n"), String::new()] {
+        fs::write(&log, contents).unwrap();
         let backend = Backend::open_in(root.to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
         assert!(!backend.restore_pending());
         assert!(backend.restore_status().is_none());
@@ -1000,20 +980,12 @@ fn stable_filenames_survive_restart_and_ignore_unrelated_backups() {
         let query = Query::default();
         backend.request_report(ReportTarget::Main, 1, query.clone());
         let totals = await_report(&backend, 1, &query).totals;
-        assert_eq!((totals.total, totals.records), (Some(count), 1));
+        assert_eq!((totals.total, totals.records), (Some(20), 1));
         assert!(backend.database_bytes() > 0);
         assert!(root.join(DATABASE_NAME).is_file());
-        assert!(root.join("sync-state.json").is_file());
-        assert_eq!(fs::read(&old).unwrap(), previous);
+        assert!(root.join(SYNC_STATE_NAME).is_file());
         assert_eq!(fs::read(root.join(PREFERENCES_NAME)).unwrap(), settings);
-        for file in files {
-            assert_eq!(fs::read(root.join(file)).unwrap(), b"keep");
-        }
-        drop(backend);
-        writeln!(fs::OpenOptions::new().append(true).open(&log).unwrap()).unwrap();
     }
-    let store = Store::open(&root.join(DATABASE_NAME)).unwrap();
-    assert_eq!(store.cursor("obsolete").unwrap(), None);
 }
 
 #[test]
@@ -1231,13 +1203,14 @@ fn failed_preference_writes_keep_the_previous_snapshot_until_retried() {
 }
 
 #[test]
-fn newer_database_is_reported_at_initialization_and_manual_retry() {
+fn unrelated_sqlite_file_is_rejected_at_initialization_and_manual_retry() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(DATABASE_NAME);
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .pragma_update(None, "user_version", i32::MAX)
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated(id INTEGER)")
         .unwrap();
+    let original = fs::read(&path).unwrap();
     let backend = Backend::open_in(directory.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
     assert!(matches!(
         receive(&backend),
@@ -1252,10 +1225,7 @@ fn newer_database_is_reported_at_initialization_and_manual_retry() {
         receive(&backend),
         Update::Sync(SyncStatus::IncompatibleDatabase)
     ));
-    let version: i32 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, i32::MAX);
+    assert_eq!(fs::read(&path).unwrap(), original);
 }
 
 #[test]

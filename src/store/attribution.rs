@@ -661,23 +661,25 @@ mod tests {
     }
 
     #[test]
-    fn old_events_wait_for_evidence_and_failed_commits_leave_neither_usage_nor_attribution() {
+    fn a_failed_commit_rolls_back_new_events_and_attribution_together() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("旧库 示例.sqlite3");
+        let path = root.path().join("归属 事务.sqlite3");
         let source = Source::Claude;
         let row = claude("a", "s", A, 10);
-        let mut parser = Parser::new(source, "old", None);
-        let event = parser
-            .parse_line(0, row.to_string().as_bytes())
-            .unwrap()
-            .unwrap();
-        let old = Cursor {
+        let mut unattributed = row.clone();
+        unattributed.as_object_mut().unwrap().remove("sessionId");
+        unattributed.as_object_mut().unwrap().remove("cwd");
+        let cursor = Cursor {
             offset: 100,
             ..Default::default()
         };
         {
             let mut store = Store::open(&path).unwrap();
-            store.apply_batch("one", &old, &[event]).unwrap();
+            let batch = store.begin_batch().unwrap();
+            batch
+                .write_ingested(&parse(source, &[unattributed]), "one")
+                .unwrap();
+            batch.commit("one", &cursor).unwrap();
         }
         let mut store = Store::open(&path).unwrap();
         assert_eq!(store.cursor("one").unwrap().unwrap().offset, 100);

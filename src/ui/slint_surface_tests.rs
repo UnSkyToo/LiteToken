@@ -294,7 +294,7 @@ fn record_and_about_close_without_losing_details() {
     app.invoke_show_record_fee(RecordFeeView {
         model: "claude-sonnet-4-6".into(),
         context: "OpenCode · 2026-12-21 14:48:38".into(),
-        session: "测试项目 · 修复增量导入并核对同一会话在两种数据库格式下的用量".into(),
+        session: "测试项目 · 修复增量导入并核对同一会话在不同日期范围内的用量".into(),
         note: "按内置 API 参考单价估算。".into(),
         total: "$0.01815".into(),
         parts: list(

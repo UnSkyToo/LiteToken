@@ -263,7 +263,7 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_and_policy_switches
     );
     let dirty = collect(db);
     assert_eq!(dirty[0][0].event_key, "事件 008");
-    db.execute_batch("UPDATE report_policy SET policy='expired'; DELETE FROM report_price_ranges")
+    db.execute_batch("DELETE FROM report_policy; DELETE FROM report_price_ranges")
         .unwrap();
     assert_eq!(collect(db), dirty);
     store.refresh_rollups().unwrap();

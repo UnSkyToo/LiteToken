@@ -1061,7 +1061,7 @@ fn only_unresolved_hint_hours_need_events_and_review_switches_are_reversible() {
     assert_eq!(filtered.identified.total, Some(32));
     writer
         .connection
-        .execute_batch("UPDATE report_policy SET policy='force raw'")
+        .execute_batch("DELETE FROM report_policy")
         .unwrap();
     same_list(&confirmed, &load(&reader, &q, &dirs, false));
     same_list(&filtered, &load(&reader, &restricted, &dirs, false));

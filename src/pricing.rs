@@ -634,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_explicit_extended_writes_and_standard_retention_for_legacy_counts() {
+    fn uses_standard_retention_when_extended_writes_are_unspecified() {
         let usage = Tokens {
             input: Some(1_000_000),
             output: Some(100_000),

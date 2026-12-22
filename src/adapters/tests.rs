@@ -361,7 +361,7 @@ fn codex_explicit_matching_response_id_still_identifies_a_child_replay() {
 }
 
 #[test]
-fn codex_response_preserves_exact_usage_and_suppresses_legacy_copy() {
+fn codex_response_preserves_exact_usage_and_suppresses_duplicate_snapshot() {
     let response = json!({
         "timestamp": "2026-01-02T00:00:00Z", "type": "token_usage_record", "payload": {
             "thread_id": "thread-modern", "session_id": "session-modern", "turn_id": "turn-a",
@@ -384,12 +384,12 @@ fn codex_response_preserves_exact_usage_and_suppresses_legacy_copy() {
         }
     );
     let mut parser = Parser::new(Source::Codex, "plain", Some(&parser.checkpoint()));
-    let legacy_copy = snapshot(
+    let duplicate_snapshot = snapshot(
         "2026-01-02T00:00:01Z",
         counters(78, 9, 55, Some(6)),
         counters(36, 3, 30, Some(4)),
     );
-    assert!(parse(&mut parser, 300, legacy_copy).is_none());
+    assert!(parse(&mut parser, 300, duplicate_snapshot).is_none());
     let context_size = snapshot(
         "2026-01-02T00:00:02Z",
         counters(78, 9, 55, Some(6)),
@@ -444,19 +444,19 @@ fn explicit_codex_response_identifiers_distinguish_identical_usage() {
         }),
     )
     .unwrap();
-    let mut legacy = snapshot(
+    let mut second_snapshot = snapshot(
         "2026-01-02T00:00:01Z",
         Value::Null,
         counters(10, 5, 1, None),
     );
-    legacy["payload"]["response_id"] = "resp_two".into();
-    let next = parse(&mut parser, 10, legacy).unwrap();
+    second_snapshot["payload"]["response_id"] = "resp_two".into();
+    let next = parse(&mut parser, 10, second_snapshot).unwrap();
     assert_eq!(primary.tokens, next.tokens);
     assert_ne!(primary.key, next.key);
 }
 
 #[test]
-fn codex_does_not_pair_distant_or_inconsistent_legacy_snapshots() {
+fn codex_does_not_pair_distant_or_inconsistent_snapshots() {
     let response = json!({
         "timestamp": "2026-01-02T00:00:00Z", "type": "token_usage_record", "payload": {
             "response_id": "resp_one", "usage": counters(10, 5, 1, None),

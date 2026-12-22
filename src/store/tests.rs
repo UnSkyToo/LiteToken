@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 #[test]
 fn sorted_page_yields_after_scanning_and_can_be_retried() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("usage.sqlite3");
+    let database = directory.path().join("litetoken.sqlite3");
     let mut store = Store::open(&database).unwrap();
     let records: Vec<_> = (1..=260)
         .map(|value| {
@@ -373,7 +373,7 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
 #[test]
 fn long_trends_match_overview_totals_and_each_buckets_detail_range() {
     let directory = tempfile::tempdir().unwrap();
-    let mut store = Store::open(&directory.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&directory.path().join("litetoken.sqlite3")).unwrap();
     let lower = date(2020, 1, 15);
     let upper = date(2025, 1, 20);
     let fixture = [
@@ -724,7 +724,7 @@ fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
     use crate::pricing::usd;
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("usage.sqlite3");
+    let path = directory.path().join("litetoken.sqlite3");
     let monday = date(2026, 1, 5);
     let tuesday = monday.succ_opt().unwrap();
     let mut codex = event(
@@ -845,7 +845,7 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     ];
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("usage.sqlite3");
+    let path = directory.path().join("litetoken.sqlite3");
     let mut store = Store::open(&path).unwrap();
     store
         .apply_batch("fee-fixture", &Cursor::default(), &entries)

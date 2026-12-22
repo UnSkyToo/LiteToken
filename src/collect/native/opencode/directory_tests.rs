@@ -327,7 +327,7 @@ fn conflicting_envelopes_cannot_supply_identity_and_replays_keep_the_database_fe
             [current.to_string()],
         )
         .unwrap();
-        let file = root.path().join("旧版 消息.json");
+        let file = root.path().join("独立 消息.json");
         let mut old = message(B);
         old["id"] = json!("m");
         old["sessionID"] = json!("s");

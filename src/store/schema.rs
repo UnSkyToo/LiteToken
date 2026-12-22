@@ -144,32 +144,14 @@ mod tests {
     }
 
     #[test]
-    fn trial_and_unversioned_databases_are_never_adopted() {
-        use crate::store::{ReportReader, Store};
-        let dir = tempfile::tempdir().unwrap();
-        for n in [-1, 0, 1, 2, 7, 15, 16] {
-            let path = dir.path().join(format!("测试 库 {n}.sqlite3"));
-            let db = Connection::open(&path).unwrap();
-            db.execute_batch("CREATE TABLE sample(id); INSERT INTO sample VALUES(42)")
-                .unwrap();
-            db.pragma_update(None, "user_version", n).unwrap();
-            drop(db);
-            let bytes = std::fs::read(&path).unwrap();
-            assert!(Store::open(&path).is_err());
-            assert!(ReportReader::open(&path).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-    }
-
-    #[test]
-    fn same_version_with_an_incompatible_layout_is_left_untouched() {
+    fn missing_index_blocks_open_and_restore_without_changing_the_file() {
         use crate::store::{ReportReader, Store, backup};
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("同号 测试.sqlite3");
+        let db = dir.path().join("索引 缺失.sqlite3");
         let store = Store::open(&db).unwrap();
         store
             .connection
-            .execute_batch("ALTER TABLE codex_response_observations ADD COLUMN extra INTEGER")
+            .execute_batch("DROP INDEX usage_by_tokens")
             .unwrap();
         drop(store);
         let bytes = std::fs::read(&db).unwrap();
@@ -193,32 +175,18 @@ mod tests {
     }
 
     #[test]
-    fn newer_database_is_not_changed_by_an_older_writer() {
-        let mut db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "user_version", VERSION + 1).unwrap();
-        assert!(initialize(&mut db).is_err());
-        assert_eq!(version(&db), VERSION + 1);
-        assert!(
-            !db.prepare("SELECT 1 FROM sqlite_schema")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn newer_schema_is_rejected_by_new_and_existing_report_readers() {
+    fn report_readers_stop_if_the_database_loses_its_application_id() {
         use crate::domain::{Query, UsageOptions, UsagePosition};
         use crate::store::{ReportReader, Store};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("高版本 数据库.sqlite3");
+        let path = dir.path().join("标识 校验.sqlite3");
         let writer = Store::open(&path).unwrap();
         let reader = ReportReader::open(&path).unwrap();
         let query = Query::default();
-        let before = reader.report(&query, false).unwrap();
+        reader.report(&query, false).unwrap();
         writer
             .connection
-            .pragma_update(None, "user_version", VERSION + 1)
+            .pragma_update(None, "application_id", 0)
             .unwrap();
         drop(writer);
         assert!(Store::open(&path).is_err());
@@ -235,9 +203,5 @@ mod tests {
                 )
                 .is_err()
         );
-        let db = Connection::open(&path).unwrap();
-        assert_eq!(version(&db), VERSION + 1);
-        db.pragma_update(None, "user_version", VERSION).unwrap();
-        assert_eq!(reader.report(&query, false).unwrap(), before);
     }
 }

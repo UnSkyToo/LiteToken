@@ -173,7 +173,7 @@ fn live_edits_agree_for_every_report_filter_combination() {
     assert_eq!(pending.len(), 432);
     store
         .connection
-        .execute_batch("UPDATE report_policy SET policy='obsolete';")
+        .execute_batch("DELETE FROM report_policy")
         .unwrap();
     let reference = read(&store.connection);
     store.refresh_rollups().unwrap();
@@ -438,7 +438,7 @@ fn committed_edits_use_live_hours_until_maintenance_and_never_mix_snapshots() {
 }
 
 #[test]
-fn failed_maintenance_and_obsolete_policy_do_not_publish_partial_or_stale_charges() {
+fn failed_maintenance_and_missing_policy_do_not_publish_incorrect_charges() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let query = Query::default();
     store
@@ -467,7 +467,8 @@ fn failed_maintenance_and_obsolete_policy_do_not_publish_partial_or_stale_charge
     store
         .connection
         .execute_batch(
-            "UPDATE report_policy SET policy='obsolete';
+            "DELETE FROM report_policy;
+         UPDATE report_overview SET cost_units='123';
          UPDATE report_hourly SET cost_units='123';",
         )
         .unwrap();

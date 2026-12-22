@@ -48,7 +48,7 @@ fn five_tools_with_the_same_id_keep_titles_scoped_across_pages_and_backups() {
     use crate::store::{analysis::Inference, backup};
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("五来源 测试");
-    let db = tmp.path().join("usage.sqlite3");
+    let db = tmp.path().join("litetoken.sqlite3");
     let logs = root.join("codex/sessions");
     let agy = root.join("antigravity-cli");
     let brain = agy.join("brain");
@@ -257,7 +257,7 @@ fn five_tools_with_the_same_id_keep_titles_scoped_across_pages_and_backups() {
 #[test]
 fn opencode_titles_follow_committed_renames_without_syncing_or_storing_them() {
     let root = tempfile::tempdir().unwrap();
-    let usage = root.path().join("usage.sqlite3");
+    let usage = root.path().join("litetoken.sqlite3");
     let logs = root.path().join("合成 数据");
     fs::create_dir(&logs).unwrap();
     let path = logs.join("opencode.db");
@@ -350,7 +350,7 @@ fn directory(source: Source, path: &str) -> Bucket {
 #[test]
 fn opencode_title_lookup_is_scoped_cancellable_and_tolerates_partial_copies() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("opencode-legacy.db");
+    let source = temp.path().join("opencode-sessions.db");
     let newer = temp.path().join("opencode-next.db");
     let db = Connection::open(&source).unwrap();
     db.execute_batch(
@@ -366,7 +366,7 @@ fn opencode_title_lookup_is_scoped_cancellable_and_tolerates_partial_copies() {
     )
     .unwrap();
     fs::write(temp.path().join("opencode-broken.db"), b"invalid").unwrap();
-    let usage = temp.path().join("usage.sqlite3");
+    let usage = temp.path().join("litetoken.sqlite3");
     drop(Store::open(&usage).unwrap());
     let reader = ReportReader::open(&usage).unwrap();
     let key = bucket(Source::OpenCode, "same");
@@ -613,7 +613,7 @@ fn names_are_tool_scoped_read_only_and_refresh_without_usage_writes() {
 #[test]
 fn a_claude_sidecar_can_name_only_its_own_known_session() {
     let temp = tempfile::tempdir().unwrap();
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let log = temp.path().join("abc-123.jsonl");
     let dir = temp.path().join("abc-123");
     fs::create_dir(&dir).unwrap();

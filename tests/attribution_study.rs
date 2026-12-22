@@ -449,7 +449,7 @@ fn run(reverse: bool, verified_context: bool) -> (Events, Counts, Stored) {
         json!({"type":"turn_context","payload":{"cwd":A}}),
         response("parent", 1, 100),
         json!({"type":"turn_context","payload":{}}),
-        json!({"type":"event_msg","timestamp":TIME,"payload":{"type":"token_count","event_id":"legacy",
+        json!({"type":"event_msg","timestamp":TIME,"payload":{"type":"token_count","event_id":"snapshot",
                "info":{"last_token_usage":{"input_tokens":30,"output_tokens":0}}}}),
     ];
     let mut branch = [

@@ -44,7 +44,7 @@ fn codex_archive_keeps_plain_event_keys_across_moves_and_materialization() {
         codex: home.display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     let plain = sessions.join("rollout-中文.jsonl");
     let compressed = archives.join("rollout-中文.jsonl.zst");
     let complete = format!("{}\n{{bad}}\n", codex(1, 10));
@@ -90,7 +90,7 @@ fn codex_archive_retries_truncated_frames_without_committing_their_prefix() {
         codex: path.display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     let complete = format!("{}\n", codex(1, 10)).repeat(BATCH_EVENTS + 1);
     // The final checksum is missing, after enough newline-terminated events
     // to otherwise commit a batch. A separate valid frame precedes this one.
@@ -129,7 +129,7 @@ fn codex_archive_retries_truncated_frames_without_committing_their_prefix() {
 fn claude_merges_interleaved_fragments_across_sync_and_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("Claude 合成.jsonl");
-    let database = temp.path().join("usage.sqlite3");
+    let database = temp.path().join("litetoken.sqlite3");
     let first = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"A","model":"claude-sonnet-4-6","usage":{"input_tokens":12,"cache_read_input_tokens":30,"output_tokens":1}}}"#;
     let other = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:01Z","message":{"id":"B","model":"claude-sonnet-4-6","usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}"#;
     let last = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:02Z","message":{"id":"A","usage":{"cache_creation_input_tokens":8,"output_tokens":5}}}"#;
@@ -174,7 +174,7 @@ fn claude_zero_only_fragments_complete_counts_without_empty_events() {
         claude: log.display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     synchronize(&mut store, &paths, |_, _| {}).unwrap();
     let totals = store.report(&Query::default()).unwrap().totals;
     assert_eq!((totals.records, totals.total), (1, Some(43)));
@@ -185,7 +185,7 @@ fn claude_zero_only_fragments_complete_counts_without_empty_events() {
 fn claude_zero_fragment_keeps_its_model_across_interleaving_and_restart() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("usage.jsonl");
-    let database = temp.path().join("usage.sqlite3");
+    let database = temp.path().join("litetoken.sqlite3");
     let first = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:00Z","message":{"id":"A","model":"claude-sonnet-4-6","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}"#;
     let last = r#"{"type":"assistant","timestamp":"2026-12-02T03:00:02Z","message":{"id":"A","usage":{"output_tokens":5}}}"#;
     fs::write(&log, format!("{first}\n{}\n", claude("B", 1))).unwrap();
@@ -219,7 +219,7 @@ fn claude_zero_fragment_keeps_its_model_across_interleaving_and_restart() {
 #[test]
 fn claude_same_named_anonymous_logs_keep_separate_records() {
     let temp = tempfile::tempdir().unwrap();
-    let database = temp.path().join("usage.sqlite3");
+    let database = temp.path().join("litetoken.sqlite3");
     let mut store = Store::open(&database).unwrap();
     for (folder, input) in [("甲", 10), ("乙", 20)] {
         let path = temp.path().join(folder).join("usage.jsonl");
@@ -260,7 +260,7 @@ fn codex_fork_origins_are_stable_across_orders_and_missing_response_ids() {
     {
         let with_id = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, true];
         let temp = tempfile::tempdir().unwrap();
-        let database = temp.path().join("usage.sqlite3");
+        let database = temp.path().join("litetoken.sqlite3");
         for thread in order {
             let index = (thread.as_bytes()[0] - b'A') as usize;
             let mut meta = json!({"type":"session_meta","payload":{"id":thread}});
@@ -329,7 +329,7 @@ fn codex_inherited_response_is_counted_once_without_the_parent_file() {
         codex: child.display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     synchronize(&mut store, &paths, |_, _| {}).unwrap();
     let totals = store.report(&Query::default()).unwrap().totals;
     assert_eq!((totals.records, totals.total), (1, Some(10)));
@@ -346,7 +346,7 @@ fn codex_inherited_response_is_counted_once_without_the_parent_file() {
 fn codex_archive_and_appended_plain_copy_count_the_prefix_once_in_every_order() {
     for first_source in ["archive", "plain", "both"] {
         let temp = tempfile::tempdir().unwrap();
-        let database = temp.path().join("usage.sqlite3");
+        let database = temp.path().join("litetoken.sqlite3");
         let compressed = temp.path().join("archived/usage.jsonl.zst");
         let plain = temp.path().join("sessions/usage.jsonl");
         fs::create_dir(compressed.parent().unwrap()).unwrap();
@@ -390,7 +390,7 @@ fn codex_repairs_an_already_counted_archive_when_its_plain_prefix_is_proven() {
     use rusqlite::Connection;
 
     let temp = tempfile::tempdir().unwrap();
-    let database = temp.path().join("usage.sqlite3");
+    let database = temp.path().join("litetoken.sqlite3");
     let compressed = temp.path().join("usage.jsonl.zst");
     let plain = temp.path().join("usage.jsonl");
     let first = format!("{}\n", codex_input(1, 10));
@@ -443,7 +443,7 @@ fn codex_physical_move_and_replaced_filename_keep_their_own_usage() {
     let archived = temp.path().join("usage.jsonl.zst");
     let first = format!("{}\n", codex_input(1, 10));
     fs::write(&original, &first).unwrap();
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     let paths = SourcePaths {
         codex: temp.path().display().to_string(),
         ..absent_sources(temp.path())
@@ -472,7 +472,7 @@ fn codex_physical_move_and_replaced_filename_keep_their_own_usage() {
 fn codex_rename_and_replace_together_keep_the_same_total_in_both_orders() {
     for moved_first in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let database = temp.path().join("usage.sqlite3");
+        let database = temp.path().join("litetoken.sqlite3");
         let active = temp.path().join("usage.jsonl");
         let moved = temp.path().join("轮换 后.jsonl");
         fs::write(&active, format!("{}\n", codex_input(1, 10))).unwrap();
@@ -522,7 +522,7 @@ fn codex_only_reuses_one_plain_identity_per_verified_archive() {
     let archive_path = temp.path().join("usage.jsonl.zst");
     let contents = format!("{}\n", codex(1, 10));
     fs::write(&archive_path, archive(contents.as_bytes())).unwrap();
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     let paths = SourcePaths {
         codex: temp.path().display().to_string(),
         ..absent_sources(temp.path())
@@ -563,7 +563,7 @@ fn codex_verifies_sibling_copies_without_hiding_other_same_named_archives() {
         codex: temp.path().display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     synchronize(&mut store, &paths, |_, _| {}).unwrap();
     let totals = store.report(&Query::default()).unwrap().totals;
     assert_eq!((totals.records, totals.total), (3, Some(61)));
@@ -581,7 +581,7 @@ fn incremental_sync_retries_tail_and_handles_truncation_in_unicode_path() {
         codex: codex.display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     let first = claude("one", 11);
     let second = claude("two", 20);
     let split = second.len() / 2;
@@ -704,7 +704,7 @@ fn claude_replay_merges_across_batches_before_revising_one_copy() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("原始 记录.jsonl");
     let copy = temp.path().join("副本.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let paths = SourcePaths {
         claude: temp.path().display().to_string(),
         ..absent_sources(temp.path())
@@ -753,7 +753,7 @@ fn claude_replay_merges_across_batches_before_revising_one_copy() {
 fn claude_replay_rolls_back_observations_usage_and_cursor_together() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("活跃 会话.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let paths = SourcePaths {
         claude: log.display().to_string(),
         ..absent_sources(temp.path())
@@ -799,7 +799,7 @@ fn claude_replay_rolls_back_observations_usage_and_cursor_together() {
 fn claude_inflight_replay_rejects_a_changed_prefix_but_allows_a_later_append() {
     let temp = tempfile::tempdir().unwrap();
     let log = temp.path().join("写入中 会话.jsonl");
-    let db = temp.path().join("usage.sqlite3");
+    let db = temp.path().join("litetoken.sqlite3");
     let paths = SourcePaths {
         claude: log.display().to_string(),
         ..absent_sources(temp.path())
@@ -854,7 +854,7 @@ fn claude_a_partial_zero_fragment_does_not_withdraw_a_published_message() {
         claude: log.display().to_string(),
         ..absent_sources(temp.path())
     };
-    let mut store = Store::open(&temp.path().join("usage.sqlite3")).unwrap();
+    let mut store = Store::open(&temp.path().join("litetoken.sqlite3")).unwrap();
     let row = |input| {
         claude("a", input)
             .replace(r#""output_tokens":7"#, r#""output_tokens":0"#)
@@ -900,7 +900,7 @@ fn claude_truncated_replay_resumes_without_counting_retained_fragments_again() {
     for cut in ["newline", "half", "absent"] {
         let temp = tempfile::tempdir().unwrap();
         let log = temp.path().join("分段 重写.jsonl");
-        let db = temp.path().join("usage.sqlite3");
+        let db = temp.path().join("litetoken.sqlite3");
         let paths = SourcePaths {
             claude: log.display().to_string(),
             ..absent_sources(temp.path())

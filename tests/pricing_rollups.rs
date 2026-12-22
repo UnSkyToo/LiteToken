@@ -4,18 +4,9 @@ use litetoken::store::Store;
 use rusqlite::Connection;
 
 #[test]
-fn price_changes_rebuild_all_cost_summaries() -> rusqlite::Result<()> {
-    check_rebuild("1:2026-12-12")
-}
-
-#[test]
-fn policy_reset_rebuilds_summaries_with_the_same_prices() -> rusqlite::Result<()> {
-    check_rebuild(&format!("5:{PRICE_TABLE_DATE}"))
-}
-
-fn check_rebuild(stale_policy: &str) -> rusqlite::Result<()> {
+fn cost_summaries_match_events_and_survive_restart() -> rusqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("价格升级 样本.sqlite3");
+    let path = dir.path().join("费用汇总 样本.sqlite3");
     let cursor = Cursor {
         offset: 4242,
         ..Cursor::default()
@@ -57,36 +48,13 @@ fn check_rebuild(stale_policy: &str) -> rusqlite::Result<()> {
     assert_eq!(expected.total, Some(4_400));
     assert_eq!(expected.estimated_usd, Some(7_067_200_000));
     assert_eq!(expected.recorded_cost_records, 2);
-    store.refresh_rollups()?;
-    drop(store);
+    assert_eq!(store.refresh_rollups()?, 1);
+    assert_eq!(store.report(&Query::default())?.totals, expected);
 
     let db = Connection::open(&path)?;
-    let schema: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    assert_eq!(schema, 1);
-    let expected_policy = format!("1:{PRICE_TABLE_DATE}");
-    let policy = || {
-        db.query_row("SELECT policy FROM report_policy", [], |r| {
-            r.get::<_, String>(0)
-        })
-    };
-    assert_eq!(policy()?, expected_policy);
-    let tables = ["report_hourly", "report_overview"];
-    for table in tables {
-        db.execute(&format!("UPDATE {table} SET cost_units='1'"), [])?;
-    }
-    db.execute("UPDATE report_policy SET policy=?1", [stale_policy])?;
-    db.execute_batch(
-        "UPDATE report_price_ranges SET low=x'', high=x'', luna_low=x'', luna_high=x'';",
-    )?;
-    let mut store = Store::open(&path)?;
-    assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-        schema
-    );
-    assert_eq!(store.report(&Query::default())?.totals, expected);
-    assert_eq!(store.refresh_rollups()?, 1);
-    assert_eq!(policy()?, expected_policy);
-    for table in tables {
+    let policy: String = db.query_row("SELECT policy FROM report_policy", [], |r| r.get(0))?;
+    assert_eq!(policy, format!("1:{PRICE_TABLE_DATE}"));
+    for table in ["report_hourly", "report_overview"] {
         let query = format!(
             "SELECT sum(records),sum(priced),sum(CAST(cost_units AS INTEGER)) FROM {table}"
         );
@@ -96,9 +64,10 @@ fn check_rebuild(stale_policy: &str) -> rusqlite::Result<()> {
     }
     let high: Vec<u8> = db.query_row("SELECT high FROM report_price_ranges", [], |r| r.get(0))?;
     assert_eq!(high, 5_460_000_000u128.to_be_bytes());
-    assert_eq!(store.cursor("fixture")?.as_ref(), Some(&cursor));
+    drop(db);
     drop(store);
     let mut reopened = Store::open(&path)?;
+    assert_eq!(reopened.cursor("fixture")?.as_ref(), Some(&cursor));
     assert_eq!(reopened.refresh_rollups()?, 0);
     assert_eq!(reopened.report(&Query::default())?.totals, expected);
     Ok(())

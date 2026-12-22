@@ -69,9 +69,9 @@ fn opencode_disagreeing_replicas_ignore_title_changes_and_offline_order() {
 }
 
 #[test]
-fn old_opencode_json_uses_full_digest_for_same_mtime_edits() {
+fn opencode_json_uses_full_digest_for_same_mtime_edits() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("消息 旧版.json");
+    let file = dir.path().join("消息 修订.json");
     let db = dir.path().join("usage.db");
     for (input, completed) in [(10, 3000), (90, 4000)] {
         let row = json!({"aaa":"a".repeat(1800),"role":"assistant","sessionID":"s","id":"m",
