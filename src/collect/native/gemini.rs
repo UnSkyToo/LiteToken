@@ -73,6 +73,10 @@ struct Message {
 }
 
 impl Message {
+    fn metadata_record(&self) -> bool {
+        self.kind.is_empty() && self.id.is_empty()
+    }
+
     // Irrelevant messages are valid checkpoint members. A malformed usage
     // record invalidates the checkpoint before any of its rows are staged.
     fn event(&self, revision: i64) -> Result<Option<UsageEvent>, &'static str> {
@@ -136,25 +140,21 @@ pub(super) fn append_log(
             batch.skip();
             return Ok(());
         };
-        if let Some(checkpoint) = message.checkpoint {
+        if !message.metadata_record() {
+            message.emit(revision, batch)?;
+        } else if let Some(checkpoint) = message.checkpoint {
             // A checkpoint can be valid JSON with an invalid later message.
             // Validate the bounded line before any part can enter the file's
             // pending projection. Other valid lines are still importable.
             let bytes = checkpoint.get().as_bytes();
             if let Some(meta) = parse_document(bytes, revision, None, true, false)? {
-                if message.kind.is_empty() && message.id.is_empty() {
-                    batch.gemini.update(&meta);
-                }
+                batch.gemini.update(&meta);
                 parse_document(bytes, revision, Some(batch), true, false)?;
             } else {
                 batch.skip();
             }
-        } else if message.kind.is_empty() && message.id.is_empty() {
-            if let Some(meta) = Metadata::header(line, false) {
-                batch.gemini.update(&meta);
-            }
-        } else {
-            message.emit(revision, batch)?;
+        } else if let Some(meta) = Metadata::header(line, false) {
+            batch.gemini.update(&meta);
         }
         Ok(())
     })

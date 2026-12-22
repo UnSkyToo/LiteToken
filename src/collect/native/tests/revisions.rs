@@ -157,3 +157,44 @@ fn late_model_switch_never_advances_a_verified_antigravity_steps_revision() {
         }
     }
 }
+
+#[test]
+fn gemini_mixed_envelopes_cannot_revise_usage_or_manufacture_cache_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session-one.jsonl");
+    let db = dir.path().join("usage.db");
+    let mut initial = gemini_message("m", 10);
+    initial["model"] = json!("gemini-2.5-flash-lite");
+    let mut body = format!("{}\n{initial}\n", json!({"sessionId":"s"}));
+    let mut message = initial;
+    message["tokens"]["input"] = json!(1000);
+    message["tokens"]["cached"] = json!(0);
+    for (index, outer) in [
+        json!({"type":"user","id":"q"}),
+        json!({"id":"q"}),
+        json!({"type":"user"}),
+        json!({}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut mix = outer;
+        mix["$set"] = json!({"messages":[message]});
+        body.push_str(&format!("{mix}\n"));
+        write_at(&path, &body, index as u64);
+        let mut store = Store::open(&db).unwrap();
+        collect(Source::Gemini, &path, &mut store);
+        let t = report(&store, Source::Gemini).totals;
+        assert_eq!((t.records, t.priced_records), (1, 1));
+        assert_eq!(
+            (t.total, t.cache_read, t.cache_sample.records),
+            if index == 3 {
+                (Some(1010), Some(0), 1)
+            } else {
+                (Some(20), None, 0)
+            }
+        );
+        store.refresh_rollups().unwrap();
+        assert_eq!(report(&store, Source::Gemini).totals, t);
+    }
+}

@@ -311,7 +311,7 @@ fn read_labels(
             let Ok(message) = serde_json::from_slice::<Message>(line) else {
                 continue;
             };
-            if !message.kind.is_empty() || !message.id.is_empty() {
+            if !message.metadata_record() {
                 continue;
             }
             let meta = if let Some(checkpoint) = message.checkpoint {

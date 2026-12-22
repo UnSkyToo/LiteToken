@@ -343,6 +343,8 @@ const ANTIGRAVITY_STATE: &str = "jsonl-v2:";
 #[derive(Default, Deserialize, Serialize)]
 struct LogState {
     prefix: Fingerprint,
+    #[serde(default)]
+    checked_envelopes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gemini: Option<gemini::Scope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,7 +413,9 @@ fn scan_jsonl(
         .strip_prefix(version)
         .and_then(|state| serde_json::from_str::<LogState>(state).ok())
         .filter(|state| state.file_identity.is_none() || state.file_identity == id)
-        .filter(|state| !is_gemini || (!replay_gemini && state.gemini.is_some()));
+        .filter(|state| {
+            !is_gemini || (!replay_gemini && state.gemini.is_some() && state.checked_envelopes)
+        });
     let last_location = if is_gemini {
         store.gemini_location(&old_key)?
     } else {
@@ -571,6 +575,7 @@ fn scan_jsonl(
             return scan_jsonl(file, source, path, store, stats, progress, true);
         }
         batch.gemini_append = start > 0;
+        state.checked_envelopes = true;
         state.gemini = Some(batch.gemini.clone());
         end
     };
