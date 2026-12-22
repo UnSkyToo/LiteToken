@@ -9,7 +9,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use crate::ingestion::cursor::ModelContext;
+use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
@@ -78,20 +79,6 @@ impl Step<'_> {
             )?,
         ))
     }
-}
-
-#[derive(Clone, Default, Deserialize, Serialize)]
-pub(super) struct ModelContext {
-    switches: BTreeMap<u64, String>,
-    // Older checkpoints put even explicitly scoped switches into the
-    // file-wide map. Replay those files once to recover their scopes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sessions: Option<BTreeMap<String, BTreeMap<u64, String>>>,
-    last_response: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    inferred_through: Option<BTreeMap<String, u64>>,
-    #[serde(default)]
-    layout_checked: bool,
 }
 
 pub(super) struct Session<'a> {

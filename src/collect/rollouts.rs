@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+pub(super) use crate::ingestion::{cursor::Fingerprint, file_id};
 
 use super::{
     HASH_OFFSET, RolloutKind, ScanError, archive_decoder, extend_hash, file_key, hash_bytes,
@@ -95,12 +95,6 @@ fn compare_saved_prefixes(
     Ok(complete.then_some(false))
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
-pub(super) struct Fingerprint {
-    length: u64,
-    hash: u64,
-}
-
 impl Default for Fingerprint {
     fn default() -> Self {
         Self {
@@ -116,10 +110,6 @@ impl Fingerprint {
             length: identity.length,
             hash: identity.hash,
         }
-    }
-
-    pub(super) fn length(self) -> u64 {
-        self.length
     }
 
     pub(super) fn include(&mut self, bytes: &[u8]) {
@@ -632,41 +622,4 @@ fn has_saved_prefix(
 
 fn matches_identity(fingerprint: Fingerprint, identity: &RolloutIdentity) -> bool {
     fingerprint.length == identity.length && fingerprint.hash == identity.hash
-}
-
-#[cfg(windows)]
-pub(crate) fn file_id(file: &File) -> Option<String> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // The open file owns the live handle, and the call initializes info on success.
-    let info = unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return None;
-        }
-        info.assume_init()
-    };
-    Some(format!(
-        "{:08x}:{:08x}{:08x}:{:08x}{:08x}",
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-        info.ftCreationTime.dwHighDateTime,
-        info.ftCreationTime.dwLowDateTime
-    ))
-}
-
-#[cfg(unix)]
-pub(crate) fn file_id(file: &File) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = file.metadata().ok()?;
-    Some(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn file_id(_: &File) -> Option<String> {
-    None
 }

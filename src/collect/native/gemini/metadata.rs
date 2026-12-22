@@ -6,10 +6,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
-use serde::{
-    Deserialize, Serialize,
-    de::{IgnoredAny, MapAccess},
-};
+use serde::de::{IgnoredAny, MapAccess};
 use serde_json::value::RawValue;
 
 use super::super::{Format, SourceStats, file_key, read_line, text_format, visit_directory};
@@ -86,19 +83,7 @@ impl Metadata {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub(in crate::collect::native) struct Scope {
-    session: Option<String>,
-    #[serde(default)]
-    withdrawn: bool,
-    project: Option<String>,
-    workspace: Option<String>,
-    // Markers are path-specific. Only recording metadata belongs in the
-    // cursor, which JSONL aliases share by physical file identity.
-    #[serde(skip)]
-    marker: Option<String>,
-}
-
+pub(super) use crate::ingestion::cursor::Scope;
 impl Scope {
     fn match_path(&self, path: &str) -> Option<String> {
         let project = self.project.as_ref()?;

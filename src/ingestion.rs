@@ -2,7 +2,10 @@
 //! existing usage. These values are never part of a report or UI request.
 use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 
+pub(crate) mod cursor;
+mod file_id;
 pub(crate) mod gemini;
+pub(crate) use file_id::file_id;
 
 // Preserve the format tier ahead of the observation time in the stored revision.
 pub(crate) const GEMINI_JSONL_PRIORITY: i64 = 1 << 62;

@@ -14,8 +14,8 @@ use super::{
 use crate::domain::{Source, UsageEvent};
 
 mod metadata;
+pub(super) use crate::ingestion::cursor::Scope;
 use metadata::Metadata;
-pub(super) use metadata::Scope;
 pub(in crate::collect) use metadata::labels;
 #[cfg(test)]
 mod tests;

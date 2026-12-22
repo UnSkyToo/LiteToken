@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::DateTime;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[cfg(not(test))]
 use super::change::stamp as change_stamp;
@@ -22,6 +22,7 @@ use super::{
 };
 use crate::domain::{Cursor, Source, Tokens, UsageEvent};
 use crate::ingestion::GeminiFormat;
+use crate::ingestion::cursor::{ANTIGRAVITY_STATE, JSONL_V1, LogState, SnapshotState};
 use crate::store::{Store, UsageBatch};
 #[cfg(test)]
 use tests::incremental::change_stamp;
@@ -304,17 +305,6 @@ fn unchanged(file: &File, before: &Option<String>, saved: &Option<String>) -> bo
         if super::change::reusable(previous, now) && change_stamp(file).as_ref() == Some(now))
 }
 
-// Keep the v6 snapshot's top-level length and hash fields readable.
-#[derive(Deserialize, Serialize)]
-struct SnapshotState {
-    #[serde(default)]
-    gemini: Option<gemini::Scope>,
-    #[serde(flatten)]
-    fingerprint: Fingerprint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    change: Option<String>,
-}
-
 fn fingerprint(file: &mut File, length: u64) -> io::Result<Fingerprint> {
     let result = Fingerprint::default().through(file, length)?;
     #[cfg(test)]
@@ -335,53 +325,6 @@ impl<R: Read> Read for SnapshotReader<R> {
         self.fingerprint.include(&buffer[..count]);
         Ok(count)
     }
-}
-
-const JSONL_V1: &str = "jsonl-v1:";
-const ANTIGRAVITY_STATE: &str = "jsonl-v2:";
-
-pub(super) fn valid_cursor(source: Source, cursor: &Cursor) -> bool {
-    if source == Source::OpenCode {
-        if cursor.guard.starts_with("sqlite:") {
-            return cursor.offset == 0 && matches!(cursor.state.as_str(), "" | "copies-v1");
-        }
-        return cursor.state.is_empty()
-            || (cursor.guard.starts_with("snapshot:opencode-")
-                && serde_json::from_str::<Fingerprint>(&cursor.state)
-                    .is_ok_and(|prefix| prefix.length() == cursor.offset));
-    }
-    if let Some(json) = cursor.state.strip_prefix(JSONL_V1).or_else(|| {
-        (source == Source::Antigravity)
-            .then(|| cursor.state.strip_prefix(ANTIGRAVITY_STATE))
-            .flatten()
-    }) {
-        return cursor.guard.starts_with("snapshot:")
-            && serde_json::from_str::<LogState>(json)
-                .is_ok_and(|state| state.prefix.length() == cursor.offset);
-    }
-    cursor.state.is_empty()
-        || (source == Source::Gemini
-            && cursor.guard.starts_with("snapshot:")
-            && serde_json::from_str::<SnapshotState>(&cursor.state)
-                .is_ok_and(|state| state.fingerprint.length() == cursor.offset))
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct LogState {
-    prefix: Fingerprint,
-    #[serde(default)]
-    checked_envelopes: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gemini: Option<gemini::Scope>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    change: Option<String>,
-    antigravity: antigravity::ModelContext,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    file_identity: Option<String>,
-    // Keep the initial fallback scope even when a transcript is moved into
-    // or out of .system_generated/logs. An absent scope means file identity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    folder_session: Option<String>,
 }
 
 fn jsonl_key(source: Source, path: &Path, id: Option<&str>) -> String {

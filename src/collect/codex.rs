@@ -8,54 +8,8 @@ use super::{
     archive_decoder, archive_stamp, change, guard, read_line, rollout_cursor_prefix,
     rollouts::DigestReader, scan_lines,
 };
+pub(super) use crate::ingestion::cursor::{Verified, needs_backfill};
 use crate::store::UsageBatch;
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct Verified {
-    pub offset: u64,
-    pub prefix: Option<Fingerprint>,
-    pub change: Option<String>,
-}
-
-impl Verified {
-    pub(super) fn read(cursor: &Cursor) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct Checkpoint {
-            verified: Verified,
-        }
-        let json = cursor.state.split_once(':')?.1;
-        let saved = serde_json::from_str::<Checkpoint>(json).ok()?.verified;
-        (saved.offset == cursor.offset
-            && saved.prefix.map_or_else(
-                || cursor.guard.starts_with("zstd:"),
-                |p| !cursor.guard.starts_with("zstd:") && p.length() == cursor.offset,
-            ))
-        .then_some(saved)
-    }
-
-    pub(super) fn save(&self, parser: &Parser) -> String {
-        format!(
-            "{}{}",
-            rollout_cursor_prefix(Source::Codex),
-            parser.verified_checkpoint(self)
-        )
-    }
-}
-
-pub(super) fn valid_proof(cursor: &Cursor, json: &str) -> bool {
-    #[derive(Deserialize)]
-    struct Saved {
-        #[serde(default)]
-        verified: Option<Verified>,
-    }
-    serde_json::from_str::<Saved>(json)
-        .is_ok_and(|s| s.verified.is_none() || Verified::read(cursor).is_some())
-}
-
-pub(super) fn needs_backfill(cursor: &Cursor) -> bool {
-    cursor.state.starts_with("rollout-v5:") || cursor.state.starts_with("rollout-v6:")
-}
 
 fn replay(
     batch: &UsageBatch<'_>,

@@ -20,8 +20,8 @@ mod native;
 mod reconciliation_tests;
 mod rollouts;
 pub(crate) mod titles;
+use crate::ingestion::cursor::{old_claude_state, rollout_cursor_prefix, valid_rollout_cursor};
 pub(crate) use codex_lineage::LineageCache;
-pub(crate) use rollouts::file_id;
 
 use legacy::{
     finish_legacy_prefix, infer_legacy_scope, recognize_unrenamed_legacy_scopes,
@@ -946,87 +946,6 @@ fn checkpoint(parser: &Parser, offset: u64) -> Cursor {
         offset,
         state: parser.checkpoint(),
         guard: String::new(),
-    }
-}
-
-fn old_claude_state(state: &str) -> Option<&str> {
-    state
-        .strip_prefix("rollout-v4:")
-        .or_else(|| state.strip_prefix("claude-v5:"))
-}
-
-fn valid_rollout_cursor(source: Source, cursor: &Cursor) -> bool {
-    let Some((version, json)) = cursor.state.split_once(':') else {
-        return !cursor.state.starts_with("rollout-") && !cursor.state.starts_with("claude-");
-    };
-    let recognized = match source {
-        Source::Codex => matches!(version, "rollout-v5" | "rollout-v6" | "rollout-v7"),
-        Source::Claude => matches!(version, "rollout-v4" | "claude-v5" | "claude-v6"),
-        _ => false,
-    };
-    if !recognized {
-        // Other legacy cursors only participate in a full replay.
-        return true;
-    }
-    Parser::valid_checkpoint(
-        source,
-        json,
-        cursor.state.starts_with(rollout_cursor_prefix(source)),
-    ) && (source != Source::Codex || codex::valid_proof(cursor, json))
-}
-
-/// Only the adapter owning the cursor can validate its serialized state.
-/// Non-adapter keys belong to library clients of Store::apply_batch.
-pub(crate) fn valid_cursor(key: &str, cursor: &Cursor) -> bool {
-    let Some((name, _)) = key.split_once(':') else {
-        return true;
-    };
-    let Some(source) = Source::ALL.into_iter().find(|s| s.id() == name) else {
-        return true;
-    };
-    if cursor == &Cursor::default() {
-        return true;
-    }
-    match source {
-        Source::Codex | Source::Claude => {
-            if source == Source::Codex
-                && matches!(
-                    cursor.state.as_str(),
-                    "rollout-retired:" | "rollout-review:"
-                )
-            {
-                return true;
-            }
-            if let Some((version, json)) = cursor.state.split_once(':')
-                && (version.starts_with("rollout-") || version.starts_with("claude-"))
-            {
-                let older = matches!(version, "rollout-v1" | "rollout-v2" | "rollout-v3")
-                    || (source == Source::Codex && version == "rollout-v4");
-                if older {
-                    return serde_json::from_str::<serde_json::Value>(json)
-                        .is_ok_and(|v| v.is_object());
-                }
-                if !(cursor.state.starts_with(rollout_cursor_prefix(source))
-                    || (source == Source::Claude && old_claude_state(&cursor.state).is_some())
-                    || (source == Source::Codex && codex::needs_backfill(cursor)))
-                {
-                    return false;
-                }
-                return valid_rollout_cursor(source, cursor);
-            }
-            cursor.state.is_empty()
-                || serde_json::from_str::<serde_json::Value>(&cursor.state)
-                    .is_ok_and(|v| v.is_object())
-        }
-        _ => native::valid_cursor(source, cursor),
-    }
-}
-
-fn rollout_cursor_prefix(source: Source) -> &'static str {
-    if source == Source::Codex {
-        "rollout-v7:"
-    } else {
-        "claude-v6:"
     }
 }
 

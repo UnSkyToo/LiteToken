@@ -5,8 +5,8 @@ use super::{
     analysis::{Dimension, Selection},
     migrations,
 };
-use crate::collect::file_id;
 use crate::domain::Query;
+use crate::ingestion::file_id;
 use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
@@ -262,7 +262,7 @@ fn validate(db: &Connection) -> Result<(), String> {
             state: row.get(2).map_err(db_error)?,
             guard: row.get(3).map_err(db_error)?,
         };
-        if !crate::collect::valid_cursor(
+        if !crate::ingestion::cursor::valid_cursor(
             row.get_ref(0)
                 .map_err(db_error)?
                 .as_str()
