@@ -7,13 +7,26 @@ pub use price::{PriceBasis, PriceError, Rates, UsagePrice};
 /// Stable, source-scoped identifiers. No raw directory is retained. This
 /// is pseudonymization, not encryption of a predictable directory name.
 pub(crate) fn fingerprint(source: Source, kind: &str, value: &str) -> String {
+    fingerprint_parts(source, kind, value.len() as u64, |hash| {
+        hash.write(value.as_bytes())
+    })
+}
+
+pub(crate) fn fingerprint_parts(
+    source: Source,
+    kind: &str,
+    length: u64,
+    write: impl FnOnce(&mut dyn std::hash::Hasher),
+) -> String {
     use siphasher::sip128::{Hasher128, SipHasher24};
     use std::hash::Hasher;
     let mut hash = SipHasher24::new();
-    for part in ["LiteToken-v1", source.id(), kind, value] {
+    for part in ["LiteToken-v1", source.id(), kind] {
         hash.write(&(part.len() as u64).to_le_bytes());
         hash.write(part.as_bytes());
     }
+    hash.write(&length.to_le_bytes());
+    write(&mut hash);
     format!("{:032x}", hash.finish128().as_u128())
 }
 

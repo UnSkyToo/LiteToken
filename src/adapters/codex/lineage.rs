@@ -6,8 +6,8 @@ use super::{
     LogLine, LogPayload, Parser, Source, decode, event_time, fingerprint, open_state, text,
     turn_key,
 };
-use crate::domain::UsageEvent;
-use crate::ingestion::{CodexResponse, Evidence, IngestRecord};
+use crate::ingestion::lineage::{Gaps, Hint, Recovery, Review};
+use crate::ingestion::{Evidence, IngestRecord};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -17,7 +17,7 @@ use std::{
 fn session(s: &str) -> String {
     fingerprint(Source::Codex, "session", s)
 }
-fn uuid(s: &str) -> bool {
+pub(crate) fn uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, c)| match i {
             8 | 13 | 18 | 23 => c == b'-',
@@ -49,46 +49,6 @@ pub(crate) fn ids(path: &Path) -> Option<(&str, &str)> {
     .then_some((thread, rollout))
 }
 
-#[derive(Default)]
-pub(crate) struct Gaps {
-    pub events: BTreeMap<String, BTreeMap<String, UsageEvent>>,
-    pub directories: HashMap<String, String>,
-}
-impl Gaps {
-    fn agrees(&self, id: &str, dir: &str) -> bool {
-        self.directories.get(&session(id)).is_none_or(|d| d == dir)
-    }
-}
-#[derive(Clone)]
-pub(crate) struct Hint {
-    pub event: UsageEvent,
-    pub session: String,
-    pub directory: String,
-    pub kind: i32,
-    pub response: Option<CodexResponse>,
-}
-pub(crate) struct Review {
-    pub directory: String,
-    pub proof: String,
-    pub children: i64,
-}
-#[derive(Default)]
-pub(crate) struct Recovery {
-    pub events: HashMap<String, Hint>,
-    pub reviews: HashMap<String, Review>,
-    duplicates: HashSet<String>,
-}
-impl Recovery {
-    fn insert(&mut self, h: Hint) {
-        let key = &h.event.key;
-        if self.events.remove(key).is_some() {
-            self.duplicates.insert(key.clone());
-        } else if !self.duplicates.contains(key) {
-            self.events.insert(key.clone(), h);
-        }
-    }
-}
-
 struct Thread {
     path: String,
     directory: String,
@@ -107,13 +67,14 @@ struct Bounds {
 #[derive(Default, Hash)]
 pub(crate) struct Projection {
     next: Option<(u64, u64)>,
-    turns: BTreeMap<String, Option<Bounds>>,
+    digest: u128,
 }
 #[derive(Default)]
 pub(crate) struct Index {
     threads: HashMap<String, Thread>,
     parents: HashMap<String, String>,
     projections: HashMap<String, Projection>,
+    turns: Option<rusqlite::Connection>,
 }
 
 fn position(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
@@ -121,91 +82,194 @@ fn position(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
+fn bounds(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bounds> {
+    Ok(Bounds {
+        start: position(r, 0)?,
+        end: position(r, 1)?,
+        from: position(r, 2)?,
+        to: position(r, 3)?,
+        began: r.get(4)?,
+        finished: r.get(5)?,
+    })
+}
+
 impl Index {
-    pub fn read(home: &Path) -> rusqlite::Result<Self> {
-        let state = open_state(&home.join("state_5.sqlite"))?;
+    pub fn read(
+        home: &Path,
+        state: &rusqlite::Connection,
+        logical: &HashSet<&str>,
+        headers: &HashMap<String, Header>,
+        physical: &HashSet<&str>,
+    ) -> rusqlite::Result<Self> {
         let history = open_state(&home.join("thread_history_1.sqlite"))?;
-        state.execute_batch("BEGIN")?;
         history.execute_batch("BEGIN")?;
+        let mut scope = logical.clone();
+        let witnesses: HashSet<_> = headers.values().filter_map(Header::parent).collect();
+        scope.extend(witnesses.iter().copied());
         let mut index = Self::default();
-        let mut query =
-            state.prepare("SELECT id,rollout_path,cwd,created_at,source FROM threads")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let id = row.get_ref(0)?.as_str()?;
-            let path = location(row.get_ref(1)?.as_str()?);
-            let cwd = native_spelling(row.get_ref(2)?.as_str()?);
-            let source = row
-                .get_ref(4)?
-                .as_str_or_null()?
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-            let other = source.is_some_and(|v| v.pointer("/subagent/other").is_some());
-            let directory = fingerprint(Source::Codex, "directory", &cwd);
-            if index
-                .threads
-                .insert(
-                    id.into(),
-                    Thread {
-                        path,
-                        directory,
-                        other,
-                        created: row.get(3)?,
-                    },
-                )
-                .is_some()
-            {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-        }
+        let base = "SELECT id,rollout_path,cwd,created_at,source FROM threads";
+        state.prepare(base)?;
         let mut edges =
             state.prepare("SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges")?;
-        let mut rows = edges.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let parent: String = r.get(1)?;
-            index
-                .parents
-                .entry(id)
-                .and_modify(|p| p.clear())
-                .or_insert(parent);
+        let mut projection=history.prepare("SELECT thread_id,next_rollout_ordinal,next_rollout_byte_offset FROM thread_history_projection_state")?;
+        const COMPLETE: &str = "completed_at IS NOT NULL AND rollout_end_byte_offset IS NOT NULL AND rollout_end_ordinal IS NOT NULL AND rollout_byte_offset IS NOT NULL AND started_at IS NOT NULL";
+        let mut turns=history.prepare(&format!("SELECT thread_id,turn_id,rollout_ordinal,rollout_end_ordinal,rollout_byte_offset,rollout_end_byte_offset,started_at,completed_at
+            FROM thread_turns WHERE {COMPLETE}"))?;
+        if headers.is_empty() {
+            return Ok(index);
         }
-        let mut state=history.prepare("SELECT thread_id,next_rollout_ordinal,next_rollout_byte_offset FROM thread_history_projection_state")?;
-        let mut rows = state.query([])?;
+        let ids: Vec<_> = scope.into_iter().collect();
+        for batch in ids.chunks(512) {
+            let markers = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut query = state.prepare(&format!("{base} WHERE id IN ({markers})"))?;
+            let mut rows = query.query(rusqlite::params_from_iter(batch))?;
+            while let Some(row) = rows.next()? {
+                let id = row.get_ref(0)?.as_str()?;
+                let path = location(row.get_ref(1)?.as_str()?);
+                let cwd = native_spelling(row.get_ref(2)?.as_str()?);
+                let source = row
+                    .get_ref(4)?
+                    .as_str_or_null()?
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+                let other = source.is_some_and(|v| v.pointer("/subagent/other").is_some());
+                let directory = fingerprint(Source::Codex, "directory", &cwd);
+                if index
+                    .threads
+                    .insert(
+                        id.into(),
+                        Thread {
+                            path,
+                            directory,
+                            other,
+                            created: row.get(3)?,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+        }
+        if index.threads.is_empty() {
+            return Ok(index);
+        }
+        let mut rows = edges.query([])?;
+        while let Some(row) = rows.next()? {
+            let child = row.get_ref(0)?.as_str()?;
+            if logical.contains(child) {
+                index
+                    .parents
+                    .entry(child.to_owned())
+                    .and_modify(|p| p.clear())
+                    .or_insert(row.get(1)?);
+            }
+        }
+        let mut rows = projection.query([])?;
         while let Some(r) = rows.next()? {
-            let p = index.projections.entry(r.get::<_, String>(0)?).or_default();
+            let id = r.get_ref(0)?.as_str()?;
+            if !physical.contains(id) && !witnesses.contains(id) {
+                continue;
+            }
+            let p = index.projections.entry(id.to_owned()).or_default();
             if p.next.replace((position(r, 1)?, position(r, 2)?)).is_some() {
                 return Err(rusqlite::Error::InvalidQuery);
             }
         }
-        let mut turns=history.prepare("SELECT thread_id,turn_id,rollout_ordinal,rollout_end_ordinal,rollout_byte_offset,rollout_end_byte_offset,started_at,completed_at
-            FROM thread_turns WHERE completed_at IS NOT NULL AND rollout_end_byte_offset IS NOT NULL
-            AND rollout_end_ordinal IS NOT NULL AND rollout_byte_offset IS NOT NULL AND started_at IS NOT NULL")?;
-        let mut rows = turns.query([])?;
-        let mut seen = HashSet::new();
-        let mut ambiguous = HashSet::new();
-        while let Some(r) = rows.next()? {
-            let p = index.projections.entry(r.get::<_, String>(0)?).or_default();
-            let id = fingerprint(Source::Codex, "turn", r.get_ref(1)?.as_str()?.trim());
-            if !seen.insert(id.clone()) {
-                ambiguous.insert(id.clone());
+        // A valid turn without a projection still vetoes "missing parent".
+        let absent: HashSet<_> = witnesses
+            .into_iter()
+            .filter(|p| index.missing(p) && !logical.contains(p))
+            .collect();
+        let projected = headers.iter().any(|(rid, h)| {
+            h.inherited()
+                && index.threads.contains_key(&h.meta.id)
+                && index.projections.contains_key(rid.as_str())
+        });
+        if absent.is_empty() && !projected {
+            return Ok(index);
+        }
+
+        // Only candidate physical rollouts get turn bounds. Use a private
+        // file-backed B-tree so a single very long history cannot fill RAM.
+        let scratch = rusqlite::Connection::open("")?;
+        scratch.execute_batch("PRAGMA cache_size=-512; PRAGMA journal_mode=OFF;
+          CREATE TABLE turns(k TEXT PRIMARY KEY,rid TEXT,a,b,c,d,e,f,n INTEGER DEFAULT 0) WITHOUT ROWID;
+          BEGIN")?;
+        {
+            let mut insert =
+                scratch.prepare("INSERT OR IGNORE INTO turns VALUES(?,?,?,?,?,?,?,?,0)")?;
+            let mut rows = turns.query([])?;
+            while let Some(r) = rows.next()? {
+                let id = r.get_ref(0)?.as_str()?;
+                if absent.contains(id) {
+                    index.projections.entry(id.to_owned()).or_default();
+                }
+                if !projected || !physical.contains(id) || !index.projections.contains_key(id) {
+                    continue;
+                }
+                let key = fingerprint(Source::Codex, "turn", r.get_ref(1)?.as_str()?.trim());
+                insert.execute(rusqlite::params![
+                    key,
+                    id,
+                    position(r, 2)? as i64,
+                    position(r, 3)? as i64,
+                    position(r, 4)? as i64,
+                    position(r, 5)? as i64,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?
+                ])?;
             }
-            let bounds = Bounds {
-                start: position(r, 2)?,
-                end: position(r, 3)?,
-                from: position(r, 4)?,
-                to: position(r, 5)?,
-                began: r.get(6)?,
-                finished: r.get(7)?,
-            };
-            p.turns
-                .entry(id)
-                .and_modify(|old| *old = None)
-                .or_insert(Some(bounds));
         }
-        for p in index.projections.values_mut() {
-            p.turns.retain(|id, _| !ambiguous.contains(id));
+        if !scratch.prepare("SELECT 1 FROM turns")?.exists([])? {
+            return Ok(index);
         }
+        {
+            // Count all occurrences, including another thread, another
+            // physical copy and whitespace variants of a matching turn.
+            let mut all = history.prepare(&format!(
+                "SELECT turn_id FROM thread_turns WHERE {COMPLETE}"
+            ))?;
+            let mut rows = all.query([])?;
+            let mut mark = scratch.prepare("UPDATE turns SET n=n+1 WHERE k=?")?;
+            while let Some(r) = rows.next()? {
+                mark.execute([fingerprint(
+                    Source::Codex,
+                    "turn",
+                    r.get_ref(0)?.as_str()?.trim(),
+                )])?;
+            }
+        }
+        scratch.execute_batch("DELETE FROM turns WHERE n<>1; COMMIT")?;
+        {
+            use siphasher::sip128::{Hasher128, SipHasher24};
+            use std::hash::Hash;
+            let mut digests = HashMap::new();
+            let mut q = scratch.prepare("SELECT a,b,c,d,e,f,k,rid FROM turns ORDER BY k")?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let hash = digests
+                    .entry(r.get::<_, String>(7)?)
+                    .or_insert_with(SipHasher24::new);
+                (r.get_ref(6)?.as_str()?, bounds(r)?).hash(hash);
+            }
+            for (rid, hash) in digests {
+                index.projections.get_mut(&rid).unwrap().digest = hash.finish128().as_u128();
+            }
+        }
+        index.turns = Some(scratch);
         Ok(index)
+    }
+
+    fn turn(&self, rid: &str, key: &str) -> rusqlite::Result<Option<Bounds>> {
+        use rusqlite::OptionalExtension;
+        let Some(db) = &self.turns else {
+            return Ok(None);
+        };
+        db.prepare_cached("SELECT a,b,c,d,e,f FROM turns WHERE k=?1 AND rid=?2")?
+            .query_row([key, rid], bounds)
+            .optional()
     }
 
     pub fn relevant(&self, id: &str, gaps: &Gaps) -> bool {
@@ -332,8 +396,8 @@ impl Witnesses {
             && m.forked_from_ordinal_exclusive.is_none()
             && m.subagent_history_start_ordinal.is_none()
             && index.parents.get(&m.id).is_none_or(|p| p == parent)
-            && events.values().any(|e| e.timestamp <= child.created)
-            && events.values().any(|e| e.timestamp >= child.created)
+            && events.0 <= child.created
+            && events.1 >= child.created
             && child.directory == *dir
             && gaps.agrees(parent, dir)
             && gaps.agrees(&m.id, dir);
@@ -342,7 +406,7 @@ impl Witnesses {
             if valid { dir.clone() } else { String::new() },
         );
     }
-    pub fn finish(self, gaps: &Gaps, out: &mut Recovery) {
+    pub fn finish(self, out: &mut Recovery) {
         for (parent, children) in self.0 {
             let Some(dir) = children.values().next() else {
                 continue;
@@ -351,27 +415,17 @@ impl Witnesses {
                 continue;
             }
             let sid = session(&parent);
-            let events = &gaps.events[&parent];
+
             let mut proof = String::new();
             for child in children.keys() {
                 proof.push_str(&session(child))
-            }
-            for event in events.values() {
-                proof.push_str(&fingerprint(Source::Codex, "review-event", &event.key));
-                out.insert(Hint {
-                    event: event.clone(),
-                    session: sid.clone(),
-                    directory: dir.clone(),
-                    kind: 6,
-                    response: None,
-                });
             }
             out.reviews.insert(
                 sid,
                 Review {
                     directory: dir.clone(),
                     children: children.len() as i64,
-                    proof: fingerprint(Source::Codex, "review", &proof),
+                    witnesses: proof,
                 },
             );
         }
@@ -423,7 +477,6 @@ impl Segment {
     pub fn signature(
         &self,
         index: &Index,
-        gaps: &Gaps,
         file: &str,
         cursor: &crate::domain::Cursor,
         rid: &str,
@@ -431,14 +484,11 @@ impl Segment {
         use siphasher::sip128::{Hasher128, SipHasher24};
         use std::hash::Hash;
         let mut hash = SipHasher24::new();
-        let meta = &self.header.meta;
         (
             file,
             cursor.offset,
             &cursor.guard,
             index.projections.get(rid)?,
-            gaps.events.get(&meta.id),
-            self.header.parent().and_then(|p| gaps.events.get(p)),
         )
             .hash(&mut hash);
         Some(format!("{:032x}", hash.finish128().as_u128()))
@@ -470,9 +520,9 @@ impl Segment {
         line: &[u8],
         from: u64,
         to: u64,
-        projection: &Projection,
-        gaps: &Gaps,
-    ) {
+        index: &Index,
+        rid: &str,
+    ) -> rusqlite::Result<()> {
         let n = self.header.start.saturating_add(self.ends.len() as u64);
         self.ends.push(to);
         let bytes = if from == 0 {
@@ -483,28 +533,28 @@ impl Segment {
         let Ok(row) = serde_json::from_slice::<LogLine>(bytes) else {
             self.invalid = true;
             self.window = None;
-            return;
+            return Ok(());
         };
         if row.ordinal != Some(n) {
             self.invalid = true;
-            return;
+            return Ok(());
         }
         let Ok(item) = parser.parse_ingest_line(from, line) else {
             self.window = None;
             if row.kind == "session_meta" {
                 self.current = None
             }
-            return;
+            return Ok(());
         };
         if !matches!(
             row.kind.as_str(),
             "session_meta" | "turn_context" | "token_usage_record" | "event_msg"
         ) {
-            return;
+            return Ok(());
         }
         let Ok(Some(payload)) = decode::<LogPayload>(row.payload) else {
             self.window = None;
-            return;
+            return Ok(());
         };
         let meta = &self.header.meta;
         let start = meta.subagent_history_start_ordinal.unwrap_or(0);
@@ -523,53 +573,53 @@ impl Segment {
             {
                 self.mismatched = true;
             }
-            return;
+            return Ok(());
         }
         if n < start {
-            return;
+            return Ok(());
         }
         let Some(thread) = self.current.as_ref() else {
-            return;
+            return Ok(());
         };
         if text(&payload.thread_id).is_some_and(|t| t != thread && t != meta.id) {
             self.window = None;
-            return;
+            return Ok(());
         }
         let Ok(turn) = turn_key(&row) else {
             self.window = None;
-            return;
+            return Ok(());
         };
         let kind = (row.kind.as_str(), text(&payload.kind));
         if matches!(kind, ("event_msg", Some("task_started" | "turn_started"))) {
             self.window = None;
             if let Some(turn) = turn
-                && let Some(Some(b)) = projection.turns.get(&turn)
+                && let Some(b) = index.turn(rid, &turn)?
                 && (b.start, b.from) == (n, from)
                 && b.end > n
                 && b.finished >= b.began
             {
                 self.window = Some(Window {
                     turn,
-                    bounds: *b,
+                    bounds: b,
                     context: false,
                     hints: Vec::new(),
                 })
             }
-            return;
+            return Ok(());
         }
         if row.kind == "turn_context"
             && super::super::directory(Source::Codex, raw).as_ref() != Some(&self.header.directory)
         {
             self.window = None;
             self.mismatched = true;
-            return;
+            return Ok(());
         }
         let Some(w) = self.window.as_mut() else {
-            return;
+            return Ok(());
         };
         if n > w.bounds.end || turn.as_ref().is_some_and(|t| t != &w.turn) {
             self.window = None;
-            return;
+            return Ok(());
         }
         match kind {
             ("turn_context", _) | ("event_msg", Some("user_message")) => {
@@ -583,7 +633,9 @@ impl Segment {
                 "event_msg",
                 Some("task_complete" | "turn_complete" | "turn_completed" | "turn_aborted"),
             ) => {
-                let Some(w) = self.window.take() else { return };
+                let Some(w) = self.window.take() else {
+                    return Ok(());
+                };
                 if turn.is_some()
                     && w.context
                     && (n, to) == (w.bounds.end, w.bounds.to)
@@ -597,16 +649,15 @@ impl Segment {
             }
             ("event_msg", Some("token_count")) | ("token_usage_record", _) if w.context => {
                 let Some(IngestRecord::Usage(item)) = item else {
-                    return;
+                    return Ok(());
                 };
                 let event = item.event;
                 if session_scope(&event.key) != Some(thread)
-                    || gaps.events.get(thread).and_then(|e| e.get(&event.key)) != Some(&event)
                     || !(w.bounds.began..=w.bounds.finished).contains(&event.timestamp)
                     || !event_time(&row.timestamp, &payload.timestamp)
                         .is_ok_and(|t| t.timestamp_millis() >= self.header.created)
                 {
-                    return;
+                    return Ok(());
                 }
                 let response = match item.evidence {
                     Evidence::Codex(r)
@@ -621,7 +672,7 @@ impl Segment {
                         Some(r)
                     }
                     Evidence::Direct if event.key.starts_with("snapshot:") => None,
-                    _ => return,
+                    _ => return Ok(()),
                 };
                 w.hints.push(Hint {
                     event,
@@ -633,6 +684,7 @@ impl Segment {
             }
             _ => {}
         }
+        Ok(())
     }
     pub fn oversized(&mut self) {
         // The previous and following ordinals must still line up. This row
@@ -733,7 +785,8 @@ impl Index {
         segments: &HashMap<String, Segment>,
         gaps: &Gaps,
         out: &mut Recovery,
-    ) {
+        mut matches: impl FnMut(&Hint) -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<()> {
         let mut eligible = Vec::new();
         for head in heads {
             if let Some(kept) = self.retained(head, segments) {
@@ -762,11 +815,12 @@ impl Index {
                     continue;
                 }
                 for hint in &w.hints {
-                    if hint.kind == 4 || agreement {
+                    if (hint.kind == 4 || agreement) && matches(hint)? {
                         out.insert(hint.clone())
                     }
                 }
             }
         }
+        Ok(())
     }
 }

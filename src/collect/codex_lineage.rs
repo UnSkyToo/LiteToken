@@ -7,38 +7,102 @@ use super::{
 };
 use crate::adapters::{
     Parser,
-    codex::lineage::{Gaps, Header, Index, Recovery, Segment, Witnesses, ids},
+    codex::{
+        inference::Registry,
+        lineage::{Header, Index, Segment, Witnesses, ids, uuid},
+        open_state,
+    },
 };
 use crate::domain::{Cursor, Source};
+use crate::ingestion::lineage::Recovery;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) type LineageCache = HashMap<String, Segment>;
 
+pub(super) enum Evidence {
+    Missing,
+    Suspended,
+    Ready(Box<Index>, HashMap<String, Header>),
+}
+
+// One short state snapshot supplies both passes. Never follow a registry
+// path. A candidate must also have a committed and verifiable local header.
+pub(super) fn indexes(
+    store: &Store,
+    configured: &str,
+    files: &[RolloutPath],
+) -> rusqlite::Result<(Option<Registry>, Evidence)> {
+    let Some(home) = codex_home(configured) else {
+        return Ok((None, Evidence::Missing));
+    };
+    let unavailable = |e: rusqlite::Error| {
+        let missing = ["state_5.sqlite", "thread_history_1.sqlite"]
+            .iter()
+            .any(|name| matches!(home.join(name).try_exists(), Ok(false)));
+        if missing || matches!(e, rusqlite::Error::InvalidQuery) {
+            Evidence::Missing
+        } else {
+            Evidence::Suspended
+        }
+    };
+    let state = match open_state(&home.join("state_5.sqlite")).and_then(|db| {
+        db.execute_batch("BEGIN")?;
+        Ok(db)
+    }) {
+        Ok(db) => db,
+        Err(e) => return Ok((None, unavailable(e))),
+    };
+    let registry = Registry::read(&state, files.iter().map(|f| f.path.as_path())).ok();
+    if matches!(home.join("thread_history_1.sqlite").try_exists(), Ok(false)) {
+        return Ok((registry, Evidence::Missing));
+    }
+    let mut headers = HashMap::new();
+    let mut logical = HashSet::new();
+    let mut physical = HashSet::new();
+    let mut possible = false;
+    for file in files {
+        if let Some((sid, rid)) = ids(&file.path) {
+            logical.insert(sid);
+            physical.insert(rid);
+            if let Some(cursor) = store.cursor(&file.key)?
+                && let Ok(h) = header(file, &cursor, sid)
+            {
+                if !possible && (h.inherited() || h.parent().is_some()) {
+                    possible = store.codex_scope_exists(sid)?;
+                    if !possible && let Some(parent) = h.parent().filter(|p| uuid(p)) {
+                        possible = store.codex_scope_exists(parent)?;
+                    }
+                }
+                headers.insert(rid.to_owned(), h);
+            }
+        }
+    }
+    // Without even one matching event, no supplemental inference can be
+    // published. Still open both indexes to distinguish loss from lockout.
+    if !possible {
+        headers.clear();
+    }
+    let evidence = match Index::read(&home, &state, &logical, &headers, &physical) {
+        Ok(index) => Evidence::Ready(Box::new(index), headers),
+        Err(e) => unavailable(e),
+    };
+    Ok((registry, evidence))
+}
+
 pub(super) fn sync(
     store: &mut Store,
-    configured: &str,
+    evidence: Evidence,
     files: &[RolloutPath],
     cache: &mut LineageCache,
     mut progress: impl FnMut(),
 ) -> rusqlite::Result<()> {
     let mut previous = std::mem::take(cache);
     let mut out = Recovery::default();
-    let Some(home) = codex_home(configured) else {
-        return store.replace_recovery(out);
+    let (index, headers) = match evidence {
+        Evidence::Missing => return store.replace_recovery(out),
+        Evidence::Suspended => return store.suspend_recovery(),
+        Evidence::Ready(i, h) => (i, h),
     };
-    let index = match Index::read(&home) {
-        Ok(index) => index,
-        Err(error) => {
-            let missing = ["state_5.sqlite", "thread_history_1.sqlite"]
-                .iter()
-                .any(|name| matches!(home.join(name).try_exists(), Ok(false)));
-            if missing || matches!(error, rusqlite::Error::InvalidQuery) {
-                return store.replace_recovery(out);
-            }
-            return store.suspend_recovery();
-        }
-    };
-    let gaps = store.codex_gaps()?;
     let mut catalog = HashMap::new();
     let mut logical = HashSet::new();
     for file in files {
@@ -50,39 +114,46 @@ pub(super) fn sync(
                 .or_insert(Some((sid, file)));
         }
     }
-    let missing: HashSet<_> = gaps
-        .events
-        .keys()
-        .map(String::as_str)
-        .filter(|s| index.missing(s) && !logical.contains(s))
-        .collect();
+    let mut candidates = HashSet::new();
+    let mut selected = Vec::new();
+    for (&rid, &entry) in &catalog {
+        let (Some((sid, file)), Some(header)) = (entry, headers.get(rid)) else {
+            continue;
+        };
+        if !index.current(sid, &file.path) {
+            continue;
+        }
+        let witness = index.possible_witness(sid)
+            && header
+                .parent()
+                .is_some_and(|p| uuid(p) && index.missing(p) && !logical.contains(p));
+        if !witness && (!header.inherited() || index.projection(rid).is_none()) {
+            continue;
+        }
+        candidates.insert(sid);
+        if let Some(parent) = header.parent().filter(|p| uuid(p)) {
+            candidates.insert(parent);
+        }
+        selected.push((rid, sid, header, witness));
+    }
+    // Dependencies may contain a different parent than the latest head.
+    if selected.iter().any(|(_, _, h, _)| h.inherited()) {
+        for h in headers.values() {
+            if let Some(p) = h.parent().filter(|p| uuid(p)) {
+                candidates.insert(p);
+            }
+        }
+    }
+    let gaps = store.codex_gaps(&candidates)?;
     let mut witnesses = Witnesses::default();
     let mut heads = Vec::new();
     let mut pending = Vec::new();
     let mut segments = HashMap::new();
-    for (&rid, &entry) in &catalog {
-        let Some((sid, file)) = entry else { continue };
-        if !index.current(sid, &file.path) {
-            continue;
+    for (rid, sid, header, witness) in selected {
+        if witness {
+            witnesses.observe(header, &index, &gaps);
         }
-        let candidate = index.relevant(sid, &gaps);
-        // A later child with a different path can veto an old suggestion
-        // even when its creation falls outside the original date range.
-        let witness = !missing.is_empty() && index.possible_witness(sid);
-        if !candidate && !witness {
-            continue;
-        }
-        progress();
-        let Some(cursor) = store.cursor(&file.key)? else {
-            continue;
-        };
-        let Ok(header) = header(file, &cursor, sid) else {
-            continue;
-        };
-        if witness && header.parent().is_some_and(|p| missing.contains(p)) {
-            witnesses.observe(&header, &index, &gaps);
-        }
-        if candidate && header.inherited() {
+        if header.inherited() && index.relevant(sid, &gaps) {
             heads.push(rid.to_owned());
             pending.push(rid.to_owned());
         }
@@ -105,11 +176,10 @@ pub(super) fn sync(
             let Some(mark) = File::open(&file.path).ok().as_ref().and_then(change::stamp) else {
                 return false;
             };
-            part.signature(&index, &gaps, &mark, &cursor, &rid)
+            part.signature(&index, &mark, &cursor, &rid)
                 .is_some_and(|s| change::reusable(saved, &s))
         });
-        if let Some(part) = saved.or_else(|| scan(file, &cursor, &index, &gaps, &mut progress).ok())
-        {
+        if let Some(part) = saved.or_else(|| scan(file, &cursor, &index, &mut progress).ok()) {
             if let Some(base) = part.base() {
                 pending.push(base.to_owned())
             }
@@ -117,8 +187,10 @@ pub(super) fn sync(
         }
         progress();
     }
-    index.resolve(&heads, &segments, &gaps, &mut out);
-    witnesses.finish(&gaps, &mut out);
+    index.resolve(&heads, &segments, &gaps, &mut out, |hint| {
+        store.matches_gap(hint)
+    })?;
+    witnesses.finish(&mut out);
     store.replace_recovery(out)?;
     // Bound the worker's idle cache. Dropping any part only costs a reread.
     let mut budget = 4 * 1024 * 1024usize;
@@ -165,7 +237,6 @@ fn scan(
     entry: &RolloutPath,
     cursor: &Cursor,
     index: &Index,
-    gaps: &Gaps,
     progress: &mut impl FnMut(),
 ) -> Result<Segment, ScanError> {
     let (sid, rid) = ids(&entry.path).ok_or(ScanError::File)?;
@@ -196,7 +267,7 @@ fn scan(
         if oversized {
             part.oversized()
         } else {
-            part.observe(&mut parser, &bytes, from, offset, projection, gaps)
+            part.observe(&mut parser, &bytes, from, offset, index, rid)?
         }
         if offset - last >= super::BATCH_BYTES {
             progress();
@@ -219,7 +290,7 @@ fn scan(
     }
     if change::stamp(&file).as_ref() == Some(&before) {
         part.stamp = part
-            .signature(index, gaps, &before, cursor, rid)
+            .signature(index, &before, cursor, rid)
             .map(|s| change::verified(&s));
     }
     Ok(part)

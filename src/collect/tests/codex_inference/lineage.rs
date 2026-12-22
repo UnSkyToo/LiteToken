@@ -439,3 +439,100 @@ fn fake_usage(parent: &str, n: i64) -> crate::domain::UsageEvent {
         revision: None,
     }
 }
+
+#[test]
+fn a_turn_without_projection_vetoes_missing_parent_and_restores_on_removal() {
+    let (mut f, db) = setup();
+    let mut h = header(S, 0);
+    h["payload"]["parent_thread_id"] = json!(P);
+    h["payload"]["session_id"] = json!(P);
+    h["payload"]["source"] = json!({"subagent":{"other":"synthetic"}});
+    fs::write(register(&f, S, S), lines(&[h])).unwrap();
+    let mut events: Vec<_> = (-520..=520).map(|n| fake_usage(P, n)).collect();
+    events.extend((0..512).map(|n| fake_usage(T, n)));
+    f.store
+        .apply_batch("fixture", &Cursor::default(), &events)
+        .unwrap();
+    let reviews = |f: &Fixture| {
+        let r = ReportReader::open(&f.db()).unwrap();
+        let q = Query::default();
+        let (version, _) = r
+            .report_interruptible(&q, false, || false)
+            .unwrap()
+            .unwrap();
+        r.analysis(
+            &q,
+            version,
+            &Selection {
+                review: true,
+                ..directories()
+            },
+            || false,
+        )
+        .unwrap()
+        .unwrap()
+        .reviews
+    };
+    f.sync();
+    let before = reviews(&f);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].records, 1041);
+    let mut keys = events[..1041].iter().map(|e| &e.key).collect::<Vec<_>>();
+    keys.sort();
+    let mut proof = crate::domain::fingerprint(Source::Codex, "session", S);
+    for key in keys {
+        proof.push_str(&crate::domain::fingerprint(
+            Source::Codex,
+            "review-event",
+            key,
+        ));
+    }
+    let usage = Connection::open(f.db()).unwrap();
+    let stored: String = usage
+        .query_row("SELECT proof FROM codex_review", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        stored,
+        crate::domain::fingerprint(Source::Codex, "review", &proof)
+    );
+    db.execute(
+        "INSERT INTO thread_turns VALUES(?,'unique',1,2,3,4,5,6)",
+        [P],
+    )
+    .unwrap();
+    f.sync();
+    assert!(reviews(&f).is_empty());
+    db.execute("DELETE FROM thread_turns", []).unwrap();
+    f.sync();
+    assert_eq!(reviews(&f), before);
+}
+
+#[test]
+#[ignore = "large synthetic Codex index and gap benchmark"]
+fn unrelated_history_does_not_materialize_projections_or_gaps() {
+    let (mut f, db) = setup();
+    db.execute_batch("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<200000)
+        INSERT INTO thread_turns SELECT printf('other-%d',i),printf('turn-%d',i),1,2,3,4,5,6 FROM ids").unwrap();
+    for first in (0..250000).step_by(500) {
+        let events = (first..first + 500)
+            .map(|n| fake_usage(P, n))
+            .collect::<Vec<_>>();
+        f.store
+            .apply_batch("fixture", &Cursor::default(), &events)
+            .unwrap();
+    }
+    for discovered in [false, true] {
+        if discovered {
+            fs::write(register(&f, S, S), lines(&[header(S, 0)])).unwrap();
+        }
+        let mut cache = LineageCache::default();
+        cached(&mut f, &mut cache);
+        let timer = std::time::Instant::now();
+        cached(&mut f, &mut cache);
+        eprintln!(
+            "codex gaps=250000 unrelated_turns=200000 discovered={discovered} unchanged(us)={}",
+            timer.elapsed().as_micros()
+        );
+        assert!(cache.is_empty());
+    }
+}

@@ -1,9 +1,9 @@
 //! Rebuildable, file-scoped evidence. Neither the session rule nor the
 //! direct attribution writer reads these rows as confirmed usage.
 use super::{Store, UsageBatch, rollouts::read_rollout_event};
-use crate::adapters::codex::inference::Proof;
 use crate::domain::{Source, UsageEvent};
 use crate::ingestion::CodexResponse;
+use crate::ingestion::lineage::Proof;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 

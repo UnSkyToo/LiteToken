@@ -30,7 +30,9 @@ pub(crate) fn index_name(line: &[u8]) -> Option<(String, String)> {
     Some((entry.id, entry.thread_name))
 }
 
-fn open_state(path: &std::path::Path) -> rusqlite::Result<crate::external_db::ExternalDb> {
+pub(crate) fn open_state(
+    path: &std::path::Path,
+) -> rusqlite::Result<crate::external_db::ExternalDb> {
     let db = crate::external_db::open(path)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-512;")?;

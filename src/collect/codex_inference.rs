@@ -1,26 +1,26 @@
 //! Optional evidence pass. It can only annotate events already committed by
 //! the normal importer. Never advance or rewind the usage cursor here.
+use super::staging::Spool;
 use super::{
     BufReader, File, READ_BUFFER, Read, RolloutKind, RolloutPath, ScanError, SourceStats,
-    archive_decoder, archive_stamp, change, guard, read_line, time_stamp, titles::codex_home,
+    archive_decoder, archive_stamp, change, guard, read_line, time_stamp,
 };
 use crate::adapters::{
     Parser,
     codex::inference::{Owner, Registry, Tracker},
 };
 use crate::domain::{Cursor, Source, fingerprint};
-use crate::store::{Store, UsageBatch};
+use crate::ingestion::lineage::Proof;
+use crate::store::Store;
 
 pub(super) fn sync(
     store: &mut Store,
-    configured: &str,
+    registry: Option<Registry>,
     files: &[RolloutPath],
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
     let mut cached = store.codex_inference_files()?;
-    let registry =
-        codex_home(configured).and_then(|home| Registry::read(&home.join("state_5.sqlite")).ok());
     if registry.is_none() && cached.is_empty() {
         return Ok(());
     }
@@ -98,37 +98,46 @@ fn refresh(
         return Ok(());
     }
     let meta = file.metadata()?;
-    let batch = store.begin_batch()?;
-    let added = match entry.kind {
+    let mut staged = Spool::default();
+    let verified = match entry.kind {
         RolloutKind::Plain => {
             let mut reader = BufReader::with_capacity(READ_BUFFER, &file);
-            let added = scan(&batch, entry, owner, cursor, &mut reader, progress)?;
+            let verified = scan(&mut staged, entry, owner, cursor, &mut reader, progress)?;
             if guard(&mut reader, cursor.offset, meta.created().ok())? != cursor.guard {
                 return Err(ScanError::File);
             }
-            added
+            verified
         }
         RolloutKind::Compressed => {
             let decoder = archive_decoder(&file, meta.len())?;
             let mut reader = BufReader::with_capacity(READ_BUFFER, decoder);
-            let added = scan(&batch, entry, owner, cursor, &mut reader, progress)?;
+            let verified = scan(&mut staged, entry, owner, cursor, &mut reader, progress)?;
             if read_line(&mut reader, &mut Vec::new(), u64::MAX)?.is_some()
                 || format!("zstd:complete:{}", archive_stamp(&file)?) != cursor.guard
             {
                 return Err(ScanError::File);
             }
-            added
+            verified
         }
     };
     if stamp(&file)? != before {
         return Err(ScanError::File);
+    }
+    let batch = store.begin_batch()?;
+    let mut added = false;
+    staged.replay(|proof: Proof| {
+        added |= batch.codex_proof(proof)?;
+        Ok(())
+    })?;
+    if !verified {
+        batch.reject_staged_agents()?;
     }
     batch.commit_inference(Some((&entry.key, &signature)), added)?;
     Ok(())
 }
 
 fn scan(
-    batch: &UsageBatch<'_>,
+    staged: &mut Spool,
     entry: &RolloutPath,
     owner: Option<&Owner>,
     cursor: &Cursor,
@@ -140,7 +149,6 @@ fn scan(
     let mut line = Vec::new();
     let mut offset = 0;
     let mut last = 0;
-    let mut changed = false;
     while let Some((len, oversized)) = read_line(reader, &mut line, cursor.offset - offset)? {
         let at = offset;
         offset += len;
@@ -162,14 +170,11 @@ fn scan(
             &line
         };
         if let Some(proof) = tracker.observe(&parser, owner, bytes, item) {
-            changed |= batch.codex_proof(proof)?;
+            staged.push(&proof)?;
         }
     }
     if offset != cursor.offset {
         return Err(ScanError::File);
     }
-    if !tracker.agent_verified() {
-        batch.reject_staged_agents()?;
-    }
-    Ok(changed)
+    Ok(tracker.agent_verified())
 }

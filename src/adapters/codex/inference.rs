@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::{LogLine, LogPayload, Parser, Source, decode, fingerprint, open_state, text, turn_key};
+use super::{LogLine, LogPayload, Parser, Source, decode, fingerprint, text, turn_key};
 use crate::domain::UsageEvent;
-use crate::ingestion::{CodexResponse, Evidence, IngestRecord};
+use crate::ingestion::{Evidence, IngestRecord};
 
 fn digest(kind: &str, value: &str) -> String {
     fingerprint(Source::Codex, kind, value)
@@ -53,55 +53,109 @@ impl Owner {
 pub(crate) struct Registry(HashMap<String, Option<Owner>>);
 
 impl Registry {
-    pub(crate) fn read(path: &Path) -> rusqlite::Result<Self> {
-        let db = open_state(path)?;
-        db.execute_batch("BEGIN")?;
+    pub(crate) fn read<'a>(
+        db: &rusqlite::Connection,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> rusqlite::Result<Self> {
+        let wanted: HashSet<_> = paths.filter_map(Path::to_str).map(location).collect();
         let mut threads = HashMap::new();
         let mut invalid = HashSet::new();
-        let mut query = db.prepare(
-            "SELECT id,rollout_path,created_at,cwd FROM threads
-             WHERE typeof(id)='text' AND id<>'' AND typeof(rollout_path)='text'
-             AND rollout_path<>'' AND typeof(created_at)='integer'",
-        )?;
+        let valid = "typeof(id)='text' AND id<>'' AND typeof(rollout_path)='text'
+             AND rollout_path<>'' AND typeof(created_at)='integer'";
+        // A path cannot be looked up by a textual equality predicate: Windows
+        // spelling, separators and compression suffixes are significant here.
+        let mut query = db.prepare(&format!(
+            "SELECT id,rollout_path FROM threads WHERE {valid}"
+        ))?;
+        if wanted.is_empty() {
+            return Ok(Self(HashMap::new()));
+        }
         let mut rows = query.query([])?;
+        let mut matched = HashMap::new();
         while let Some(row) = rows.next()? {
-            let session = digest("session", row.get_ref(0)?.as_str()?);
-            let thread = Thread {
-                path: location(row.get_ref(1)?.as_str()?),
-                created: row.get(2)?,
-                cwd: row
-                    .get_ref(3)?
-                    .as_str()
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| digest("directory", &native_spelling(s))),
-            };
-            if threads.insert(session.clone(), thread).is_some() {
-                invalid.insert(session);
+            let path = location(row.get_ref(1)?.as_str()?);
+            if wanted.contains(&path) {
+                matched
+                    .entry(path)
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(row.get::<_, String>(0)?));
             }
         }
+        drop(rows);
+        let ids: HashSet<_> = matched.values().flatten().cloned().collect();
         let mut parents = HashMap::new();
-        if let Ok(mut edges) =
-            db.prepare("SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges")
+        let mut targets = ids.clone();
+        if !ids.is_empty()
+            && let Ok(mut edges) =
+                db.prepare("SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges")
         {
-            let mut rows = edges.query([])?;
+            // Only retain one hop. A duplicate edge of a parent invalidates
+            // that parent's testimony even if its own log is offline.
+            for pass in 0..2 {
+                let mut rows = edges.query([])?;
+                while let Some(row) = rows.next()? {
+                    let child = row.get_ref(0)?.as_str()?;
+                    if (pass == 0) != ids.contains(child) || !targets.contains(child) {
+                        continue;
+                    }
+                    let parent = row.get_ref(1)?.as_str()?;
+                    if child == parent
+                        || parents
+                            .insert(child.to_owned(), parent.to_owned())
+                            .is_some()
+                    {
+                        invalid.insert(child.to_owned());
+                    }
+                }
+                if pass == 0 {
+                    targets.extend(
+                        parents
+                            .iter()
+                            .filter(|(id, _)| !invalid.contains(*id))
+                            .map(|(_, parent)| parent.clone()),
+                    );
+                    if targets.len() == ids.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        let keys: Vec<_> = targets.iter().collect();
+        for chunk in keys.chunks(512) {
+            let markers = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut query=db.prepare(&format!("SELECT id,rollout_path,created_at,cwd FROM threads WHERE {valid} AND id IN ({markers})"))?;
+            let mut rows = query.query(rusqlite::params_from_iter(chunk))?;
             while let Some(row) = rows.next()? {
-                let child = digest("session", row.get_ref(0)?.as_str()?);
-                let parent = digest("session", row.get_ref(1)?.as_str()?);
-                if child == parent || parents.insert(child.clone(), parent).is_some() {
-                    invalid.insert(child);
+                let id = row.get::<_, String>(0)?;
+                let thread = Thread {
+                    path: location(row.get_ref(1)?.as_str()?),
+                    created: row.get(2)?,
+                    cwd: row
+                        .get_ref(3)?
+                        .as_str()
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| digest("directory", &native_spelling(s))),
+                };
+                if threads.insert(id.clone(), thread).is_some() {
+                    invalid.insert(id);
                 }
             }
         }
         let mut owners = HashMap::new();
-        for (session, thread) in &threads {
-            let agent = parents.get(session).and_then(|parent| {
+        for (id, thread) in &threads {
+            if matched.get(&thread.path).and_then(Option::as_ref) != Some(id) {
+                continue;
+            }
+            let agent = parents.get(id).and_then(|parent| {
                 let cwd = thread.cwd.as_ref()?;
                 (!invalid.contains(parent) && threads.get(parent)?.cwd.as_ref() == Some(cwd))
-                    .then(|| (parent.clone(), cwd.clone()))
+                    .then(|| (digest("session", parent), cwd.clone()))
             });
-            let owner = (!invalid.contains(session)).then(|| Owner {
-                session: session.clone(),
+            let owner = (!invalid.contains(id)).then(|| Owner {
+                session: digest("session", id),
                 created: thread.created,
                 agent,
             });
@@ -118,27 +172,7 @@ impl Registry {
     }
 }
 
-pub(crate) enum Proof {
-    Context {
-        session: String,
-        turn: String,
-        directory: String,
-    },
-    Closed {
-        session: String,
-        turn: String,
-        directory: String,
-        snapshots: Vec<UsageEvent>,
-    },
-    Agent {
-        session: String,
-        parent: String,
-        directory: String,
-        event: Box<UsageEvent>,
-        response: CodexResponse,
-    },
-}
-
+use crate::ingestion::lineage::Proof;
 struct Window {
     turn: String,
     last: u64,

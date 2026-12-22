@@ -149,11 +149,12 @@ pub(crate) fn synchronize_cached(
             stats.conflicts = store.claude_conflicts()?;
         } else if source == Source::Codex {
             stats.conflicts = store.codex_replay_conflicts()?;
-            codex_inference::sync(store, &paths.codex, &files, stats, &mut report)?;
+            let (registry, index) = codex_lineage::indexes(store, &paths.codex, &files)?;
+            codex_inference::sync(store, registry, &files, stats, &mut report)?;
             if verify_contents {
                 lineage.clear()
             }
-            codex_lineage::sync(store, &paths.codex, &files, lineage, || report(stats))?;
+            codex_lineage::sync(store, index, &files, lineage, || report(stats))?;
         }
     }
     Ok(result)

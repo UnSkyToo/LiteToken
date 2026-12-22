@@ -6,8 +6,8 @@ use super::{
     read,
     rollouts::read_rollout_event,
 };
-use crate::adapters::codex::lineage::{Gaps, Recovery, session_scope};
 use crate::domain::{ReportVersion, Source, fingerprint};
+use crate::ingestion::lineage::{Gaps, Hint, Recovery};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub(super) const SCHEMA: &str = "
@@ -49,51 +49,111 @@ pub(super) const DIRECTORIES: &str = "
     AND (session_key IS NULL OR session_key=recovered_session)";
 
 impl Store {
-    pub(crate) fn codex_gaps(&self) -> rusqlite::Result<Gaps> {
+    pub(crate) fn codex_scope_exists(&self, id: &str) -> rusqlite::Result<bool> {
+        let mut exists=self.connection.prepare_cached(
+            "SELECT 1 FROM usage_events WHERE source='codex' AND event_key>?1 AND event_key<?2 LIMIT 1")?;
+        for kind in ["response", "snapshot"] {
+            if exists.exists([format!("{kind}:36:{id}:"), format!("{kind}:36:{id};")])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // Build only a private key set, never copies of the historical events.
+    // Prefix intervals are disjoint and use the (source,event_key) primary key.
+    pub(crate) fn codex_gaps(
+        &self,
+        ids: &std::collections::HashSet<&str>,
+    ) -> rusqlite::Result<Gaps> {
         let mut gaps = Gaps::default();
-        let mut stmt=self.connection.prepare(&format!(
-            "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
-                cache_read_tokens,cache_write_tokens,cache_write_extended_tokens,session_key
-             FROM usage_events LEFT JOIN event_attribution USING(source,event_key)
-             {SINGLE_DIRECTORY} {EXTRA_DIRECTORIES}
-             WHERE source='codex' AND directory_key IS NULL AND sole_directory IS NULL AND hint_directory IS NULL"))?;
+        if ids.is_empty() {
+            return Ok(gaps);
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS temp.lineage_keys;
+             CREATE TEMP TABLE lineage_keys(sid TEXT,k TEXT,PRIMARY KEY(sid,k)) WITHOUT ROWID;
+             CREATE TEMP TABLE lineage_ranges(scope TEXT,sid TEXT,lo TEXT,hi TEXT);
+             CREATE TEMP TABLE lineage_sessions(sid TEXT PRIMARY KEY) WITHOUT ROWID;",
+        )?;
+        for id in ids {
+            let sid = fingerprint(Source::Codex, "session", id);
+            tx.prepare_cached("INSERT OR IGNORE INTO lineage_sessions VALUES(?)")?
+                .execute([&sid])?;
+            for kind in ["response", "snapshot"] {
+                let prefix = format!("{kind}:36:{id}");
+                tx.prepare_cached("INSERT INTO lineage_ranges VALUES(?,?,?,?)")?
+                    .execute(params![id, sid, format!("{prefix}:"), format!("{prefix};")])?;
+            }
+        }
+        let mut stmt=tx.prepare(&format!("SELECT scope,sid,event_key,timestamp,session_key
+            FROM lineage_ranges CROSS JOIN usage_events LEFT JOIN event_attribution USING(source,event_key)
+            {SINGLE_DIRECTORY} {EXTRA_DIRECTORIES}
+            WHERE source='codex' AND event_key>lo AND event_key<hi AND directory_key IS NULL AND sole_directory IS NULL AND hint_directory IS NULL"))?;
         let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let Some(scope) = session_scope(r.get_ref(0)?.as_str()?) else {
-                continue;
-            };
-            let session = fingerprint(Source::Codex, "session", scope);
-            if r.get_ref(9)?
+        let mut insert = tx.prepare("INSERT INTO lineage_keys VALUES(?1,?2)")?;
+        while let Some(row) = rows.next()? {
+            let scope = row.get_ref(0)?.as_str()?;
+            let session = row.get_ref(1)?.as_str()?;
+            if row
+                .get_ref(4)?
                 .as_str_or_null()?
                 .is_some_and(|s| s != session)
             {
-                gaps.directories.insert(session, String::new());
+                gaps.directories.insert(session.to_owned(), String::new());
                 continue;
             }
-            let event = read_rollout_event(Source::Codex, r)?;
-            gaps.events
-                .entry(scope.to_owned())
-                .or_default()
-                .insert(event.key.clone(), event);
+            let timestamp = row.get::<_, i64>(3)?;
+            if let Some((first, last)) = gaps.events.get_mut(scope) {
+                *first = (*first).min(timestamp);
+                *last = (*last).max(timestamp);
+            } else {
+                gaps.events.insert(scope.to_owned(), (timestamp, timestamp));
+            }
+            insert.execute([session, row.get_ref(2)?.as_str()?])?;
         }
-        let mut stmt = self.connection.prepare(
-            "SELECT session_key,directory_key FROM codex_directory_context
-             UNION SELECT session_key,directory_key FROM codex_turn_context
-             UNION SELECT session_key,directory_key FROM event_attribution
-              WHERE source='codex' AND session_key<>'' AND directory_key IS NOT NULL",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let dir = r.get_ref(1)?.as_str()?;
-            let old = gaps
-                .directories
-                .entry(r.get(0)?)
-                .or_insert_with(|| dir.to_owned());
-            if old != dir {
-                old.clear()
+        drop(rows);
+        drop(stmt);
+        drop(insert);
+        {
+            let mut stmt=tx.prepare("SELECT session_key,min(directory_key),max(directory_key) FROM (
+              SELECT session_key,directory_key FROM codex_directory_context WHERE session_key IN lineage_sessions
+              UNION ALL SELECT session_key,directory_key FROM codex_turn_context WHERE session_key IN lineage_sessions
+              UNION ALL SELECT session_key,directory_key FROM event_attribution
+              WHERE source='codex' AND session_key<>'' AND directory_key IS NOT NULL AND session_key IN lineage_sessions
+            ) GROUP BY session_key")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let directory: String = r.get(1)?;
+                gaps.directories.entry(r.get(0)?).or_insert(
+                    if r.get_ref(2)?.as_str()? == directory {
+                        directory
+                    } else {
+                        String::new()
+                    },
+                );
             }
         }
+        tx.execute_batch("DROP TABLE temp.lineage_ranges; DROP TABLE temp.lineage_sessions;")?;
+        tx.commit()?;
         Ok(gaps)
+    }
+
+    pub(crate) fn matches_gap(&self, hint: &Hint) -> rusqlite::Result<bool> {
+        let event = self
+            .connection
+            .prepare_cached(
+                "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
+             cache_read_tokens,cache_write_tokens,cache_write_extended_tokens
+             FROM usage_events WHERE source='codex' AND event_key=?1
+             AND EXISTS(SELECT 1 FROM lineage_keys WHERE sid=?2 AND k=?1)",
+            )?
+            .query_row([&hint.event.key, &hint.session], |r| {
+                read_rollout_event(Source::Codex, r)
+            })
+            .optional()?;
+        Ok(event.as_ref() == Some(&hint.event))
     }
 
     // An unreadable index cannot prove a directory, nor can it contradict
@@ -139,6 +199,43 @@ impl Store {
                 .execute(params![key, hint.session, hint.directory, hint.kind])?;
         }
         for (session, review) in recovery.reviews {
+            let count: i64 = tx.query_row(
+                "SELECT count(*) FROM lineage_keys WHERE sid=?1",
+                [&session],
+                |r| r.get(0),
+            )?;
+            let mut stmt =
+                tx.prepare_cached("SELECT k FROM lineage_keys WHERE sid=?1 ORDER BY k")?;
+            let mut rows = stmt.query([&session])?;
+            // Exactly the original byte framing and sorted order. Stream even
+            // a very large parent receipt without retaining its event keys.
+            let mut complete = Ok(());
+            let proof = crate::domain::fingerprint_parts(
+                Source::Codex,
+                "review",
+                review.witnesses.len() as u64 + count as u64 * 32,
+                |hash| {
+                    hash.write(review.witnesses.as_bytes());
+                    complete = (|| -> rusqlite::Result<()> {
+                        while let Some(row) = rows.next()? {
+                            hash.write(
+                                fingerprint(
+                                    Source::Codex,
+                                    "review-event",
+                                    row.get_ref(0)?.as_str()?,
+                                )
+                                .as_bytes(),
+                            );
+                        }
+                        Ok(())
+                    })();
+                },
+            );
+            complete?;
+            tx.prepare_cached(
+                "INSERT INTO next_recovery SELECT k,sid,?2,6 FROM lineage_keys WHERE sid=?1",
+            )?
+            .execute([&session, &review.directory])?;
             // Approval is scoped to exactly this set of events and witnesses.
             tx.prepare_cached(
                 "INSERT INTO next_reviews SELECT ?1,?2,?3,?4,EXISTS(
@@ -147,12 +244,7 @@ impl Store {
                 UNION ALL SELECT 1 FROM codex_suspended_reviews WHERE session_key=?1
                   AND directory_key=?2 AND proof=?3 AND children=?4)",
             )?
-            .execute(params![
-                session,
-                review.directory,
-                review.proof,
-                review.children
-            ])?;
+            .execute(params![session, review.directory, proof, review.children])?;
         }
         let changed: bool = tx.query_row(
             "SELECT
@@ -173,7 +265,7 @@ impl Store {
         }
         tx.execute_batch(
             "DELETE FROM codex_suspended_reviews;
-            DROP TABLE temp.next_recovery; DROP TABLE temp.next_reviews;",
+            DROP TABLE temp.next_recovery; DROP TABLE temp.next_reviews; DROP TABLE IF EXISTS temp.lineage_keys;",
         )?;
         batch.commit_inference(None, changed)
     }

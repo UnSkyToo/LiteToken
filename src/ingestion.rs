@@ -5,6 +5,7 @@ use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 pub(crate) mod cursor;
 mod file_id;
 pub(crate) mod gemini;
+pub(crate) mod lineage;
 pub(crate) use file_id::file_id;
 
 // Preserve the format tier ahead of the observation time in the stored revision.
