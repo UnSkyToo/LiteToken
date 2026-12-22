@@ -104,3 +104,56 @@ fn old_opencode_json_uses_full_digest_for_same_mtime_edits() {
         assert_eq!(collect(Source::OpenCode, &file, &mut store).changes, 0);
     }
 }
+
+#[test]
+fn late_model_switch_never_advances_a_verified_antigravity_steps_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.jsonl");
+    let new = dir.path().join("new.jsonl");
+    let db = dir.path().join("usage.db");
+    let step = |n| {
+        json!({"type":"PLANNER_RESPONSE","status":"DONE","session_id":"s","step_index":2,
+        "created_at":"2026-12-02T03:00:00Z","input_tokens":n,"output_tokens":0})
+    };
+    let switch = |id: &str| {
+        json!({"type":"USER_INPUT","session_id":id,"step_index":1,
+        "content":"</USER_REQUEST><USER_SETTINGS_CHANGE>changed setting `Model Selection` from old to gpt-5</USER_SETTINGS_CHANGE>"})
+    };
+    let mut winner = step(20);
+    winner["model"] = json!("gemini-2.5-flash-lite");
+    let mut standalone = step(5);
+    standalone["session_id"] = json!("other");
+    let mut body = format!("{}\n{standalone}\n", step(10));
+    write_at(&old, &body, 1);
+    write_at(&new, &format!("{winner}\n"), 2);
+    let scan = |path: &Path| {
+        let mut store = Store::open(&db).unwrap();
+        assert_eq!(collect(Source::Antigravity, path, &mut store).io_errors, 0);
+        report(&store, Source::Antigravity).totals
+    };
+    scan(&old);
+    let before = scan(&new);
+    assert_eq!(before.total, Some(25));
+    for (n, id) in ["unrelated", "s", "other"].into_iter().enumerate() {
+        body.push_str(&format!("{}\n", switch(id)));
+        write_at(&old, &body, 3 + n as u64);
+        let after = scan(&old);
+        assert_eq!(after.total, Some(25));
+        if id != "other" {
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(after.priced_records, 2);
+        }
+        let conn = Connection::open(&db).unwrap();
+        for (key, revision) in [("step:1:s:2", 2), ("step:5:other:2", 1)] {
+            let actual: i64 = conn
+                .query_row(
+                    "SELECT source_revision FROM usage_events WHERE event_key=?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, (1_781_000_000_i64 + revision) * 1_000_000);
+        }
+    }
+}

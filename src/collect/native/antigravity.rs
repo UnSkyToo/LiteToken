@@ -80,7 +80,7 @@ impl Step<'_> {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct ModelContext {
     switches: BTreeMap<u64, String>,
     // Older checkpoints put even explicitly scoped switches into the
@@ -88,6 +88,8 @@ pub(super) struct ModelContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sessions: Option<BTreeMap<String, BTreeMap<u64, String>>>,
     last_response: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inferred_through: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     layout_checked: bool,
 }
@@ -97,7 +99,7 @@ pub(super) struct Session<'a> {
     conversation: Option<&'a str>,
     file: &'a str,
     legacy: Option<(&'a str, LegacySnapshot)>,
-    unscoped: Option<(u64, i64, ModelContext)>,
+    model_prefix: Option<(u64, i64, ModelContext)>,
 }
 
 pub(super) fn folder_session(path: &Path) -> Option<&str> {
@@ -135,14 +137,14 @@ impl<'a> Session<'a> {
         file: &'a str,
         folder: Option<&'a str>,
         legacy: Option<LegacySnapshot>,
-        unscoped: Option<(u64, i64, ModelContext)>,
+        model_prefix: Option<(u64, i64, ModelContext)>,
     ) -> Self {
         Self {
             folder,
             conversation: conversation_id(path, folder),
             file,
             legacy: path.file_stem().and_then(|name| name.to_str()).zip(legacy),
-            unscoped,
+            model_prefix,
         }
     }
 }
@@ -201,6 +203,10 @@ pub(super) fn transcript(
     batch: &mut Batch<'_>,
 ) -> Result<u64, ScanError> {
     models.layout_checked = session.conversation.is_some();
+    if offset == 0 {
+        models.inferred_through = Some(BTreeMap::new());
+        models.last_response = None;
+    }
     lines(reader, length, offset, batch, |line, end, batch| {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
@@ -219,10 +225,17 @@ pub(super) fn transcript(
         let id = (!row.session_id.is_empty())
             .then_some(row.session_id.as_str())
             .or(session.folder);
-        let model = usable_model(&row.model)
-            .map(model_id)
-            .or_else(|| models.at(id, step));
-        models.last_response = Some(models.last_response.map_or(step, |last| last.max(step)));
+        let explicit = usable_model(&row.model).map(model_id);
+        let model = explicit.clone().or_else(|| models.at(id, step));
+        if explicit.is_none() {
+            models.last_response = Some(models.last_response.map_or(step, |last| last.max(step)));
+            if let Some(through) = &mut models.inferred_through {
+                let last = through
+                    .entry(id.unwrap_or_default().to_owned())
+                    .or_default();
+                *last = (*last).max(step);
+            }
+        }
         let number = step.to_string();
         let event = UsageEvent {
             source: Source::Antigravity,
@@ -236,16 +249,27 @@ pub(super) fn transcript(
             recorded_cost: None,
             revision: Some(revision),
         };
-        if event.model.is_none()
-            && let Some((limit, old_revision, context)) = &session.unscoped
+        if let Some((limit, old_revision, context)) = &session.model_prefix
             && end <= *limit
-            && *old_revision <= revision
-            && let Some(model) = context.at(None, step)
         {
-            batch.pending_changes +=
-                batch
-                    .transaction
-                    .clear_unscoped_model(&event, *old_revision, &model)?;
+            let prior = context.at(id, step);
+            if explicit.is_none() && prior != event.model {
+                batch.pending_changes += batch.transaction.revise_step_model(
+                    &batch.key,
+                    &event,
+                    *old_revision,
+                    prior.as_deref(),
+                )?;
+            }
+            if row.session_id.is_empty()
+                && let Some(conversation) = session.conversation
+            {
+                batch.transaction.backfill_step_session(
+                    &event.key,
+                    &fingerprint(Source::Antigravity, "session", conversation),
+                )?;
+            }
+            return Ok(());
         }
         if id.is_none()
             && let Some((stem, prior)) = session.legacy
@@ -295,11 +319,14 @@ impl ModelContext {
         file: &mut File,
         length: u64,
         mut offset: u64,
+        previous: &mut Option<(u64, i64, Self)>,
+        revision: Option<i64>,
     ) -> Result<bool, ScanError> {
         file.seek(SeekFrom::Start(offset))?;
         let mut reader = BufReader::with_capacity(READ_BUFFER, file.take(length - offset));
         let mut line = Vec::with_capacity(4096);
-        let mut revised_history = false;
+        let prefix = offset;
+        let mut before = None;
         while let Some((bytes, oversized)) = read_line(&mut reader, &mut line, length - offset)? {
             if !oversized {
                 let line = if offset == 0 {
@@ -314,6 +341,15 @@ impl ModelContext {
                     && let Some(model) = settings_model(&content)
                 {
                     let model = model_id(model);
+                    let last = match &self.inferred_through {
+                        Some(sessions) if !row.session_id.is_empty() => {
+                            sessions.get(&row.session_id).copied()
+                        }
+                        _ => self.last_response,
+                    };
+                    if prefix > 0 && before.is_none() && previous.is_none() {
+                        before = Some(self.clone());
+                    }
                     let sessions = self.sessions.get_or_insert_with(BTreeMap::new);
                     let switches = if row.session_id.is_empty() {
                         &mut self.switches
@@ -321,14 +357,19 @@ impl ModelContext {
                         sessions.entry(row.session_id).or_default()
                     };
                     // A late switch can precede a committed response by step number.
-                    revised_history |= self.last_response.is_some_and(|last| step <= last)
-                        && switches.get(&step) != Some(&model);
+                    if last.is_some_and(|last| step <= last)
+                        && switches.get(&step) != Some(&model)
+                        && let Some(before) = before.take()
+                        && previous.is_none()
+                    {
+                        *previous = Some((prefix, revision.ok_or(ScanError::File)?, before));
+                    }
                     switches.insert(step, model);
                 }
             }
             offset += bytes;
         }
-        Ok(revised_history)
+        Ok(previous.is_some())
     }
 }
 

@@ -425,7 +425,7 @@ fn scan_jsonl(
             Some(scope) if is_gemini => scope.current(path, &old_key, store)?,
             _ => true,
         };
-    let mut unscoped = None;
+    let mut model_prefix = None;
     let mut backfill_layout = false;
     let verified = if let Some(state) = &mut previous
         && state.prefix.length() == saved.offset
@@ -447,13 +447,11 @@ fn scan_jsonl(
         }
         let verified = fingerprint(file, saved.offset)? == state.prefix;
         if verified && rescope {
-            if let Some(revision) = snapshot_micros(&saved.guard) {
-                unscoped = Some((
-                    saved.offset,
-                    revision,
-                    std::mem::take(&mut state.antigravity),
-                ));
-            }
+            model_prefix = Some((
+                saved.offset,
+                snapshot_micros(&saved.guard).ok_or(ScanError::File)?,
+                std::mem::take(&mut state.antigravity),
+            ));
         } else if verified
             && !backfill_layout
             && same_location
@@ -492,7 +490,14 @@ fn scan_jsonl(
     } else {
         revision
     };
-    let start = if !is_gemini && state.antigravity.read_changes(file, length, offset)? {
+    let start = if !is_gemini
+        && state.antigravity.read_changes(
+            file,
+            length,
+            offset,
+            &mut model_prefix,
+            snapshot_micros(&saved.guard),
+        )? {
         0
     } else {
         offset
@@ -546,7 +551,7 @@ fn scan_jsonl(
                 &identity,
                 state.folder_session.as_deref(),
                 legacy,
-                unscoped,
+                model_prefix,
             ),
             &mut state.antigravity,
             &mut batch,
@@ -709,7 +714,7 @@ impl<'a> Batch<'a> {
         if self.observe_gemini.is_some() {
             self.transaction.stage_gemini(&self.events)?;
         } else {
-            self.pending_changes += self.transaction.write(&self.events)?;
+            self.pending_changes += self.transaction.write_from(&self.events, Some(&self.key))?;
         }
         self.events.clear();
         self.buffered_bytes = 0;

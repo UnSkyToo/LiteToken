@@ -20,19 +20,21 @@ impl Store {
 }
 
 impl UsageBatch<'_> {
-    // A missing model normally leaves other copies' evidence intact. Only
-    // withdraw an old file-wide switch on a verified, matching observation.
-    pub(crate) fn clear_unscoped_model(
+    // Switches describe models, never newer versions of old counts. Before
+    // v15 we can only prove a previous owner by matching the old projection.
+    pub(crate) fn revise_step_model(
         &self,
+        origin: &str,
         event: &UsageEvent,
         revision: i64,
-        model: &str,
+        prior_model: Option<&str>,
     ) -> rusqlite::Result<usize> {
         let t = event.tokens;
         self.0
             .prepare_cached(
-                "UPDATE usage_events SET model=NULL WHERE source='agy' AND event_key=?1
-             AND source_revision=?2 AND model=?3 AND timestamp=?4
+                "UPDATE usage_events SET model=?10 WHERE source='agy' AND event_key=?1
+             AND source_revision<=?2 AND model IS ?3 AND model IS NOT ?10 AND timestamp=?4
+             AND NOT EXISTS(SELECT 1 FROM antigravity_origins WHERE event_key=?1 AND origin<>?11)
              AND (input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens)
                  IS (?5,?6,?7,?8,?9)
              AND cache_write_extended_tokens IS NULL AND recorded_cost_units IS NULL",
@@ -40,13 +42,15 @@ impl UsageBatch<'_> {
             .execute(params![
                 event.key,
                 revision,
-                model,
+                prior_model,
                 event.timestamp,
                 encode_count(t.input),
                 encode_count(t.output),
                 encode_count(t.total),
                 encode_count(t.cache_read),
-                encode_count(t.cache_write)
+                encode_count(t.cache_write),
+                event.model,
+                origin,
             ])
     }
 

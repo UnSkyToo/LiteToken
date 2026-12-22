@@ -121,13 +121,30 @@ impl<'a> EventWriter<'a> {
 
 impl UsageBatch<'_> {
     pub(crate) fn write(&self, events: &[UsageEvent]) -> rusqlite::Result<usize> {
+        self.write_from(events, None)
+    }
+
+    pub(crate) fn write_from(
+        &self,
+        events: &[UsageEvent],
+        origin: Option<&str>,
+    ) -> rusqlite::Result<usize> {
         if events.is_empty() {
             return Ok(0);
         }
         let mut writer = EventWriter::new(&self.0)?;
         let mut changed = 0;
         for event in events {
-            changed += writer.save(event)?;
+            let saved = writer.save(event)?;
+            if saved != 0
+                && event.source == Source::Antigravity
+                && let Some(origin) = origin
+            {
+                self.0
+                    .prepare_cached("INSERT OR REPLACE INTO antigravity_origins VALUES (?1,?2)")?
+                    .execute(params![event.key, origin])?;
+            }
+            changed += saved;
         }
         Ok(changed)
     }
