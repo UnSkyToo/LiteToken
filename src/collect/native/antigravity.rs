@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::{
-    Batch, Fingerprint, LegacySnapshot, READ_BUFFER, ScanError, SnapshotReader, UsageBatch,
-    date_time, disjoint_tokens, home, lines, read_line, usable_model,
+    Batch, Edit, Fingerprint, LegacySnapshot, READ_BUFFER, ScanError, SnapshotReader, date_time,
+    disjoint_tokens, home, lines, read_line, usable_model,
 };
 use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::scoped_key;
@@ -142,7 +142,7 @@ pub(super) fn backfill_layout(
     file: &mut File,
     prefix: Fingerprint,
     folder: &str,
-    transaction: &UsageBatch<'_>,
+    batch: &mut Batch<'_>,
 ) -> Result<(), ScanError> {
     let session_key = fingerprint(Source::Antigravity, "session", folder);
     file.seek(SeekFrom::Start(0))?;
@@ -170,7 +170,7 @@ pub(super) fn backfill_layout(
             && let Some((step, _, _)) = row.usage()
         {
             let key = scoped_key("step", folder, &step.to_string());
-            transaction.backfill_step_session(&key, &session_key)?;
+            batch.edit(Edit::Backfill(key, session_key.clone()))?;
         }
         offset += bytes;
     }
@@ -241,20 +241,15 @@ pub(super) fn transcript(
         {
             let prior = context.at(id, step);
             if explicit.is_none() && prior != event.model {
-                batch.pending_changes += batch.transaction.revise_step_model(
-                    &batch.key,
-                    &event,
-                    *old_revision,
-                    prior.as_deref(),
-                )?;
+                batch.edit(Edit::Revise(event.clone(), *old_revision, prior))?;
             }
             if row.session_id.is_empty()
                 && let Some(conversation) = session.conversation
             {
-                batch.transaction.backfill_step_session(
-                    &event.key,
-                    &fingerprint(Source::Antigravity, "session", conversation),
-                )?;
+                batch.edit(Edit::Backfill(
+                    event.key,
+                    fingerprint(Source::Antigravity, "session", conversation),
+                ))?;
             }
             return Ok(());
         }
@@ -262,19 +257,25 @@ pub(super) fn transcript(
             && let Some((stem, prior)) = session.legacy
             && end <= prior.end
         {
-            batch.transaction.retire_legacy_step(
-                &scoped_key("step", stem, &number),
+            batch.chunk.edits.push(Edit::Retire(
+                scoped_key("step", stem, &number),
                 prior.revision,
                 prior.incremental,
-                &event,
-            )?;
+                batch.chunk.events.len(),
+            ));
         }
         let session_id = if row.session_id.is_empty() {
             session.conversation.unwrap_or_default()
         } else {
             &row.session_id
         };
-        batch.transaction.record_step_session(&event, session_id)?;
+        if !session_id.is_empty() {
+            batch.buffered_bytes += session_id.len();
+            batch.chunk.edits.push(Edit::Session(
+                batch.chunk.events.len(),
+                session_id.to_owned(),
+            ));
+        }
         batch.push(event)
     })
 }

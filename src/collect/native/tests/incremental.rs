@@ -261,3 +261,88 @@ fn concurrent_append_does_not_cache_a_stamp_for_the_shorter_prefix() {
     assert_eq!(collect(source, &path, &mut store).changes, 1);
     assert_eq!(report(&store, source).totals.total, Some(30));
 }
+
+#[test]
+fn append_validates_one_whole_prefix_and_retries_a_coincident_middle_edit() {
+    let work = tempfile::tempdir().unwrap();
+    for source in [Source::Gemini, Source::Antigravity] {
+        let path = work.path().join(format!("追加 验证 {}.jsonl", source.id()));
+        let mut store = Store::open(&path.with_extension("db")).unwrap();
+        let row = |n| {
+            if source == Source::Gemini {
+                format!("{}\n", gemini_message(&format!("m{n}"), 10))
+            } else {
+                anonymous_step(n)
+            }
+        };
+        let padding = " ".repeat(128 * 1024);
+        let initial = format!("{padding}\n{}{padding}\n", row(1));
+        write_at(&path, &initial, 1);
+        assert_eq!(collect(source, &path, &mut store).changes, 1);
+        let appended = initial + &row(2);
+        write_at(&path, &appended, 2);
+        FINGERPRINT_BYTES.set(0);
+        let stats = collect(source, &path, &mut store);
+        assert_eq!((stats.changes, stats.io_errors), (1, 0));
+        assert_eq!(
+            FINGERPRINT_BYTES.get(),
+            (appended.len() + row(2).len()) as u64
+        );
+        let changed = appended
+            .replacen("\"input\":10", "\"input\":11", 1)
+            .replacen("\"input_tokens\":8", "\"input_tokens\":9", 1);
+        assert_ne!(changed, appended);
+        write_at(&path, &(changed + &row(3)), 3);
+        let stats = collect(source, &path, &mut store);
+        assert_eq!(stats.io_errors, 0);
+        let totals = report(&store, source).totals;
+        assert_eq!(totals.records, 3);
+        assert_eq!(
+            totals.input,
+            Some(if source == Source::Gemini { 31 } else { 55 })
+        );
+    }
+}
+
+#[test]
+fn large_native_parse_has_no_writer_lock_until_verified_publication() {
+    for source in [Source::Gemini, Source::Antigravity] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("写入 期间.jsonl");
+        let db = dir.path().join("usage.db");
+        let mut store = Store::open(&db).unwrap();
+        let witness = Connection::open(&db).unwrap();
+        witness.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let line = if source == Source::Gemini {
+            format!("{}\n", gemini_message("same", 10))
+        } else {
+            anonymous_step(1)
+        };
+        std::fs::write(&path, line.repeat(BATCH_EVENTS + 1)).unwrap();
+        let mut calls = 0;
+        let mut stats = SourceStats::default();
+        sync(
+            source,
+            path.to_str().unwrap(),
+            &mut store,
+            &mut stats,
+            &mut |_| {
+                if calls == 0 {
+                    witness.execute_batch("BEGIN IMMEDIATE;ROLLBACK").unwrap();
+                    assert_eq!(
+                        witness
+                            .query_row("SELECT count(*) FROM usage_events", [], |r| r
+                                .get::<_, i64>(0))
+                            .unwrap(),
+                        0
+                    );
+                }
+                calls += 1;
+            },
+        )
+        .unwrap();
+        assert!(calls >= 2);
+        assert_eq!(stats.io_errors, 0);
+        assert_eq!(report(&store, source).totals.records, 1);
+    }
+}

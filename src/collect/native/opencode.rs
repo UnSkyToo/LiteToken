@@ -664,10 +664,7 @@ pub(super) fn legacy(
         {
             record.attribution = message.v1_attribution(&data, session, id);
         }
-        batch.pending_changes +=
-            batch
-                .transaction
-                .write_opencode(&batch.key, &[(record, 0)], labels_only)?;
+        batch.legacy = Some((record, labels_only));
     }
     Ok(true)
 }

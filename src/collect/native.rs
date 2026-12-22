@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::DateTime;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(not(test))]
 use super::change::stamp as change_stamp;
@@ -236,11 +236,9 @@ fn scan_file(
             fingerprint: Fingerprint::default(),
         },
     );
-    let mut batch = Batch::new(store, stats, progress, key)?;
+    let mut batch = Batch::new(store, stats, progress, key);
     if let Some((identity, previous)) = observation {
-        batch
-            .transaction
-            .bind_gemini_location(&batch.key, &identity, previous.as_deref())?;
+        batch.binding = Some((batch.key.clone(), identity.clone(), previous));
         batch.observe_gemini = Some((identity, batch.key.clone()));
     }
     let complete = match format {
@@ -262,7 +260,6 @@ fn scan_file(
         return Err(ScanError::File);
     }
     let state = if matches!(format, Format::GeminiJson) {
-        batch.resolve_gemini_marker(path)?;
         serde_json::to_string(&SnapshotState {
             fingerprint: reader.get_ref().fingerprint,
             change: confirmed_change(&current, &before),
@@ -280,11 +277,14 @@ fn scan_file(
         }
         serde_json::to_string(&prefix).map_err(io::Error::other)?
     };
-    batch.finish(Cursor {
-        offset: length,
-        state,
-        guard: stamp,
-    })
+    batch.finish(
+        path,
+        Cursor {
+            offset: length,
+            state,
+            guard: stamp,
+        },
+    )
 }
 
 fn snapshot_identity(file: &File, key: &str) -> String {
@@ -409,6 +409,7 @@ fn scan_jsonl(
         };
     let mut model_prefix = None;
     let mut backfill_layout = false;
+    let mut tentative = false;
     let verified = if let Some(state) = &mut previous
         && saved.offset <= size
     {
@@ -426,7 +427,16 @@ fn scan_jsonl(
         {
             return Ok(());
         }
-        let verified = fingerprint(file, saved.offset)? == state.prefix;
+        // An append can be parsed speculatively. Seed its digest with the
+        // *committed* prefix and compare against every byte on a fresh handle
+        // before publication. No metadata-only assumption about the middle.
+        tentative = !replay_gemini
+            && !rescope
+            && !backfill_layout
+            && saved.offset > 0
+            && size > saved.offset
+            && complete_line_end(file, saved.offset, size)? > saved.offset;
+        let verified = tentative || fingerprint(file, saved.offset)? == state.prefix;
         if verified && rescope {
             model_prefix = Some((
                 saved.offset,
@@ -434,6 +444,7 @@ fn scan_jsonl(
                 std::mem::take(&mut state.antigravity),
             ));
         } else if verified
+            && !tentative
             && !backfill_layout
             && same_location
             && complete_line_end(file, saved.offset, size)? == saved.offset
@@ -483,14 +494,20 @@ fn scan_jsonl(
     } else {
         offset
     };
-    let mut batch = Batch::new(store, stats, progress, key)?;
+    if tentative && start == 0 {
+        // A retroactive model switch depends on the old context. Recheck
+        // it before allowing that context to influence a full replay.
+        return scan_jsonl(file, source, path, store, stats, progress, true);
+    }
+    let prior_skipped = stats.skipped;
+    let mut batch = Batch::new(store, stats, progress, key);
     // A full model replay already handles attribution. A layout-only upgrade
     // must keep the committed prefix out of the usage writer entirely.
     if backfill_layout
         && start > 0
         && let Some(folder) = state.folder_session.as_deref()
     {
-        antigravity::backfill_layout(file, state.prefix, folder, &batch.transaction)?;
+        antigravity::backfill_layout(file, state.prefix, folder, &mut batch)?;
     }
     file.seek(SeekFrom::Start(start))?;
     let mut reader = BufReader::with_capacity(
@@ -505,7 +522,7 @@ fn scan_jsonl(
         },
     );
     if path_cursor && (is_gemini || verified || legacy.is_some()) {
-        batch.transaction.retire_path_cursor(&old_key)?;
+        batch.retire = Some(old_key.clone());
     }
     if bind_location {
         let inherit = if path_cursor {
@@ -515,9 +532,11 @@ fn scan_jsonl(
         } else {
             Some(last_location.as_deref().unwrap_or(&old_key))
         };
-        batch
-            .transaction
-            .bind_gemini_location(&old_key, &batch.key, inherit)?;
+        batch.binding = Some((
+            old_key.clone(),
+            batch.key.clone(),
+            inherit.map(str::to_owned),
+        ));
     }
     batch.observe_gemini = is_gemini.then(|| (batch.key.clone(), old_key));
     let end = if !is_gemini {
@@ -563,26 +582,40 @@ fn scan_jsonl(
     // A live writer may append during parsing. Commit only our original
     // complete lines after verifying that none of their bytes changed.
     let mut current = File::open(path)?;
-    if file_id(&current) != id
-        || fingerprint(&mut current, end)? != state.prefix
-        || (format!("snapshot:{}", archive_stamp(&current)?) != stamp
-            && current.metadata()?.len() <= size)
+    if file_id(&current) != id {
+        return Err(ScanError::File);
+    }
+    if fingerprint(&mut current, end)? != state.prefix {
+        if tentative
+            && current.metadata()?.len() == size
+            && format!("snapshot:{}", archive_stamp(&current)?) == stamp
+        {
+            // A correction and an append arrived together. Discard both
+            // the tentative records and diagnostics. At most one retry.
+            drop(batch);
+            stats.skipped = prior_skipped;
+            return scan_jsonl(&mut current, source, path, store, stats, progress, true);
+        }
+        return Err(ScanError::File);
+    }
+    if format!("snapshot:{}", archive_stamp(&current)?) != stamp
+        && current.metadata()?.len() <= size
     {
         return Err(ScanError::File);
     }
     // A concurrent append can leave the prefix valid but the file longer.
     // Never associate the new file's stamp with that older boundary.
     state.change = confirmed_change(&current, &before);
-    if is_gemini {
-        batch.resolve_gemini_marker(path)?;
-    }
     let json = serde_json::to_string(&state)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    batch.finish(Cursor {
-        offset: end,
-        state: format!("{version}{json}"),
-        guard: stamp,
-    })
+    batch.finish(
+        path,
+        Cursor {
+            offset: end,
+            state: format!("{version}{json}"),
+            guard: stamp,
+        },
+    )
 }
 
 fn snapshot_micros(guard: &str) -> Option<i64> {
@@ -642,14 +675,66 @@ fn revision_for_file(file: &File) -> io::Result<i64> {
     Ok(i64::try_from(nanos / 1_000).unwrap_or(i64::MAX))
 }
 
+#[derive(Serialize, Deserialize)]
+enum Edit {
+    Revise(UsageEvent, i64, Option<String>),
+    Backfill(String, String),
+    Retire(String, i64, bool, usize),
+    Session(usize, String),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Chunk {
+    events: Vec<UsageEvent>,
+    edits: Vec<Edit>,
+}
+impl Chunk {
+    fn publish(self, tx: &UsageBatch<'_>, key: &str, gemini: bool) -> rusqlite::Result<usize> {
+        if gemini {
+            tx.stage_gemini(&self.events)?;
+            return Ok(0);
+        }
+        let mut changes = 0;
+        for edit in self.edits {
+            match edit {
+                Edit::Revise(event, revision, prior) => {
+                    changes += tx.revise_step_model(key, &event, revision, prior.as_deref())?
+                }
+                Edit::Backfill(event, session) => tx.backfill_step_session(&event, &session)?,
+                Edit::Retire(id, revision, incremental, index) => tx.retire_legacy_step(
+                    &id,
+                    revision,
+                    incremental,
+                    self.events
+                        .get(index)
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                )?,
+                Edit::Session(index, id) => tx.record_step_session(
+                    self.events
+                        .get(index)
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                    &id,
+                )?,
+            }
+        }
+        if !self.events.is_empty() {
+            changes += tx.write_from(&self.events, Some(key))?;
+        }
+        Ok(changes)
+    }
+}
+
 struct Batch<'a> {
-    transaction: UsageBatch<'a>,
+    store: &'a mut Store,
     stats: &'a mut SourceStats,
     progress: &'a mut dyn FnMut(&SourceStats),
     key: String,
-    events: Vec<UsageEvent>,
+    chunk: Chunk,
+    staged: super::staging::Spool,
     buffered_bytes: usize,
-    pending_changes: usize,
+    binding: Option<(String, String, Option<String>)>,
+    retire: Option<String>,
+    legacy: Option<(crate::ingestion::IngestEvent, bool)>,
     observe_gemini: Option<(String, String)>,
     gemini: gemini::Scope,
     gemini_append: bool,
@@ -661,68 +746,82 @@ impl<'a> Batch<'a> {
         stats: &'a mut SourceStats,
         progress: &'a mut dyn FnMut(&SourceStats),
         key: String,
-    ) -> rusqlite::Result<Self> {
-        Ok(Self {
-            transaction: store.begin_batch()?,
+    ) -> Self {
+        Self {
+            store,
             stats,
             progress,
             key,
-            events: Vec::with_capacity(BATCH_EVENTS),
+            chunk: Chunk::default(),
+            staged: Default::default(),
             buffered_bytes: 0,
-            pending_changes: 0,
+            binding: None,
+            retire: None,
+            legacy: None,
             observe_gemini: None,
-            gemini: gemini::Scope::default(),
+            gemini: Default::default(),
             gemini_append: false,
-        })
+        }
     }
-
     fn push(&mut self, event: UsageEvent) -> Result<(), ScanError> {
         self.buffered_bytes += event.key.len() + event.model.as_ref().map_or(0, String::len);
-        self.events.push(event);
-        if self.events.len() >= BATCH_EVENTS || self.buffered_bytes >= BATCH_BYTES as usize {
-            self.flush()?;
+        self.chunk.events.push(event);
+        self.flush_if_full()
+    }
+    fn edit(&mut self, edit: Edit) -> Result<(), ScanError> {
+        self.buffered_bytes += match &edit {
+            Edit::Revise(e, _, prior) => {
+                e.key.len()
+                    + e.model.as_ref().map_or(0, String::len)
+                    + prior.as_ref().map_or(0, String::len)
+            }
+            Edit::Backfill(k, s) => k.len() + s.len(),
+            _ => unreachable!(),
+        };
+        self.chunk.edits.push(edit);
+        self.flush_if_full()
+    }
+    fn flush_if_full(&mut self) -> Result<(), ScanError> {
+        if self.chunk.events.len() >= BATCH_EVENTS
+            || self.chunk.edits.len() >= BATCH_EVENTS
+            || self.buffered_bytes >= BATCH_BYTES as usize
+        {
+            self.staged.push(&self.chunk)?;
+            self.chunk = Chunk::default();
+            self.buffered_bytes = 0;
             (self.progress)(self.stats);
         }
         Ok(())
     }
-
     fn skip(&mut self) {
         self.stats.skipped += 1;
     }
-
-    // Flush bounded chunks without publishing a partial file or changing
-    // its cursor. Dropping the transaction discards an invalid snapshot.
-    fn flush(&mut self) -> Result<(), ScanError> {
-        if self.observe_gemini.is_some() {
-            self.transaction.stage_gemini(&self.events)?;
-        } else {
-            self.pending_changes += self.transaction.write_from(&self.events, Some(&self.key))?;
+    fn finish(mut self, path: &Path, cursor: Cursor) -> Result<(), ScanError> {
+        let tx = self.store.begin_batch()?;
+        if let Some(key) = &self.retire {
+            tx.retire_path_cursor(key)?;
         }
-        self.events.clear();
-        self.buffered_bytes = 0;
-        Ok(())
-    }
-
-    fn resolve_gemini_marker(&mut self, path: &Path) -> rusqlite::Result<()> {
+        if let Some((alias, file, inherit)) = &self.binding {
+            tx.bind_gemini_location(alias, file, inherit.as_deref())?;
+        }
+        let mut changes = 0;
+        let mut publish = |chunk: Chunk| {
+            changes += chunk.publish(&tx, &self.key, self.observe_gemini.is_some())?;
+            Ok(())
+        };
+        self.staged.replay(&mut publish)?;
+        publish(self.chunk)?;
         if let Some((file, alias)) = &self.observe_gemini {
             self.gemini
-                .resolve(path, &self.transaction, file, alias, self.gemini_append)?;
+                .resolve(path, &tx, file, alias, self.gemini_append)?;
+            changes +=
+                tx.publish_gemini(file, alias, &self.gemini.attribution(), self.gemini_append)?;
         }
-        Ok(())
-    }
-
-    fn finish(mut self, cursor: Cursor) -> Result<(), ScanError> {
-        self.flush()?;
-        if let Some((identity, path)) = &self.observe_gemini {
-            self.pending_changes += self.transaction.publish_gemini(
-                identity,
-                path,
-                &self.gemini.attribution(),
-                self.gemini_append,
-            )?;
+        if let Some((record, labels_only)) = self.legacy {
+            changes += tx.write_opencode(&self.key, &[(record, 0)], labels_only)?;
         }
-        self.transaction.commit(&self.key, &cursor)?;
-        self.stats.changes += self.pending_changes;
+        tx.commit(&self.key, &cursor)?;
+        self.stats.changes += changes;
         (self.progress)(self.stats);
         Ok(())
     }
