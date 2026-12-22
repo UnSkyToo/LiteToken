@@ -1266,6 +1266,89 @@ fn newer_database_is_reported_at_initialization_and_manual_retry() {
 }
 
 #[test]
+fn review_runs_on_the_existing_writer_and_rechecks_version_and_policy() {
+    use crate::store::analysis::Selection;
+    let (dir, mut backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let report = |backend: &Backend| {
+        backend.request_report(ReportTarget::Main, 1, Query::default());
+        let Update::Report { version, .. } = receive(backend) else {
+            panic!()
+        };
+        version
+    };
+    report(&backend);
+    let db = rusqlite::Connection::open(dir.path().join(DATABASE_NAME)).unwrap();
+    db.execute_batch(
+        "INSERT INTO usage_events(source,event_key,timestamp) VALUES('codex','one',1);
+        INSERT INTO codex_recovery VALUES('one','session','directory',6);
+        INSERT INTO codex_review VALUES('session','directory','proof',1,0)",
+    )
+    .unwrap();
+    let version = report(&backend);
+    backend.request_analysis(
+        2,
+        Query::default(),
+        version,
+        Selection {
+            review: true,
+            ..Default::default()
+        },
+    );
+    let Update::Analysis {
+        result: Some(mut data),
+        ..
+    } = receive(&backend)
+    else {
+        panic!()
+    };
+    receive_labels(&backend, 2, version);
+    let review = data.reviews.remove(0);
+    let (sent, received) = mpsc::channel();
+    backend.set_waker(move || {
+        let _ = sent.send(thread::current().name().map(str::to_owned));
+    });
+    received.recv().unwrap();
+    let submit = |backend: &mut Backend, expected| {
+        backend
+            .run_data_job(DataJob::ReviewDirectory {
+                version,
+                review: review.clone(),
+            })
+            .unwrap();
+        assert!(
+            matches!(receive(backend),Update::DirectoryReviewed(Ok(accepted)) if accepted==expected)
+        );
+        assert_eq!(
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("litetoken-sync")
+        );
+    };
+    backend
+        .settings
+        .lock()
+        .unwrap()
+        .preferences
+        .codex_review_luna = true;
+    submit(&mut backend, false);
+    backend
+        .settings
+        .lock()
+        .unwrap()
+        .preferences
+        .codex_review_luna = false;
+    submit(&mut backend, true);
+    submit(&mut backend, false);
+    assert!(
+        db.query_row("SELECT confirmed FROM codex_review", [], |r| r
+            .get::<_, bool>(0))
+            .unwrap()
+    );
+}
+
+#[test]
 fn late_labels_never_cross_pages_versions_or_path_configurations() {
     use crate::domain::UsagePosition;
     let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);

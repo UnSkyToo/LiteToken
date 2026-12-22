@@ -8,8 +8,9 @@ use chrono::Local;
 use super::settings::{SYNC_STATE_NAME, SettingsState, save_json};
 use super::{DATABASE_NAME, Update, UpdateSender};
 use crate::collect;
-use crate::domain::Source;
+use crate::domain::{ReportVersion, Source};
 use crate::store::Store;
+use crate::store::analysis::DirectoryReview;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -56,19 +57,45 @@ impl UpdateSender {
     }
 }
 
+#[derive(Default)]
+struct Pending {
+    sync: Option<bool>,
+    review: Option<(ReportVersion, DirectoryReview)>,
+}
+
 #[derive(Clone)]
 pub(super) struct SyncRequests {
-    pending: Arc<Mutex<Option<bool>>>,
+    pending: Arc<Mutex<Pending>>,
     ready: SyncSender<()>,
 }
 
 impl SyncRequests {
+    pub(super) fn review(
+        &self,
+        version: ReportVersion,
+        review: DirectoryReview,
+    ) -> Result<(), String> {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.review.is_some() {
+            return Err("正在处理另一项目录确认，请稍后再试。".into());
+        }
+        pending.review = Some((version, review));
+        if matches!(
+            self.ready.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ) {
+            pending.review = None;
+            return Err("无法保存目录确认，请稍后重试。".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn request(&self, force: bool) {
         let mut pending = self.pending.lock().unwrap();
-        if let Some(queued) = pending.as_mut() {
+        if let Some(queued) = pending.sync.as_mut() {
             *queued |= force;
         } else {
-            *pending = Some(force);
+            pending.sync = Some(force);
             let _ = self.ready.try_send(());
         }
     }
@@ -80,7 +107,7 @@ pub(super) struct SyncWorker {
     store: Option<Store>,
     lineage: collect::LineageCache,
     updates: UpdateSender,
-    pending: Arc<Mutex<Option<bool>>>,
+    pending: Arc<Mutex<Pending>>,
     requests: Receiver<()>,
     last_sync: Option<Instant>,
 }
@@ -92,7 +119,7 @@ impl SyncWorker {
         updates: UpdateSender,
     ) -> (SyncRequests, Self) {
         let (ready, requests) = mpsc::sync_channel(1);
-        let pending = Arc::new(Mutex::new(None));
+        let pending = Arc::new(Mutex::new(Pending::default()));
         (
             SyncRequests {
                 pending: Arc::clone(&pending),
@@ -150,7 +177,29 @@ impl SyncWorker {
 
             // Claim the slot before scanning. A manual request arriving after
             // this point reserves one follow-up, even during a periodic scan.
-            let pending = self.pending.lock().unwrap().take();
+            let Pending {
+                sync: pending,
+                review,
+            } = std::mem::take(&mut *self.pending.lock().unwrap());
+            if let Some((version, review)) = review {
+                let result = if self.settings.lock().unwrap().preferences.codex_review_luna
+                    != version.review_luna
+                {
+                    Ok(false)
+                } else {
+                    self.open_store()
+                        .map_err(|_| ())
+                        .and_then(|_| {
+                            self.store
+                                .as_mut()
+                                .unwrap()
+                                .review_directory(version, &review)
+                                .map_err(|_| ())
+                        })
+                        .map_err(|_| "无法保存目录确认，请稍后重试。".to_owned())
+                };
+                self.updates.publish(Update::DirectoryReviewed(result));
+            }
             let due = !config_error && Instant::now() >= next_background;
             if !due && pending.is_none() {
                 // A timeout may have claimed a request before its wakeup.

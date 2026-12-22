@@ -94,6 +94,9 @@ impl Backend {
         {
             return Err("正在处理另一项数据操作，请稍后再试。".into());
         }
+        if let DataJob::ReviewDirectory { version, review } = job {
+            return self.requests.review(version, review);
+        }
         let db = self.data.directory.join(DATABASE_NAME);
         let updates = self.preferences.updates.clone();
         self.data.active = Some(
@@ -101,13 +104,7 @@ impl Backend {
                 .name("litetoken-files".to_owned())
                 .spawn(move || {
                     let result = match job {
-                        DataJob::ReviewDirectory { version, review } => {
-                            let result = crate::store::Store::open(&db)
-                                .and_then(|mut store| store.review_directory(version, &review))
-                                .map_err(|_| "无法保存目录确认，请稍后重试。".to_owned());
-                            updates.publish(Update::DirectoryReviewed(result));
-                            return;
-                        }
+                        DataJob::ReviewDirectory { .. } => unreachable!(),
                         DataJob::Backup(path) => backup::create(&db, &path)
                             .map(|()| format!("备份已保存至 {}", path.display())),
                         DataJob::Restore(path) => backup::stage_restore(&db, &path).map(|()| {
