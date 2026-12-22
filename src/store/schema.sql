@@ -162,3 +162,34 @@ CREATE TABLE IF NOT EXISTS legacy_rollout_bindings (
     cursor_key TEXT PRIMARY KEY,
     scope TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS opencode_observations (
+    event_key TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    source_revision INTEGER NOT NULL,
+    layout INTEGER NOT NULL,
+    timestamp INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    recorded_cost_units TEXT,
+    PRIMARY KEY (event_key, origin)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS opencode_conflicts (
+    event_key TEXT PRIMARY KEY
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS antigravity_origins (
+    event_key TEXT PRIMARY KEY,
+    origin TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS codex_replay_conflicts (
+    event_key TEXT PRIMARY KEY,
+    replacement TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS codex_event_origins (
+    event_key TEXT PRIMARY KEY,
+    origin TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL
+) WITHOUT ROWID;

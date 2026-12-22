@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS codex_review (
     session_key TEXT PRIMARY KEY, directory_key TEXT NOT NULL, proof TEXT NOT NULL,
     children INTEGER NOT NULL CHECK(children>0), confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1))
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS codex_suspended_reviews (
+    session_key TEXT PRIMARY KEY, directory_key TEXT NOT NULL,
+    proof TEXT NOT NULL, children INTEGER NOT NULL CHECK(children>0)
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS retire_codex_recovery AFTER DELETE ON usage_events
 WHEN OLD.source='codex' BEGIN
     DELETE FROM codex_review WHERE session_key IN

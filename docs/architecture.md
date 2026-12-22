@@ -46,7 +46,7 @@ JSONL 只提交已核验的完整行。未写完的尾行留待下次同步，�
 
 ## 存储与查询
 
-[数据库迁移](../src/store/migrations.rs)在写锁内复核 SQLite `user_version`，当前格式为 14。空库直接建立[表结构](../src/store/schema.sql)与索引。旧库的修复、索引和版本号一起提交。读写两侧都拒绝过高版本。文件名固定，首次建库或恢复后忽略旧同步状态。
+[数据库迁移](../src/store/migrations.rs)在写锁内复核 SQLite `user_version`，当前格式为 15。空库直接建立[表结构](../src/store/schema.sql)与索引。旧库的修复、索引和版本号一起提交。读写两侧都拒绝过高版本。文件名固定，首次建库或恢复后忽略旧同步状态。
 
 格式 14 增加[会话和工作区证据](../src/store/workspaces.rs)。`gemini_attribution` 按物理文件和消息保存独立的会话与目录指纹，`gemini_project_markers` 按路径键记录核实过的项目标记。替换、追加和撤回与对应的用量和游标一起提交。Antigravity 的工作区索引可以单独变化，同步时仅对已有会话更新 `antigravity_workspaces`。三张表都不保存显示文本。旧 OpenCode 来源未变化时只补归属。Antigravity 旧日志的已验证前缀只补缺失会话，不提升旧步的修订版本。
 

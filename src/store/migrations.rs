@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-pub(super) const VERSION: u32 = 14;
+pub(super) const VERSION: u32 = 15;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -133,6 +133,9 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
              WHERE cache_write_tokens IS NOT NULL AND cache_read_tokens=-9223372036854775808;",
         )?;
         super::attribution::backfill(&batch)?;
+    }
+    if version < 15 {
+        batch.repair_claude_totals()?;
     }
     if original < VERSION {
         batch.0.pragma_update(None, "user_version", VERSION)?;

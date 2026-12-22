@@ -124,6 +124,56 @@ impl Observation {
 }
 
 impl UsageBatch<'_> {
+    // v14 could copy a reported total across a complete revision even
+    // though the replacement prefix supplied only raw components. Recover
+    // exactly those staged observations. A partial prefix cannot tell us
+    // the original amount and stays pending until more evidence arrives.
+    pub(super) fn repair_claude_totals(&self) -> rusqlite::Result<()> {
+        let mut writer = EventWriter::new(&self.0)?;
+        let mut after = (String::new(), String::new());
+        loop {
+            let rows = self.0.prepare_cached(
+                "SELECT p.input_tokens,p.output_tokens,p.reported_total,p.cache_read_tokens,
+                    p.cache_write_tokens,p.cache_write_extended_tokens,p.timestamp,p.model,p.fragments,
+                    a.session_key,a.directory_key,p.origin,p.event_key
+                 FROM claude_pending p JOIN claude_observations o USING(origin,event_key)
+                 LEFT JOIN claude_attribution a ON a.event_key=p.event_key AND a.origin=p.origin AND a.pending=1
+                 WHERE (p.origin,p.event_key)>(?1,?2)
+                   AND p.reported_total IS NULL AND o.reported_total IS NOT NULL
+                   AND p.input_tokens IS NOT NULL AND p.output_tokens IS NOT NULL
+                   AND p.cache_read_tokens IS NOT NULL AND p.cache_write_tokens IS NOT NULL
+                   AND (p.fragments,p.timestamp,p.input_tokens,p.output_tokens,p.cache_read_tokens,
+                        p.cache_write_tokens,p.cache_write_extended_tokens)
+                    IS (o.fragments,o.timestamp,o.input_tokens,o.output_tokens,o.cache_read_tokens,
+                        o.cache_write_tokens,o.cache_write_extended_tokens)
+                   AND (p.model IS NULL OR p.model=o.model)
+                   AND NOT EXISTS (SELECT 1 FROM claude_unverified WHERE event_key=p.event_key)
+                 ORDER BY p.origin,p.event_key LIMIT 256")?
+                .query_map(params![after.0,after.1],|r| Ok((r.get::<_,String>(11)?,r.get::<_,String>(12)?,Observation::read(r)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for (origin, key, current) in rows {
+                if normalize_claude_usage(current.usage).is_ok() {
+                    self.save_claude(
+                        &mut writer,
+                        &key,
+                        current,
+                        &origin,
+                        None,
+                        Scan::Replay { upgrading: false },
+                    )?;
+                    self.0.execute(
+                        "DELETE FROM claude_pending WHERE origin=?1 AND event_key=?2",
+                        params![origin, key],
+                    )?;
+                }
+                after = (origin, key);
+            }
+        }
+    }
+
     /// Only add missing evidence. Do not run the revision writer for an
     /// unchanged prefix: retained historical counters may exceed that prefix.
     pub(crate) fn backfill_claude_attribution(&self, origin: &str) -> rusqlite::Result<()> {

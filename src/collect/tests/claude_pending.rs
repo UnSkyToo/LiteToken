@@ -65,6 +65,19 @@ fn nonzero_replay_waits_for_components_then_drops_the_prior_reported_total() {
         session(),
         crate::domain::fingerprint(Source::Claude, "session", "new")
     );
+    // Recreate the stale v14 total with its still-complete pending evidence.
+    conn.execute_batch("INSERT INTO claude_pending SELECT * FROM claude_observations;
+        INSERT INTO claude_attribution SELECT event_key,origin,1,session_key,directory_key FROM claude_attribution WHERE pending=0;
+        UPDATE claude_observations SET reported_total=-9223372036854775698;
+        UPDATE usage_events SET total_tokens=-9223372036854775698;
+        PRAGMA user_version=14;").unwrap();
+    scan(&db, &log, 8);
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM claude_pending", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

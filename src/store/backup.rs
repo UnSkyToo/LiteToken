@@ -140,6 +140,12 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
     let actual = schema(db).map_err(db_error)?;
     let missing = expected.difference(&actual).any(|(kind, name, _)| {
         let introduced = match name.as_str() {
+            "opencode_observations"
+            | "opencode_conflicts"
+            | "antigravity_origins"
+            | "codex_suspended_reviews"
+            | "codex_replay_conflicts"
+            | "codex_event_origins" => 15,
             "gemini_attribution"
             | "gemini_project_markers"
             | "gemini_attribution_event"
@@ -249,7 +255,8 @@ fn validate(db: &Connection) -> Result<(), String> {
     validate_attribution(db)?;
     let mut costs = db
         .prepare(
-            "SELECT recorded_cost_units FROM usage_events WHERE recorded_cost_units IS NOT NULL",
+            "SELECT recorded_cost_units FROM usage_events WHERE recorded_cost_units IS NOT NULL
+             UNION ALL SELECT recorded_cost_units FROM opencode_observations WHERE recorded_cost_units IS NOT NULL",
         )
         .map_err(db_error)?;
     let mut rows = costs.query([]).map_err(db_error)?;
@@ -346,7 +353,12 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
             AND typeof(proof)='text' AND length(proof)=32 AND proof NOT GLOB '*[^0-9a-f]*'
             AND typeof(children)='integer' AND children>0 AND confirmed IN (0,1)
             AND EXISTS(SELECT 1 FROM codex_recovery h WHERE h.kind=6 AND h.session_key=r.session_key AND h.directory_key=r.directory_key)
-         FROM codex_review r",
+         FROM codex_review r
+         UNION ALL
+         SELECT session_key,directory_key,session_key<>'' AND directory_key<>''
+            AND typeof(proof)='text' AND length(proof)=32 AND proof NOT GLOB '*[^0-9a-f]*'
+            AND typeof(children)='integer' AND children>0
+         FROM codex_suspended_reviews",
         )
         .map_err(db_error)?;
     let mut rows = stmt.query([]).map_err(db_error)?;
