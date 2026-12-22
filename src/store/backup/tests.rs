@@ -457,6 +457,45 @@ fn malformed_request_is_disarmed_and_does_not_block_recovery() {
 }
 
 #[test]
+fn v13_backups_upgrade_in_isolation_and_missing_v14_evidence_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("格式 13.sqlite3");
+    let live = dir.path().join("现有用量.sqlite3");
+    fixture(&source, 73)
+        .connection
+        .execute_batch(
+            "DROP TRIGGER retire_gemini_attribution;
+         DROP TRIGGER retire_antigravity_workspace;
+         DROP INDEX antigravity_sessions;
+         DROP TABLE antigravity_workspaces;
+         DROP TABLE gemini_attribution;
+         DROP TABLE gemini_project_markers;
+         PRAGMA user_version=13;",
+        )
+        .unwrap();
+    let bytes = fs::read(&source).unwrap();
+    stage_restore(&live, &source).unwrap();
+    apply_pending(&live).unwrap();
+    check(&live, 73);
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    for (i, damage) in [
+        "DROP TABLE gemini_attribution",
+        "DROP TABLE gemini_project_markers",
+        "DROP TABLE antigravity_workspaces",
+        "DROP TRIGGER gemini_workspace_changed",
+        "INSERT INTO gemini_attribution VALUES ('missing','event','0123456789abcdef0123456789abcdef',NULL)",
+        "INSERT INTO gemini_project_markers VALUES ('missing',x'00','0123456789abcdef0123456789abcdef')",
+        "INSERT INTO antigravity_workspaces VALUES ('0123456789abcdef0123456789abcdef','0123456789abcdef0123456789abcdef')"
+    ].into_iter().enumerate() {
+        let bad=dir.path().join(format!("损坏{i}.sqlite3"));
+        fixture(&bad, 51).connection.execute_batch(damage).unwrap();
+        assert!(stage_restore(&live,&bad).is_err(),"{damage}");
+        assert!(!pending(&live));
+    }
+    check(&live, 73);
+}
+
+#[test]
 fn corrupt_session_is_rejected_before_staging_and_live_analysis_is_untouched() {
     use crate::store::read::snapshot_version;
     let dir = tempfile::tempdir().unwrap();

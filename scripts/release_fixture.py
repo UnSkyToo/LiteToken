@@ -79,7 +79,7 @@ def verify(root):
         if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
             raise ValueError("SQLite integrity check failed")
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != 13:
+        if version != 14:
             raise ValueError(f"Unexpected usage database version {version}")
         if db.execute("SELECT 1 FROM report_dirty LIMIT 1").fetchone():
             raise ValueError("Incomplete hourly maintenance")

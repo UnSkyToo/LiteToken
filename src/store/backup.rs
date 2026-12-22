@@ -140,6 +140,18 @@ fn validate_schema(db: &Connection, source_version: u32) -> Result<(), String> {
     let actual = schema(db).map_err(db_error)?;
     let missing = expected.difference(&actual).any(|(kind, name, _)| {
         let introduced = match name.as_str() {
+            "gemini_attribution"
+            | "gemini_project_markers"
+            | "gemini_attribution_event"
+            | "gemini_attribution_session"
+            | "gemini_attribution_directory"
+            | "retire_gemini_attribution"
+            | "gemini_workspace_added"
+            | "gemini_workspace_removed"
+            | "gemini_workspace_changed"
+            | "antigravity_workspaces"
+            | "antigravity_sessions"
+            | "retire_antigravity_workspace" => 14,
             "codex_directory_gaps"
             | "report_price_ranges"
             | "report_owners"
@@ -267,6 +279,23 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
                 AND EXISTS (SELECT 1 FROM usage_events u
                             WHERE u.source=a.source AND u.event_key=a.event_key)
          FROM event_attribution a
+         UNION ALL
+         SELECT session_key,directory_key,
+                typeof(file_key)='text' AND file_key<>'' AND typeof(event_key)='text' AND event_key<>''
+                AND (session_key<>'' OR directory_key IS NULL)
+                AND EXISTS (SELECT 1 FROM gemini_heads h WHERE h.file_key=g.file_key)
+                AND EXISTS (SELECT 1 FROM usage_events u WHERE u.source='gemini' AND u.event_key=g.event_key)
+         FROM gemini_attribution g
+         UNION ALL
+         SELECT project_key,directory_key,project_key<>'' AND directory_key<>''
+                AND typeof(path_key)='text' AND path_key<>'' AND
+                EXISTS (SELECT 1 FROM gemini_locations l WHERE l.path_key=m.path_key)
+         FROM gemini_project_markers m
+         UNION ALL
+         SELECT session_key,directory_key,session_key<>'' AND directory_key<>'' AND
+                EXISTS (SELECT 1 FROM event_attribution a WHERE a.source='agy'
+                        AND a.session_key<>'' AND a.session_key=w.session_key)
+         FROM antigravity_workspaces w
          UNION ALL
          SELECT session_key,directory_key,
                 typeof(event_key)='text' AND event_key<>'' AND typeof(origin)='text' AND origin<>''

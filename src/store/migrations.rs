@@ -6,7 +6,7 @@ use super::UsageBatch;
 use crate::ingestion::{CodexFork, GEMINI_JSONL_PRIORITY};
 
 pub(super) const SCHEMA: &str = include_str!("schema.sql");
-pub(super) const VERSION: u32 = 13;
+pub(super) const VERSION: u32 = 14;
 
 // Match event_usage: use the reported count, otherwise checked_add the two parts.
 // Encoded counts x and y represent x + 2^63 and y + 2^63. Their sum fits u64
@@ -107,6 +107,9 @@ pub(super) fn initialize(connection: &mut Connection) -> rusqlite::Result<()> {
     }
     // Run repairs before enabling the generation counter for new databases.
     batch.0.execute_batch(include_str!("report_version.sql"))?;
+    // Retiring Gemini evidence can advance the report version, even when
+    // SQLite is only preparing a legacy repair that deletes other sources.
+    batch.0.execute_batch(super::workspaces::SCHEMA)?;
     batch.0.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS report_attribution_added AFTER INSERT ON event_attribution
          BEGIN UPDATE report_version SET generation=generation+1 WHERE singleton=1; END;
@@ -309,6 +312,21 @@ mod tests {
     fn version(db: &Connection) -> u32 {
         db.pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn v4_replay_repairs_run_before_workspace_version_triggers() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=4;
+             INSERT INTO usage_events(source,event_key,timestamp,input_tokens) VALUES ('codex','old',1,5);
+             INSERT INTO rollout_replay_evidence(source,legacy_key,event_key,timestamp,input_tokens)
+             VALUES ('codex','old','new',1,5);"
+        ).unwrap();
+        initialize(&mut db).unwrap();
+        assert_eq!(version(&db), VERSION);
+        assert!(has_column(&db, "gemini_attribution", "session_key").unwrap());
     }
 
     #[test]
