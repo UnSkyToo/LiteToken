@@ -262,9 +262,9 @@ fn disabled_and_mixed_inferences_reconcile_across_drilldown_and_archive_upgrade(
     assert_eq!(before.direct.total, Some(10));
     assert_eq!(
         before.inference_totals.each_ref().map(|t| t.total),
-        [Some(4), Some(4), Some(12), None, None, None]
+        [Some(4), Some(4), Some(12), None, None, None, None]
     );
-    assert_eq!(before.rows[0].inference_counts, [1, 1, 1, 0, 0, 0]);
+    assert_eq!(before.rows[0].inference_counts, [1, 1, 1, 0, 0, 0, 0]);
     let without_agents = f.load(Selection {
         exclude_agents: true,
         ..directories()

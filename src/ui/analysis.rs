@@ -442,7 +442,10 @@ fn directory_summary(result: &Analysis, cost: bool) -> (String, String) {
             let item = format!("{} {}", method_name(method), value(totals));
             if matches!(
                 method,
-                Inference::History | Inference::Agreement | Inference::Manual
+                Inference::History
+                    | Inference::Agreement
+                    | Inference::Manual
+                    | Inference::Workspace
             ) {
                 extra.push(item);
             } else {
@@ -468,6 +471,7 @@ fn method_name(method: Inference) -> &'static str {
         Inference::History => "历史继承推断",
         Inference::Agreement => "父子目录一致推断",
         Inference::Manual => "人工确认",
+        Inference::Workspace => "按工作区推断",
     }
 }
 
@@ -491,6 +495,7 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
             Inference::History => "继承",
             Inference::Agreement => "父子一致",
             Inference::Manual => "人工确认",
+            Inference::Workspace => "工作区",
         };
         parts.push(format!("{label} {n}"));
     }

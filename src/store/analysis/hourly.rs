@@ -145,8 +145,18 @@ impl Scan<'_> {
             }
             sql.push_str(&format!("WITH {OWNERS} "));
         }
-        let sole = if self.infer { "sole_directory" } else { "NULL" };
+        let sole = match (self.infer, self.workspace) {
+            (true, true) => "coalesce(sole_directory,ws_directory)",
+            (true, false) => "sole_directory",
+            (false, true) => "ws_directory",
+            (false, false) => "NULL",
+        };
         let join = if self.infer { SINGLE_DIRECTORY } else { "" };
+        let workspace = if self.workspace {
+            super::super::workspaces::JOIN
+        } else {
+            ""
+        };
         let shift = rollups::PART_SHIFT;
         sql.push_str(&format!(
             "SELECT h.hour,h.source,h.model,h.basis,h.records,h.priced,h.input_tokens,
@@ -155,7 +165,7 @@ impl Scan<'_> {
                 o.first,o.last,o.session_key,o.directory_key,o.mixed_session,o.mixed_directory,
                 o.linked=0 OR o.linked=o.events,{sole}
              FROM (SELECT *,basis >> {shift} AS part FROM report_hourly) h
-             LEFT JOIN report_owners o USING(hour,source,model,part) {join}
+             LEFT JOIN report_owners o USING(hour,source,model,part) {join} {workspace}
              WHERE h.hour BETWEEN ?1 AND ?2 ORDER BY h.hour"
         ));
         let mut statement = db.prepare_cached(&sql)?;
@@ -200,7 +210,13 @@ impl Scan<'_> {
             let inferred = row.get_ref(25)?.as_str_or_null()?;
             let directory = row.get_ref(21)?.as_str_or_null()?.or(inferred);
             if need_directory {
-                if row.get::<_, bool>(23)? {
+                // Mixed sessions may map to different workspaces even if
+                // the entire partition has no directly recorded directory.
+                if row.get::<_, bool>(23)?
+                    || (self.workspace
+                        && matches!(source, "gemini" | "agy")
+                        && row.get::<_, bool>(22)?)
+                {
                     return Ok(Outcome::Events);
                 }
                 if self
@@ -222,12 +238,14 @@ impl Scan<'_> {
             let Some((totals, _)) = rollups::hour_usage(row, self.version.review_luna)? else {
                 continue;
             };
+            let method = if source == "codex" {
+                Inference::Session
+            } else {
+                Inference::Workspace
+            };
             if inferred.is_some() {
                 merge_totals(&mut result.inferred, &totals);
-                merge_totals(
-                    &mut result.inference_totals[Inference::Session as usize],
-                    &totals,
-                );
+                merge_totals(&mut result.inference_totals[method as usize], &totals);
             } else if matches!(self.selection.directory, Some(Bucket::Known(_)))
                 || (by_directory && directory.is_some_and(|key| !key.is_empty()))
             {
@@ -239,7 +257,7 @@ impl Scan<'_> {
             entry.include(source, Some(row.get(18)?), &totals);
             if inferred.is_some() {
                 entry.inferred_records += totals.records;
-                entry.inference_counts[Inference::Session as usize] += totals.records;
+                entry.inference_counts[method as usize] += totals.records;
             }
             let last = row.get(19)?;
             entry.last = Some(entry.last.unwrap_or(last).max(last));

@@ -34,16 +34,18 @@ pub enum Inference {
     History,
     Agreement,
     Manual,
+    Workspace,
 }
 
 impl Inference {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Session,
         Self::Turn,
         Self::Agent,
         Self::History,
         Self::Agreement,
         Self::Manual,
+        Self::Workspace,
     ];
     fn from_code(code: i64) -> Option<Self> {
         match code {
@@ -53,6 +55,7 @@ impl Inference {
             4 => Some(Self::History),
             5 => Some(Self::Agreement),
             6 => Some(Self::Manual),
+            7 => Some(Self::Workspace),
             _ => None,
         }
     }
@@ -328,15 +331,29 @@ impl ReportReader {
         } else {
             Vec::new()
         };
+        let infer_directories = !selection.confirmed_only
+            && (selection.dimension == Dimension::Directory || selection.directory.is_some());
+        let workspace = schema >= 14
+            && infer_directories
+            && query
+                .source
+                .as_deref()
+                .is_none_or(|s| matches!(s, "agy" | "gemini"))
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM antigravity_workspaces)
+                    OR EXISTS(SELECT 1 FROM gemini_attribution WHERE directory_key IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )?;
         let mut scan = Scan {
             query,
             version,
             selection,
             saved: &saved,
             schema,
+            workspace,
             infer: schema >= 10
-                && !selection.confirmed_only
-                && (selection.dimension == Dimension::Directory || selection.directory.is_some())
+                && infer_directories
                 && query
                     .source
                     .as_deref()
@@ -548,6 +565,7 @@ struct Scan<'a> {
     saved: &'a [history::SavedDay],
     schema: u32,
     infer: bool,
+    workspace: bool,
 }
 
 enum Visit {
@@ -677,6 +695,15 @@ impl Scan<'_> {
         } else {
             ("directory_key", "0")
         };
+        let (workspace_directory, workspace_method);
+        let (directory, inferred) = if self.workspace {
+            workspace_directory = format!("coalesce({directory},ws_directory)");
+            workspace_method =
+                format!("CASE WHEN ws_directory IS NOT NULL THEN 7 ELSE {inferred} END");
+            (workspace_directory.as_str(), workspace_method.as_str())
+        } else {
+            (directory, inferred)
+        };
         // Only a validated owner in a retained segment can fill a missing
         // session within a directory. Agreement and review are path-only.
         let session = if self.infer && self.schema >= 12 {
@@ -719,6 +746,9 @@ impl Scan<'_> {
         }
         if self.schema >= 9 {
             sql.push_str(" LEFT JOIN main.event_attribution USING(source, event_key)");
+        }
+        if self.workspace {
+            sql.push_str(super::workspaces::JOIN);
         }
         if self.infer {
             sql.push_str(SINGLE_DIRECTORY);

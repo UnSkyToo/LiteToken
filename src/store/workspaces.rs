@@ -52,6 +52,18 @@ WHEN OLD.source='agy' AND OLD.session_key<>'' BEGIN
           AND session_key=OLD.session_key);
 END;";
 
+// A workspace must be unique across all copies, including those outside the
+// current filters. No join can multiply a usage row. A direct conflict wins.
+pub(super) const JOIN: &str = "
+ LEFT JOIN (
+    SELECT 'gemini' AS ws_source,session_key AS ws_session,min(directory_key) AS ws_directory
+      FROM gemini_attribution WHERE session_key<>'' AND directory_key IS NOT NULL
+      GROUP BY session_key
+      HAVING min(directory_key)<>'' AND min(directory_key)=max(directory_key)
+    UNION ALL
+    SELECT 'agy',session_key,directory_key FROM antigravity_workspaces
+ ) workspace ON source=ws_source AND session_key=ws_session AND directory_key IS NULL";
+
 impl Store {
     /// The upstream index can change without a new token event. Reconcile it
     /// separately and invalidate readers once, only if the projection changed.

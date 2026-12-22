@@ -653,6 +653,139 @@ fn same_list(left: &Analysis, right: &Analysis) {
 }
 
 #[test]
+fn workspaces_never_multiply_usage_and_are_reversible_after_hourly_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("用量 核验.db");
+    let mut store = Store::open(&db).unwrap();
+    let reader = ReportReader::open(&db).unwrap();
+    let add = |source: &str, event: &str, session: &str, dir: Option<&str>, n: u64| {
+        store.connection.execute(
+            "INSERT INTO usage_events(source,event_key,timestamp,total_tokens,recorded_cost_units)
+             VALUES(?1,?2,?3,?4,?5)",params![source,event,1_780_000_000+n as i64*3600,encode_count(Some(n)),n.to_string()]
+        ).unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO event_attribution VALUES(?1,?2,?3,?4)",
+                params![source, event, session, dir],
+            )
+            .unwrap();
+    };
+    add("gemini", "g", "same", None, 10);
+    add("agy", "a", "same", None, 20);
+    add("codex", "c", "codex", Some("c-dir"), 30);
+    add("codex", "d", "codex", None, 40);
+    store.connection.execute_batch(
+        "INSERT INTO gemini_heads VALUES('f1','f1'),('f2','f2');
+         INSERT INTO gemini_attribution VALUES ('f1','g','same','g-dir'),('f2','g','same','g-dir');"
+    ).unwrap();
+    let update = |store: &mut Store| {
+        store
+            .refresh_antigravity_workspaces(BTreeMap::from([
+                ("same".to_owned(), "a-dir".to_owned()),
+                ("unrelated".to_owned(), "ignored".to_owned()),
+            ]))
+            .unwrap()
+    };
+    update(&mut store);
+    let q = Query::default();
+    let dirs = Selection {
+        dimension: Dimension::Directory,
+        ..Default::default()
+    };
+    let base = load(&reader, &q, &dirs, false);
+    assert_eq!(
+        (base.matched.total, base.matched.estimated_usd),
+        (Some(100), Some(100))
+    );
+    assert_eq!(
+        base.inference_totals[Inference::Workspace as usize].total,
+        Some(30)
+    );
+    assert_eq!(
+        base.inference_totals[Inference::Session as usize].total,
+        Some(40)
+    );
+    assert_eq!(base.direct.total, Some(30));
+    assert_eq!(base.group_count, 3);
+    let before = read::snapshot_version(&reader.connection, false).unwrap();
+    update(&mut store);
+    assert_eq!(
+        before,
+        read::snapshot_version(&reader.connection, false).unwrap()
+    );
+    store.refresh_rollups().unwrap();
+    reader.release_cache();
+    same_list(&base, &load(&reader, &q, &dirs, false));
+    for (source, key, n) in [("gemini", "g-dir", 10), ("agy", "a-dir", 20)] {
+        let query = Query {
+            source: Some(source.into()),
+            ..Default::default()
+        };
+        let scoped = load(&reader, &query, &dirs, false);
+        let directory = Bucket::Known(format!("{key}:{source}"));
+        assert_eq!(scoped.rows[0].key, directory);
+        assert_eq!(scoped.inferred.total, Some(n));
+        let s = Selection {
+            directory: Some(directory),
+            ..Default::default()
+        };
+        let group = load(&reader, &q, &s, false);
+        assert_eq!(group.group_count, 1);
+        let d = Selection {
+            session: Some(group.rows[0].key.clone()),
+            ..s
+        };
+        let page = load(&reader, &q, &d, false);
+        assert_eq!(page.inferred_events.get(&0), Some(&Inference::Workspace));
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.matched.total, Some(n));
+        let strict = load(
+            &reader,
+            &q,
+            &Selection {
+                confirmed_only: true,
+                ..d
+            },
+            false,
+        );
+        assert_eq!(strict.matched.records, 0);
+    }
+    let direct = load(
+        &reader,
+        &q,
+        &Selection {
+            confirmed_only: true,
+            ..dirs.clone()
+        },
+        false,
+    );
+    assert_eq!(direct.matched, base.matched);
+    assert_eq!(direct.identified.total, Some(30));
+    store
+        .connection
+        .execute(
+            "UPDATE gemini_attribution SET directory_key='other' WHERE file_key='f2'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        reader
+            .analysis(&q, before, &dirs, || false)
+            .unwrap()
+            .unwrap()
+            .stale
+    );
+    assert_eq!(load(&reader, &q, &dirs, false).identified.total, Some(90));
+    store
+        .refresh_antigravity_workspaces(BTreeMap::new())
+        .unwrap();
+    let removed = load(&reader, &q, &dirs, false);
+    assert_eq!(removed.identified.total, Some(70));
+    assert_eq!(removed.matched, base.matched);
+}
+
+#[test]
 fn hourly_partitions_match_live_sums_ranks_and_first_last_over_all_filters() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("跨周 跨月.sqlite3");
@@ -917,6 +1050,7 @@ fn only_unresolved_hint_hours_need_events_and_review_switches_are_reversible() {
             saved: &[],
             schema: migrations::VERSION,
             infer: true,
+            workspace: false,
         };
         let hourly::Outcome::Complete(raw) = scan
             .hourly(
@@ -979,7 +1113,7 @@ fn only_unresolved_hint_hours_need_events_and_review_switches_are_reversible() {
     let confirmed = load(&reader, &q, &dirs, false);
     assert_eq!(
         confirmed.inference_totals.each_ref().map(|t| t.total),
-        [Some(2), Some(4), Some(5), Some(6), Some(7), Some(8)]
+        [Some(2), Some(4), Some(5), Some(6), Some(7), Some(8), None]
     );
     assert_eq!(confirmed.identified.total, Some(42));
     let strict = load(
