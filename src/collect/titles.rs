@@ -155,16 +155,34 @@ impl<'a> Names<'a> {
         }
         let configured = configured.trim();
         let source = self.source;
-        let directory = |value: &str| {
+        let mut directory = |value: &str| {
             let key = fingerprint(source, "directory", value);
             if self.directories.contains(key.as_str()) {
                 self.paths.insert(key, value.to_owned());
             }
         };
+        let mut title = |id: &str, value: &str| {
+            let key = fingerprint(source, "session", id);
+            if !id.trim().is_empty()
+                && self.wanted.contains(key.as_str())
+                && let Some(title) = clean_title(value)
+            {
+                self.found.insert(key, (true, title));
+            }
+        };
         match source {
             Source::Codex => self.codex(reader, configured, should_yield),
             Source::Claude => self.claude(reader, configured, should_yield),
-            Source::Gemini | Source::Antigravity => {}
+            Source::Gemini => super::native::gemini::labels(
+                reader,
+                configured,
+                &self.wanted,
+                &self.directories,
+                &mut title,
+                &mut directory,
+                should_yield,
+            ),
+            Source::Antigravity => {}
             Source::OpenCode => {
                 let mut ranks = BTreeMap::new();
                 super::native::opencode::session_titles(

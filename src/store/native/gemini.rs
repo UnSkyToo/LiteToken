@@ -3,9 +3,11 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::domain::{Source, Tokens, UsageEvent};
+use crate::ingestion::Attribution;
 use crate::ingestion::gemini::{Decision, Observation, projection};
 use crate::store::{Store, UsageBatch, decode_count, encode_count};
 
+mod attribution;
 mod migration;
 pub(in crate::store) use migration::upgrade_gemini;
 
@@ -218,6 +220,7 @@ impl UsageBatch<'_> {
             && old != key
         {
             discard_detached_cursor(db, &old)?;
+            self.retire_detached_gemini(&old, path)?;
         }
         Ok(())
     }
@@ -261,7 +264,13 @@ impl UsageBatch<'_> {
         Ok(())
     }
 
-    pub(crate) fn publish_gemini(&self, file: &str, path: &str) -> rusqlite::Result<usize> {
+    pub(crate) fn publish_gemini(
+        &self,
+        file: &str,
+        path: &str,
+        scope: &Attribution,
+        append: bool,
+    ) -> rusqlite::Result<usize> {
         let db = &self.0;
         db.execute_batch(PREPARE_RECHECK)?;
         let layer = head(db, file)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -336,13 +345,14 @@ impl UsageBatch<'_> {
             db.prepare_cached("INSERT OR IGNORE INTO temp.gemini_recheck VALUES (?1)")?
                 .execute([&event.key])?;
         }
-        db.execute("DELETE FROM temp.gemini_pending", [])?;
         let mut recheck = db.prepare_cached("SELECT event_key FROM temp.gemini_recheck")?;
         let mut rows = recheck.query([])?;
         while let Some(row) = rows.next()? {
             changed += self.resolve_gemini(&row.get::<_, String>(0)?)?;
         }
         db.execute("DELETE FROM temp.gemini_recheck", [])?;
+        self.publish_gemini_attribution(file, scope, append)?;
+        db.execute("DELETE FROM temp.gemini_pending", [])?;
         Ok(changed)
     }
 

@@ -1,5 +1,5 @@
 mod antigravity;
-mod gemini;
+pub(super) mod gemini;
 pub(super) mod opencode;
 #[cfg(test)]
 mod tests;
@@ -157,7 +157,7 @@ fn scan_file(
 ) -> Result<(), ScanError> {
     let mut file = File::open(path)?;
     if matches!(format, Format::GeminiJsonl | Format::AntigravityJsonl) {
-        return scan_jsonl(&mut file, source, path, store, stats, progress);
+        return scan_jsonl(&mut file, source, path, store, stats, progress, false);
     }
     let before = if matches!(format, Format::GeminiJson) {
         change_stamp(&file)
@@ -190,7 +190,12 @@ fn scan_file(
             && let Ok(mut state) = serde_json::from_str::<SnapshotState>(&saved.state)
             && state.fingerprint.length() == length
         {
-            let same_location = saved.guard == stamp && previous.as_ref() == Some(&identity);
+            let same_location = saved.guard == stamp
+                && previous.as_ref() == Some(&identity)
+                && match &state.gemini {
+                    Some(scope) => scope.current(path, &key, store)?,
+                    None => false,
+                };
             if same_location && !stats.verify_contents && unchanged(&file, &before, &state.change) {
                 return Ok(());
             }
@@ -248,9 +253,11 @@ fn scan_file(
         return Err(ScanError::File);
     }
     let state = if matches!(format, Format::GeminiJson) {
+        batch.resolve_gemini_marker(path)?;
         serde_json::to_string(&SnapshotState {
             fingerprint: reader.get_ref().fingerprint,
             change: confirmed_change(&current, &before),
+            gemini: Some(batch.gemini.clone()),
         })
         .map_err(io::Error::other)?
     } else {
@@ -284,6 +291,8 @@ fn unchanged(file: &File, before: &Option<String>, saved: &Option<String>) -> bo
 // Keep the v6 snapshot's top-level length and hash fields readable.
 #[derive(Deserialize, Serialize)]
 struct SnapshotState {
+    #[serde(default)]
+    gemini: Option<gemini::Scope>,
     #[serde(flatten)]
     fingerprint: Fingerprint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,6 +328,8 @@ const ANTIGRAVITY_STATE: &str = "jsonl-v2:";
 struct LogState {
     prefix: Fingerprint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    gemini: Option<gemini::Scope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     change: Option<String>,
     antigravity: antigravity::ModelContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +364,7 @@ fn scan_jsonl(
     store: &mut Store,
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
+    replay_gemini: bool,
 ) -> Result<(), ScanError> {
     let before = change_stamp(file);
     let stamp = format!("snapshot:{}", archive_stamp(file)?);
@@ -382,14 +394,21 @@ fn scan_jsonl(
         .state
         .strip_prefix(version)
         .and_then(|state| serde_json::from_str::<LogState>(state).ok())
-        .filter(|state| state.file_identity.is_none() || state.file_identity == id);
+        .filter(|state| state.file_identity.is_none() || state.file_identity == id)
+        .filter(|state| !is_gemini || (!replay_gemini && state.gemini.is_some()));
     let last_location = if is_gemini {
         store.gemini_location(&old_key)?
     } else {
         None
     };
     let bind_location = is_gemini && (path_cursor || last_location.as_deref() != Some(&key));
-    let same_location = !path_cursor && !bind_location && saved.guard == stamp;
+    let same_location = !path_cursor
+        && !bind_location
+        && saved.guard == stamp
+        && match previous.as_ref().and_then(|s| s.gemini.as_ref()) {
+            Some(scope) if is_gemini => scope.current(path, &old_key, store)?,
+            _ => true,
+        };
     let mut unscoped = None;
     let verified = if let Some(state) = &mut previous
         && state.prefix.length() == saved.offset
@@ -502,7 +521,22 @@ fn scan_jsonl(
             &mut batch,
         )?
     } else {
-        gemini::append_log(&mut reader, length, start, revision, &mut batch)?
+        let skipped = batch.stats.skipped;
+        batch.gemini = state.gemini.take().unwrap_or_default();
+        let previous = batch.gemini.clone();
+        let end = gemini::append_log(&mut reader, length, start, revision, &mut batch)?;
+        if start > 0 && previous != batch.gemini {
+            // Metadata belongs to the whole conversation. A late header
+            // must also cover messages before the cursor. Restart once,
+            // discarding the staged suffix and its diagnostics together.
+            batch.stats.skipped = skipped;
+            drop(batch);
+            drop(reader);
+            return scan_jsonl(file, source, path, store, stats, progress, true);
+        }
+        batch.gemini_append = start > 0;
+        state.gemini = Some(batch.gemini.clone());
+        end
     };
     state.prefix = reader.into_inner().fingerprint;
     if end != length || state.prefix.length() != end {
@@ -521,6 +555,9 @@ fn scan_jsonl(
     // A concurrent append can leave the prefix valid but the file longer.
     // Never associate the new file's stamp with that older boundary.
     state.change = confirmed_change(&current, &before);
+    if is_gemini {
+        batch.resolve_gemini_marker(path)?;
+    }
     let json = serde_json::to_string(&state)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     batch.finish(Cursor {
@@ -596,6 +633,8 @@ struct Batch<'a> {
     buffered_bytes: usize,
     pending_changes: usize,
     observe_gemini: Option<(String, String)>,
+    gemini: gemini::Scope,
+    gemini_append: bool,
 }
 
 impl<'a> Batch<'a> {
@@ -614,6 +653,8 @@ impl<'a> Batch<'a> {
             buffered_bytes: 0,
             pending_changes: 0,
             observe_gemini: None,
+            gemini: gemini::Scope::default(),
+            gemini_append: false,
         })
     }
 
@@ -644,10 +685,23 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
+    fn resolve_gemini_marker(&mut self, path: &Path) -> rusqlite::Result<()> {
+        if let Some((file, alias)) = &self.observe_gemini {
+            self.gemini
+                .resolve(path, &self.transaction, file, alias, self.gemini_append)?;
+        }
+        Ok(())
+    }
+
     fn finish(mut self, cursor: Cursor) -> Result<(), ScanError> {
         self.flush()?;
         if let Some((identity, path)) = &self.observe_gemini {
-            self.pending_changes += self.transaction.publish_gemini(identity, path)?;
+            self.pending_changes += self.transaction.publish_gemini(
+                identity,
+                path,
+                &self.gemini.attribution(),
+                self.gemini_append,
+            )?;
         }
         self.transaction.commit(&self.key, &cursor)?;
         self.stats.changes += self.pending_changes;

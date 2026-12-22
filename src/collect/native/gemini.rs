@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{
     Deserialize,
-    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
 
@@ -12,6 +12,13 @@ use super::{
     Batch, ScanError, date_time, disjoint_tokens, home, lines, nonempty_env, usable_model,
 };
 use crate::domain::{Source, UsageEvent};
+
+mod metadata;
+use metadata::Metadata;
+pub(super) use metadata::Scope;
+pub(in crate::collect) use metadata::labels;
+#[cfg(test)]
+mod tests;
 
 pub(super) fn roots() -> Vec<PathBuf> {
     nonempty_env("GEMINI_CLI_HOME")
@@ -134,10 +141,17 @@ pub(super) fn append_log(
             // Validate the bounded line before any part can enter the file's
             // pending projection. Other valid lines are still importable.
             let bytes = checkpoint.get().as_bytes();
-            if parse_document(bytes, revision, None)? {
-                document(bytes, revision, batch)?;
+            if let Some(meta) = parse_document(bytes, revision, None, true, false)? {
+                if message.kind.is_empty() && message.id.is_empty() {
+                    batch.gemini.update(&meta);
+                }
+                parse_document(bytes, revision, Some(batch), true, false)?;
             } else {
                 batch.skip();
+            }
+        } else if message.kind.is_empty() && message.id.is_empty() {
+            if let Some(meta) = Metadata::header(line, false) {
+                batch.gemini.update(&meta);
             }
         } else {
             message.emit(revision, batch)?;
@@ -151,24 +165,32 @@ pub(super) fn document(
     revision: i64,
     batch: &mut Batch<'_>,
 ) -> Result<bool, ScanError> {
-    let complete = parse_document(reader, revision, Some(batch))?;
-    if !complete {
+    if let Some(meta) = parse_document(reader, revision, Some(batch), true, false)? {
+        batch.gemini.update(&meta);
+        Ok(true)
+    } else {
         batch.skip();
+        Ok(false)
     }
-    Ok(complete)
 }
 
 fn parse_document(
     reader: impl Read,
     revision: i64,
     batch: Option<&mut Batch<'_>>,
-) -> Result<bool, ScanError> {
+    messages: bool,
+    labels: bool,
+) -> Result<Option<Metadata>, ScanError> {
     let mut error = None;
+    let mut metadata = Metadata::default();
     let mut parser = serde_json::Deserializer::from_reader(reader);
     let complete = Session {
         batch,
         revision,
         error: &mut error,
+        metadata: &mut metadata,
+        messages,
+        labels,
     }
     .deserialize(&mut parser)
     .and_then(|()| parser.end())
@@ -176,13 +198,16 @@ fn parse_document(
     if let Some(error) = error {
         return Err(error);
     }
-    Ok(complete)
+    Ok(complete.then_some(metadata))
 }
 
 struct Session<'a, 'db> {
     batch: Option<&'a mut Batch<'db>>,
     revision: i64,
     error: &'a mut Option<ScanError>,
+    metadata: &'a mut Metadata,
+    messages: bool,
+    labels: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Session<'_, '_> {
@@ -199,14 +224,17 @@ impl<'de> Visitor<'de> for Session<'_, '_> {
     }
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key::<String>()? {
-            if key == "messages" {
+            if self.messages && key == "messages" {
                 map.next_value_seed(Messages(Session {
                     batch: self.batch.as_deref_mut(),
                     revision: self.revision,
                     error: self.error,
+                    metadata: self.metadata,
+                    messages: true,
+                    labels: self.labels,
                 }))?;
             } else {
-                map.next_value::<IgnoredAny>()?;
+                self.metadata.field(&key, &mut map, self.labels)?;
             }
         }
         Ok(())

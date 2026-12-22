@@ -295,14 +295,19 @@ fn native(root: &Path, events: &mut Events) {
             gemini("line", 10),
         ],
     );
-    for id in ["snapshot", "checkpoint", "line"] {
-        // Message identity is the only common evidence the importer reads.
+    for (id, session) in [
+        ("snapshot", "old"),
+        ("checkpoint", "old"),
+        ("checkpoint", "new"),
+        ("line", "new"),
+    ] {
+        // Shared usage is counted once, but both file-level IDs matter.
         observe(
             events,
             Source::Gemini,
             format!("message:{id}"),
             id,
-            None,
+            Some(session),
             None,
         );
     }
@@ -419,7 +424,7 @@ fn production(events: &Events, counts: &Counts, evidence: &Stored) {
         }
     }
     println!("production (session, directory) {totals:?}");
-    assert_eq!(totals[0], [(7, 110), (12, 380), (1, 10)]);
+    assert_eq!(totals[0], [(4, 50), (14, 420), (2, 30)]);
     assert_eq!(totals[1], [(14, 300), (5, 180), (1, 20)]);
 }
 
@@ -587,7 +592,7 @@ fn attribution_study() {
             .count(),
         4
     );
-    assert_eq!(totals[0], [(7, 110), (12, 380), (1, 10)]);
+    assert_eq!(totals[0], [(4, 50), (14, 420), (2, 30)]);
     assert_eq!(totals[1], [(12, 250), (6, 220), (2, 30)]);
 }
 
