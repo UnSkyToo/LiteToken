@@ -117,8 +117,8 @@ impl UsageBatch<'_> {
         Ok(())
     }
 
-    // Standard layouts can generate the same scoped key from a folder
-    // name. Accept evidence only from a step's explicit session_id.
+    // The adapter checks the explicit ID or the product layout, UUID
+    // and retained file scope. A loose folder hint is only a dedup key.
     pub(crate) fn record_step_session(
         &self,
         event: &UsageEvent,
@@ -128,6 +128,23 @@ impl UsageBatch<'_> {
         if attribution.session.is_some() {
             self.project_attribution(event.source, &event.key, &attribution)?;
         }
+        Ok(())
+    }
+
+    // An old cursor may cover several append revisions. The session is
+    // encoded in the step key, but another copy may own the winning usage.
+    pub(crate) fn backfill_step_session(
+        &self,
+        key: &str,
+        session_key: &str,
+    ) -> rusqlite::Result<()> {
+        self.0
+            .prepare_cached(
+                "INSERT INTO event_attribution(source,event_key,session_key)
+             SELECT source,event_key,?2 FROM usage_events WHERE source='agy' AND event_key=?1
+             ON CONFLICT(source,event_key) DO NOTHING",
+            )?
+            .execute(params![key, session_key])?;
         Ok(())
     }
 

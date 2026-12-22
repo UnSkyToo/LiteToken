@@ -1,5 +1,9 @@
 //! Workspaces are session metadata, not direct observations of an event's cwd.
 //! Only the directory browser can opt in to these derived associations.
+use std::collections::BTreeMap;
+
+use super::Store;
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS gemini_attribution (
     file_key TEXT NOT NULL,
@@ -47,3 +51,53 @@ WHEN OLD.source='agy' AND OLD.session_key<>'' BEGIN
         SELECT 1 FROM event_attribution WHERE source='agy' AND session_key<>''
           AND session_key=OLD.session_key);
 END;";
+
+impl Store {
+    /// The upstream index can change without a new token event. Reconcile it
+    /// separately and invalidate readers once, only if the projection changed.
+    pub(crate) fn refresh_antigravity_workspaces(
+        &mut self,
+        mut candidates: BTreeMap<String, String>,
+    ) -> rusqlite::Result<()> {
+        let tx = self.begin_batch()?.0;
+        let mut current = tx
+            .prepare("SELECT session_key,directory_key FROM antigravity_workspaces")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        let mut changed = false;
+        if !candidates.is_empty() {
+            let mut active = tx.prepare(
+                "SELECT DISTINCT session_key FROM event_attribution WHERE source='agy' AND session_key<>''"
+            )?;
+            let mut rows = active.query([])?;
+            let mut write = tx.prepare(
+                "INSERT INTO antigravity_workspaces VALUES(?1,?2)
+                 ON CONFLICT(session_key) DO UPDATE SET directory_key=excluded.directory_key",
+            )?;
+            while let Some(row) = rows.next()? {
+                let session = row.get_ref(0)?.as_str()?;
+                if let Some(directory) = candidates.remove(session)
+                    && !directory.is_empty()
+                    && current.remove(session).as_ref() != Some(&directory)
+                {
+                    write.execute([session, &directory])?;
+                    changed = true;
+                }
+            }
+        }
+        for session in current.keys() {
+            tx.execute(
+                "DELETE FROM antigravity_workspaces WHERE session_key=?1",
+                [session],
+            )?;
+            changed = true;
+        }
+        if changed {
+            tx.execute(
+                "UPDATE report_version SET generation=generation+1 WHERE singleton=1",
+                [],
+            )?;
+        }
+        tx.commit()
+    }
+}

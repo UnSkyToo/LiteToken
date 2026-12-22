@@ -182,7 +182,14 @@ impl<'a> Names<'a> {
                 &mut directory,
                 should_yield,
             ),
-            Source::Antigravity => {}
+            Source::Antigravity => super::native::antigravity::labels(
+                configured,
+                &self.wanted,
+                &self.directories,
+                &mut title,
+                &mut directory,
+                should_yield,
+            ),
             Source::OpenCode => {
                 let mut ranks = BTreeMap::new();
                 super::native::opencode::session_titles(

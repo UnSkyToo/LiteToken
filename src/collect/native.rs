@@ -1,4 +1,4 @@
-mod antigravity;
+pub(super) mod antigravity;
 pub(super) mod gemini;
 pub(super) mod opencode;
 #[cfg(test)]
@@ -69,6 +69,8 @@ pub(super) fn sync(
     }
     if source == Source::Gemini {
         stats.conflicts = store.gemini_conflicts()?;
+    } else if source == Source::Antigravity {
+        store.refresh_antigravity_workspaces(antigravity::workspaces(configured))?;
     }
     Ok(())
 }
@@ -410,12 +412,18 @@ fn scan_jsonl(
             _ => true,
         };
     let mut unscoped = None;
+    let mut backfill_layout = false;
     let verified = if let Some(state) = &mut previous
         && state.prefix.length() == saved.offset
         && saved.offset <= size
     {
-        let rescope = !is_gemini && state.antigravity.needs_replay();
+        let rescope = !is_gemini && state.antigravity.needs_model_replay();
+        backfill_layout = !is_gemini
+            && state
+                .antigravity
+                .needs_layout(path, state.folder_session.as_deref());
         if !rescope
+            && !backfill_layout
             && same_location
             && saved.offset == size
             && !stats.verify_contents
@@ -433,6 +441,7 @@ fn scan_jsonl(
                 ));
             }
         } else if verified
+            && !backfill_layout
             && same_location
             && complete_line_end(file, saved.offset, size)? == saved.offset
         {
@@ -474,6 +483,15 @@ fn scan_jsonl(
     } else {
         offset
     };
+    let mut batch = Batch::new(store, stats, progress, key)?;
+    // A full model replay already handles attribution. A layout-only upgrade
+    // must keep the committed prefix out of the usage writer entirely.
+    if backfill_layout
+        && start > 0
+        && let Some(folder) = state.folder_session.as_deref()
+    {
+        antigravity::backfill_layout(file, state.prefix, folder, &batch.transaction)?;
+    }
     file.seek(SeekFrom::Start(start))?;
     let mut reader = BufReader::with_capacity(
         READ_BUFFER,
@@ -486,7 +504,6 @@ fn scan_jsonl(
             },
         },
     );
-    let mut batch = Batch::new(store, stats, progress, key)?;
     if path_cursor && (is_gemini || verified || legacy.is_some()) {
         batch.transaction.retire_path_cursor(&old_key)?;
     }

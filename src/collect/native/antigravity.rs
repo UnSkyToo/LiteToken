@@ -1,3 +1,9 @@
+mod summaries;
+pub(in crate::collect) use summaries::labels;
+pub(super) use summaries::workspaces;
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -7,16 +13,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{
-    Batch, LegacySnapshot, READ_BUFFER, ScanError, date_time, disjoint_tokens, home, lines,
-    read_line, usable_model,
+    Batch, Fingerprint, LegacySnapshot, READ_BUFFER, ScanError, SnapshotReader, UsageBatch,
+    date_time, disjoint_tokens, home, lines, read_line, usable_model,
 };
-use crate::domain::{Source, UsageEvent};
+use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::scoped_key;
+
+const PRODUCTS: [&str; 4] = [
+    "antigravity-cli",
+    "antigravity",
+    "antigravity-acp",
+    "antigravity-ide",
+];
 
 pub(super) fn roots() -> Vec<PathBuf> {
     home()
         .map(|home| {
-            ["antigravity-cli", "antigravity", "antigravity-acp"]
+            PRODUCTS
                 .into_iter()
                 .map(|product| home.join(".gemini").join(product).join("brain"))
                 .collect()
@@ -43,6 +56,30 @@ struct Step<'a> {
     content: Option<&'a RawValue>,
 }
 
+impl Step<'_> {
+    fn counted_response(&self) -> bool {
+        self.kind == "PLANNER_RESPONSE"
+            && self.status == "DONE"
+            && (self.input_tokens.unwrap_or_default() != 0
+                || self.output_tokens.unwrap_or_default() != 0
+                || self.cache_read_tokens.unwrap_or_default() != 0
+                || self.cache_write_tokens != 0)
+    }
+
+    fn usage(&self) -> Option<(u64, i64, Tokens)> {
+        Some((
+            self.step_index?,
+            date_time(&self.created_at)?,
+            disjoint_tokens(
+                self.input_tokens,
+                self.output_tokens,
+                self.cache_read_tokens,
+                self.cache_write_tokens,
+            )?,
+        ))
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct ModelContext {
     switches: BTreeMap<u64, String>,
@@ -51,10 +88,13 @@ pub(super) struct ModelContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sessions: Option<BTreeMap<String, BTreeMap<u64, String>>>,
     last_response: Option<u64>,
+    #[serde(default)]
+    layout_checked: bool,
 }
 
 pub(super) struct Session<'a> {
     folder: Option<&'a str>,
+    conversation: Option<&'a str>,
     file: &'a str,
     legacy: Option<(&'a str, LegacySnapshot)>,
     unscoped: Option<(u64, i64, ModelContext)>,
@@ -70,6 +110,25 @@ pub(super) fn folder_session(path: &Path) -> Option<&str> {
     system.parent()?.file_name()?.to_str()
 }
 
+// The broad legacy scope above also matches arbitrary exports. Only the
+// documented brain/<conversationId> layout with a UUID identifies a session.
+// A move must never relabel a file whose original deduplication scope differs.
+fn conversation_id<'a>(path: &Path, folder: Option<&'a str>) -> Option<&'a str> {
+    let id = folder?;
+    let brain = path.ancestors().nth(4)?;
+    let product = brain.parent()?.file_name()?.to_str()?;
+    (PRODUCTS.contains(&product)
+        && brain.file_name()? == "brain"
+        && path.ends_with(".system_generated/logs/transcript_full.jsonl")
+        && folder_session(path) == Some(id)
+        && id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        }))
+    .then_some(id)
+}
+
 impl<'a> Session<'a> {
     pub(super) fn new(
         path: &'a Path,
@@ -80,11 +139,56 @@ impl<'a> Session<'a> {
     ) -> Self {
         Self {
             folder,
+            conversation: conversation_id(path, folder),
             file,
             legacy: path.file_stem().and_then(|name| name.to_str()).zip(legacy),
             unscoped,
         }
     }
+}
+
+// Only anonymous steps gain new evidence from the product layout. Recheck
+// the bytes used here, so a concurrent rewrite rolls back this batch too.
+pub(super) fn backfill_layout(
+    file: &mut File,
+    prefix: Fingerprint,
+    folder: &str,
+    transaction: &UsageBatch<'_>,
+) -> Result<(), ScanError> {
+    let session_key = fingerprint(Source::Antigravity, "session", folder);
+    file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(
+        READ_BUFFER,
+        SnapshotReader {
+            input: file.take(prefix.length()),
+            fingerprint: Fingerprint::default(),
+        },
+    );
+    let mut offset = 0;
+    let mut line = Vec::with_capacity(4096);
+    while let Some((bytes, oversized)) =
+        read_line(&mut reader, &mut line, prefix.length() - offset)?
+    {
+        let row = if offset == 0 {
+            line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&line)
+        } else {
+            &line
+        };
+        if !oversized
+            && let Ok(row) = serde_json::from_slice::<Step<'_>>(row)
+            && row.session_id.is_empty()
+            && row.counted_response()
+            && let Some((step, _, _)) = row.usage()
+        {
+            let key = scoped_key("step", folder, &step.to_string());
+            transaction.backfill_step_session(&key, &session_key)?;
+        }
+        offset += bytes;
+    }
+    if offset != prefix.length() || reader.into_inner().fingerprint != prefix {
+        return Err(ScanError::File);
+    }
+    Ok(())
 }
 
 pub(super) fn transcript(
@@ -96,6 +200,7 @@ pub(super) fn transcript(
     models: &mut ModelContext,
     batch: &mut Batch<'_>,
 ) -> Result<u64, ScanError> {
+    models.layout_checked = session.conversation.is_some();
     lines(reader, length, offset, batch, |line, end, batch| {
         if line.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
@@ -104,24 +209,10 @@ pub(super) fn transcript(
             batch.skip();
             return Ok(());
         };
-        if row.kind != "PLANNER_RESPONSE" || row.status != "DONE" {
+        if !row.counted_response() {
             return Ok(());
         }
-        if row.input_tokens.unwrap_or_default() == 0
-            && row.output_tokens.unwrap_or_default() == 0
-            && row.cache_read_tokens.unwrap_or_default() == 0
-            && row.cache_write_tokens == 0
-        {
-            return Ok(());
-        }
-        let identity = row.step_index.zip(date_time(&row.created_at));
-        let tokens = disjoint_tokens(
-            row.input_tokens,
-            row.output_tokens,
-            row.cache_read_tokens,
-            row.cache_write_tokens,
-        );
-        let (Some((step, timestamp)), Some(tokens)) = (identity, tokens) else {
+        let Some((step, timestamp, tokens)) = row.usage() else {
             batch.skip();
             return Ok(());
         };
@@ -167,15 +258,22 @@ pub(super) fn transcript(
                 &event,
             )?;
         }
-        batch
-            .transaction
-            .record_step_session(&event, &row.session_id)?;
+        let session_id = if row.session_id.is_empty() {
+            session.conversation.unwrap_or_default()
+        } else {
+            &row.session_id
+        };
+        batch.transaction.record_step_session(&event, session_id)?;
         batch.push(event)
     })
 }
 
 impl ModelContext {
-    pub(super) fn needs_replay(&self) -> bool {
+    pub(super) fn needs_layout(&self, path: &Path, folder: Option<&str>) -> bool {
+        !self.layout_checked && conversation_id(path, folder).is_some()
+    }
+
+    pub(super) fn needs_model_replay(&self) -> bool {
         self.sessions.is_none() && !self.switches.is_empty()
     }
 
