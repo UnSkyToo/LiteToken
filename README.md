@@ -47,4 +47,6 @@ cargo build --release --locked
 
 构建产物为 `target/release/LiteToken.exe`。SQLite、图标与 Slint 界面编译进同一文件，字体由 Windows 提供。文件版本、产品版本和「关于」中的版本号取自 [Cargo.toml](Cargo.toml)。Slint 授权信息见「关于」。
 
+包体积、内存、空闲 CPU 和桌面响应的理想目标与发布上限见[性能验收标准](docs/PLAN.md#性能验收标准)。大库查询按[查询基准](docs/PLAN.md#查询基准)单独核对。
+
 [开发计划与验收](docs/PLAN.md) · [产品路线图](docs/product-roadmap.md) · [架构与统计口径](docs/architecture.md) · [归属规则与验证](docs/attribution-study.md) · [Git 提交规范](docs/git-commit-convention.md)
