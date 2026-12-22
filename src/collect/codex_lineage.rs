@@ -23,8 +23,20 @@ pub(super) fn sync(
 ) -> rusqlite::Result<()> {
     let mut previous = std::mem::take(cache);
     let mut out = Recovery::default();
-    let Some(index) = codex_home(configured).and_then(|home| Index::read(&home).ok()) else {
+    let Some(home) = codex_home(configured) else {
         return store.replace_recovery(out);
+    };
+    let index = match Index::read(&home) {
+        Ok(index) => index,
+        Err(error) => {
+            let missing = ["state_5.sqlite", "thread_history_1.sqlite"]
+                .iter()
+                .any(|name| matches!(home.join(name).try_exists(), Ok(false)));
+            if missing || matches!(error, rusqlite::Error::InvalidQuery) {
+                return store.replace_recovery(out);
+            }
+            return store.suspend_recovery();
+        }
     };
     let gaps = store.codex_gaps()?;
     let mut catalog = HashMap::new();

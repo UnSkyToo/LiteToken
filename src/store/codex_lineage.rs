@@ -96,6 +96,19 @@ impl Store {
         Ok(gaps)
     }
 
+    // An unreadable index cannot prove a directory, nor can it contradict
+    // one. Keep just the confirmation receipt while withdrawing all hints.
+    pub(crate) fn suspend_recovery(&mut self) -> rusqlite::Result<()> {
+        let batch = self.begin_batch()?;
+        batch.0.execute_batch(
+            "INSERT OR REPLACE INTO codex_suspended_reviews
+             SELECT session_key,directory_key,proof,children FROM codex_review WHERE confirmed=1;
+             DELETE FROM codex_review;",
+        )?;
+        let changed = batch.0.execute("DELETE FROM codex_recovery", [])? != 0;
+        batch.commit_inference(None, changed)
+    }
+
     pub(crate) fn replace_recovery(&mut self, recovery: Recovery) -> rusqlite::Result<()> {
         let batch = self.begin_batch()?;
         let tx = &batch.0;
@@ -130,7 +143,9 @@ impl Store {
             tx.prepare_cached(
                 "INSERT INTO next_reviews SELECT ?1,?2,?3,?4,EXISTS(
                 SELECT 1 FROM codex_review WHERE session_key=?1 AND directory_key=?2
-                  AND proof=?3 AND children=?4 AND confirmed=1)",
+                  AND proof=?3 AND children=?4 AND confirmed=1
+                UNION ALL SELECT 1 FROM codex_suspended_reviews WHERE session_key=?1
+                  AND directory_key=?2 AND proof=?3 AND children=?4)",
             )?
             .execute(params![
                 session,
@@ -156,7 +171,10 @@ impl Store {
                 INSERT INTO codex_review SELECT * FROM next_reviews;",
             )?;
         }
-        tx.execute_batch("DROP TABLE temp.next_recovery; DROP TABLE temp.next_reviews;")?;
+        tx.execute_batch(
+            "DELETE FROM codex_suspended_reviews;
+            DROP TABLE temp.next_recovery; DROP TABLE temp.next_reviews;",
+        )?;
         batch.commit_inference(None, changed)
     }
 

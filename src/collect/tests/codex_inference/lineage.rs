@@ -334,7 +334,7 @@ fn mixed_metadata_uses_only_new_child_turns_and_retracts_on_either_side() {
 
 #[test]
 fn missing_parent_needs_explicit_versioned_review_and_can_be_undone() {
-    let (mut f, _) = setup();
+    let (mut f, history) = setup();
     let mut event = fake_usage(P, 0);
     f.store
         .apply_batch("test", &Cursor::default(), &[event.clone()])
@@ -386,6 +386,21 @@ fn missing_parent_needs_explicit_versioned_review_and_can_be_undone() {
     );
     let (v, review) = read(&f);
     assert!(review.confirmed);
+    history
+        .execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+        .unwrap();
+    f.sync();
+    f.sync();
+    assert_eq!(f.load(directories()).identified.records, 0);
+    assert!(!f.store.review_directory(v, &review).unwrap());
+    crate::store::backup::create(&f.db(), &f.dir.path().join("paused.sqlite3")).unwrap();
+    history.execute_batch("ROLLBACK").unwrap();
+    f.store = Store::open(&f.db()).unwrap();
+    f.sync();
+    let (v, resumed) = read(&f);
+    assert_eq!(resumed.session, review.session);
+    assert!(resumed.confirmed);
+    assert_eq!(f.load(directories()).identified.records, 1);
     assert!(f.store.review_directory(v, &review).unwrap());
     assert_eq!(f.load(directories()).identified.records, 0);
     let (v, review) = read(&f);
