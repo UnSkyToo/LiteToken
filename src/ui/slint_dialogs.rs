@@ -8,8 +8,8 @@ use crate::app::Theme;
 use crate::domain::SourcePaths;
 
 use super::slint_main::{
-    DateCalendar, DateChoice, Overview, SourceInputs, list, main_window, native_handle,
-    refresh_palette,
+    DateCalendar, DateChoice, Overview, SettingsPage, SourceInputs, list, main_window,
+    native_handle, refresh_palette,
 };
 use super::{Action, Kind, PendingSettings, Range, handle_action, today, with_ui};
 
@@ -23,7 +23,7 @@ pub(super) fn hook_controls(window: &Overview) {
             refresh_palette();
         }
     });
-    window.on_save_settings(|paths, index| {
+    window.on_save_settings(|paths, index, review_luna| {
         with_ui(|ui| {
             ui.next_request = ui.next_request.wrapping_add(1);
             let settings = PendingSettings {
@@ -36,9 +36,14 @@ pub(super) fn hook_controls(window: &Overview) {
                     antigravity: paths.antigravity.to_string(),
                 },
                 theme: Theme::from_index(index),
+                review_luna,
             };
-            ui.backend
-                .set_settings(settings.paths.clone(), settings.theme, settings.request_id);
+            ui.backend.save_desktop_settings(
+                settings.paths.clone(),
+                settings.theme,
+                settings.review_luna,
+                settings.request_id,
+            );
             ui.pending_settings = Some(settings);
             ui.preview_theme = None;
         });
@@ -114,17 +119,20 @@ fn calendar(date: NaiveDate, selected: Option<NaiveDate>) -> DateCalendar {
     }
 }
 
-pub(super) fn show_settings() {
+pub(super) fn show_settings(page: SettingsPage) {
     let Some(window) = main_window().filter(|window| !window.get_editor_open()) else {
         return;
     };
-    let Some((paths, theme)) = with_ui(|ui| {
-        let (paths, theme) = ui.pending_settings.as_ref().map_or_else(
-            || ui.backend.settings(),
-            |pending| (pending.paths.clone(), pending.theme),
+    let Some((paths, theme, review_luna)) = with_ui(|ui| {
+        let (paths, theme, review_luna) = ui.pending_settings.as_ref().map_or_else(
+            || {
+                let (paths, theme) = ui.backend.settings();
+                (paths, theme, ui.backend.codex_review_luna())
+            },
+            |pending| (pending.paths.clone(), pending.theme, pending.review_luna),
         );
         ui.preview_theme = Some(theme);
-        (paths, theme)
+        (paths, theme, review_luna)
     }) else {
         return;
     };
@@ -136,6 +144,8 @@ pub(super) fn show_settings() {
         antigravity: paths.antigravity.into(),
     });
     window.set_settings_theme(theme.index());
+    window.set_settings_review_luna(review_luna);
+    window.set_settings_page(page);
     window.invoke_open_editor(true);
 }
 

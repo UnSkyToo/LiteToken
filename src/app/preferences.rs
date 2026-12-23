@@ -14,7 +14,7 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum Request {
     Label(String, String),
-    Settings(SourcePaths, Option<(u64, Theme)>),
+    Settings(SourcePaths, Option<(u64, Theme)>, Option<bool>),
     CodexReviewPricing(bool),
     Flush(Sender<bool>),
 }
@@ -56,11 +56,16 @@ impl PreferenceWriter {
         })
     }
 
-    pub(super) fn set_settings(&self, paths: SourcePaths, selection: Option<(u64, Theme)>) {
+    pub(super) fn set_settings(
+        &self,
+        paths: SourcePaths,
+        selection: Option<(u64, Theme)>,
+        pricing: Option<bool>,
+    ) {
         self.unconfirmed.set(true);
         if self
             .requests
-            .send(Request::Settings(paths, selection))
+            .send(Request::Settings(paths, selection, pricing))
             .is_err()
         {
             self.updates.settings_finished(selection, false);
@@ -143,12 +148,20 @@ impl Worker {
                     }
                     self.updates.publish(Update::LabelSaved(ok));
                 }
-                Request::Settings(paths, selection) => {
-                    let result = self.apply_settings(paths, selection);
+                Request::Settings(paths, selection, pricing) => {
+                    let result = self.apply_settings(paths, selection, pricing);
                     settings_saved = result.is_ok();
                     self.updates.settings_finished(selection, settings_saved);
-                    if matches!(result, Ok(true)) {
-                        self.sync.request(true);
+                    if let Ok((resync, repriced)) = result {
+                        if pricing.is_some() {
+                            pricing_saved = true;
+                        }
+                        if repriced {
+                            self.updates.publish(Update::CodexReviewPricingChanged);
+                        }
+                        if resync {
+                            self.sync.request(true);
+                        }
                     }
                 }
                 Request::CodexReviewPricing(enabled) => {
@@ -189,7 +202,8 @@ impl Worker {
         &self,
         paths: SourcePaths,
         selection: Option<(u64, Theme)>,
-    ) -> io::Result<bool> {
+        pricing: Option<bool>,
+    ) -> io::Result<(bool, bool)> {
         let paths = SourcePaths {
             claude: paths.claude.trim().to_owned(),
             codex: paths.codex.trim().to_owned(),
@@ -201,7 +215,12 @@ impl Worker {
         let changed = paths != preferences.paths;
         let resync = config_error || selection.is_none() || changed;
         let theme = selection.map_or(preferences.theme, |(_, theme)| theme);
-        if resync || theme != preferences.theme {
+        // One settings edit is persisted as a unit. A price-only change
+        // invalidates the displayed report but does not rescan the logs.
+        let review = pricing.unwrap_or(preferences.codex_review_luna);
+        let repriced = review != preferences.codex_review_luna;
+        if resync || theme != preferences.theme || repriced {
+            preferences.codex_review_luna = review;
             preferences.paths = paths;
             preferences.theme = theme;
             if config_error {
@@ -216,6 +235,6 @@ impl Worker {
             settings.preferences = preferences;
             settings.config_error = false;
         }
-        Ok(resync)
+        Ok((resync, repriced))
     }
 }

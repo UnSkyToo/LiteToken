@@ -1,9 +1,9 @@
-import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
+import { Appearance, Label } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export struct DataView {
     size: string, summary: string, details: string, message: string,
-    busy: bool, pending: bool, error: bool,
+    busy: bool, pending: bool, error: bool, export-notice: bool,
 }
 
 component DataLine inherits HorizontalLayout {
@@ -13,11 +13,11 @@ component DataLine inherits HorizontalLayout {
     in property <bool> enabled;
     callback invoked();
     spacing: 12px;
-    height: 54px;
+    height: 62px;
     VerticalLayout {
         horizontal-stretch: 1; alignment: center; spacing: 2px;
         Label { text: root.title; font-weight: 600; font-size: 13px; height: 20px; }
-        Caption { text: root.subtitle; wrap: char-wrap; height: min(self.preferred-height, 32px); }
+        Caption { text: root.subtitle; wrap: char-wrap; height: min(self.preferred-height, 36px); }
     }
     ActionButton {
         width: 124px; height: 32px; cross-axis-self-alignment: center;
@@ -28,56 +28,68 @@ component DataLine inherits HorizontalLayout {
     }
 }
 
-export component DataPanel inherits Sheet {
+component FileStatus inherits Rectangle {
+    in property <DataView> view;
+    in property <bool> exporting;
+    property <bool> has-message: root.view.message != "" && root.view.export-notice == root.exporting;
+    height: 54px; border-radius: 9px; background: Appearance.canvas;
+    Caption {
+        x: 12px; width: parent.width - 24px;
+        text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
+            root.has-message ? root.view.message :
+            root.exporting ? "导出全部匹配记录。请使用新文件名。" : "恢复前会保留当前库副本。设置、来源路径和原始日志不变。";
+        wrap: char-wrap;
+        color: root.has-message && root.view.error ? Appearance.warning :
+            root.view.busy || root.has-message ? Appearance.accent : Appearance.muted;
+    }
+}
+
+export component ExportPanel inherits Sheet {
+    in property <DataView> view;
+    in property <bool> from-analysis;
+    callback run(int);
+    title: "导出报表";
+    subtitle: root.from-analysis ? "沿用概览筛选，不限于选中的会话或目录" : "CSV";
+    DataLine {
+        title: "每日汇总";
+        subtitle: root.view.summary == "" ? "请等待概览加载完成" : root.view.summary;
+        action: "导出汇总 CSV"; enabled: !root.view.busy && root.view.summary != "";
+        invoked => { root.run(1); }
+    }
+    Rule { }
+    DataLine {
+        title: "匹配明细 · 按时间倒序";
+        subtitle: root.view.details == "" ? "请等待明细加载完成" : root.view.details;
+        action: "导出明细 CSV"; enabled: !root.view.busy && root.view.details != "";
+        invoked => { root.run(2); }
+    }
+    FileStatus { view: root.view; exporting: true; }
+}
+
+export component StorageSettings inherits VerticalLayout {
     in property <DataView> view;
     callback run(int);
-    title: "数据管理";
-    subtitle: "所有操作均保留来源日志";
+    spacing: 10px;
     SummaryBand {
         height: 68px;
         SummaryValue { caption: "本地用量库"; value: root.view.size; }
-        ActionButton { text: "打开目录"; width: 110px; height: 32px; cross-axis-self-alignment: center; activate => { root.run(0); } }
+        ActionButton {
+            text: "打开目录"; width: 110px; height: 32px; cross-axis-self-alignment: center;
+            activate => { root.run(0); }
+        }
     }
-    VerticalLayout {
-        spacing: 1px;
-        Caption { text: "导出报表"; height: 19px; color: Appearance.accent; font-weight: 600; }
-        DataLine {
-            title: "每日汇总";
-            subtitle: root.view.summary == "" ? "请等待概览加载完成" : root.view.summary;
-            action: "导出汇总 CSV"; enabled: !root.view.busy && root.view.summary != "";
-            invoked => { root.run(1); }
-        }
-        DataLine {
-            title: "全部匹配明细 · 按时间倒序";
-            subtitle: root.view.details == "" ? "请等待明细加载完成" : root.view.details;
-            action: "导出明细 CSV"; enabled: !root.view.busy && root.view.details != "";
-            invoked => { root.run(2); }
-        }
+    DataLine {
+        title: "备份用量库";
+        subtitle: "包含用量历史、归属和同步进度。";
+        action: "新建备份"; enabled: !root.view.busy;
+        invoked => { root.run(3); }
     }
     Rule { }
-    VerticalLayout {
-        spacing: 1px;
-        Caption { text: "备份与恢复"; height: 19px; color: Appearance.accent; font-weight: 600; }
-        DataLine {
-            title: "备份用量库";
-            subtitle: "包含历史和游标。设置及来源路径保留在本机。";
-            action: "新建备份"; enabled: !root.view.busy; invoked => { root.run(3); }
-        }
-        DataLine {
-            title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
-            subtitle: root.view.pending ? "从托盘退出并重启后生效，生效前可以取消。" : "仅选择可信备份，恢复前会保留当前用量库的副本。";
-            action: root.view.pending ? "取消恢复" : "选择备份…";
-            enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }
-        }
+    DataLine {
+        title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
+        subtitle: root.view.pending ? "从托盘退出并重启后生效，生效前可以取消。" : "请仅选择可信的备份文件。";
+        action: root.view.pending ? "取消恢复" : "选择备份…";
+        enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }
     }
-    Rectangle {
-        vertical-stretch: 1; border-radius: 9px; background: SurfaceColors.plate;
-        Caption {
-            x: 12px; width: parent.width - 24px;
-            text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
-                root.view.message != "" ? root.view.message : "请使用新文件名。";
-            wrap: char-wrap;
-            color: root.view.error ? Appearance.warning : root.view.busy ? Appearance.accent : Appearance.muted;
-        }
-    }
+    FileStatus { view: root.view; }
 }

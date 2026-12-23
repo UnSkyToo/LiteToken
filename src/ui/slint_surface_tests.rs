@@ -13,6 +13,12 @@ fn app(width: u32, height: u32) -> Overview {
     window.set_size(PhysicalSize::new(width, height));
     window.dispatch_event(WindowEvent::WindowActiveChanged(true));
     app.set_app_version(env!("CARGO_PKG_VERSION").into());
+    let window = app.as_weak();
+    app.on_settings(move |page| {
+        let app = window.upgrade().unwrap();
+        app.set_settings_page(page);
+        app.invoke_open_editor(true);
+    });
     app.set_data(OverviewData {
         period: 1,
         range_caption: "2026-12-15  —  2026-12-21".into(),
@@ -284,7 +290,7 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     let out = selected.clone();
     app.on_select_group(move |group| out.set(group));
     capture_window(w, "cache-hours");
-    press(w, 1024., 222.);
+    press(w, 942., 225.);
     assert!(app.get_comparison_open());
     capture_window(w, "cache-comparison");
     assert!(app.invoke_dismiss_dialog());
@@ -350,10 +356,10 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     app.on_select_sync_tool(move |i| out.set(i));
     app.set_data(data.clone());
     capture_window(w, "sync-issue");
-    press(w, 1060., 221.);
+    press(w, 940., 225.);
     assert!(opened.get() && selected.get() == 2);
     assert!(!app.get_comparison_open());
-    press(w, 959., 221.);
+    press(w, 837., 225.);
     assert!(app.get_comparison_open());
     app.set_comparison_open(false);
     data.metric = Metric::Cost;
@@ -367,7 +373,7 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     app.set_data(data);
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "pricing-issue");
-    press(w, 622., 243.);
+    press(w, 600., 247.);
     assert!(app.get_fees_open());
 }
 
@@ -384,7 +390,7 @@ fn overview_filters_still_open_and_accept_keyboard_selection() {
     app.on_select_source(move |index| out.set(index));
     let out = selection.clone();
     app.on_select_model(move |index| out.set(10 + index));
-    for (x, expected) in [(810., 1), (1078., 11)] {
+    for (x, expected) in [(740., 1), (974., 11)] {
         w.take_snapshot().unwrap();
         press(w, x, 83.);
         w.take_snapshot().unwrap();
@@ -458,7 +464,10 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     let out = action.clone();
     app.on_sync_now(move || out.set(12));
     let out = action.clone();
-    app.on_settings(move || out.set(13));
+    app.on_settings(move |page| {
+        assert_eq!(page, SettingsPage::Appearance);
+        out.set(13)
+    });
     let out = action.clone();
     app.on_load_data(move || out.set(14));
     let out = action.clone();
@@ -504,22 +513,22 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
         {
             check(x, 268., 5 + i as i32);
         }
-        check(889., 27., 12);
+        check(846., 27., 12);
         check(1068., 27., 13);
-        check(988., 27., 14);
-        assert!(app.get_manage_open());
-        app.set_manage_open(false);
+        check(1060., 83., 14);
+        assert!(app.get_export_open());
+        app.set_export_open(false);
     }
     data.busy = true;
     data.pending = true;
     app.set_data(data);
     w.take_snapshot().unwrap();
-    check(889., 27., -1);
+    check(846., 27., -1);
     check(401., 351., -1);
 }
 
 #[test]
-fn narrow_cards_keep_the_fee_button_and_metric_targets_separate() {
+fn narrow_cards_keep_the_breakdown_and_metric_targets_separate() {
     let app = app(680, 520);
     let window = app.window();
     let mut data = app.get_data();
@@ -540,7 +549,7 @@ fn narrow_cards_keep_the_fee_button_and_metric_targets_separate() {
         press(window, x, 178.);
         assert_eq!(selected.take(), expected);
     }
-    press(window, 153., 152.);
+    press(window, 604., 249.);
     assert_eq!(selected.get(), None);
     assert!(app.get_fees_open());
 }
@@ -600,7 +609,7 @@ fn tab_navigation_cannot_escape_the_active_dialog() {
     let app = app(680, 520);
     let w = app.window();
     for tabs in -6i32..9 {
-        app.set_manage_open(true);
+        app.set_export_open(true);
         w.take_snapshot().unwrap();
         for _ in 0..tabs.abs() {
             let text: SharedString = if tabs < 0 { Key::Backtab } else { Key::Tab }.into();
@@ -608,7 +617,7 @@ fn tab_navigation_cannot_escape_the_active_dialog() {
             w.dispatch_event(WindowEvent::KeyReleased { text });
         }
         escape(w);
-        assert!(!app.get_manage_open(), "Escape after {tabs} tabs");
+        assert!(!app.get_export_open(), "Escape after {tabs} tabs");
         w.take_snapshot().unwrap();
     }
 }
@@ -662,11 +671,11 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     assert_eq!(action.get(), 2);
     press(w, 166., 214.);
     assert_eq!(action.get(), 10);
-    press(w, 604., 440.);
+    press(w, 604., 474.);
     assert_eq!(action.get(), 21);
     press(w, 272., 96.);
     assert_eq!(action.get(), 31);
-    press(w, 556., 96.);
+    press(w, 525., 96.);
     assert_eq!(action.get(), 32);
     let mut data = details();
     data.unpriced_only = true;
@@ -674,7 +683,7 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     data.rows = Default::default();
     app.set_usage_details(data);
     capture_window(w, "details-empty");
-    press(w, 340., 340.);
+    press(w, 340., 357.);
     assert_eq!(action.get(), 33);
     escape(w);
     assert_eq!(action.get(), 30);
@@ -712,12 +721,142 @@ fn record_and_about_close_without_losing_details() {
     assert!(!app.get_record_fee_open());
     assert!(app.get_usage_details().open);
     w.take_snapshot().unwrap();
-    press(w, 914., 592.);
+    press(w, 902., 27.);
+    w.take_snapshot().unwrap();
+    press(w, 96., 257.);
+    assert_eq!(app.get_settings_page(), SettingsPage::About);
     capture_window(w, "about");
-    assert!(app.get_about_open());
+    assert!(app.get_editor_open());
     escape(w);
-    assert!(!app.get_about_open());
+    assert!(!app.get_editor_open());
     assert!(app.get_usage_details().open);
+}
+
+#[test]
+fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
+    let app = app(680, 520);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.fees.available = true;
+    data.fees.review_enabled = true;
+    data.sync_caption = "14:32 已检查".into();
+    app.set_data(data);
+    let saved = Rc::new(Cell::new(false));
+    let out = saved.clone();
+    app.on_save_settings(move |_, _, _| out.set(true));
+    for (scale_factor, width, height, name) in [
+        (1.5, 1020, 780, "pricing-150"),
+        (2., 1360, 1040, "pricing-200"),
+    ] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        w.set_size(PhysicalSize::new(width, height));
+        w.take_snapshot().unwrap();
+        press(w, 637., 82.);
+        assert!(app.get_export_open());
+        w.take_snapshot().unwrap();
+        escape(w);
+        assert!(!app.get_export_open());
+        w.take_snapshot().unwrap();
+        press(w, 608., 247.);
+        assert!(app.get_fees_open());
+        w.take_snapshot().unwrap();
+        press(w, 81., 469.);
+        assert!(app.get_editor_open());
+        assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+        capture_window(w, name);
+        press(w, 213., 201.);
+        escape(w);
+        assert!(!saved.get() && app.get_fees_open() && !app.get_editor_open());
+        w.take_snapshot().unwrap();
+        escape(w);
+        assert!(!app.get_fees_open());
+    }
+}
+
+#[test]
+fn settings_sections_keep_drafts_and_backup_actions_separate() {
+    let app = app(950, 610);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.fees.review_enabled = true;
+    app.set_data(data);
+    app.set_file_data(DataView {
+        size: "42.91 MiB".into(),
+        ..Default::default()
+    });
+    let storage = Rc::new(Cell::new(-1));
+    let out = storage.clone();
+    app.on_data_action(move |index| out.set(index));
+    let loaded = Rc::new(Cell::new(false));
+    let out = loaded.clone();
+    app.on_load_data(move || out.set(true));
+    let saved = Rc::new(Cell::new(None));
+    let out = saved.clone();
+    app.on_save_settings(move |paths, theme, review| out.set(Some((paths, theme, review))));
+    press(w, 903., 27.);
+    assert!(app.get_editor_open());
+    w.take_snapshot().unwrap();
+    press(w, 536., 188.);
+    press(w, 82., 171.);
+    capture_window(w, "settings-pricing");
+    assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+    press(w, 240., 209.);
+    press(w, 88., 215.);
+    capture_window(w, "settings-storage");
+    assert!(app.get_storage_open());
+    assert!(loaded.get());
+    press(w, 843., 225.);
+    assert_eq!(storage.replace(-1), 3);
+    press(w, 845., 310.);
+    assert_eq!(storage.replace(-1), 4);
+    app.set_file_data(DataView {
+        pending: true,
+        ..app.get_file_data()
+    });
+    w.take_snapshot().unwrap();
+    press(w, 845., 310.);
+    assert_eq!(storage.replace(-1), 5);
+    press(w, 845., 151.);
+    assert_eq!(storage.replace(-1), 0);
+    assert!(saved.take().is_none());
+    press(w, 867., 576.);
+    let (_, theme, review) = saved.take().unwrap();
+    assert_eq!(theme, 1);
+    assert!(review);
+    assert!(!app.get_editor_open());
+}
+
+#[test]
+fn export_is_available_on_the_detail_and_analysis_pages() {
+    let app = app(680, 520);
+    let w = app.window();
+    let action = Rc::new(Cell::new(-1));
+    let out = action.clone();
+    app.on_data_action(move |index| out.set(index));
+    app.set_usage_details(details());
+    app.set_file_data(DataView {
+        summary: "近 7 天 · 全部工具 · 全部模型".into(),
+        details: "2026-12-21  15:00 – 16:00 · Codex CLI · gpt-5.4 · 只看未计价".into(),
+        ..Default::default()
+    });
+    w.take_snapshot().unwrap();
+    press(w, 627., 99.);
+    assert!(app.get_export_open());
+    capture_window(w, "export-filtered");
+    press(w, 555., 282.);
+    assert_eq!(action.replace(-1), 2);
+    escape(w);
+    assert!(!app.get_export_open() && app.get_usage_details().open);
+    app.set_usage_details(Default::default());
+    let mut data = app.get_data();
+    data.analysis.open = true;
+    app.set_data(data);
+    w.take_snapshot().unwrap();
+    press(w, 586., 100.);
+    assert!(app.get_export_open());
+    capture_window(w, "export-analysis");
+    escape(w);
+    assert!(app.get_data().analysis.open);
 }
 
 #[test]
@@ -732,22 +871,27 @@ fn settings_clear_only_the_selected_source_and_keep_palette() {
     app.set_source_inputs(paths.clone());
     let result = Rc::new(Cell::new(None));
     let out = result.clone();
-    app.on_save_settings(move |paths, theme| out.set(Some((paths, theme))));
+    app.on_save_settings(move |paths, theme, review| out.set(Some((paths, theme, review))));
+    app.set_settings_page(SettingsPage::Sources);
     app.invoke_open_editor(true);
     capture_window(w, "settings-paths");
-    press(w, 730., 274.);
-    press(w, 467., 176.);
-    press(w, 710., 495.);
-    let (saved, theme) = result.take().unwrap();
+    press(w, 880., 166.);
+    press(w, 99., 83.);
+    w.take_snapshot().unwrap();
+    press(w, 550., 199.);
+    press(w, 876., 571.);
+    let (saved, theme, review) = result.take().unwrap();
+    assert!(!review);
     assert_eq!(theme, 1);
     assert!(saved.claude.is_empty());
     assert_eq!(saved.codex, paths.codex);
     assert!(!app.get_editor_open());
+    app.set_settings_page(SettingsPage::Sources);
     app.invoke_open_editor(true);
     w.take_snapshot().unwrap();
-    press(w, 235., 497.);
-    press(w, 710., 495.);
-    let (reset, _) = result.take().unwrap();
+    press(w, 280., 388.);
+    press(w, 876., 571.);
+    let (reset, _, _) = result.take().unwrap();
     assert!(reset.claude.is_empty() && reset.codex.is_empty());
     app.invoke_open_editor(true);
     w.take_snapshot().unwrap();
@@ -805,10 +949,16 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
     let out = tool.clone();
     app.on_select_sync_tool(move |index| out.set(index));
     capture_window(w, "sync");
-    press(w, 740., 380.);
+    press(w, 740., 384.);
     assert_eq!(COPIED.take(), path);
-    press(w, 212., 175.);
+    press(w, 212., 179.);
     assert_eq!(tool.get(), 0);
+    press(w, 222., 522.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_editor_open());
+    assert_eq!(app.get_settings_page(), SettingsPage::Sources);
+    escape(w);
+    assert!(!app.get_editor_open() && app.get_sync_details_view().open);
 }
 
 #[test]
@@ -819,6 +969,18 @@ fn fees_show_explanations_and_open_only_unpriced_rows() {
     data.fees = FeeView {
         available: true,
         scope: "近 7 天 · 全部工具 · 全部模型".into(),
+        tokens: "124.8万".into(),
+        parts: token_parts_view(&Totals {
+            records: 28,
+            input: Some(1_060_000),
+            fresh_input: Some(362_000),
+            cache_read: Some(636_000),
+            cache_write: Some(62_000),
+            output: Some(188_000),
+            total: Some(1_248_000),
+            ..Default::default()
+        })
+        .0,
         data_range: "2026-12-15 — 2026-12-21".into(),
         coverage: "89.3%".into(),
         priced_note: "25 / 28 条逐条记录".into(),
@@ -844,10 +1006,17 @@ fn fees_show_explanations_and_open_only_unpriced_rows() {
     let out = only.clone();
     app.on_show_usage(move |flag| out.set(flag));
     w.take_snapshot().unwrap();
-    press(w, 840., 594.);
+    press(w, 876., 225.);
     capture_window(w, "fees");
     assert!(app.get_fees_open());
-    press(w, 692., 442.);
+    press(w, 179., 560.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_editor_open());
+    assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+    escape(w);
+    assert!(!app.get_editor_open() && app.get_fees_open());
+    w.take_snapshot().unwrap();
+    press(w, 730., 560.);
     assert!(only.get());
     assert!(!app.get_fees_open());
 }
@@ -857,7 +1026,7 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     let app = app(680, 520);
     let w = app.window();
     app.global::<Appearance>().set_dark(true);
-    app.set_manage_open(true);
+    app.set_export_open(true);
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
         pending: true,
@@ -867,9 +1036,17 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     });
     capture_window(w, "data-narrow");
     assert!(app.invoke_dismiss_dialog());
-    assert!(!app.get_manage_open());
+    assert!(!app.get_export_open());
     app.invoke_open_editor(true);
     capture_window(w, "settings-narrow");
+    press(w, 91., 214.);
+    capture_window(w, "settings-storage-narrow");
+    assert!(app.get_storage_open());
+    press(w, 91., 170.);
+    capture_window(w, "settings-pricing-narrow");
+    assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+    press(w, 91., 258.);
+    capture_window(w, "about-narrow");
     assert!(app.invoke_dismiss_dialog());
     assert!(!app.get_editor_open());
     assert!(!app.invoke_dismiss_dialog());
@@ -984,7 +1161,7 @@ fn detail_headers_and_paging_survive_scale_changes() {
         capture_window(window, name);
         press(window, 558., 166.);
         assert_eq!(sort.replace(-1), 1);
-        press(window, 604., 440.);
+        press(window, 604., 474.);
         assert_eq!(page.replace(0), 1);
     }
 }

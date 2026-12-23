@@ -1,7 +1,8 @@
-import { LineEdit } from "std-widgets.slint";
-import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
+import { AboutSlint, LineEdit } from "std-widgets.slint";
+import { Appearance, Label, Panel, Region } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
-import { ActionButton, Caption, Rule, Sheet } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
+import { DataView, StorageSettings } from "slint_data.slint";
 
 export struct SourceInputs {
     claude: string,
@@ -34,96 +35,230 @@ component PathField inherits HorizontalLayout {
     }
 }
 
+export enum SettingsPage { appearance, sources, pricing, storage, about }
+
+component SectionIcon inherits Path {
+    width: 17px; height: 17px;
+    viewbox-width: 20; viewbox-height: 20;
+    stroke-width: 1.45px;
+}
+
+component SectionButton inherits PressTarget {
+    in property <SettingsPage> page;
+    in property <string> title;
+    in property <bool> selected;
+    private property <color> ink: root.selected ? Appearance.selected-ink : root.hovered ? Appearance.accent : Appearance.ink;
+    accessible-label: title;
+    accessible-checkable: true; accessible-checked: selected;
+    height: 40px;
+    background: root.selected ? Appearance.selection : root.hovered ? Appearance.soft : transparent;
+    border-radius: 9px;
+    HorizontalLayout {
+        padding-left: 12px; spacing: 10px;
+        if root.page == SettingsPage.appearance : SectionIcon {
+            cross-axis-self-alignment: center; stroke: root.ink;
+            commands: "M4 3 H16 Q18 3 18 5 V13 Q18 15 16 15 H4 Q2 15 2 13 V5 Q2 3 4 3 Z M7 18 H13 M10 15 V18 M2 12 H18";
+        }
+        if root.page == SettingsPage.sources : SectionIcon {
+            cross-axis-self-alignment: center; stroke: root.ink;
+            commands: "M2 6 V5 Q2 3 4 3 H8 L10 5 H16 Q18 5 18 7 V15 Q18 17 16 17 H4 Q2 17 2 15 Z M2 8 H18";
+        }
+        if root.page == SettingsPage.pricing : SectionIcon {
+            cross-axis-self-alignment: center; stroke: root.ink;
+            commands: "M5 2 H15 Q17 2 17 4 V16 Q17 18 15 18 H5 Q3 18 3 16 V4 Q3 2 5 2 Z M6 6 H14 M6 10 H8 M9 10 H11 M12 10 H14 M6 14 H8 M9 14 H11 M12 14 H14";
+        }
+        if root.page == SettingsPage.storage : SectionIcon {
+            cross-axis-self-alignment: center; stroke: root.ink;
+            commands: "M3 5 C3 1 17 1 17 5 C17 9 3 9 3 5 Z M3 5 V15 C3 19 17 19 17 15 V5 M3 10 C3 14 17 14 17 10";
+        }
+        if root.page == SettingsPage.about : SectionIcon {
+            cross-axis-self-alignment: center; stroke: root.ink;
+            commands: "M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 Z M10 6 V7.5 M8.5 10 H10 V14 H12 M8.5 14 H10";
+        }
+        Label { text: root.title; color: root.ink; font-size: 14px; font-weight: root.selected ? 600 : 400; horizontal-stretch: 1; }
+    }
+}
+
+component PaletteTile inherits PressTarget {
+    in property <string> name;
+    in property <color> tint;
+    in property <bool> selected;
+    accessible-label: name; accessible-checkable: true; accessible-checked: selected;
+    horizontal-stretch: 1; border-radius: 10px;
+    border-color: self.selected || self.focused ? Appearance.accent : Appearance.border;
+    border-width: self.focused ? 2px : 1px;
+    background: self.selected ? Appearance.selection : self.hovered ? Appearance.soft : Appearance.panel;
+    private property <color> swatch: Appearance.high-contrast ? (root.selected ? Appearance.selected-ink : Appearance.ink) : root.tint;
+    for value[i] in [0.45, 0.78, 0.54, 1.0, 0.63] : Rectangle {
+        x: 13px + i * 14px; y: 62px - self.height;
+        width: 9px; height: value * 40px;
+        border-radius: 2.5px;
+        background: root.swatch.with-alpha(i == 3 || Appearance.high-contrast ? 1 : 0.64);
+    }
+    Label {
+        x: 13px; y: 72px; width: parent.width - 20px; height: 20px;
+        text: root.name; font-size: 13px; font-weight: root.selected ? 600 : 400;
+        color: root.selected ? Appearance.selected-ink : Appearance.ink;
+    }
+    if root.selected : Path {
+        x: parent.width - 25px; y: 12px;
+        width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14;
+        stroke-width: 1.8px; stroke: Appearance.selected-ink;
+        commands: "M1 7 L5 11 L13 3";
+    }
+}
+
 export component SettingsEditor inherits Sheet {
     in property <SourceInputs> initial-paths;
     in property <int> initial-theme;
+    in property <bool> initial-review;
+    in property <bool> review-enabled;
+    in property <string> review-note;
+    in property <string> version;
+    in property <string> return-to;
+    in property <DataView> file-data;
+    in-out property <SettingsPage> page;
     property <int> theme: root.initial-theme;
-    callback apply(SourceInputs, int);
+    property <bool> review: root.initial-review;
+    private property <string> claude-path: initial-paths.claude;
+    private property <string> codex-path: initial-paths.codex;
+    private property <string> opencode-path: initial-paths.opencode;
+    private property <string> gemini-path: initial-paths.gemini;
+    private property <string> antigravity-path: initial-paths.antigravity;
+    private property <bool> dirty: theme != initial-theme || review != initial-review
+        || claude-path != initial-paths.claude || codex-path != initial-paths.codex
+        || opencode-path != initial-paths.opencode || gemini-path != initial-paths.gemini
+        || antigravity-path != initial-paths.antigravity;
+    callback apply(SourceInputs, int, bool);
     callback preview-theme(int);
-    title: "设置";
-    subtitle: "仅在本机保存";
-    take-focus: false;
-    init => { claude.focus-input(); }
+    callback data-action(int);
+    title: "设置"; subtitle: root.dirty ? "有未保存的修改" : "仅在本机保存";
+    background: Appearance.canvas; border-width: 0px; border-radius: 0px;
 
     function submit-settings() {
         root.apply({
-            claude: claude.value,
-            codex: codex.value,
-            opencode: opencode.value,
-            gemini: gemini.value,
-            antigravity: antigravity.value,
-        }, root.theme);
+            claude: root.claude-path, codex: root.codex-path, opencode: root.opencode-path,
+            gemini: root.gemini-path, antigravity: root.antigravity-path,
+        }, root.theme, root.review);
     }
 
-    VerticalLayout {
-        spacing: 7px;
-        HorizontalLayout {
-            height: 21px;
-            Label { text: "界面配色"; font-weight: 600; horizontal-stretch: 1; }
-            Caption { text: "跟随系统亮暗模式"; }
+    body := HorizontalLayout {
+        spacing: 14px;
+        navigation := VerticalLayout {
+            width: root.width < 780px ? 134px : 166px;
+            spacing: 4px; alignment: start;
+            for title[i] in ["外观", "数据来源", "计价规则", "数据与备份", "关于"] : SectionButton {
+                title: title;
+                page: [SettingsPage.appearance, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage, SettingsPage.about][i];
+                selected: root.page == self.page;
+                activate => { root.page = self.page; }
+            }
         }
-        HorizontalLayout {
-            height: 46px; spacing: 10px;
-            for name[i] in ["中性灰蓝", "暖灰靛紫", "经典青灰"] : swatch := PressTarget {
-                property <bool> selected: root.theme == i;
-                property <color> tint: [#3768dc, #7759c5, #14818b][i];
-                horizontal-stretch: 1;
-                accessible-label: name;
-                accessible-description: self.selected ? "已选中" : "预览配色";
-                border-color: self.selected || self.focused ? Appearance.accent : Appearance.border;
-                border-width: self.focused ? 2px : self.selected || Appearance.high-contrast ? 1px : 0px; border-radius: 10px;
-                background: self.selected ? Appearance.selection : self.hovered ? SurfaceColors.hover : SurfaceColors.plate;
-                Rectangle {
-                    x: 14px; y: (parent.height - self.height) / 2;
-                    width: 18px; height: 18px; border-radius: 9px;
-                    background: Appearance.high-contrast ? (swatch.selected ? Appearance.selected-ink : Appearance.ink) : swatch.tint;
-                }
+        Panel {
+            width: body.width - navigation.width - body.spacing;
+            VerticalLayout {
+                padding: 18px; spacing: 12px;
                 Label {
-                    x: 42px; width: parent.width - 66px; text: name;
-                    font-size: 13px; font-weight: swatch.selected ? 600 : 400;
-                    color: swatch.selected ? Appearance.selected-ink : Appearance.ink;
+                    height: 24px; font-size: 17px; font-weight: 600;
+                    text: root.page == SettingsPage.appearance ? "外观" : root.page == SettingsPage.sources ? "数据来源"
+                        : root.page == SettingsPage.pricing ? "计价规则" : root.page == SettingsPage.storage ? "数据与备份" : "关于 LiteToken";
                 }
-                if swatch.selected : Path {
-                    x: parent.width - 29px; y: (parent.height - 14px) / 2;
-                    width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14;
-                    stroke-width: 1.8px; stroke: Appearance.selected-ink;
-                    MoveTo { x: 1; y: 7; }
-                    LineTo { x: 5; y: 11; }
-                    LineTo { x: 13; y: 3; }
+                if root.page == SettingsPage.appearance : VerticalLayout {
+                    spacing: 16px; alignment: start;
+                    Caption { text: "主窗口和托盘共用配色，明暗模式跟随 Windows。"; height: 22px; }
+                    HorizontalLayout {
+                        height: 106px; spacing: 10px;
+                        for name[i] in ["中性灰蓝", "暖灰靛紫", "经典青灰"] : PaletteTile {
+                            name: name; selected: root.theme == i;
+                            tint: Appearance.dark ? [#93b0ff, #b8a3ee, #75bbc4][i] : [#3768dc, #7759c5, #14818b][i];
+                            activate => {
+                                if root.theme != i { root.theme = i; root.preview-theme(i); }
+                            }
+                        }
+                    }
+                    Caption { text: "选择后即时预览，保存后生效。"; height: 20px; }
                 }
-                activate => {
-                    if root.theme != i { root.theme = i; root.preview-theme(i); }
+                if root.page == SettingsPage.sources : VerticalLayout {
+                    alignment: start; spacing: 9px;
+                    Caption { text: "路径留空时自动查找。修改路径并保存后会重新检查用量。"; height: 23px; }
+                    PathField { caption: "Claude Code"; value <=> root.claude-path; submit => { root.submit-settings(); } }
+                    PathField { caption: "Codex CLI"; value <=> root.codex-path; submit => { root.submit-settings(); } }
+                    PathField { caption: "OpenCode"; kind: "数据库或目录"; value <=> root.opencode-path; submit => { root.submit-settings(); } }
+                    PathField { caption: "Gemini CLI"; kind: "会话目录"; value <=> root.gemini-path; submit => { root.submit-settings(); } }
+                    PathField { caption: "Antigravity"; kind: "会话目录"; value <=> root.antigravity-path; submit => { root.submit-settings(); } }
+                    HorizontalLayout {
+                        height: 32px; alignment: start;
+                        ActionButton {
+                            text: "全部恢复自动查找"; width: 138px;
+                            activate => {
+                                root.claude-path = ""; root.codex-path = ""; root.opencode-path = "";
+                                root.gemini-path = ""; root.antigravity-path = "";
+                            }
+                        }
+                    }
                 }
+                if root.page == SettingsPage.pricing : VerticalLayout {
+                    spacing: 14px; alignment: start;
+                    Caption { text: "日志中的有效金额优先。其他可计价记录使用内置 API 参考单价。"; wrap: word-wrap; height: self.preferred-height; }
+                    Region {
+                        height: 118px;
+                        VerticalLayout {
+                            padding: 14px; spacing: 4px;
+                            Label { text: "Codex 自动审查"; font-weight: 600; height: 22px; }
+                            HorizontalLayout {
+                                height: 32px;
+                                OptionCheck {
+                                    text: "按 GPT-5.6 Luna 估算"; checked: root.review; available: root.review-enabled;
+                                    toggled(on) => { root.review = on; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            Caption { text: "默认估算为 0 美元。保存后会更新历史和后续的自动审查费用。"; wrap: word-wrap; height: self.preferred-height; }
+                        }
+                    }
+                    if root.review-note != "" : Caption {
+                        text: root.review-note; color: Appearance.warning; wrap: word-wrap; height: self.preferred-height;
+                    }
+                }
+                if root.page == SettingsPage.storage : StorageSettings {
+                    alignment: start; view: root.file-data;
+                    run(index) => { root.data-action(index); }
+                }
+                if root.page == SettingsPage.about : VerticalLayout {
+                    alignment: start; spacing: 12px;
+                    Region {
+                        height: 64px;
+                        HorizontalLayout {
+                            padding-left: 14px; padding-right: 14px;
+                            Wordmark { }
+                            Caption { text: "版本  " + root.version; horizontal-stretch: 1; horizontal-alignment: right; }
+                        }
+                    }
+                    Caption { text: "在本机查看 AI 编程工具的用量与预估费用。"; height: 22px; }
+                    Rule { }
+                    HorizontalLayout {
+                        height: 140px; alignment: start;
+                        AboutSlint { width: 220px; }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
             }
         }
     }
-    Rule { }
-    HorizontalLayout {
-        height: 23px; spacing: 12px;
-        Label { text: "数据来源"; font-weight: 600; }
-        Caption { text: "留空时自动查找，保存后检查增量用量。"; horizontal-stretch: 1; }
-    }
-    VerticalLayout {
-        spacing: 8px;
-        claude := PathField { caption: "Claude Code"; value: root.initial-paths.claude; submit => { root.submit-settings(); } }
-        codex := PathField { caption: "Codex CLI"; value: root.initial-paths.codex; submit => { root.submit-settings(); } }
-        opencode := PathField { caption: "OpenCode"; kind: "数据库或目录"; value: root.initial-paths.opencode; submit => { root.submit-settings(); } }
-        gemini := PathField { caption: "Gemini CLI"; kind: "会话目录"; value: root.initial-paths.gemini; submit => { root.submit-settings(); } }
-        antigravity := PathField { caption: "Antigravity"; kind: "会话目录"; value: root.initial-paths.antigravity; submit => { root.submit-settings(); } }
-    }
-    Rule { }
     HorizontalLayout {
         height: 34px; spacing: 8px;
-        ActionButton {
-            text: "全部恢复自动查找"; width: 138px; quiet: true;
-            activate => {
-                claude.value = ""; codex.value = ""; opencode.value = "";
-                gemini.value = ""; antigravity.value = ""; claude.focus-input();
-            }
+        if root.dirty && root.page == SettingsPage.storage : Caption {
+            text: "备份与恢复操作单独执行"; horizontal-stretch: 1;
         }
         Rectangle { horizontal-stretch: 1; }
-        ActionButton { text: "取消"; width: 80px; activate => { root.close(false); } }
-        ActionButton { text: "保存"; width: 88px; primary: true; activate => { root.submit-settings(); } }
+        ActionButton {
+            text: root.dirty ? "取消" : "返回" + root.return-to;
+            width: root.dirty ? 84px : 132px; activate => { root.close(false); }
+        }
+        if root.dirty || root.page == SettingsPage.sources : ActionButton {
+            text: "保存设置"; width: 94px; primary: true;
+            activate => { root.submit-settings(); }
+        }
     }
 }
 

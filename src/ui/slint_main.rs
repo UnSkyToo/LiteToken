@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 };
 
 use crate::app::{SettingsError, SyncStatus};
-use crate::domain::{Source, app_label};
+use crate::domain::{Source, Totals, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
@@ -141,7 +141,7 @@ fn hook_controls(window: &Overview) {
     window.on_verify_directory(super::analysis::verify);
     window.on_load_data(refresh_data);
     slint_dialogs::hook_controls(window);
-    window.on_settings(|| dispatch(Action::Settings));
+    window.on_settings(slint_dialogs::show_settings);
     window.on_sync_now(|| dispatch(Action::Sync));
     window.on_sync_details(|| dispatch(Action::SyncDetails));
     window.on_close_sync_details(|| {
@@ -254,9 +254,6 @@ fn hook_controls(window: &Overview) {
     window.on_sort_usage(usage_details::set_sort);
     window.on_filter_unpriced(usage_details::set_unpriced_only);
     window.on_open_record_fee(usage_details::show_record_fee);
-    window.on_set_codex_review_luna(|enabled| {
-        with_ui(|ui| ui.backend.set_codex_review_luna(enabled));
-    });
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
         if weak
@@ -296,8 +293,7 @@ pub(super) fn show() -> Result<(), String> {
         });
     });
     if with_ui(|ui| std::mem::take(&mut ui.show_restore_once)) == Some(true) {
-        refresh_data();
-        window.set_manage_open(true);
+        slint_dialogs::show_settings(SettingsPage::Storage);
     }
     if !attach_native_window(&window) {
         wait_for_native_window(window.as_weak(), 50);
@@ -411,7 +407,7 @@ pub(super) fn refresh_usage_details() {
         return;
     };
     window.set_usage_details(view);
-    if window.get_manage_open() {
+    if window.get_export_open() || window.get_storage_open() {
         refresh_data();
     }
 }
@@ -462,7 +458,7 @@ pub(super) fn refresh() {
     let changed = report_changed || old.metric != state.metric || old.calendar != state.calendar;
     window.set_data(state);
     window.set_usage_details(usage);
-    if window.get_manage_open() {
+    if window.get_export_open() || window.get_storage_open() {
         refresh_data();
     }
     if changed && motion_enabled {
@@ -513,7 +509,11 @@ fn snapshot(
         report.map_or(&[], |report| report.model_names.as_slice()),
         main.model.as_deref(),
     );
+    let (sync_caption, sync_warning) =
+        sync_status::overview_badge(&ui.sync, ui.settings_error, &main.surface, report);
     let mut state = OverviewData {
+        sync_caption: sync_caption.into(),
+        sync_warning,
         analysis: super::analysis::view(ui),
         comparison: super::comparison::view(ui),
         period: match main.range {
@@ -591,6 +591,65 @@ fn snapshot(
     (state, sources, models)
 }
 
+// Use the same raw counts as the overview. A partial or inconsistent
+// breakdown must not be drawn as a complete 100% bar.
+fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString) {
+    let counts = [
+        ("新增输入", totals.fresh_input),
+        ("缓存读取", totals.cache_read),
+        ("缓存写入", totals.cache_write),
+        ("输出", totals.output),
+    ];
+    let sum = counts
+        .iter()
+        .try_fold(0_u64, |acc, (_, count)| acc.checked_add((*count)?));
+    let total = totals.total.unwrap_or_default();
+    let note = if totals.records == 0 {
+        "当前范围没有用量记录"
+    } else if totals.incomplete
+        || counts.iter().any(|(_, n)| n.is_none())
+        || totals.total.is_none()
+        || totals.input.is_none()
+    {
+        "部分计数未上报或不完整，仅列出已知数量。"
+    } else if sum != Some(total)
+        || totals.input.and_then(|n| n.checked_add(totals.output?)) != Some(total)
+    {
+        "分项与上报的总 Token 未对齐，暂不计算占比。"
+    } else if total == 0 {
+        "总 Token 为零，暂无占比。"
+    } else {
+        ""
+    };
+    let mut prefix = 0u64;
+    let parts = counts
+        .into_iter()
+        .map(|(label, value)| {
+            let mut part = TokenPart {
+                label: label.into(),
+                value: format_count(value).into(),
+                share: "—".into(),
+                ..Default::default()
+            };
+            if note.is_empty()
+                && let Some(n) = value
+            {
+                let tenths = (u128::from(n) * 1000 + u128::from(total) / 2) / u128::from(total);
+                part.share = if n > 0 && tenths == 0 {
+                    "<0.1%".into()
+                } else {
+                    format!("{}.{:01}%", tenths / 10, tenths % 10).into()
+                };
+                part.start = (prefix as f64 / total as f64) as f32;
+                part.fraction = (n as f64 / total as f64) as f32;
+                prefix += n;
+            }
+            part
+        })
+        .collect();
+    (list(parts), note.into())
+}
+
 fn fee_view(
     main: &Main,
     sync: &SyncStatus,
@@ -652,7 +711,11 @@ fn fee_view(
             }
         })
         .collect();
+    let (parts, composition_note) = token_parts_view(totals);
     FeeView {
+        tokens: token_count(totals.total).into(),
+        parts,
+        composition_note,
         available: true,
         scope: format!(
             "{} · {} · {}",
@@ -1239,6 +1302,43 @@ mod tests {
     }
 
     #[test]
+    fn token_composition_reconciles_without_double_counting_or_filling_missing_data() {
+        use slint::Model;
+        let mut totals = Totals {
+            records: 1,
+            input: Some(90),
+            fresh_input: Some(30),
+            cache_read: Some(50),
+            cache_write: Some(10),
+            output: Some(10),
+            total: Some(100),
+            ..Default::default()
+        };
+        let (parts, note) = token_parts_view(&totals);
+        assert!(note.is_empty());
+        let shares: Vec<_> = parts.iter().map(|p| p.share.to_string()).collect();
+        assert_eq!(shares, ["30.0%", "50.0%", "10.0%", "10.0%"]);
+        assert_eq!(parts.row_data(1).unwrap().value, "50");
+        totals.total = Some(101);
+        let (parts, note) = token_parts_view(&totals);
+        assert!(!note.is_empty() && parts.iter().all(|p| p.share == "—"));
+        totals.total = Some(100);
+        totals.cache_read = None;
+        let (parts, note) = token_parts_view(&totals);
+        assert!(!note.is_empty());
+        assert_eq!(parts.row_data(1).unwrap().value, "—");
+        totals.cache_read = Some(0);
+        totals.fresh_input = Some(80);
+        assert_eq!(
+            token_parts_view(&totals).0.row_data(1).unwrap().share,
+            "0.0%"
+        );
+        totals.input = Some(u64::MAX);
+        totals.fresh_input = Some(u64::MAX);
+        assert!(!token_parts_view(&totals).1.is_empty());
+    }
+
+    #[test]
     fn fee_coverage_reconciles_with_individual_gaps() {
         use crate::domain::{FeeDetails, FeeGap, Report, Totals, UnpricedCounts};
         use slint::Model;
@@ -1448,7 +1548,7 @@ mod tests {
                         let visible = frame
                             .as_slice()
                             .chunks_exact(frame.width() as usize)
-                            .skip(435)
+                            .skip(467)
                             .take(19)
                             .any(|row| row[left..left + 74].iter().any(|p| p.r < 175));
                         assert!(visible, "missing date tick near x={left}");
@@ -1534,6 +1634,10 @@ mod tests {
             },
             series: daily.clone(),
             daily,
+            fees: crate::domain::FeeDetails {
+                reference_usd: Some(1_280 * UNITS_PER_USD / 100),
+                ..Default::default()
+            },
             models: [
                 ("gpt-5.4", 532, 420, 8),
                 ("claude-sonnet-4-6", 382, 660, 10),
@@ -1594,6 +1698,13 @@ mod tests {
             },
             ..Default::default()
         };
+        data.sync_caption = "14:32 已检查".into();
+        data.fees = fee_view(
+            &main,
+            &SyncStatus::Finished(Default::default()),
+            None,
+            false,
+        );
         fill_plot(&mut data, &main);
         fill_ranking(&mut data, &main, app.get_rank_capacity());
         app.set_data(data.clone());
@@ -1612,14 +1723,11 @@ mod tests {
             press(window, x, 160.);
             assert_eq!(metric.take(), expected);
         }
-        press(window, 258., 130.);
+        press(window, 1046., 226.);
         assert!(app.get_fees_open());
-        assert!(app.invoke_dismiss_dialog());
-        press(window, 928., 645.);
-        assert!(app.get_counters_open());
         capture_window(window, "composition");
-        app.set_counters_open(false);
-        press(window, 1020., 222.);
+        assert!(app.invoke_dismiss_dialog());
+        press(window, 933., 225.);
         assert!(app.get_comparison_open());
         app.set_comparison_open(false);
         let navigated = Rc::new(Cell::new(-1));
@@ -1776,7 +1884,7 @@ mod tests {
         };
         app.set_data(data.clone());
         capture("overview");
-        click(418., 221.);
+        click(418., 226.);
         capture("comparison");
         assert!(app.get_comparison_open());
         let browsed = Rc::new(Cell::new(false));
@@ -1796,15 +1904,15 @@ mod tests {
             details: "近 7 天 · 全部工具 · 全部模型".into(),
             ..Default::default()
         });
-        app.set_manage_open(true);
+        app.set_export_open(true);
         let action = Rc::new(Cell::new(-1));
         let pressed = action.clone();
         app.on_data_action(move |index| pressed.set(index));
         capture("files");
-        click(695., 227.);
+        click(695., 248.);
         assert_eq!(action.get(), 1);
         escape();
-        assert!(!app.get_manage_open());
+        assert!(!app.get_export_open());
         let pressed = action.clone();
         app.on_analysis_action(move |index| pressed.set(index));
         data.analysis = AnalysisView {
@@ -1952,9 +2060,9 @@ mod tests {
         }]);
         app.set_data(dirs);
         capture("review-detail");
-        click(605., 437.);
+        click(605., 476.);
         assert_eq!(action.get(), -4);
-        click(510., 437.);
+        click(510., 476.);
         assert_eq!(action.get(), -5);
         data.analysis.can_back = true;
         data.analysis.can_name = true;
@@ -1985,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_details_only_restores_footer_focus_for_keyboard_navigation() {
+    fn sync_details_only_restore_toolbar_focus_for_keyboard_navigation() {
         set_platform(Box::new(OffscreenPlatform)).unwrap();
         let overview = Overview::new().unwrap();
         let window = overview.window();
@@ -2020,8 +2128,8 @@ mod tests {
         };
         let has_focus_ring = || {
             let pixels = window.take_snapshot().unwrap();
-            // Sample the straight section of the status link's top border.
-            let pixel = pixels.as_slice()[((pixels.height() - 30) * pixels.width() + 60) as usize];
+            // Sample the straight section of the sync button's focus ring.
+            let pixel = pixels.as_slice()[(11 * pixels.width() + 783) as usize];
             let accent = overview.global::<Appearance>().get_accent();
             (pixel.r, pixel.g, pixel.b) == (accent.red(), accent.green(), accent.blue())
         };
@@ -2030,14 +2138,14 @@ mod tests {
             assert_eq!(has_focus_ring(), focused);
         };
 
-        for (x, y) in [(776., 124.), (12., 80.)] {
-            click(50., 590.);
+        for (x, y) in [(776., 89.), (12., 80.)] {
+            click(793., 26.);
             assert!(overview.get_sync_details_view().open);
             window.take_snapshot().unwrap();
             click(x, y);
             assert_closed(false);
         }
-        click(50., 590.);
+        click(793., 26.);
         window.take_snapshot().unwrap();
         press(Key::Escape);
         assert_closed(false);
@@ -2057,7 +2165,7 @@ mod tests {
 
         press(Key::Return);
         window.take_snapshot().unwrap();
-        click(776., 124.);
+        click(776., 89.);
         assert_closed(false);
     }
 
@@ -2147,7 +2255,7 @@ mod tests {
         });
         let saved = Rc::new(Cell::new(false));
         let saved_on_submit = Rc::clone(&saved);
-        overview.on_save_settings(move |_, _| saved_on_submit.set(true));
+        overview.on_save_settings(move |_, _, _| saved_on_submit.set(true));
 
         let click = |x, y| {
             let position = LogicalPosition::new(x, y);
@@ -2158,7 +2266,7 @@ mod tests {
         overview.invoke_open_editor(true);
         window.take_snapshot().unwrap();
         capture_window(window, "settings");
-        click(644., 178.);
+        click(796., 190.);
         assert!(overview.get_editor_open());
         assert_eq!(
             overview.global::<Appearance>().get_canvas(),
@@ -2166,7 +2274,7 @@ mod tests {
         );
         assert!(!saved.get());
 
-        click(12., 14.);
+        click(914., 36.);
         assert!(!overview.get_editor_open());
         assert_eq!(
             overview.global::<Appearance>().get_canvas(),

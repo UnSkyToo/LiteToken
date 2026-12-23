@@ -1167,6 +1167,62 @@ fn explicit_flush_reports_a_timeout_and_drop_does_not_wait_twice() {
 }
 
 #[test]
+fn desktop_settings_change_pricing_and_appearance_in_one_write() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let before = backend.paths();
+    let blocker = tempfile::Builder::new()
+        .prefix("settings.json.tmp")
+        .rand_bytes(0)
+        .tempdir_in(directory.path())
+        .unwrap();
+    let mut changed = before.clone();
+    changed.codex = "中文 日志".into();
+    backend.save_desktop_settings(changed, Theme::ClassicTeal, true, 31);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 31,
+            saved: false
+        }
+    ));
+    assert_eq!(backend.settings(), (before.clone(), Theme::NeutralBlue));
+    assert!(!backend.codex_review_luna());
+    assert!(backend.flush_preferences().is_err());
+    blocker.close().unwrap();
+
+    backend.save_desktop_settings(before.clone(), Theme::WarmIndigo, true, 32);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 32,
+            saved: true
+        }
+    ));
+    assert!(matches!(
+        receive(&backend),
+        Update::CodexReviewPricingChanged
+    ));
+    backend.flush_preferences().unwrap();
+    let (saved, error) = load_preferences(directory.path());
+    assert!(!error && saved.codex_review_luna);
+    assert_eq!(saved.theme, Theme::WarmIndigo);
+    assert_eq!(saved.paths, before);
+    // No import or pricing refresh when the user saves the same values.
+    backend.save_desktop_settings(before, Theme::WarmIndigo, true, 33);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 33,
+            saved: true
+        }
+    ));
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+}
+
+#[test]
 fn failed_preference_writes_keep_the_previous_snapshot_until_retried() {
     let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
     let blocker = tempfile::Builder::new()

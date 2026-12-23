@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 #[derive(Default)]
 pub(super) struct State {
     pub active: bool,
+    pub export: bool,
     pub notice: Option<Result<String, String>>,
 }
 
@@ -132,6 +133,7 @@ pub(super) fn view(ui: &Ui) -> DataView {
         size: format!("{:.2} MiB", ui.backend.database_bytes() as f64 / 1048576.0).into(),
         pending: ui.backend.restore_pending(),
         busy: ui.data.active,
+        export_notice: ui.data.export,
         summary: summary
             .as_ref()
             .map(|(q, _, _)| scope(q, None))
@@ -233,6 +235,9 @@ pub(super) fn action(kind: i32) {
         }
     };
     let result = prepare();
+    if !matches!(&result, Ok(None)) {
+        with_ui(|ui| ui.data.export = matches!(kind, 1 | 2));
+    }
     with_ui(move |ui| match result {
         Ok(None) => (),
         Ok(Some(job)) => match ui.backend.run_data_job(job) {

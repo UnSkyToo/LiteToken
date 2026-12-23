@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Appearance, Label, Panel, Region } from "slint_controls.slint";
-import { PressTarget } from "slint_dashboard.slint";
+import { ExportButton, PressTarget } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, TableHeading } from "slint_surfaces.slint";
 
 export struct UsageDetailView {
@@ -127,6 +127,7 @@ export component UsageDetailsPanel inherits Panel {
     callback filter-unpriced(bool);
     callback open-record(int);
     callback back();
+    callback export-report();
     private property <bool> loading: root.report-pending || root.data.pending;
     private property <bool> paged: root.data.can-previous || root.data.can-next;
     private property <string> position: root.data.page + "/" + root.data.scope + "/" + root.data.sort + (root.data.unpriced-only ? "/unpriced" : "");
@@ -154,6 +155,10 @@ export component UsageDetailsPanel inherits Panel {
                     text: "只看未计价"; checked: root.data.unpriced-only;
                     available: !root.report-pending;
                     toggled(on) => { root.filter-unpriced(on); }
+                }
+                ExportButton {
+                    compact: root.width < 730px; background: Appearance.soft;
+                    activate => { root.export-report(); }
                 }
             }
             HorizontalLayout {

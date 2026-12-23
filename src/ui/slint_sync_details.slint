@@ -29,12 +29,19 @@ export component SyncDetailsPanel inherits Sheet {
     in property <SyncDetailsView> view;
     in property <[string]> tools;
     callback select-tool(int);
+    in property <string> summary;
+    in property <bool> busy;
+    callback sources();
+    callback sync-now();
     title: "同步详情";
     subtitle: root.view.scope;
     private property <bool> copied;
     private property <string> paths: root.view.paths;
     changed paths => { root.copied = false; }
     Timer { interval: 1400ms; running: root.copied; triggered => { root.copied = false; } }
+    if root.summary != "" : Caption {
+        text: root.summary; height: 36px; wrap: word-wrap;
+    }
     SegmentGroup {
         height: 34px;
         for name[index] in root.tools : Choice {
@@ -78,6 +85,16 @@ export component SyncDetailsPanel inherits Sheet {
         accessible-label: "检查路径";
         key-pressed(event) => {
             if event.text == Key.Escape { root.close(true); accept } else { reject }
+        }
+    }
+    HorizontalLayout {
+        height: 32px; spacing: 10px;
+        ActionButton { text: "管理数据来源"; width: 116px; activate => { root.sources(); } }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton {
+            text: root.busy ? "同步中…" : "立即同步";
+            width: 96px; available: !root.busy; primary: true;
+            activate => { root.sync-now(); }
         }
     }
 }

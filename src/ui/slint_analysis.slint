@@ -1,6 +1,6 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
-import { PressTarget, Tab } from "slint_dashboard.slint";
+import { ExportButton, PressTarget, Tab } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, SummaryBand, SummaryValue, TableHeading } from "slint_surfaces.slint";
 
 export struct AnalysisLine {
@@ -68,6 +68,7 @@ export component AnalysisPanel inherits Panel {
     in property <AnalysisView> view;
     in property <bool> from-comparison;
     callback action(int);
+    callback export-report();
     callback save-name(string);
     callback verify-directory(string);
     private property <bool> editing;
@@ -142,6 +143,10 @@ export component AnalysisPanel inherits Panel {
                 if root.view.can-infer && root.view.review-button != "" : ActionButton {
                     text: root.view.review-button; width: 126px; available: !root.view.busy;
                     activate => { root.navigate(-3); }
+                }
+                ExportButton {
+                    compact: root.compact || root.view.can-back; background: Appearance.soft;
+                    activate => { root.export-report(); }
                 }
                 CloseIcon {
                     width: 32px; accessible-label: root.from-comparison ? "返回对比" : "返回概览";

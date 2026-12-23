@@ -303,6 +303,7 @@ struct PendingSettings {
     request_id: u64,
     paths: SourcePaths,
     theme: Theme,
+    review_luna: bool,
 }
 
 struct Ui {
@@ -338,6 +339,7 @@ impl Ui {
             data: data::State {
                 active: false,
                 notice: backend.restore_status().cloned(),
+                export: false,
             },
             show_restore_once: backend.restore_status().is_some(),
             backend,
@@ -802,7 +804,7 @@ fn handle_action(kind: Kind, action: Action) {
             if kind == Kind::Quick {
                 activate_main(None);
             }
-            slint_dialogs::show_settings();
+            slint_dialogs::show_settings(slint_main::SettingsPage::Appearance);
         }
         Action::Sync => {
             with_ui(|ui| {

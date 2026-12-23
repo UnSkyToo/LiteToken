@@ -67,7 +67,7 @@ export component Tab inherits PressTarget {
     }
 }
 
-export enum ToolAction { sync, data, settings }
+export enum ToolAction { sync, download, breakdown, settings }
 
 component ToolGlyph inherits Path {
     width: 16px; height: 16px;
@@ -92,9 +92,13 @@ export component ToolButton inherits PressTarget {
         if root.action == ToolAction.sync : SyncGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.action == ToolAction.data : ToolGlyph {
+        if root.action == ToolAction.download : ToolGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
-            commands: "M3 5 C3 1 17 1 17 5 C17 9 3 9 3 5 Z M3 5 V15 C3 19 17 19 17 15 V5 M3 10 C3 14 17 14 17 10";
+            commands: "M10 2 V12 M5.5 8 L10 12.5 L14.5 8 M2.5 12.5 V15 A2 2 0 0 0 4.5 17 H15.5 A2 2 0 0 0 17.5 15 V12.5";
+        }
+        if root.action == ToolAction.breakdown : ToolGlyph {
+            cross-axis-self-alignment: center; stroke: root.ink;
+            commands: "M8.5 2.5 A7.6 7.6 0 1 0 17.5 11.5 H8.5 Z M11.5 2 A7 7 0 0 1 18 8.5 H11.5 Z";
         }
         if root.action == ToolAction.settings : ToolGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
@@ -104,20 +108,65 @@ export component ToolButton inherits PressTarget {
     }
 }
 
-export component Composition inherits HorizontalLayout {
-    in property <[string]> values;
-    spacing: 10px;
-    for label[i] in ["新增输入", "输出", "缓存读取", "缓存写入"] : Region {
-        horizontal-stretch: 1;
-        border-radius: 9px;
-        Label {
-            x: 14px; y: 5px; height: 18px;
-            text: label; font-size: 12px; color: Appearance.muted;
+export component ExportButton inherits ToolButton {
+    in property <bool> compact;
+    action: ToolAction.download;
+    text: root.compact ? "" : "导出";
+    accessible-label: "导出报表";
+    background: root.hovered ? SurfaceColors.hover : Appearance.panel;
+    border-radius: 9px;
+    width: root.compact ? 34px : 70px;
+}
+
+export component SyncButton inherits Rectangle {
+    in property <string> status;
+    in property <string> description;
+    in property <bool> warning;
+    in property <bool> busy;
+    callback sync-now();
+    callback details(bool);
+    public function regain-focus() { keys.focus(); }
+    background: Appearance.panel;
+    border-radius: 9px;
+    ToolButton {
+        width: 92px; x: 0px; y: 0px;
+        action: ToolAction.sync;
+        text: root.busy ? "同步中…" : "立即同步";
+        available: !root.busy;
+        activate => { root.sync-now(); }
+    }
+    Rectangle { x: 92px; y: 8px; width: 1px; height: 16px; background: Appearance.border; }
+    Rectangle {
+        x: 94px; width: parent.width - self.x;
+        border-radius: 8px;
+        border-width: keys.has-focus ? 1px : 0px;
+        border-color: Appearance.accent;
+        background: hit.has-hover ? Appearance.soft : transparent;
+        accessible-role: button; accessible-label: "同步详情"; accessible-description: root.description;
+        accessible-action-default => { root.details(true); }
+        Rectangle {
+            x: 9px; y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 4px;
+            background: Appearance.high-contrast ? Appearance.ink : root.warning ? SurfaceColors.warning
+                : root.busy ? Appearance.bar : Appearance.dark ? #69cdb1 : #22856e;
         }
         Label {
-            x: 14px; y: 22px;
-            width: parent.width - 2 * self.x; height: 24px;
-            text: root.values[i]; font-size: 16px; font-weight: 600;
+            x: 20px; width: parent.width - self.x - 19px;
+            text: root.status == "" ? "同步详情" : root.status;
+            color: root.warning ? Appearance.warning : hit.has-hover ? Appearance.accent : Appearance.muted;
+            font-size: root.width < 214px ? 11px : 12px;
         }
+        Path {
+            x: parent.width - 18px; y: (parent.height - self.height) / 2;
+            width: 11px; height: 7px; viewbox-width: 11; viewbox-height: 7;
+            stroke: Appearance.muted; stroke-width: 1.4px;
+            commands: "M1 1 L5.5 5.5 L10 1";
+        }
+        keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Return || event.text == " " { root.details(true); accept }
+                else { reject }
+            }
+        }
+        hit := TouchArea { mouse-cursor: pointer; clicked => { root.details(false); } }
     }
 }

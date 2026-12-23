@@ -1,22 +1,22 @@
-import { AboutSlint, ComboBox, ScrollView } from "std-widgets.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Appearance, Choice, Label, Panel, Region, SegmentGroup, SurfaceColors, SystemPalette } from "slint_controls.slint";
-import { ActionButton, Caption, Rule, Sheet } from "slint_surfaces.slint";
-import { Composition, Tab, ToolAction, ToolButton, Wordmark } from "slint_dashboard.slint";
+import { ActionButton, Caption } from "slint_surfaces.slint";
+import { ExportButton, SyncButton, Tab, ToolAction, ToolButton, Wordmark } from "slint_dashboard.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 export { Metric, UsageSummary }
 import { ChangeItem, ChangeMetric, ChangeView, CompareLink, ComparisonPanel } from "slint_comparison.slint";
 export { ChangeItem, ChangeMetric, ChangeView }
-import { DataPanel, DataView } from "slint_data.slint";
+import { ExportPanel, DataView } from "slint_data.slint";
 export { DataView }
 import { AnalysisPanel, AnalysisLine, AnalysisView } from "slint_analysis.slint";
 export { AnalysisLine, AnalysisView }
-import { DateCalendar, DateEditor, SettingsEditor, SourceInputs } from "slint_dialogs.slint";
-import { FeeDetailsButton, FeeDetailsPanel, FeeView } from "slint_fees.slint";
+import { DateCalendar, DateEditor, SettingsEditor, SettingsPage, SourceInputs } from "slint_dialogs.slint";
+import { UsageAndFees, FeeView } from "slint_fees.slint";
 import { SyncDetailsPanel, SyncDetailsView } from "slint_sync_details.slint";
 import { RecordFeePanel, RecordFeeView, UsageDetailsPanel, UsageDetailsView } from "slint_usage_details.slint";
-export { Appearance, SystemPalette }
+export { Appearance, SettingsPage, SystemPalette }
 export { DateCalendar, DateChoice, SourceInputs, StartupError } from "slint_dialogs.slint";
-export { FeeGapRow, FeeView } from "slint_fees.slint";
+export { FeeGapRow, FeeView, TokenPart } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 export { SyncDetailsView } from "slint_sync_details.slint";
 export { RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView } from "slint_usage_details.slint";
@@ -28,7 +28,7 @@ export struct RankingRow { key: string, title: string, note: string, primary: st
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
     sources: [string], models: [string], summary: UsageSummary,
-    pending: bool, busy: bool, status: string,
+    pending: bool, busy: bool, status: string, sync-caption: string, sync-warning: bool,
     metric: Metric, calendar: bool, group: int, unit: string,
     has-hours: bool, hourly: bool, today-note: string, peak-label: string,
     bars: [PlotBar], axis-peak: string, axis-middle: string, axis-zero: string,
@@ -85,7 +85,7 @@ export component Overview inherits Window {
     in property <string> app-version;
     in property <OverviewData> data;
     in property <DataView> file-data;
-    in-out property <bool> manage-open: false;
+    in-out property <bool> export-open: false;
     callback load-data();
     callback data-action(int);
     callback analysis-action(int);
@@ -96,6 +96,10 @@ export component Overview inherits Window {
     in property <[string]> sync-tools;
     in property <SourceInputs> source-inputs;
     in property <int> settings-theme;
+    in property <bool> settings-review-luna;
+    in-out property <SettingsPage> settings-page;
+    out property <bool> storage-open: root.editor-open && root.edit-settings && root.settings-page == SettingsPage.storage;
+    changed storage-open => { if root.storage-open { root.load-data(); } }
     in property <string> start-date;
     in property <string> end-date;
     in-out property <string> date-error;
@@ -108,8 +112,7 @@ export component Overview inherits Window {
     property <length> gap: root.narrow ? 9px : 12px;
     property <length> rank-width: min(438px, max(286px, (metrics.width - root.gap) * 0.35));
     property <bool> overview-open: !root.details-open && !root.data.analysis.open;
-    in-out property <bool> counters-open: false;
-    property <bool> inline-range: root.width >= 920px;
+    property <bool> inline-range: root.width >= 944px;
     property <length> report-height: clamp(
         scroll.height - filters.height - metrics.height - content.padding-top
             - content.padding-bottom - 2 * content.spacing,
@@ -118,7 +121,6 @@ export component Overview inherits Window {
     );
     property <string> hover-detail;
     property <int> hover-index: -1;
-    out property <bool> about-open: false;
     out property <bool> fees-open: false;
     in-out property <bool> comparison-open: false;
     property <Metric> compare-metric;
@@ -148,8 +150,12 @@ export component Overview inherits Window {
         with-pager: floor((ranking.pager-top - 6px - ranking.rows-top) / ranking.rows-step),
         without-pager: floor((ranking.height - 12px - ranking.rows-top) / ranking.rows-step),
     };
-    callback settings();
-    callback save-settings(SourceInputs, int);
+    callback settings(SettingsPage);
+    callback save-settings(SourceInputs, int, bool);
+    function open-export() {
+        root.load-data();
+        root.export-open = true;
+    }
     callback preview-theme(int);
     callback end-theme-preview();
     callback apply-date-range(string, string);
@@ -181,7 +187,6 @@ export component Overview inherits Window {
     callback filter-unpriced(bool);
     callback open-record-fee(int);
     callback rank-capacity-changed();
-    callback set-codex-review-luna(bool);
     changed data => {
         root.hover-detail = "";
         // ComboBox also writes its current-index when its options or selection change.
@@ -220,9 +225,8 @@ export component Overview inherits Window {
         if root.editor-open { root.close-editor(); }
         else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
-        else if root.about-open { root.about-open = false; }
         else if root.fees-open { root.fees-open = false; }
-        else if root.manage-open { root.manage-open = false; }
+        else if root.export-open { root.export-open = false; }
         else if root.comparison-open && !root.data.analysis.open { root.comparison-open = false; }
         else { return false; }
         return true;
@@ -236,7 +240,7 @@ export component Overview inherits Window {
     function dismiss-sync-details(from-keyboard: bool) {
         root.close-sync-details();
         if from-keyboard && root.sync-opened-with-keyboard {
-            sync-focus.focus();
+            sync-button.regain-focus();
         }
     }
 
@@ -301,24 +305,25 @@ export component Overview inherits Window {
             }
             Rectangle { horizontal-stretch: 1; }
             HorizontalLayout {
-                padding-top: 11px; padding-bottom: 11px; spacing: 2px;
-                ToolButton {
-                    action: ToolAction.sync; text: root.data.busy ? "同步中…" : "立即同步"; width: 94px;
-                    available: !root.data.busy;
-                    activate => { root.sync-now(); }
+                padding-top: 11px; padding-bottom: 11px; spacing: root.narrow ? 4px : 10px;
+                sync-button := SyncButton {
+                    width: root.narrow ? 208px : 224px; height: 32px;
+                    status: root.data.sync-caption; description: root.data.status;
+                    warning: root.data.sync-warning; busy: root.data.busy;
+                    sync-now => { root.sync-now(); }
+                    details(keyboard) => { root.open-sync-details(keyboard); }
                 }
                 ToolButton {
-                    action: ToolAction.data; text: "数据管理"; width: 94px;
-                    activate => { root.load-data(); root.manage-open = true; }
+                    action: ToolAction.settings; text: "设置"; width: root.narrow ? 60px : 68px;
+                    activate => { root.settings(SettingsPage.appearance); }
                 }
-                ToolButton { action: ToolAction.settings; text: "设置"; width: 64px; activate => { root.settings(); } }
             }
         }
     }
 
     scroll := ScrollView {
         y: toolbar.height;
-        height: root.height - self.y - footer.height;
+        height: root.height - self.y;
         width: root.width;
         visible: root.overview-open;
         content-width: self.visible-width;
@@ -346,17 +351,22 @@ export component Overview inherits Window {
                 }
                 filter-controls := HorizontalLayout {
                     x: parent.width - self.width; y: 0px;
-                    width: root.narrow ? 292px : 340px; height: 34px; spacing: 8px;
+                    width: root.narrow ? 320px : root.width < 1020px ? 378px : 414px; height: 34px; spacing: root.narrow ? 6px : 8px;
                     source-filter := FilterBox {
-                        width: root.narrow ? 116px : 132px;
+                        width: root.narrow ? 108px : 128px;
                         model: root.data.sources;
                         label: "工具筛选";
                         selected() => { root.select-source(self.current-index); }
                     }
                     model-filter := FilterBox {
+                        width: filter-controls.width - source-filter.width - export-button.width - 2 * filter-controls.spacing;
                         model: root.data.models;
                         label: "模型筛选";
                         selected() => { root.select-model(self.current-index); }
+                    }
+                    export-button := ExportButton {
+                        width: root.narrow ? 62px : 70px; height: 34px;
+                        activate => { root.open-export(); }
                     }
                 }
                 Label {
@@ -370,35 +380,34 @@ export component Overview inherits Window {
                 }
             }
             metrics := Rectangle {
-                height: 120px;
+                height: 129px;
                 cards := UsageCards {
                     x: 0px; y: 0px; height: 92px; width: parent.width;
                     data: root.data.summary; metric: root.data.metric; gap: root.gap;
                     select-metric(metric) => { root.select-metric(metric); }
                 }
-                FeeDetailsButton {
-                    x: cards.card-width - self.width - (root.narrow ? 6px : 10px);
-                    y: 6px; width: 27px; height: 25px;
-                    clicked => { root.fees-open = true; }
-                }
                 property <bool> sync-issue: root.data.comparison.sync-issue;
-                property <bool> fee-issue: root.cost && root.data.comparison.cost.unpriced;
-                if metrics.sync-issue || metrics.fee-issue : Tab {
-                    x: parent.width - self.width; y: cards.height + 4px;
-                    width: 92px; height: parent.height - self.y;
-                    text: metrics.sync-issue ? "同步详情  ›" : "费用详情  ›";
-                    emphasis: true;
+                breakdown := ToolButton {
+                    x: parent.width - self.width; y: cards.height + 5px;
+                    height: 30px; width: 112px;
+                    action: ToolAction.breakdown; text: "用量与费用";
+                    background: self.hovered ? Appearance.selection : SurfaceColors.plate;
+                    border-radius: 8px;
+                    accessible-description: "查看 Token 构成、计价覆盖率和未计价原因";
+                    activate => { root.fees-open = true; }
+                }
+                if metrics.sync-issue : Tab {
+                    x: breakdown.x - self.width - 3px; y: breakdown.y;
+                    width: 83px; height: breakdown.height;
+                    text: "同步详情  ›"; emphasis: true;
                     activate => {
-                        if metrics.sync-issue {
-                            root.open-sync-details(false);
-                            if root.data.comparison.sync-tool >= 0 { root.select-sync-tool(root.data.comparison.sync-tool); }
-                        }
-                        else { root.fees-open = true; }
+                        root.open-sync-details(false);
+                        if root.data.comparison.sync-tool >= 0 { root.select-sync-tool(root.data.comparison.sync-tool); }
                     }
                 }
                 comparison := CompareLink {
-                    x: 0px; y: cards.height + 4px;
-                    width: parent.width - (metrics.sync-issue || metrics.fee-issue ? 92px : 0px); height: parent.height - self.y;
+                    x: 0px; y: breakdown.y;
+                    width: breakdown.x - (metrics.sync-issue ? 90px : 6px); height: breakdown.height;
                     title: root.metric-name; rate: root.cache;
                     metric: root.cache ? root.data.comparison.cache : root.cost ? root.data.comparison.cost
                         : root.records ? root.data.comparison.records : root.data.comparison.tokens;
@@ -701,8 +710,8 @@ export component Overview inherits Window {
                                 }
                             }
                             rank-focus := FocusScope {
-                                enabled: !root.fees-open && !root.about-open && !root.sync-details-view.open
-                                    && root.overview-open && !root.manage-open && !root.comparison-open && !root.editor-open;
+                                enabled: !root.fees-open && !root.sync-details-view.open
+                                    && root.overview-open && !root.export-open && !root.comparison-open && !root.editor-open;
                                 key-pressed(event) => {
                                     if event.text == Key.Return || event.text == " " {
                                         root.select-rank-row(root.data.by-model, row.key);
@@ -733,7 +742,8 @@ export component Overview inherits Window {
         x: 20px; y: toolbar.height + 12px;
         width: parent.width - 40px; height: scroll.height - 24px;
         back => { root.close-usage(); }
-        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open || root.sync-details-view.open;
+        covered: root.record-fee-open || root.export-open || root.editor-open || root.sync-details-view.open;
+        export-report => { root.open-export(); }
         data: root.usage-details;
         report-pending: root.data.pending;
         page-step(direction) => { root.usage-page-step(direction); }
@@ -744,64 +754,8 @@ export component Overview inherits Window {
         open-record(index) => { root.open-record-fee(index); }
     }
 
-    footer := Rectangle {
-        x: 0px;
-        y: root.height - self.height;
-        property <bool> expanded: root.counters-open && root.overview-open;
-        height: self.expanded ? 96px : 38px;
-        background: Appearance.canvas;
-        HorizontalLayout {
-            x: 20px;
-            y: 8px;
-            width: parent.width - 40px;
-            height: 26px;
-            spacing: 8px;
-            Rectangle {
-                horizontal-stretch: 1;
-                border-radius: 3px;
-                border-width: sync-focus.has-focus ? 1px : 0px;
-                border-color: Appearance.accent;
-                accessible-role: button;
-                accessible-label: "同步详情";
-                accessible-description: root.data.status;
-                accessible-action-default => { root.open-sync-details(true); }
-                Label {
-                    x: 4px;
-                    width: parent.width - 8px;
-                    text: (root.data.status == "" ? "同步详情" : root.data.status) + "  ›";
-                    color: sync-link.has-hover ? Appearance.accent : Appearance.muted;
-                    font-size: 11px;
-                }
-                sync-focus := FocusScope {
-                    key-pressed(event) => {
-                        if event.text == Key.Return || event.text == " " {
-                            root.open-sync-details(true);
-                            accept
-                        } else {
-                            reject
-                        }
-                    }
-                }
-                sync-link := TouchArea { mouse-cursor: pointer; clicked => { root.open-sync-details(false); } }
-            }
-            if root.overview-open : Tab {
-                text: root.counters-open ? "收起构成" : "用量构成"; width: 72px;
-                selected: root.counters-open;
-                activate => { root.counters-open = !root.counters-open; }
-            }
-            if root.overview-open : Tab {
-                text: "费用详情"; width: 72px; activate => { root.fees-open = true; }
-            }
-            Tab { text: "关于"; width: 42px; activate => { root.about-open = true; } }
-        }
-        if footer.expanded : Composition {
-            x: 20px; y: 38px; width: parent.width - 40px; height: 51px;
-            values: [root.data.summary.input, root.data.summary.output, root.data.summary.cache-read, root.data.summary.cache-write];
-        }
-    }
-
     if root.overview-open && cards.help != "" && !root.comparison-open && !root.fees-open
-        && !root.manage-open && !root.sync-details-view.open && !root.about-open && !root.editor-open : Panel {
+        && !root.export-open && !root.sync-details-view.open && !root.editor-open : Panel {
         width: min(330px, root.width - 40px); height: 64px;
         x: cards.help-left ? 20px : root.width - self.width - 20px;
         y: toolbar.height + content.padding-top + filters.height + content.spacing + cards.height + scroll.content-y + 3px;
@@ -842,30 +796,35 @@ export component Overview inherits Window {
         width: parent.width - 40px; height: scroll.height - 24px;
         view: root.data.analysis;
         from-comparison: root.comparison-open;
-        covered: root.record-fee-open || root.about-open || root.manage-open || root.editor-open || root.sync-details-view.open;
+        covered: root.record-fee-open || root.export-open || root.editor-open || root.sync-details-view.open;
+        export-report => { root.open-export(); }
         action(i) => { root.analysis-action(i); }
         save-name(value) => { root.name-group(value); }
         verify-directory(value) => { root.verify-directory(value); }
     }
-    if root.manage-open : Rectangle {
+    if root.export-open : Rectangle {
         background: Appearance.scrim;
-        TouchArea { clicked => { root.manage-open = false; } }
-        DataPanel {
+        TouchArea { clicked => { root.export-open = false; } }
+        ExportPanel {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(650px, parent.width - 32px);
-            height: min(508px, parent.height - 28px);
+            height: 302px;
+            from-analysis: root.data.analysis.open;
             view: root.file-data;
-            close => { root.manage-open = false; }
+            close(keyboard) => {
+                root.export-open = false;
+                if keyboard && root.overview-open { export-button.regain-focus(); }
+            }
             run(i) => { root.data-action(i); }
         }
     }
     if root.fees-open : Rectangle {
         background: Appearance.scrim;
         TouchArea { clicked => { root.fees-open = false; } }
-        FeeDetailsPanel {
-            width: min(parent.width - 32px, 680px);
-            height: min(parent.height - 30px, 590px);
+        UsageAndFees {
+            width: min(parent.width - 32px, 718px);
+            height: min(parent.height - 30px, 638px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             data: root.data.fees;
@@ -875,34 +834,11 @@ export component Overview inherits Window {
                 root.overview-position = scroll.content-y;
                 root.show-usage(true);
             }
-            close => { root.fees-open = false; }
-            set-review-luna(enabled) => { root.set-codex-review-luna(enabled); }
-        }
-    }
-
-    if root.about-open : Rectangle {
-        background: Appearance.scrim;
-        TouchArea { clicked => { root.about-open = false; } }
-        Sheet {
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: 440px; height: 356px;
-            title: "关于";
-            close => { root.about-open = false; }
-            Rectangle {
-                height: 64px; border-radius: 10px; background: SurfaceColors.plate;
-                HorizontalLayout {
-                    padding-left: 14px; padding-right: 14px;
-                    Wordmark { }
-                    Caption { text: "版本  " + root.app-version; horizontal-stretch: 1; horizontal-alignment: right; }
-                }
+            close(keyboard) => {
+                root.fees-open = false;
+                if keyboard { breakdown.regain-focus(); }
             }
-            Caption { text: "在本机查看 AI 编程工具的用量与预估费用。"; height: 20px; }
-            Rule { }
-            AboutSlint { }
-            HorizontalLayout {
-                height: 32px; alignment: end;
-                ActionButton { text: "关闭"; width: 84px; primary: true; activate => { root.about-open = false; } }
-            }
+            pricing => { root.settings(SettingsPage.pricing); }
         }
     }
 
@@ -911,10 +847,13 @@ export component Overview inherits Window {
         TouchArea { clicked => { root.dismiss-sync-details(false); } }
         SyncDetailsPanel {
             width: min(parent.width - 40px, 660px);
-            height: min(parent.height - 36px, 420px);
+            height: min(parent.height - 32px, 502px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             view: root.sync-details-view;
+            summary: root.data.status; busy: root.data.busy;
+            sources => { root.settings(SettingsPage.sources); }
+            sync-now => { root.sync-now(); }
             tools: root.sync-tools;
             close(from-keyboard) => { root.dismiss-sync-details(from-keyboard); }
             select-tool(index) => { root.select-sync-tool(index); }
@@ -944,15 +883,21 @@ export component Overview inherits Window {
             background: Appearance.scrim;
             TouchArea { clicked => { root.close-editor(); } }
             if root.editor-open && root.edit-settings : SettingsEditor {
-                width: min(parent.width - 32px, 610px);
-                height: 476px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                initial-paths: root.source-inputs;
-                initial-theme: root.settings-theme;
-                close => { root.close-editor(); }
-                preview-theme(index) => { root.preview-theme(index); }
-                apply(paths, theme) => { root.save-settings(paths, theme); root.close-editor(); }
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+            initial-paths: root.source-inputs;
+            initial-theme: root.settings-theme;
+            initial-review: root.settings-review-luna;
+            review-enabled: root.data.fees.review-enabled;
+            review-note: root.data.fees.error;
+            version: root.app-version;
+            file-data: root.file-data;
+            page <=> root.settings-page;
+            return-to: root.fees-open ? "用量与费用" : root.sync-details-view.open ? "同步详情"
+                : root.data.analysis.open ? "会话与目录" : root.details-open ? "明细" : "概览";
+            data-action(index) => { root.data-action(index); }
+            close => { root.close-editor(); }
+            preview-theme(index) => { root.preview-theme(index); }
+            apply(paths, theme, review) => { root.save-settings(paths, theme, review); root.close-editor(); }
             }
             if root.editor-open && !root.edit-settings : DateEditor {
                 width: min(parent.width - 32px, 530px);

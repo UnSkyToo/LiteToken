@@ -234,7 +234,7 @@ impl Backend {
     }
 
     pub fn set_paths(&self, paths: SourcePaths) {
-        self.preferences.set_settings(paths, None);
+        self.preferences.set_settings(paths, None, None);
     }
 
     pub fn theme(&self) -> Theme {
@@ -243,7 +243,18 @@ impl Backend {
 
     pub fn set_settings(&self, paths: SourcePaths, theme: Theme, request_id: u64) {
         self.preferences
-            .set_settings(paths, Some((request_id, theme)));
+            .set_settings(paths, Some((request_id, theme)), None);
+    }
+
+    pub fn save_desktop_settings(
+        &self,
+        paths: SourcePaths,
+        theme: Theme,
+        review_luna: bool,
+        request_id: u64,
+    ) {
+        self.preferences
+            .set_settings(paths, Some((request_id, theme)), Some(review_luna));
     }
 
     pub fn codex_review_luna(&self) -> bool {

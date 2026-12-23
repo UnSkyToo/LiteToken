@@ -27,6 +27,7 @@ export component CompareLink inherits PressTarget {
     in property <bool> rate;
     in property <bool> pending;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
+    private property <bool> compact: root.width < 580px;
     private property <bool> comparable: root.available && root.metric.reason == "";
     private property <bool> has-change: root.comparable && root.rows.length > 0;
     available: root.metric.summary != "";
@@ -41,25 +42,27 @@ export component CompareLink inherits PressTarget {
                 : root.pending ? "正在读取用量…" : "暂无对比数据";
             color: root.comparable ? Appearance.accent : Appearance.muted;
             font-size: 12px; font-weight: 500;
-            max-width: root.width * 0.43;
+            max-width: root.width * (root.compact ? 0.53 : 0.43);
         }
         if root.available : Rectangle {
             width: 1px; height: 13px; cross-axis-self-alignment: center;
             background: SurfaceColors.grid;
         }
         detail := Label {
-            horizontal-stretch: 0;
-            text: root.has-change ? (root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
+            horizontal-stretch: 0; min-width: 0px;
+            text: root.has-change ? (root.compact ? "" : root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
                 : root.comparable ? (root.rate ? "没有可对比的分组变化" : "各项与上期持平") : root.metric.reason;
             font-size: 12px; color: Appearance.muted;
         }
         delta := Label {
             text: root.has-change ? root.rows[0].brief : "";
+            min-width: self.preferred-width;
             font-size: 12px; font-weight: 600;
         }
         Rectangle { horizontal-stretch: 1; }
         link := Label {
-            text: !root.available ? "" : root.comparable && !root.rate ? "查看变化来源  ›" : "查看对比详情  ›";
+            min-width: self.preferred-width;
+            text: !root.available ? "" : root.compact ? "查看对比  ›" : root.comparable && !root.rate ? "查看变化来源  ›" : "查看对比详情  ›";
             font-size: 12px; color: Appearance.accent; font-weight: 600;
         }
     }
