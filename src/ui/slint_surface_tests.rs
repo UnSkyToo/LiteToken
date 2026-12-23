@@ -313,7 +313,14 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
             position: slint::LogicalPosition::new(x, 370.),
         });
         w.take_snapshot().unwrap();
-        w.dispatch_event(WindowEvent::PointerExited);
+        // Moving down across the axis to the reading keeps this slot.
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, 518.),
+        });
+        w.take_snapshot().unwrap();
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(1040., 571.),
+        });
         press(w, 1040., 571.);
         assert_eq!(selected.replace(-2), hour);
     }
@@ -608,6 +615,67 @@ fn narrow_cards_keep_the_breakdown_and_metric_targets_separate() {
     press(window, 604., 308.);
     assert_eq!(selected.get(), None);
     assert!(app.get_fees_open());
+}
+
+#[test]
+fn trend_inspection_returns_to_the_peak_on_exit_or_escape() {
+    let app = app(1120, 664);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.hourly = true;
+    data.has_hours = true;
+    data.initial_index = 11;
+    data.peak_label = "150".into();
+    data.bars = list(
+        (0..24)
+            .map(|hour| PlotBar {
+                present: matches!(hour, 11 | 14),
+                selected: hour == 11,
+                interval: hour_label(hour).into(),
+                amount: if hour == 11 { "150" } else { "70" }.into(),
+                detail: hour_label(hour).into(),
+                ratio: if hour == 11 { 1. } else { 0.5 },
+                ..Default::default()
+            })
+            .collect(),
+    );
+    app.set_data(data);
+    let drilled = Rc::new(Cell::new(-1));
+    let result = drilled.clone();
+    app.on_drill_hour(move |hour| result.set(hour));
+    let move_to = |x, y| {
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        w.take_snapshot().unwrap()
+    };
+    let check_peak = || {
+        w.take_snapshot().unwrap();
+        press(w, 1040., 571.);
+        assert_eq!(drilled.replace(-1), 11);
+    };
+    let initial = w.take_snapshot().unwrap();
+    let inspected = move_to(858., 370.);
+    assert!(initial.as_bytes() != inspected.as_bytes());
+    escape(w);
+    // Even while the cursor stays on that column, clear its highlight and tip.
+    assert!(initial.as_bytes() == w.take_snapshot().unwrap().as_bytes());
+    check_peak();
+    for (x, y) in [(250., 360.), (480., 128.), (999., 340.)] {
+        move_to(858., 370.);
+        move_to(x, y);
+        check_peak();
+    }
+    move_to(858., 370.);
+    move_to(858., 518.);
+    move_to(1040., 571.);
+    w.dispatch_event(WindowEvent::PointerExited);
+    check_peak();
+    move_to(858., 370.);
+    app.set_export_open(true);
+    w.take_snapshot().unwrap();
+    escape(w);
+    assert!(!app.get_export_open());
 }
 
 fn escape(window: &slint::Window) {

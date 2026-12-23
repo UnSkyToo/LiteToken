@@ -118,7 +118,22 @@ component TrendReading inherits PressTarget {
     }
 }
 
-export component Overview inherits Window {
+// Let focused controls and dialogs handle Escape first, without adding a tab stop.
+component OverviewWindow inherits Window {
+    callback cancel-inspection() -> bool;
+    forward-focus: keys;
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.cancel-inspection() { accept }
+            else { reject }
+        }
+        @children
+    }
+}
+
+export component Overview inherits OverviewWindow {
     title: "LiteToken";
     preferred-width: 1120px;
     preferred-height: 664px;
@@ -159,7 +174,7 @@ export component Overview inherits Window {
     property <bool> overview-open: !root.details-open && !root.data.analysis.open;
     property <bool> inline-range: root.width >= 944px;
     property <string> hover-detail;
-    // Keep the last inspected slot while the pointer travels to the detail action.
+    // The plot, axis labels and detail action form a single hover area.
     property <int> hover-index: -1;
     property <int> reading-index: root.hover-index >= 0 ? root.hover-index : root.data.initial-index;
     property <bool> has-reading: !root.data.calendar && root.data.plot-empty == ""
@@ -231,15 +246,24 @@ export component Overview inherits Window {
     callback filter-unpriced(bool);
     callback open-record-fee(int);
     callback rank-capacity-changed();
-    changed data => {
+    function reset-inspection() {
         root.hover-detail = "";
         root.hover-index = -1;
+    }
+    cancel-inspection => {
+        if root.hover-index < 0 || !root.overview-open || root.editor-open || root.fees-open
+            || root.comparison-open || root.export-open || root.sync-details-view.open { return false; }
+        root.reset-inspection();
+        return true;
+    }
+    changed data => {
+        root.reset-inspection();
         // ComboBox also writes its current-index when its options or selection change.
         source-filter.current-index = root.data.source-index;
         model-filter.current-index = root.data.model-index;
     }
     changed overview-open => {
-        root.hover-detail = "";
+        root.reset-inspection();
         if root.overview-open {
             scroll.content-y = clamp(root.overview-position, min(0px, scroll.visible-height - scroll.content-height), 0px);
         }
@@ -506,16 +530,20 @@ export component Overview inherits Window {
                               && self.width >= (root.data.unit == "" ? 98px : 167px) ?
                                 (root.data.unit == "" ? "" : "   ·   ") + root.data.today-note : "");
                     }
-                    plot := Rectangle {
+                    plot := TouchArea {
                         x: 16px;
                         y: 49px;
                         width: parent.width - 32px;
-                        height: parent.height - 63px - (root.has-reading ? 72px : 0px);
+                        height: parent.height - 63px;
+                        changed has-hover => {
+                            if !self.has-hover { root.reset-inspection(); }
+                        }
                         opacity: root.plot-opacity;
                         animate opacity { duration: 180ms; easing: ease-out; enabled: root.animate-plot; }
                         if root.data.calendar : Label { x: parent.width - 62px; y: 0px; width: 62px; height: 24px; text: root.data.unit; color: Appearance.muted; font-size: 12px; horizontal-alignment: right; }
                         if !root.data.calendar : Rectangle {
-
+                            y: 0px;
+                            height: parent.height - (root.has-reading ? 72px : 0px);
                             if root.data.plot-empty != "" : Label {
                                 y: 44px;
                                 height: parent.height - 62px;
@@ -576,7 +604,8 @@ export component Overview inherits Window {
                                             y: parent.height - self.height;
                                             border-radius: min(4px, self.width / 2);
                                             background: !bar.present ? transparent : bar.unavailable ? Appearance.muted.with-alpha(0.48)
-                                                : hit.has-hover ? Appearance.accent : root.reading-index == index ? Appearance.bar : SurfaceColors.graph;
+                                                : hit.has-hover && root.hover-index == index ? Appearance.accent
+                                                : root.reading-index == index ? Appearance.bar : SurfaceColors.graph;
                                             animate height { duration: 180ms; easing: ease-out; enabled: Appearance.motion-enabled; }
                                             animate background { duration: 95ms; enabled: Appearance.motion-enabled; }
                                         }
@@ -600,11 +629,12 @@ export component Overview inherits Window {
                                             horizontal-alignment: center;
                                         }
                                         hit := TouchArea {
-                                            enabled: bar.present;
-                                            mouse-cursor: pointer;
+                                            mouse-cursor: bar.present ? pointer : default;
                                             clicked => { root.drill-bar(bar, index); }
                                             changed has-hover => {
-                                                if self.has-hover {
+                                                if self.has-hover && !bar.present {
+                                                    root.reset-inspection();
+                                                } else if self.has-hover {
                                                     root.hover-index = index;
                                                     root.hover-detail = bar.detail;
                                                 } else if root.hover-index == index {
@@ -709,15 +739,15 @@ export component Overview inherits Window {
                             }
                             Label { x: parent.width - 19px; y: parent.height - 24px; width: 18px; height: 20px; font-size: 11px; text: "多"; color: Appearance.muted; }
                         }
-                    }
-                    if root.has-reading : TrendReading {
-                        x: 16px; y: parent.height - self.height - 14px;
-                        width: parent.width - 32px; height: 60px;
-                        bar: root.data.bars[root.reading-index];
-                        metric: root.cost ? "预估费用 · USD" : root.records ? "总记录数" : root.cache ? "缓存命中率" : "总 Token";
-                        available: !root.data.pending && root.overview-open && !root.comparison-open
-                            && !root.sync-details-view.open && !root.fees-open && !root.export-open && !root.editor-open;
-                        activate => { root.drill-bar(self.bar, root.reading-index); }
+                        if root.has-reading : TrendReading {
+                            x: 0px; y: parent.height - self.height;
+                            width: parent.width; height: 60px;
+                            bar: root.data.bars[root.reading-index];
+                            metric: root.cost ? "预估费用 · USD" : root.records ? "总记录数" : root.cache ? "缓存命中率" : "总 Token";
+                            available: !root.data.pending && root.overview-open && !root.comparison-open
+                                && !root.sync-details-view.open && !root.fees-open && !root.export-open && !root.editor-open;
+                            activate => { root.drill-bar(self.bar, root.reading-index); }
+                        }
                     }
                 }
 

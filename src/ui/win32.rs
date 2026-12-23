@@ -85,7 +85,7 @@ pub fn run() -> Result<(), String> {
         slint_main::configure()?;
         let instance = GetModuleHandleW(null());
         let mut icons = AppIcons::new(instance);
-        let window_icons = icons.tray(GetDpiForSystem());
+        let window_icons = icons.for_dpi(GetDpiForSystem());
         if !register_class(instance, OWNER, Some(owner_proc), window_icons) {
             return Err("无法注册 LiteToken 窗口。".into());
         }
@@ -162,7 +162,7 @@ unsafe fn register_class(
 }
 
 pub(super) fn set_window_icons(hwnd: HWND) {
-    let Some(icons) = with_ui(|ui| ui.icons.window(dpi(hwnd))) else {
+    let Some(icons) = with_ui(|ui| ui.icons.for_dpi(dpi(hwnd))) else {
         return;
     };
     unsafe {
@@ -187,7 +187,7 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
 
 fn register_tray() -> bool {
     let dpi = unsafe { GetDpiForSystem() };
-    let Some((owner, icon)) = with_ui(|ui| (ui.owner, ui.icons.tray(dpi).small)) else {
+    let Some((owner, icon)) = with_ui(|ui| (ui.owner, ui.icons.for_dpi(dpi).small)) else {
         return false;
     };
     let mut data = tray_data(owner);

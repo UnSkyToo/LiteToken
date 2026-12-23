@@ -5,9 +5,8 @@ use windows_sys::Win32::{
     UI::{HiDpi::GetSystemMetricsForDpi, WindowsAndMessaging::*},
 };
 
-// Keep the original notification icon separate from the main window mark.
-const TRAY_ICON_ID: usize = 1;
-const WINDOW_ICON_ID: usize = 2;
+// The executable, taskbar and notification area share the first icon group.
+const APP_ICON_ID: usize = 1;
 
 #[derive(Clone, Copy)]
 pub(super) struct WindowIcons {
@@ -17,7 +16,7 @@ pub(super) struct WindowIcons {
 
 pub(super) struct AppIcons {
     instance: HINSTANCE,
-    sizes: BTreeMap<(usize, i32, i32), HICON>,
+    sizes: BTreeMap<(i32, i32), HICON>,
 }
 
 impl AppIcons {
@@ -28,45 +27,39 @@ impl AppIcons {
         }
     }
 
-    fn load(&mut self, id: usize, width: i32, height: i32) -> HICON {
+    fn load(&mut self, width: i32, height: i32) -> HICON {
         let instance = self.instance;
-        *self
-            .sizes
-            .entry((id, width, height))
-            .or_insert_with(|| unsafe {
-                let icon = LoadImageW(instance, id as *const u16, IMAGE_ICON, width, height, 0);
-                if icon.is_null() {
-                    CopyImage(
-                        LoadIconW(null_mut(), IDI_APPLICATION),
-                        IMAGE_ICON,
-                        width,
-                        height,
-                        0,
-                    )
-                } else {
-                    icon
-                }
-            })
+        *self.sizes.entry((width, height)).or_insert_with(|| unsafe {
+            let icon = LoadImageW(
+                instance,
+                APP_ICON_ID as *const u16,
+                IMAGE_ICON,
+                width,
+                height,
+                0,
+            );
+            if icon.is_null() {
+                CopyImage(
+                    LoadIconW(null_mut(), IDI_APPLICATION),
+                    IMAGE_ICON,
+                    width,
+                    height,
+                    0,
+                )
+            } else {
+                icon
+            }
+        })
     }
 
-    pub fn tray(&mut self, dpi: u32) -> WindowIcons {
-        self.pair(TRAY_ICON_ID, dpi)
-    }
-
-    pub fn window(&mut self, dpi: u32) -> WindowIcons {
-        self.pair(WINDOW_ICON_ID, dpi)
-    }
-
-    fn pair(&mut self, id: usize, dpi: u32) -> WindowIcons {
+    pub fn for_dpi(&mut self, dpi: u32) -> WindowIcons {
         unsafe {
             WindowIcons {
                 small: self.load(
-                    id,
                     GetSystemMetricsForDpi(SM_CXSMICON, dpi),
                     GetSystemMetricsForDpi(SM_CYSMICON, dpi),
                 ),
                 large: self.load(
-                    id,
                     GetSystemMetricsForDpi(SM_CXICON, dpi),
                     GetSystemMetricsForDpi(SM_CYICON, dpi),
                 ),
