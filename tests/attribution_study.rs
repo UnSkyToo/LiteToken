@@ -58,7 +58,7 @@ fn worker(root: &Path) {
     loop {
         assert!(start.elapsed() < Duration::from_secs(30));
         match backend.try_recv() {
-            Some(Update::Sync(SyncStatus::Searching)) => started = true,
+            Some(Update::Sync(SyncStatus::Searching(_))) => started = true,
             Some(Update::Sync(SyncStatus::Progress { .. })) => {}
             Some(Update::Sync(SyncStatus::Finished(summary))) if started => {
                 assert_eq!(summary.io_errors, 0);

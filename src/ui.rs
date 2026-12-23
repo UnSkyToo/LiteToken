@@ -18,7 +18,9 @@ use chrono::{Days, Local, NaiveDate};
 use slint::{Timer, TimerMode};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::app::{Backend, ReportTarget as Kind, SettingsError, SyncStatus, Theme, Update};
+use crate::app::{
+    Backend, ReportTarget as Kind, SettingsError, SyncMode, SyncRun, SyncStatus, Theme, Update,
+};
 use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion, SourcePaths};
 
 use icon::AppIcons;
@@ -355,7 +357,11 @@ impl Ui {
             quick_blurred_at_tray: None,
             report_cache_timer: Timer::default(),
             sync_details: None,
-            sync: SyncStatus::Searching,
+            sync: SyncStatus::Searching(SyncRun {
+                mode: SyncMode::Automatic,
+                started: Instant::now(),
+                previous: None,
+            }),
             settings_error: None,
             next_request: 0,
             main: Main::new(),
@@ -568,6 +574,7 @@ fn refresh_labels(ui: &mut Ui, keep: bool) {
 }
 
 fn drain_updates() {
+    let mut sync_changed = false;
     let Some((surfaces, request_report, background, details_changed, usage_reload, usage_changed)) =
         with_ui(|ui| {
             let mut refresh = false;
@@ -671,12 +678,15 @@ fn drain_updates() {
                                 | SyncStatus::Failed
                                 | SyncStatus::IncompatibleDatabase
                         );
-                        details_changed |= ui.sync_details.is_some()
-                            && (ui.sync.busy() != status.busy() || !status.busy());
+                        // A batch update must not rebuild the chart, reset its
+                        // hover state or recreate the tray and analysis models.
+                        let transition = ui.sync.busy() != status.busy() || !status.busy();
+                        details_changed |= ui.sync_details.is_some() && transition;
                         ui.sync = status;
+                        sync_changed = true;
                         background |= finished;
-                        main_changed = true;
-                        quick_changed = true;
+                        main_changed |= transition;
+                        quick_changed |= transition;
                     }
                     Update::Labels {
                         request_id,
@@ -781,6 +791,9 @@ fn drain_updates() {
             refresh(kind);
         }
     }
+    if sync_changed {
+        slint_main::refresh_sync_feedback();
+    }
     if details_changed && !request_report {
         slint_main::refresh_sync_details();
     }
@@ -808,6 +821,9 @@ fn handle_action(kind: Kind, action: Action) {
         }
         Action::Sync => {
             with_ui(|ui| {
+                if ui.sync.busy() {
+                    return;
+                }
                 ui.main.usage_details.recheck_labels();
                 if let Some(state) = ui.analysis.as_mut() {
                     state.recheck_labels();

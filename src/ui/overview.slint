@@ -1,7 +1,7 @@
 import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors, SystemPalette } from "slint_controls.slint";
 import { ActionButton, Caption } from "slint_surfaces.slint";
-import { PressTarget, SyncButton, Tab, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { PressTarget, SyncButton, SyncFeedback, Tab, ToolAction, ToolButton } from "slint_dashboard.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 export { Metric, UsageSummary }
 import { ChangeItem, ChangeMetric, ChangeView, CompareLink } from "slint_comparison.slint";
@@ -18,6 +18,7 @@ export { Appearance, SettingsPage, SystemPalette }
 export { DateCalendar, DateChoice, SourceInputs, StartupError } from "slint_dialogs.slint";
 export { FeeGapRow, FeeView, TokenPart } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
+export { SyncFeedback } from "slint_dashboard.slint";
 export { SyncDetailsView } from "slint_sync_details.slint";
 export { RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView } from "slint_usage_details.slint";
 
@@ -145,6 +146,16 @@ export component Overview inherits OverviewWindow {
     default-font-family: "Microsoft YaHei UI";
     in property <string> app-version;
     in property <OverviewData> data;
+    in property <SyncFeedback> sync-feedback;
+    private property <string> sync-summary: root.sync-feedback.description == "" ? root.data.status
+        : (root.data.status == "" ? "" : root.data.status + " · ") + root.sync-feedback.description;
+    // Keep the last matching summary in place for short automatic scans.
+    // The full comparison page still uses the current report's safety checks.
+    private property <ChangeView> last-comparison;
+    private property <ChangeView> footer-comparison: root.data.busy && !root.sync-feedback.show
+        && !root.data.pending && root.last-comparison.current == root.data.comparison.current
+        && root.last-comparison.scope == root.data.comparison.scope && root.last-comparison.current != ""
+        ? root.last-comparison : root.data.comparison;
     in property <DataView> file-data;
     callback load-data();
     callback data-action(int);
@@ -260,6 +271,7 @@ export component Overview inherits OverviewWindow {
         return true;
     }
     changed data => {
+        if !root.data.busy { root.last-comparison = root.data.comparison; }
         root.reset-inspection();
         // ComboBox also writes its current-index when its options or selection change.
         source-filter.current-index = root.data.source-index;
@@ -380,7 +392,8 @@ export component Overview inherits OverviewWindow {
             HorizontalLayout {
                 padding-top: 8px; padding-bottom: 8px; spacing: root.narrow ? 4px : 10px;
                 sync-button := SyncButton {
-                    description: root.data.status; busy: root.data.busy;
+                    description: root.sync-summary; busy: root.data.busy;
+                    timer-text: root.sync-feedback.button;
                     sync-now => { root.sync-now(); }
                     details(keyboard) => { root.open-sync-details(keyboard); }
                 }
@@ -467,14 +480,15 @@ export component Overview inherits OverviewWindow {
                 comparison := CompareLink {
                     x: 0px; width: parent.width; height: 30px;
                     y: (root.stacked ? cards.height : graph.height) + (report.footer-height - self.height) / 2;
-                    sync-issue: root.data.comparison.sync-issue;
-                    partial: root.data.comparison.partial != "";
+                    feedback: root.sync-feedback;
+                    sync-issue: root.footer-comparison.sync-issue;
+                    partial: root.footer-comparison.partial != "";
                     title: root.metric-name; rate: root.cache;
-                    metric: root.cache ? root.data.comparison.cache : root.cost ? root.data.comparison.cost
-                        : root.records ? root.data.comparison.records : root.data.comparison.tokens;
+                    metric: root.cache ? root.footer-comparison.cache : root.cost ? root.footer-comparison.cost
+                        : root.records ? root.footer-comparison.records : root.footer-comparison.tokens;
                     by-model: root.data.by-model;
                     pending: root.data.pending;
-                    description: root.compare-detail(self.metric);
+                    description: root.sync-feedback.show ? "" : root.compare-detail(self.metric);
                     activate => { root.compare(); }
                 }
                 graph := Region {
@@ -918,7 +932,8 @@ export component Overview inherits OverviewWindow {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             view: root.sync-details-view;
-            summary: root.data.status; busy: root.data.busy;
+            summary: root.sync-summary; busy: root.data.busy;
+            timer-text: root.sync-feedback.button;
             sources => { root.settings(SettingsPage.sources); }
             sync-now => { root.sync-now(); }
             tools: root.sync-tools;

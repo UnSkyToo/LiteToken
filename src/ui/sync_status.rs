@@ -1,8 +1,12 @@
 use std::fmt::Write;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
 
-use super::{Report, SettingsError, Surface, SyncStatus, view::date_text};
+use super::{
+    Report, SettingsError, Surface, SyncStatus, slint_main::SyncFeedback, view::date_text,
+};
+use crate::app::{SyncMode, SyncStep};
 
 pub(super) fn settings_message(error: SettingsError) -> &'static str {
     match error {
@@ -21,17 +25,8 @@ pub(super) fn footer(
         SyncStatus::IncompatibleDatabase => {
             "数据库格式不兼容，请使用匹配的 LiteToken 版本。".to_owned()
         }
-        SyncStatus::Searching => "正在查找本地会话日志…".to_owned(),
-        SyncStatus::Progress {
-            source,
-            files,
-            changes,
-        } => {
-            format!(
-                "正在同步 {} · {files} 个文件 · {changes} 条更新",
-                source.label()
-            )
-        }
+        // Active scan text is delivered separately from report snapshots.
+        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => String::new(),
         SyncStatus::Failed => "同步失败，已完成的批次保存在本地，可以重试。".to_owned(),
         SyncStatus::ConfigError => "配置读取失败，重新保存设置后可同步。".to_owned(),
         SyncStatus::Finished(summary) => {
@@ -42,6 +37,15 @@ pub(super) fn footer(
                     || "检查完成".to_owned(),
                     |time| format!("最近检查 {}", time.format("%m-%d %H:%M")),
                 );
+            if let Some(done) = summary.completion {
+                let label = match done.run.mode {
+                    SyncMode::Manual => "手动同步",
+                    SyncMode::Automatic => "自动同步",
+                    SyncMode::Settings => "重新检查",
+                };
+                let time = elapsed_text(done.ended.saturating_duration_since(done.run.started));
+                let _ = write!(text, " · {label}用时 {time} · 更新 {} 条", done.changes);
+            }
             if summary.io_errors != 0 {
                 let _ = write!(text, " · 读取异常 {}", summary.io_errors);
             } else if !summary.found {
@@ -69,15 +73,136 @@ pub(super) fn footer(
             text
         }
     };
+    let prepend = |text: &mut String, note: &str| {
+        if !text.is_empty() {
+            text.insert_str(0, " · ");
+        }
+        text.insert_str(0, note);
+    };
     if let Some(error) = settings_error {
-        text = format!("{} · {text}", settings_message(error));
+        prepend(&mut text, settings_message(error));
     }
     if surface.failed() && !matches!(sync, SyncStatus::IncompatibleDatabase) {
-        text = format!("无法读取本地用量数据库。 · {text}");
+        prepend(&mut text, "无法读取本地用量数据库。");
     } else if surface.pending() && report.is_none() {
-        text.push_str(" · 正在读取用量…");
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str("正在读取用量…");
     }
     text
+}
+
+const AUTO_DELAY: Duration = Duration::from_secs(1);
+const RECEIPT: Duration = Duration::from_secs(2);
+
+fn elapsed_text(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    match seconds {
+        0 => "不足 1 秒".into(),
+        1..60 => format!("{seconds} 秒"),
+        60..3600 => format!("{}:{:02}", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    }
+}
+
+fn reading_label(step: SyncStep, view: &mut SyncFeedback) -> String {
+    match step {
+        SyncStep::Reading {
+            source,
+            files,
+            total: Some(total),
+        } if files > 0 && files <= total => {
+            // The active file is still being read. A single large file has
+            // no useful progress denominator until its transaction commits.
+            view.has_total = total > 1;
+            view.progress = (files - 1) as f32 / total as f32;
+            format!("{} · 第 {files} / {total} 个文件", source.label())
+        }
+        SyncStep::Reading { source, files, .. } if files > 0 => {
+            format!("{} · 第 {files} 个文件", source.label())
+        }
+        SyncStep::Reading { source, .. } => format!("正在检查 {}", source.label()),
+        SyncStep::CodexLinks => "正在核对 Codex 会话与目录".into(),
+        SyncStep::Rollups => "正在汇总用量".into(),
+    }
+}
+
+// All time is measured by the worker. The UI can reopen midway, coalesce
+// progress messages or miss a tick without inventing time or a completion.
+pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option<Duration>) {
+    let mut view = SyncFeedback::default();
+    let run = match sync {
+        SyncStatus::Searching(run) => {
+            view.title = "正在查找本地日志".into();
+            run
+        }
+        SyncStatus::Progress { run, step, changes } => {
+            view.title = reading_label(*step, &mut view).into();
+            view.detail = format!("已更新 {changes} 条").into();
+            run
+        }
+        SyncStatus::Finished(summary) => {
+            let Some(done) = summary.completion else {
+                return (view, None);
+            };
+            let duration = done.ended.saturating_duration_since(done.run.started);
+            let age = now.saturating_duration_since(done.ended);
+            if age >= RECEIPT || (done.run.mode == SyncMode::Automatic && duration < AUTO_DELAY) {
+                return (view, None);
+            }
+            view.show = true;
+            view.title =
+                if summary.io_errors != 0 || summary.conflicts != 0 || summary.skipped != 0 {
+                    "同步结束 · 部分记录需检查"
+                } else if !summary.found {
+                    "未找到用量数据源"
+                } else if summary.files == 0 {
+                    "暂无日志"
+                } else {
+                    "同步完成"
+                }
+                .into();
+            view.detail =
+                format!("更新 {} 条 · 用时 {}", done.changes, elapsed_text(duration)).into();
+            return (view, Some(RECEIPT - age));
+        }
+        _ => return (view, None),
+    };
+    let elapsed = now.saturating_duration_since(run.started);
+    view.show = run.mode != SyncMode::Automatic || elapsed >= AUTO_DELAY;
+    let time = elapsed_text(elapsed);
+    view.button = if elapsed < AUTO_DELAY {
+        "同步中…".into()
+    } else if elapsed.as_secs() >= 3600 {
+        format!("已用 {time}").into()
+    } else {
+        format!("同步中 {time}").into()
+    };
+    if let Some(previous) = run.previous {
+        let mode = if run.mode == SyncMode::Manual {
+            "手动"
+        } else {
+            "自动"
+        };
+        view.hint = format!("上次{mode}同步用时 {}", elapsed_text(previous)).into();
+    }
+    let mut description = view.title.to_string();
+    if !view.detail.is_empty() {
+        let _ = write!(description, " · {}", view.detail);
+    }
+    let _ = write!(description, " · 已用 {time}");
+    if !view.hint.is_empty() {
+        let _ = write!(description, " · {}", view.hint);
+    }
+    view.description = description.into();
+    let next = Duration::from_millis(1000 - u64::from(elapsed.subsec_millis()));
+    (view, Some(next))
 }
 
 pub(super) fn activity(
@@ -89,7 +214,7 @@ pub(super) fn activity(
         SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
         SyncStatus::Failed => "同步失败",
         SyncStatus::ConfigError => "配置读取失败",
-        SyncStatus::Searching | SyncStatus::Progress { .. } => "正在同步…",
+        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => "正在同步…",
         _ if settings_error.is_some() => "设置保存失败",
         SyncStatus::Finished(summary) if summary.io_errors != 0 => "日志读取异常",
         SyncStatus::Finished(summary) if summary.conflicts != 0 => "用量来源有冲突",
@@ -122,7 +247,104 @@ pub(super) fn activity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::SyncSummary;
+    use crate::app::{SyncCompletion, SyncRun, SyncSummary};
+    use crate::domain::Source;
+
+    #[test]
+    fn only_completed_files_fill_the_track_and_elapsed_uses_worker_time() {
+        let started = Instant::now();
+        let run = SyncRun {
+            mode: SyncMode::Manual,
+            started,
+            previous: Some(Duration::from_secs(7)),
+        };
+        let searching = SyncStatus::Searching(run);
+        assert!(searching.busy());
+        assert!(feedback(&searching, started).0.show);
+        let active = |files, total| SyncStatus::Progress {
+            run,
+            changes: 15,
+            step: SyncStep::Reading {
+                source: Source::Codex,
+                files,
+                total,
+            },
+        };
+        let (view, delay) = feedback(&active(4, Some(4)), started + Duration::from_millis(4850));
+        assert_eq!(view.button, "同步中 4 秒");
+        assert_eq!(view.hint, "上次手动同步用时 7 秒");
+        assert_eq!(view.detail, "已更新 15 条");
+        assert_eq!(delay, Some(Duration::from_millis(150)));
+        assert!(view.has_total);
+        assert_eq!(view.progress, 0.75);
+        assert!(!feedback(&active(1, None), started).0.has_total);
+        assert!(!feedback(&active(1, Some(1)), started).0.has_total);
+        assert_eq!(
+            feedback(&active(1, None), started + Duration::from_secs(78))
+                .0
+                .button,
+            "同步中 1:18"
+        );
+        assert_eq!(elapsed_text(Duration::from_secs(3711)), "1:01:51");
+        let auto = SyncStatus::Searching(SyncRun {
+            mode: SyncMode::Automatic,
+            ..run
+        });
+        assert!(!feedback(&auto, started + Duration::from_millis(999)).0.show);
+        let shown = feedback(&auto, started + AUTO_DELAY).0;
+        assert!(shown.show && shown.hint.contains("自动"));
+        assert!(feedback(&SyncStatus::Failed, started).1.is_none());
+    }
+
+    #[test]
+    fn fast_auto_and_restored_results_are_quiet_and_receipts_expire() {
+        let started = Instant::now();
+        let result = |mode, duration, errors| {
+            SyncStatus::Finished(SyncSummary {
+                completion: Some(SyncCompletion {
+                    run: SyncRun {
+                        mode,
+                        started,
+                        previous: None,
+                    },
+                    ended: started + duration,
+                    changes: 2,
+                }),
+                io_errors: errors,
+                found: true,
+                files: 1,
+                ..Default::default()
+            })
+        };
+        let fast = Duration::from_millis(100);
+        let now = started + fast;
+        for quiet in [
+            result(SyncMode::Automatic, fast, 0),
+            SyncStatus::Finished(SyncSummary::default()),
+        ] {
+            let (view, delay) = feedback(&quiet, now);
+            assert!(!view.show && delay.is_none());
+        }
+        let finished = result(SyncMode::Manual, fast, 0);
+        let (view, delay) = feedback(&finished, now);
+        assert!(
+            view.show && view.detail.contains("更新 2 条") && view.detail.contains("不足 1 秒")
+        );
+        assert_eq!(delay, Some(RECEIPT));
+        assert!(
+            footer(&finished, None, &Surface::default(), None)
+                .contains("手动同步用时 不足 1 秒 · 更新 2 条")
+        );
+        let (view, delay) = feedback(&finished, now + RECEIPT);
+        assert!(!view.show && delay.is_none());
+        let warning = result(SyncMode::Automatic, AUTO_DELAY, 1);
+        assert!(
+            feedback(&warning, started + AUTO_DELAY)
+                .0
+                .title
+                .contains("需检查")
+        );
+    }
 
     #[test]
     fn sync_failures_remain_visible_through_report_reload_and_database_failure() {
@@ -138,7 +360,6 @@ mod tests {
         let text = footer(&failed, None, &surface, None);
         assert!(text.contains("同步失败") && text.contains("无法读取本地用量数据库"));
         assert_eq!(activity(&failed, None, &surface), "同步失败 · 报表读取失败");
-        assert!(SyncStatus::Searching.busy());
     }
 
     #[test]
@@ -146,6 +367,7 @@ mod tests {
         let surface = Surface::default();
         let status = SyncStatus::Finished(SyncSummary {
             checked_at: 100,
+            completion: None,
             found: true,
             files: 2,
             skipped: 4,

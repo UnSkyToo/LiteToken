@@ -8,15 +8,38 @@ use chrono::Local;
 use super::settings::{SYNC_STATE_NAME, SettingsState, save_json};
 use super::{DATABASE_NAME, Update, UpdateSender};
 use crate::collect;
-use crate::domain::{ReportVersion, Source};
+use crate::domain::ReportVersion;
 use crate::store::Store;
 use crate::store::analysis::DirectoryReview;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
 
+// A queued manual check must not be downgraded by opening another window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SyncMode {
+    Automatic,
+    Settings,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncRun {
+    pub mode: SyncMode,
+    pub started: Instant,
+    pub previous: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncCompletion {
+    pub run: SyncRun,
+    pub ended: Instant,
+    pub changes: usize,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncSummary {
     pub checked_at: i64,
+    pub completion: Option<SyncCompletion>,
     pub found: bool,
     pub files: u64,
     pub skipped: u64,
@@ -26,10 +49,10 @@ pub struct SyncSummary {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SyncStatus {
-    Searching,
+    Searching(SyncRun),
     Progress {
-        source: Source,
-        files: u64,
+        run: SyncRun,
+        step: collect::SyncStep,
         changes: usize,
     },
     Finished(SyncSummary),
@@ -40,7 +63,7 @@ pub enum SyncStatus {
 
 impl SyncStatus {
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Searching | Self::Progress { .. })
+        matches!(self, Self::Searching(_) | Self::Progress { .. })
     }
 }
 
@@ -58,7 +81,7 @@ impl UpdateSender {
 
 #[derive(Default)]
 struct Pending {
-    sync: Option<bool>,
+    sync: Option<SyncMode>,
     review: Option<(ReportVersion, DirectoryReview)>,
 }
 
@@ -89,12 +112,12 @@ impl SyncRequests {
         Ok(())
     }
 
-    pub(super) fn request(&self, force: bool) {
+    pub(super) fn request(&self, mode: SyncMode) {
         let mut pending = self.pending.lock().unwrap();
         if let Some(queued) = pending.sync.as_mut() {
-            *queued |= force;
+            *queued = (*queued).max(mode);
         } else {
-            pending.sync = Some(force);
+            pending.sync = Some(mode);
             let _ = self.ready.try_send(());
         }
     }
@@ -204,7 +227,7 @@ impl SyncWorker {
                 // A timeout may have claimed a request before its wakeup.
                 continue;
             }
-            self.sync(due, pending == Some(true));
+            self.sync(due, pending.unwrap_or(SyncMode::Automatic));
             if let Some(completed) = self.last_sync {
                 next_background = completed + background_interval;
             }
@@ -225,8 +248,9 @@ impl SyncWorker {
         Ok(())
     }
 
-    fn sync(&mut self, due: bool, forced: bool) {
-        let (paths, generation, config_error) = {
+    fn sync(&mut self, due: bool, mode: SyncMode) {
+        let forced = mode != SyncMode::Automatic;
+        let (paths, generation, config_error, previous) = {
             let settings = self.settings.lock().unwrap();
             if !due
                 && !forced
@@ -240,6 +264,7 @@ impl SyncWorker {
                 settings.preferences.paths.clone(),
                 settings.paths_generation,
                 settings.config_error,
+                settings.sync.previous_duration(mode),
             )
         };
         if config_error {
@@ -247,8 +272,13 @@ impl SyncWorker {
                 .publish_sync(&self.settings, generation, SyncStatus::ConfigError);
             return;
         }
+        let run = SyncRun {
+            mode,
+            started: Instant::now(),
+            previous,
+        };
         self.updates
-            .publish_sync(&self.settings, generation, SyncStatus::Searching);
+            .publish_sync(&self.settings, generation, SyncStatus::Searching(run));
         if let Err(status) = self.open_store() {
             self.last_sync = Some(Instant::now());
             self.updates
@@ -261,28 +291,36 @@ impl SyncWorker {
                 &paths,
                 forced,
                 &mut self.lineage,
-                |source, stats| {
+                |step, changes| {
                     self.updates.publish_sync(
                         &self.settings,
                         generation,
-                        SyncStatus::Progress {
-                            source,
-                            files: stats.files,
-                            changes: stats.changes,
-                        },
+                        SyncStatus::Progress { run, step, changes },
                     );
                 },
             );
             // Coalesce all batches for the same hour. Dirty hours remain
             // readable from their events if maintenance is interrupted.
             let result = result.and_then(|stats| {
+                let changes = stats
+                    .iter()
+                    .fold(0usize, |total, row| total.saturating_add(row.changes));
+                self.updates.publish_sync(
+                    &self.settings,
+                    generation,
+                    SyncStatus::Progress {
+                        run,
+                        step: collect::SyncStep::Rollups,
+                        changes,
+                    },
+                );
                 store.refresh_rollups()?;
-                Ok(stats)
+                Ok((stats, changes))
             });
             store.release_cache();
             result.ok()
         });
-        let status = if let Some(stats) = result {
+        let status = if let Some((stats, changes)) = result {
             let (summary, state) = {
                 let mut settings = self.settings.lock().unwrap();
                 // A path change has already queued a replacement scan. Its
@@ -290,7 +328,18 @@ impl SyncWorker {
                 if settings.paths_generation != generation {
                     return;
                 }
-                let summary = settings.sync.record_sync(Local::now().timestamp(), stats);
+                let mut summary = settings.sync.record_sync(Local::now().timestamp(), stats);
+                let ended = Instant::now();
+                summary.completion = Some(SyncCompletion {
+                    run,
+                    ended,
+                    changes,
+                });
+                if summary.files > 0 && summary.io_errors == 0 {
+                    settings
+                        .sync
+                        .record_duration(mode, ended.duration_since(run.started));
+                }
                 (summary, settings.sync.clone())
             };
             let _ = save_json(&self.directory, SYNC_STATE_NAME, &state);

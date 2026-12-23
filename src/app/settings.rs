@@ -6,9 +6,10 @@ use std::path::Path;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
-use super::{SyncStatus, SyncSummary};
+use super::{SyncMode, SyncStatus, SyncSummary};
 use crate::collect::SyncStats;
 use crate::domain::{Source, SourcePaths};
+use std::time::Duration;
 
 pub(super) const PREFERENCES_NAME: &str = "settings.json";
 pub(super) const SYNC_STATE_NAME: &str = "sync-state.json";
@@ -75,10 +76,30 @@ pub(super) struct SettingsState {
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct SyncState {
     configured_paths: SourcePaths,
+    last_manual_ms: Option<u64>,
+    last_automatic_ms: Option<u64>,
     pub(super) source_sync: BTreeMap<String, SourceSync>,
 }
 
 impl SyncState {
+    pub(super) fn previous_duration(&self, mode: SyncMode) -> Option<Duration> {
+        match mode {
+            SyncMode::Automatic => self.last_automatic_ms,
+            SyncMode::Manual => self.last_manual_ms,
+            SyncMode::Settings => None,
+        }
+        .map(Duration::from_millis)
+    }
+
+    pub(super) fn record_duration(&mut self, mode: SyncMode, duration: Duration) {
+        let ms = Some(duration.as_millis() as u64);
+        match mode {
+            SyncMode::Automatic => self.last_automatic_ms = ms,
+            SyncMode::Manual => self.last_manual_ms = ms,
+            SyncMode::Settings => {}
+        }
+    }
+
     pub(super) fn restored_status(&self) -> Option<SyncStatus> {
         self.source_sync
             .values()
@@ -110,6 +131,8 @@ impl SyncState {
         for source in Source::ALL {
             if self.configured_paths.get(source) != paths.get(source) {
                 self.source_sync.remove(source.id());
+                self.last_manual_ms = None;
+                self.last_automatic_ms = None;
             }
         }
         self.configured_paths = paths.clone();
@@ -178,6 +201,8 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
     #[derive(Deserialize)]
     struct Saved {
         configured_paths: SourcePaths,
+        last_manual_ms: Option<u64>,
+        last_automatic_ms: Option<u64>,
         source_sync: BTreeMap<String, serde_json::Value>,
     }
     let Some(saved) = fs::read(directory.join(SYNC_STATE_NAME))
@@ -191,6 +216,8 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
     };
     let mut state = SyncState {
         configured_paths: saved.configured_paths,
+        last_manual_ms: saved.last_manual_ms,
+        last_automatic_ms: saved.last_automatic_ms,
         source_sync: Source::ALL
             .into_iter()
             .filter_map(|source| {

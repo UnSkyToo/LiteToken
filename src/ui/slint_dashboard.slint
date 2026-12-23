@@ -86,7 +86,7 @@ export component DownloadGlyph inherits ToolGlyph {
 export component ToolButton inherits PressTarget {
     in property <ToolAction> action;
     in property <string> text;
-    private property <color> ink: root.hovered || root.focused ? Appearance.accent : Appearance.muted;
+    private property <color> ink: root.hovered || root.focused || (root.action == ToolAction.sync && !root.available) ? Appearance.accent : Appearance.muted;
     accessible-label: root.text;
     height: 32px;
     HorizontalLayout {
@@ -117,7 +117,13 @@ export component ExportButton inherits ToolButton {
     width: root.compact ? 34px : 70px;
 }
 
+export struct SyncFeedback {
+    button: string, title: string, detail: string, hint: string, description: string,
+    show: bool, has-total: bool, progress: float,
+}
+
 export component SyncButton inherits Rectangle {
+    in property <string> timer-text;
     in property <string> description;
     in property <bool> busy;
     callback sync-now();
@@ -125,9 +131,11 @@ export component SyncButton inherits Rectangle {
     public function regain-focus() { keys.focus(); }
     width: 190px; height: 32px;
     ToolButton {
-        width: 92px; x: 0px; y: 0px;
+        // Let long times grow to the left without moving the details target.
+        width: root.busy ? 114px : 92px; x: 92px - self.width; y: 0px;
         action: ToolAction.sync;
-        text: root.busy ? "同步中…" : "立即同步";
+        text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
+        accessible-description: root.busy ? root.description : "";
         available: !root.busy;
         activate => { root.sync-now(); }
     }

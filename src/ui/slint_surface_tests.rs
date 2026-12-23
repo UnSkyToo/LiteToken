@@ -1577,6 +1577,82 @@ fn dates_can_be_chosen_and_edited_without_stale_errors() {
 }
 
 #[test]
+fn sync_timer_preserves_filters_chart_footer_and_the_details_button() {
+    use crate::app::{SyncMode, SyncRun, SyncStep};
+    use std::time::Instant;
+
+    let app = app(1000, 600);
+    let w = app.window();
+    let started = Instant::now();
+    let run = SyncRun {
+        mode: SyncMode::Automatic,
+        started,
+        previous: Some(Duration::from_secs(77)),
+    };
+    let update = |seconds| {
+        let status = SyncStatus::Progress {
+            run,
+            step: SyncStep::Reading {
+                source: Source::Claude,
+                files: 5234,
+                total: Some(16004),
+            },
+            changes: 10325,
+        };
+        app.set_sync_feedback(
+            sync_status::feedback(&status, started + Duration::from_secs(seconds)).0,
+        );
+        w.take_snapshot().unwrap()
+    };
+    let mut data = app.get_data();
+    data.comparison.current = "2026-12-15 — 2026-12-21".into();
+    data.comparison.tokens.summary = "+20.0%".into();
+    data.status = "".into();
+    app.set_data(data.clone());
+    let before = w.take_snapshot().unwrap();
+    data.busy = true;
+    data.comparison.tokens.summary = "暂无法比较".into();
+    data.comparison.tokens.reason = "正在同步，完成后再比较".into();
+    app.set_data(data.clone());
+    let short = update(0);
+    assert!(short.as_slice()[560000..] == before.as_slice()[560000..]);
+    let busy = update(1);
+    assert!(busy.as_slice()[560000..] != short.as_slice()[560000..]);
+    let tick = update(2);
+    assert!(tick.as_slice()[48000..] == busy.as_slice()[48000..]);
+    assert!(tick.as_slice()[..48000] != busy.as_slice()[..48000]);
+    let clicks = Rc::new(Cell::new(0));
+    let count = clicks.clone();
+    app.on_sync_now(move || count.set(count.get() + 1));
+    let opened = Rc::new(Cell::new(false));
+    let out = opened.clone();
+    app.on_sync_details(move || out.set(true));
+    press(w, 755., 24.);
+    assert_eq!(clicks.get(), 0);
+    press(w, 860., 24.);
+    assert!(opened.get());
+    press(w, 876., 579.);
+    assert!(app.get_comparison_open());
+    app.invoke_reset_analysis();
+    w.set_size(PhysicalSize::new(680, 520));
+    update(3599);
+    capture_window(w, "sync-narrow");
+    app.global::<Appearance>().set_dark(true);
+    update(3723);
+    capture_window(w, "sync-dark");
+    press(w, 600., 308.);
+    assert!(app.get_comparison_open());
+    app.invoke_reset_analysis();
+    w.set_size(PhysicalSize::new(1000, 600));
+    data.busy = false;
+    app.set_sync_feedback(SyncFeedback::default());
+    app.set_data(data);
+    w.take_snapshot().unwrap();
+    press(w, 755., 24.);
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
 fn sync_tool_switch_and_copy_use_the_displayed_source() {
     let app = app(950, 610);
     let w = app.window();

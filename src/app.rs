@@ -21,10 +21,11 @@ use reads::{ReadQueue, run_reports};
 use settings::{SettingsState, load_preferences, load_sync_state};
 use sync::{SyncRequests, SyncWorker};
 
+pub use crate::collect::SyncStep;
 pub use crate::collect::titles::{LabelReceipt, Labels};
 pub use data::DataJob;
 pub use settings::{SourceSync, Theme};
-pub use sync::{SyncStatus, SyncSummary};
+pub use sync::{SyncCompletion, SyncMode, SyncRun, SyncStatus, SyncSummary};
 
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 // SQLite's user_version carries the schema version. All readers, the writer
@@ -120,7 +121,11 @@ impl Backend {
         let data = data::Files::open(directory.clone());
         let (preferences, config_error) = load_preferences(&directory);
         let sync = if data.restored() || !directory.join(DATABASE_NAME).is_file() {
-            settings::SyncState::default()
+            // New and restored databases ignore stale diagnostics, but their
+            // first saved check must already belong to the configured paths.
+            let mut state = settings::SyncState::default();
+            state.apply_paths(&preferences.paths);
+            state
         } else {
             load_sync_state(&directory, &preferences.paths)
         };
@@ -277,7 +282,11 @@ impl Backend {
     }
 
     pub fn sync(&self, force: bool) {
-        self.requests.request(force);
+        self.requests.request(if force {
+            SyncMode::Manual
+        } else {
+            SyncMode::Automatic
+        });
     }
 
     pub fn try_recv(&self) -> Option<Update> {

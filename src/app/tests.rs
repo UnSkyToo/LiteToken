@@ -384,7 +384,7 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
     backend.sync(true);
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
-        Ok(Update::Sync(SyncStatus::Searching))
+        Ok(Update::Sync(SyncStatus::Searching(_)))
     ));
     let claude = Query {
         source: Some(Source::Claude.id().into()),
@@ -481,6 +481,7 @@ fn sync_status_uses_valid_sources_when_another_diagnostic_is_broken() {
         state.restored_status(),
         Some(SyncStatus::Finished(SyncSummary {
             checked_at: 200,
+            completion: None,
             found: true,
             files: 3,
             skipped: 4,
@@ -523,13 +524,13 @@ fn failed_database_open_can_be_retried_immediately() {
             .unwrap()
     };
     backend.sync(true);
-    assert!(matches!(receive(), Update::Sync(SyncStatus::Searching)));
+    assert!(matches!(receive(), Update::Sync(SyncStatus::Searching(_))));
     assert!(matches!(receive(), Update::Sync(SyncStatus::Failed)));
     backend.request_report(ReportTarget::Quick, 1, Query::default());
     assert!(matches!(receive(), Update::ReportError { request_id: 1 }));
     blocker.close().unwrap();
     backend.sync(true);
-    assert!(matches!(receive(), Update::Sync(SyncStatus::Searching)));
+    assert!(matches!(receive(), Update::Sync(SyncStatus::Searching(_))));
     loop {
         match receive() {
             Update::Sync(SyncStatus::Progress { .. }) => {}
@@ -969,14 +970,27 @@ fn settings_and_imported_usage_survive_restart() {
     .to_string();
     // Reopening with an empty log must still show the previously imported event.
     for contents in [format!("{line}\n{line}\n"), String::new()] {
-        fs::write(&log, contents).unwrap();
+        fs::write(&log, &contents).unwrap();
         let backend = Backend::open_in(root.to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
         assert!(!backend.restore_pending());
         assert!(backend.restore_status().is_none());
         assert_eq!(backend.settings(), (paths.clone(), Theme::WarmIndigo));
         assert!(backend.codex_review_luna());
+        // The previous check is replayed on startup, before the new scan.
+        // It must not satisfy the wait for this manual request.
+        if contents.is_empty() {
+            let Update::Sync(SyncStatus::Finished(restored)) = receive(&backend) else {
+                panic!("missing restored check");
+            };
+            assert_eq!(restored.files, 1);
+            assert!(restored.completion.is_none());
+        }
         backend.sync(true);
-        assert_eq!(finish_sync(&backend, None).io_errors, 0);
+        let summary = finish_sync(&backend, None);
+        assert_eq!(summary.io_errors, 0);
+        let run = summary.completion.unwrap().run;
+        assert_eq!(run.mode, SyncMode::Manual);
+        assert_eq!(run.previous.is_some(), contents.is_empty());
         let query = Query::default();
         backend.request_report(ReportTarget::Main, 1, query.clone());
         let totals = await_report(&backend, 1, &query).totals;
@@ -1034,7 +1048,7 @@ fn finish_sync(backend: &Backend, step: Option<&Sender<()>>) -> SyncSummary {
     loop {
         match receive(backend) {
             Update::Sync(SyncStatus::Finished(summary)) => return summary,
-            Update::Sync(SyncStatus::Searching | SyncStatus::Progress { .. }) => {
+            Update::Sync(SyncStatus::Searching(_) | SyncStatus::Progress { .. }) => {
                 if let Some(step) = step {
                     step.send(()).unwrap();
                 }
@@ -1042,6 +1056,90 @@ fn finish_sync(backend: &Backend, step: Option<&Sender<()>>) -> SyncSummary {
             _ => panic!("expected a successful sync"),
         }
     }
+}
+
+#[test]
+fn sync_feedback_counts_committed_changes_and_keeps_manual_and_auto_times_separate() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let paths = backend.paths();
+    let line = r#"{"type":"assistant","timestamp":"2026-12-09T03:00:00Z","message":{"id":"one","model":"test","usage":{"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+    fs::write(&paths.claude, format!("{line}\n{line}\n")).unwrap();
+    let sync = |mode, expected| {
+        backend.sync(mode == SyncMode::Manual);
+        let Update::Sync(SyncStatus::Searching(start)) = receive(&backend) else {
+            panic!()
+        };
+        assert_eq!(start.mode, mode);
+        let mut last = 0;
+        let mut file = false;
+        let mut rollup = false;
+        loop {
+            match receive(&backend) {
+                Update::Sync(SyncStatus::Progress { run, step, changes }) => {
+                    assert_eq!(run, start);
+                    assert!(changes >= last);
+                    last = changes;
+                    match step {
+                        SyncStep::Reading {
+                            source: Source::Claude,
+                            files: 1,
+                            total: Some(1),
+                        } => file = true,
+                        SyncStep::Rollups => rollup = true,
+                        _ => {}
+                    }
+                }
+                Update::Sync(SyncStatus::Finished(summary)) => {
+                    let done = summary.completion.unwrap();
+                    assert!(file && rollup);
+                    assert_eq!(done.run, start);
+                    assert_eq!((done.changes, last), (expected, expected));
+                    break done;
+                }
+                _ => panic!("unexpected synchronization state"),
+            }
+        }
+    };
+    let first = sync(SyncMode::Automatic, 1);
+    let check = sync(SyncMode::Manual, 0);
+    assert_eq!(check.run.previous, None);
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.claude)
+            .unwrap(),
+        "{}",
+        line.replace("one", "two")
+    )
+    .unwrap();
+    let next = sync(SyncMode::Manual, 1);
+    let duration = |d: SyncCompletion| {
+        Duration::from_millis(d.ended.duration_since(d.run.started).as_millis() as u64)
+    };
+    assert_eq!(next.run.previous, Some(duration(check)));
+    let mut state = load_sync_state(directory.path(), &paths);
+    assert_eq!(
+        state.previous_duration(SyncMode::Automatic),
+        Some(duration(first))
+    );
+    assert_eq!(
+        state.previous_duration(SyncMode::Manual),
+        Some(duration(next))
+    );
+    assert!(matches!(
+        state.restored_status(),
+        Some(SyncStatus::Finished(SyncSummary {
+            completion: None,
+            ..
+        }))
+    ));
+    state.apply_paths(&SourcePaths::default());
+    assert_eq!(state.previous_duration(SyncMode::Automatic), None);
+    assert_eq!(state.previous_duration(SyncMode::Manual), None);
+    let q = Query::default();
+    backend.request_report(ReportTarget::Main, 1, q.clone());
+    let totals = await_report(&backend, 1, &q).totals;
+    assert_eq!((totals.records, totals.total), (2, Some(16)));
 }
 
 #[test]
@@ -1060,7 +1158,9 @@ fn manual_request_upgrades_a_queued_automatic_check_during_throttling() {
     backend.sync(true);
     backend.sync(false);
     drop(step);
-    assert!(finish_sync(&backend, None).found);
+    let summary = finish_sync(&backend, None);
+    assert!(summary.found);
+    assert_eq!(summary.completion.unwrap().run.mode, SyncMode::Manual);
     assert_eq!(backend.source_sync(Source::Claude).1.unwrap().files, 1);
     backend.request_report(ReportTarget::Main, 4, Query::default());
     let report = await_report(&backend, 4, &Query::default());
@@ -1078,7 +1178,7 @@ fn manual_requests_during_a_periodic_scan_reserve_one_follow_up() {
     let step = step_worker(&backend, "litetoken-sync");
     assert!(matches!(
         receive(&backend),
-        Update::Sync(SyncStatus::Searching)
+        Update::Sync(SyncStatus::Searching(_))
     ));
     for _ in 0..32 {
         backend.sync(true);
@@ -1089,7 +1189,7 @@ fn manual_requests_during_a_periodic_scan_reserve_one_follow_up() {
     // A missing follow-up must not pass by waiting for the next periodic scan.
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_millis(200)),
-        Ok(Update::Sync(SyncStatus::Searching))
+        Ok(Update::Sync(SyncStatus::Searching(_)))
     ));
     finish_sync(&backend, None);
     assert!(matches!(
@@ -1105,7 +1205,7 @@ fn changed_paths_discard_in_flight_diagnostics_and_trigger_a_fresh_scan() {
     backend.sync(true);
     assert!(matches!(
         receive(&backend),
-        Update::Sync(SyncStatus::Searching)
+        Update::Sync(SyncStatus::Searching(_))
     ));
     let mut paths = backend.paths();
     paths.claude = directory.path().join("新 日志.jsonl").display().to_string();
@@ -1120,7 +1220,9 @@ fn changed_paths_discard_in_flight_diagnostics_and_trigger_a_fresh_scan() {
     ));
     assert!(backend.source_sync(Source::Claude).1.is_none());
     drop(step);
-    assert_eq!(finish_sync(&backend, None).files, 1);
+    let summary = finish_sync(&backend, None);
+    assert_eq!(summary.files, 1);
+    assert_eq!(summary.completion.unwrap().run.mode, SyncMode::Settings);
     let state = load_sync_state(directory.path(), &paths);
     assert_eq!(state.source_sync["claude"].paths, vec![paths.claude]);
 }
@@ -1132,7 +1234,7 @@ fn closing_during_a_blocked_scan_drains_preference_changes_in_order() {
     backend.sync(true);
     assert!(matches!(
         receive(&backend),
-        Update::Sync(SyncStatus::Searching)
+        Update::Sync(SyncStatus::Searching(_))
     ));
     backend.set_settings(backend.paths(), Theme::WarmIndigo, 7);
     backend.set_codex_review_luna(true);
@@ -1275,7 +1377,7 @@ fn unrelated_sqlite_file_is_rejected_at_initialization_and_manual_retry() {
     backend.sync(true);
     assert!(matches!(
         receive(&backend),
-        Update::Sync(SyncStatus::Searching)
+        Update::Sync(SyncStatus::Searching(_))
     ));
     assert!(matches!(
         receive(&backend),

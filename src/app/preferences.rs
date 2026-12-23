@@ -160,7 +160,7 @@ impl Worker {
                             self.updates.publish(Update::CodexReviewPricingChanged);
                         }
                         if resync {
-                            self.sync.request(true);
+                            self.sync.request(super::SyncMode::Settings);
                         }
                     }
                 }

@@ -31,6 +31,7 @@ export component SyncDetailsPanel inherits Sheet {
     callback select-tool(int);
     in property <string> summary;
     in property <bool> busy;
+    in property <string> timer-text;
     callback sources();
     callback sync-now();
     title: "同步详情";
@@ -92,8 +93,8 @@ export component SyncDetailsPanel inherits Sheet {
         ActionButton { text: "管理数据来源"; width: 116px; activate => { root.sources(); } }
         Rectangle { horizontal-stretch: 1; }
         ActionButton {
-            text: root.busy ? "同步中…" : "立即同步";
-            width: 96px; available: !root.busy; primary: true;
+            text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
+            width: root.busy ? 116px : 96px; available: !root.busy; primary: true;
             activate => { root.sync-now(); }
         }
     }

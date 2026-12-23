@@ -43,6 +43,7 @@ pub(super) struct Dashboard {
     sources: Vec<Option<String>>,
     models: Vec<Option<String>>,
     shown_query: Option<Query>,
+    sync_timer: slint::Timer,
 }
 
 pub(super) fn configure() -> Result<(), String> {
@@ -294,8 +295,10 @@ pub(super) fn show() -> Result<(), String> {
             sources,
             models,
             shown_query: None,
+            sync_timer: slint::Timer::default(),
         });
     });
+    refresh_sync_feedback();
     if with_ui(|ui| std::mem::take(&mut ui.show_restore_once)) == Some(true) {
         slint_dialogs::show_settings(SettingsPage::Storage);
     }
@@ -380,6 +383,27 @@ pub(super) fn close() {
             refresh_palette();
         }
     }
+}
+
+// The timer belongs to the open dashboard. It stops on close and is never
+// scheduled for the idle tray or a restored result from an earlier session.
+pub(super) fn refresh_sync_feedback() {
+    let Some((window, view)) = with_ui(|ui| {
+        let dashboard = ui.dashboard.as_ref()?;
+        let (view, next) = sync_status::feedback(&ui.sync, std::time::Instant::now());
+        if let Some(delay) = next {
+            dashboard
+                .sync_timer
+                .start(slint::TimerMode::SingleShot, delay, refresh_sync_feedback);
+        } else {
+            dashboard.sync_timer.stop();
+        }
+        Some((dashboard.window.clone_strong(), view))
+    })
+    .flatten() else {
+        return;
+    };
+    window.set_sync_feedback(view);
 }
 
 pub(super) fn refresh_sync_details() {
@@ -1886,6 +1910,65 @@ mod tests {
             app.get_initial_height() as u32,
         ));
         capture_window(window, "dashboard-default");
+        if std::env::var_os("LITETOKEN_UI_FIXTURES").is_some() {
+            use crate::app::{SyncCompletion, SyncMode, SyncRun, SyncStep, SyncSummary};
+            let started = std::time::Instant::now();
+            let run = SyncRun {
+                mode: SyncMode::Manual,
+                started,
+                previous: Some(Duration::from_secs(10)),
+            };
+            let progress = |step, changes, run| SyncStatus::Progress { run, step, changes };
+            let files = SyncStep::Reading {
+                source: Source::Codex,
+                files: 324,
+                total: Some(512),
+            };
+            let mut scan = data.clone();
+            scan.busy = true;
+            scan.status = "".into();
+            app.set_data(scan);
+            for (name, stage, seconds) in [
+                ("sync-manual", progress(files, 18, run), 4),
+                (
+                    "sync-auto",
+                    progress(
+                        SyncStep::Reading {
+                            source: Source::OpenCode,
+                            files: 0,
+                            total: None,
+                        },
+                        24,
+                        SyncRun {
+                            mode: SyncMode::Automatic,
+                            ..run
+                        },
+                    ),
+                    6,
+                ),
+                ("sync-rollup", progress(SyncStep::Rollups, 36, run), 9),
+            ] {
+                app.set_sync_feedback(
+                    sync_status::feedback(&stage, started + Duration::from_secs(seconds)).0,
+                );
+                capture_window(window, name);
+            }
+            app.set_data(data.clone());
+            let ended = started + Duration::from_secs(11);
+            let result = SyncStatus::Finished(SyncSummary {
+                completion: Some(SyncCompletion {
+                    run,
+                    ended,
+                    changes: 36,
+                }),
+                found: true,
+                files: 512,
+                ..Default::default()
+            });
+            app.set_sync_feedback(sync_status::feedback(&result, ended).0);
+            capture_window(window, "sync-receipt");
+            app.set_sync_feedback(SyncFeedback::default());
+        }
         window.set_size(PhysicalSize::new(1120, 664));
         window.take_snapshot().unwrap();
         for (x, y, expected) in [

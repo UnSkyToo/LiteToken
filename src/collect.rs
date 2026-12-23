@@ -60,11 +60,24 @@ impl SourceStats {
 
 pub(crate) type SyncStats = [SourceStats; Source::ALL.len()];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncStep {
+    Reading {
+        source: Source,
+        // The current file counts as started, not completed. Only sources
+        // that already enumerate a complete catalog have a denominator.
+        files: u64,
+        total: Option<u64>,
+    },
+    CodexLinks,
+    Rollups,
+}
+
 #[cfg(test)]
 pub(crate) fn synchronize(
     store: &mut Store,
     paths: &SourcePaths,
-    progress: impl FnMut(Source, &SourceStats),
+    progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     synchronize_with_verification(store, paths, false, progress)
 }
@@ -74,7 +87,7 @@ pub(crate) fn synchronize_with_verification(
     store: &mut Store,
     paths: &SourcePaths,
     verify_contents: bool,
-    progress: impl FnMut(Source, &SourceStats),
+    progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     synchronize_cached(
         store,
@@ -90,21 +103,33 @@ pub(crate) fn synchronize_cached(
     paths: &SourcePaths,
     verify_contents: bool,
     lineage: &mut LineageCache,
-    mut progress: impl FnMut(Source, &SourceStats),
+    mut progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
         verify_contents,
         ..SourceStats::default()
     });
-    let mut last_progress = Instant::now();
+    let mut prior_changes = 0usize;
     for (source, stats) in Source::ALL.into_iter().zip(result.iter_mut()) {
-        progress(source, stats);
-        let mut files = Vec::new();
-        let mut report = |stats: &SourceStats| {
-            notify(source, stats, &mut last_progress, &mut progress);
+        let reading = |files, total| SyncStep::Reading {
+            source,
+            files,
+            total,
         };
+        progress(reading(0, None), prior_changes);
+        let mut last_progress = Instant::now();
+        let mut notify = |step, stats: &SourceStats, immediate: bool| {
+            if immediate || last_progress.elapsed() >= Duration::from_millis(350) {
+                last_progress = Instant::now();
+                progress(step, prior_changes.saturating_add(stats.changes));
+            }
+        };
+        let mut files = Vec::new();
         if !matches!(source, Source::Claude | Source::Codex) {
-            native::sync(source, paths.get(source), store, stats, &mut report)?;
+            native::sync(source, paths.get(source), store, stats, &mut |s| {
+                notify(reading(s.files, None), s, false);
+            })?;
+            prior_changes = prior_changes.saturating_add(stats.changes);
             continue;
         }
         let mut discover = |path: PathBuf, _: &mut SourceStats| {
@@ -130,12 +155,20 @@ pub(crate) fn synchronize_cached(
         if source == Source::Codex {
             catalog.extend(files.iter().map(|file| (file.key.as_str(), file)));
         }
+        let total = files.len() as u64;
+        if total > 0 {
+            // A large first file may take seconds before its first commit.
+            notify(reading(1, Some(total)), stats, true);
+        }
+        let mut report = |s: &SourceStats| notify(reading(s.files, Some(total)), s, false);
         for kind in [RolloutKind::Plain, RolloutKind::Compressed] {
             for file in files.iter().filter(|file| file.kind == kind) {
                 visit_file(source, file, &catalog, store, stats, &mut report)?;
             }
         }
         if source == Source::Codex {
+            notify(SyncStep::CodexLinks, stats, true);
+            let mut report = |s: &SourceStats| notify(SyncStep::CodexLinks, s, false);
             stats.conflicts = store.codex_replay_conflicts()?;
             let (registry, index) = codex_lineage::indexes(store, &paths.codex, &files)?;
             codex_inference::sync(store, registry, &files, stats, &mut report)?;
@@ -144,20 +177,9 @@ pub(crate) fn synchronize_cached(
             }
             codex_lineage::sync(store, index, &files, lineage, || report(stats))?;
         }
+        prior_changes = prior_changes.saturating_add(stats.changes);
     }
     Ok(result)
-}
-
-fn notify(
-    source: Source,
-    stats: &SourceStats,
-    last: &mut Instant,
-    progress: &mut impl FnMut(Source, &SourceStats),
-) {
-    if last.elapsed() >= Duration::from_millis(350) {
-        *last = Instant::now();
-        progress(source, stats);
-    }
 }
 
 fn roots(source: Source, path: &str) -> Vec<PathBuf> {
@@ -310,6 +332,7 @@ fn visit_file(
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
     stats.files += 1;
+    progress(stats);
     let result = match file.kind {
         RolloutKind::Plain => scan_file(source, file, catalog, store, stats, progress),
         RolloutKind::Compressed => {
