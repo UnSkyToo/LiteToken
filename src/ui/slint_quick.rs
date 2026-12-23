@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::mem::size_of_val;
 use std::time::Duration;
 
-use litetoken::reporting::daily_buckets;
+use litetoken::reporting::period_buckets;
 use slint::winit_030::{
     EventResult, WinitWindowAccessor,
     winit::{
@@ -23,20 +23,17 @@ use windows_sys::Win32::{
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
-use crate::{
-    domain::{Period, Report},
-    pricing::usd,
-};
+use crate::domain::{GroupBy, Report};
 
+#[cfg(test)]
+use super::Metric;
 use super::slint_main::{
     Appearance, QuickBar, QuickData, QuickPanel, apply_appearance, list, native_handle,
 };
-use super::view::{
-    TrendBar, empty_trend, format_count, price_note, short_date, token_count, token_parts,
-};
+use super::view::{TrendBar, empty_trend, short_date, usage_summary};
 use super::win32::{WM_CLOSE_QUICK, close_quick_on_blur, dpi, quick_window_rect, work_area};
 use super::{
-    Action, DateBounds, Kind, Metric, Range, Surface, Ui, handle_action, request, sync_status,
+    Action, DateBounds, Kind, Quick, Range, Surface, Ui, handle_action, request, sync_status,
     with_ui,
 };
 
@@ -119,13 +116,8 @@ fn hook_controls(popup: &QuickPanel) {
             dispatch(Action::Range(range));
         }
     });
-    popup.on_select_cost(|cost| {
-        dispatch(Action::Metric(if cost {
-            Metric::Cost
-        } else {
-            Metric::Tokens
-        }));
-    });
+    popup.on_select_metric(|metric| dispatch(Action::Metric(metric)));
+    popup.on_settings(|| dispatch(Action::Settings));
     popup.on_open_main(|| dispatch(Action::MainFromQuick));
     popup.on_sync_now(|| dispatch(Action::Sync));
     popup.on_quit(|| dispatch(Action::Exit));
@@ -251,36 +243,26 @@ fn set_data(popup: &QuickPanel, data: QuickData) {
 }
 
 fn snapshot(ui: &Ui) -> QuickData {
-    let quick = &ui.quick;
+    QuickData {
+        activity: sync_status::activity(&ui.sync, ui.settings_error, &ui.quick.surface).into(),
+        busy: ui.sync.busy(),
+        ..report_view(&ui.quick)
+    }
+}
+
+pub(super) fn report_view(quick: &Quick) -> QuickData {
     let report = quick.displayed_report();
-    let totals = report.map(|report| &report.totals);
-    let (number, unit) = token_parts(totals.and_then(|total| total.total));
     let mut data = QuickData {
         period: RANGES
             .iter()
             .position(|&range| range == quick.range)
             .map_or(-1, |index| index as i32),
-        cost: quick.metric == Metric::Cost,
-        activity: sync_status::activity(&ui.sync, ui.settings_error, &quick.surface).into(),
-        busy: ui.sync.busy(),
-        total: number.into(),
-        total_unit: unit.into(),
-        records: totals
-            .map_or_else(String::new, |total| {
-                format!("{} 条记录", format_count(Some(total.records)))
-            })
-            .into(),
-        spent: usd(totals.and_then(|total| total.estimated_usd)).into(),
-        price_note: price_note(totals).into(),
-        unpriced: totals.is_some_and(|t| t.records > t.priced_records),
-        input: token_count(totals.and_then(|total| total.fresh_input)).into(),
-        output: token_count(totals.and_then(|total| total.output)).into(),
-        cache_read: token_count(totals.and_then(|total| total.cache_read)).into(),
-        cache_write: token_count(totals.and_then(|total| total.cache_write)).into(),
+        metric: quick.metric,
+        summary: usage_summary(report.map(|report| &report.totals)),
         ..QuickData::default()
     };
     if let Some(report) = report {
-        fill_chart(&mut data, report, quick.displayed_dates(), quick.metric);
+        fill_chart(&mut data, report, quick.displayed_dates());
     } else {
         data.empty = if quick.surface.failed() {
             "报表读取失败"
@@ -292,8 +274,9 @@ fn snapshot(ui: &Ui) -> QuickData {
     data
 }
 
-fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: Metric) {
+fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds) {
     let series = &report.series;
+    let metric = data.metric;
     data.hourly = report.hourly.len() == 24;
     if let Some(empty) = empty_trend(series, metric) {
         data.empty = empty.into();
@@ -301,7 +284,7 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: 
     }
     let first = dates.0.unwrap_or(series[0].date);
     let last = dates.1.unwrap_or(series[series.len() - 1].date);
-    let points = if data.hourly {
+    let points: Vec<_> = if data.hourly {
         report
             .hourly
             .iter()
@@ -314,7 +297,16 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: 
             })
             .collect()
     } else {
-        chart_columns(series, dates, metric)
+        period_buckets(series, GroupBy::Day, dates, MAX_BARS)
+            .into_iter()
+            .map(|bucket| {
+                bucket.map(|bucket| TrendBar {
+                    start: bucket.start,
+                    end: bucket.end,
+                    value: metric.value(&bucket.totals),
+                })
+            })
+            .collect()
     };
     let peak = points
         .iter()
@@ -350,21 +342,15 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: 
                 let Some(bar) = point else {
                     return QuickBar::default();
                 };
-                let (date, value) = if data.hourly {
-                    let date = format!("{index:02}:00 – {:02}:00", index + 1);
-                    let value = if metric == Metric::Cost && bar.value.is_none() {
-                        "未计价".into()
-                    } else {
-                        metric.detail_value(bar.value)
-                    };
-                    (date, value)
+                let date = if data.hourly {
+                    format!("{index:02}:00 – {:02}:00", index + 1)
                 } else {
-                    bar.tooltip(metric)
+                    bar.date_label()
                 };
                 QuickBar {
                     ratio: (bar.value.unwrap_or(0) as f64 / peak.max(1) as f64) as f32,
                     date: date.into(),
-                    value: value.into(),
+                    value: bar.value_label(metric).into(),
                     present: true,
                 }
             })
@@ -372,40 +358,89 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds, metric: 
     );
 }
 
-fn chart_columns(series: &[Period], dates: DateBounds, metric: Metric) -> Vec<Option<TrendBar>> {
-    if let (Some(start), Some(end)) = dates {
-        let days = (end - start).num_days() + 1;
-        if (1..=MAX_BARS as i64).contains(&days) {
-            let mut columns = vec![None; days as usize];
-            for point in series {
-                let index = (point.date - start).num_days() as usize;
-                if let Some(column) = columns.get_mut(index) {
-                    *column = Some(TrendBar {
-                        start: point.date,
-                        end: point.date,
-                        value: metric.value(&point.totals),
-                    });
-                }
-            }
-            return columns;
-        }
-    }
+#[test]
+fn tray_cache_rate_uses_only_matched_inputs_and_distinguishes_zero_from_unknown() {
+    use crate::domain::{CacheSample, Totals};
 
-    daily_buckets(series, MAX_BARS)
-        .into_iter()
-        .map(|bucket| {
-            bucket.map(|bucket| TrendBar {
-                start: bucket.start,
-                end: bucket.end,
-                value: metric.value(&bucket.totals),
-            })
-        })
-        .collect()
+    let mut totals = Totals {
+        records: 5,
+        input: Some(1_000),
+        cache_read: Some(300),
+        cache_write: Some(25),
+        // Only two of the five rows have valid, paired counts.
+        cache_sample: CacheSample {
+            input: 400,
+            read: 250,
+            records: 2,
+        },
+        ..Default::default()
+    };
+    let data = usage_summary(Some(&totals));
+    assert_eq!(data.records, "5");
+    assert_eq!(data.cache_records, "2");
+    assert_eq!(data.cache_rate, "62.5%");
+    assert_eq!(data.cache_read, "300");
+    assert_eq!(data.cache_write, "25");
+
+    totals.cache_sample.read = 0;
+    totals.cache_read = Some(0);
+    let zero = usage_summary(Some(&totals));
+    assert_eq!(zero.cache_rate, "0.0%");
+    assert_eq!(zero.cache_read, "0");
+    totals.cache_sample = CacheSample::default();
+    totals.cache_read = None;
+    let missing = usage_summary(Some(&totals));
+    assert_eq!(missing.cache_rate, "—");
+    assert_eq!(missing.cache_read, "—");
+    assert_eq!(missing.cache_records, "0");
+    assert_eq!(usage_summary(None).records, "—");
+}
+
+#[test]
+fn tray_record_trend_counts_unpriced_rows_and_preserves_empty_days() {
+    use crate::domain::{Period, Totals};
+    use slint::Model;
+
+    let start = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+    let end = start + chrono::Days::new(6);
+    let period = |date, records| Period {
+        date,
+        totals: Totals {
+            records,
+            ..Default::default()
+        },
+    };
+    let mut report = Report {
+        series: vec![period(start, 1_234), period(end, 617)],
+        ..Default::default()
+    };
+    let mut data = QuickData {
+        metric: Metric::Records,
+        ..Default::default()
+    };
+    fill_chart(&mut data, &report, (Some(start), Some(end)));
+    assert_eq!(data.peak, "1,234");
+    assert_eq!(data.bars.row_count(), 7);
+    assert_eq!(data.bars.row_data(0).unwrap().value, "1,234 条记录");
+    assert!(!data.bars.row_data(1).unwrap().present);
+    assert_eq!(data.bars.row_data(6).unwrap().ratio, 0.5);
+
+    report
+        .series
+        .push(period(start + chrono::Days::new(223), 10));
+    let mut all = QuickData {
+        metric: Metric::Records,
+        ..Default::default()
+    };
+    fill_chart(&mut all, &report, (None, None));
+    assert_eq!(all.bars.row_count(), MAX_BARS);
+    assert_eq!(all.bars.row_data(0).unwrap().value, "1,851 条记录");
+    assert_eq!(all.bars.row_data(31).unwrap().value, "10 条记录");
 }
 
 #[test]
 fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
-    use crate::domain::Totals;
+    use crate::domain::{Period, Totals};
     use crate::pricing::UNITS_PER_USD;
     use slint::Model;
 
@@ -432,8 +467,11 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
         totals: report.totals.clone(),
     });
 
-    let mut data = QuickData::default();
-    fill_chart(&mut data, &report, dates, Metric::Cost);
+    let mut data = QuickData {
+        metric: Metric::Cost,
+        ..Default::default()
+    };
+    fill_chart(&mut data, &report, dates);
     assert!(data.hourly);
     assert_eq!(data.labels.row_count(), 5);
     assert_eq!(data.bars.row_count(), 24);
@@ -445,9 +483,22 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     assert_eq!(bar(23).date, "23:00 – 24:00");
     assert_eq!(bar(23).ratio, 1.0);
 
+    let mut records = QuickData {
+        metric: Metric::Records,
+        ..Default::default()
+    };
+    fill_chart(&mut records, &report, dates);
+    assert_eq!(records.bars.row_count(), 24);
+    assert_eq!(records.bars.row_data(0).unwrap().value, "1 条记录");
+    assert!(!records.bars.row_data(7).unwrap().present);
+    assert_eq!(records.bars.row_data(8).unwrap().ratio, 1.0);
+
     report.hourly.clear();
-    let mut data = QuickData::default();
-    fill_chart(&mut data, &report, dates, Metric::Cost);
+    let mut data = QuickData {
+        metric: Metric::Cost,
+        ..Default::default()
+    };
+    fill_chart(&mut data, &report, dates);
     assert!(!data.hourly);
     assert_eq!(data.bars.row_count(), 1);
     assert_eq!(data.bars.row_data(0).unwrap().value, "$1.00");

@@ -1,5 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
-import { Appearance, Choice, Label, SegmentGroup } from "slint_controls.slint";
+import { Metric } from "slint_usage_cards.slint";
+import { Appearance, Choice, Label, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { Caption, Rule, Sheet, SummaryBand, SummaryValue, TableHeading } from "slint_surfaces.slint";
 import { PressTarget, Tab } from "slint_dashboard.slint";
 
@@ -14,59 +15,74 @@ export struct ChangeMetric {
 }
 
 export struct ChangeView {
-    scope: string, current: string, previous: string, tokens: ChangeMetric, cost: ChangeMetric,
+    scope: string, current: string, previous: string, tokens: ChangeMetric, records: ChangeMetric, cost: ChangeMetric,
 }
 
-export component CompareLink inherits Rectangle {
+export component CompareLink inherits PressTarget {
     in property <ChangeMetric> metric;
     in property <string> title;
     in property <string> description;
-    out property <bool> active: pointer.has-hover || keys.has-focus;
-    callback pressed();
-    public function regain-focus() { keys.focus(); }
-    height: 22px;
-    border-radius: 4px;
-    border-width: keys.has-focus ? 1px : 0px;
-    border-color: Appearance.accent;
-    background: root.active ? Appearance.panel.with-alpha(0.55) : transparent;
-    accessible-role: button;
-    accessible-label: root.title + "周期对比 · " + root.metric.summary;
+    in property <bool> by-model;
+    in property <bool> pending;
+    private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
+    private property <bool> comparable: root.available && root.metric.reason == "";
+    private property <bool> has-change: root.comparable && root.rows.length > 0;
+    available: root.metric.summary != "";
+    accessible-label: summary.text + "，" + detail.text + " " + delta.text + "，" + link.text;
     accessible-description: root.description;
-    accessible-action-default => { root.pressed(); }
-    Label {
-        x: 3px;
-        width: parent.width - 6px;
-        color: root.metric.reason == "" || root.active ? Appearance.accent : Appearance.muted;
-        text: (root.metric.reason == "" ? "较上期  " : "") + root.metric.summary + "  ›";
-        font-size: parent.width < 196px ? 11px : 12px;
-        font-weight: 500;
-    }
-    keys := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " { root.pressed(); accept } else { reject }
+    background: root.hovered && !Appearance.high-contrast ? Appearance.soft : transparent;
+
+    HorizontalLayout {
+        padding-left: 9px; padding-right: 9px; spacing: root.width < 750px ? 10px : 16px;
+        summary := Label {
+            text: root.available ? root.title + (root.comparable ? " 较上期  " : "  ") + root.metric.summary
+                : root.pending ? "正在读取用量…" : "暂无对比数据";
+            color: root.comparable ? Appearance.accent : Appearance.muted;
+            font-size: 12px; font-weight: 500;
+            max-width: root.width * 0.43;
+        }
+        if root.available : Rectangle {
+            width: 1px; height: 13px; cross-axis-self-alignment: center;
+            background: SurfaceColors.grid;
+        }
+        detail := Label {
+            horizontal-stretch: 0;
+            text: root.has-change ? (root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
+                : root.comparable ? "各项与上期持平" : root.metric.reason;
+            font-size: 12px; color: Appearance.muted;
+        }
+        delta := Label {
+            text: root.has-change ? root.rows[0].brief : "";
+            font-size: 12px; font-weight: 600;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        link := Label {
+            text: !root.available ? "" : root.comparable ? "查看变化来源  ›" : "查看对比详情  ›";
+            font-size: 12px; color: Appearance.accent; font-weight: 600;
         }
     }
-    pointer := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.pressed(); } }
 }
 
 export component ComparisonPanel inherits Sheet {
     in property <ChangeView> view;
-    in-out property <bool> cost;
+    in-out property <Metric> selected;
     in-out property <bool> by-model;
-    private property <ChangeMetric> metric: root.cost ? root.view.cost : root.view.tokens;
+    private property <ChangeMetric> metric: root.selected == Metric.cost ? root.view.cost
+        : root.selected == Metric.records ? root.view.records : root.view.tokens;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <int> expanded: -1;
     changed by-model => { root.expanded = -1; }
-    changed cost => { root.expanded = -1; }
+    changed selected => { root.expanded = -1; }
     callback browse(string);
     title: "周期对比";
     subtitle: root.view.scope;
     HorizontalLayout {
         height: 32px; spacing: 14px;
         SegmentGroup {
-            width: 140px;
-            Choice { text: "Token"; selected: !root.cost; chosen => { root.cost = false; } }
-            Choice { text: "费用"; selected: root.cost; chosen => { root.cost = true; } }
+            width: 184px;
+            Choice { text: "Token"; selected: root.selected == Metric.tokens; chosen => { root.selected = Metric.tokens; } }
+            Choice { text: "记录"; selected: root.selected == Metric.records; chosen => { root.selected = Metric.records; } }
+            Choice { text: "费用"; selected: root.selected == Metric.cost; chosen => { root.selected = Metric.cost; } }
         }
         Label {
             horizontal-stretch: 1; horizontal-alignment: right;
@@ -77,11 +93,11 @@ export component ComparisonPanel inherits Sheet {
     SummaryBand {
         height: 92px;
         SummaryValue {
-            caption: root.cost ? "上期已计价 · USD" : "上期 Token";
+            caption: root.selected == Metric.cost ? "上期已计价 · USD" : root.selected == Metric.records ? "上期记录数" : "上期 Token";
             value: root.metric.baseline; note: root.view.previous;
         }
         SummaryValue {
-            caption: root.cost ? "本期已计价 · USD" : "本期 Token";
+            caption: root.selected == Metric.cost ? "本期已计价 · USD" : root.selected == Metric.records ? "本期记录数" : "本期 Token";
             value: root.metric.value; note: root.view.current; emphasize: true;
         }
     }

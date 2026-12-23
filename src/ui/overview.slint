@@ -1,7 +1,9 @@
 import { AboutSlint, ComboBox, ScrollView } from "std-widgets.slint";
 import { Appearance, Choice, Label, Panel, Region, SegmentGroup, SurfaceColors, SystemPalette } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, Sheet } from "slint_surfaces.slint";
-import { Composition, MetricButton, PressTarget, Tab, ToolAction, ToolButton, Wordmark } from "slint_dashboard.slint";
+import { Composition, Tab, ToolAction, ToolButton, Wordmark } from "slint_dashboard.slint";
+import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
+export { Metric, UsageSummary }
 import { ChangeItem, ChangeMetric, ChangeView, CompareLink, ComparisonPanel } from "slint_comparison.slint";
 export { ChangeItem, ChangeMetric, ChangeView }
 import { DataPanel, DataView } from "slint_data.slint";
@@ -25,10 +27,9 @@ export struct CalendarCell { column: int, row: int, label: string, detail: strin
 export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float }
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
-    sources: [string], models: [string], total: string, total-unit: string, spent: string, records: string, price-note: string,
-    input: string, output: string, cache-read: string, cache-write: string,
+    sources: [string], models: [string], summary: UsageSummary,
     pending: bool, busy: bool, status: string,
-    cost: bool, calendar: bool, group: int, unit: string,
+    metric: Metric, calendar: bool, group: int, unit: string,
     bars: [PlotBar], axis-peak: string, axis-middle: string, axis-zero: string,
     plot-start: string, plot-end: string, plot-empty: string,
     days: [CalendarCell], calendar-title: string, can-prev: bool, can-next: bool,
@@ -119,15 +120,14 @@ export component Overview inherits Window {
     out property <bool> about-open: false;
     out property <bool> fees-open: false;
     in-out property <bool> comparison-open: false;
-    property <bool> compare-cost: false;
+    property <Metric> compare-metric;
     property <bool> compare-model: true;
-    property <bool> from-cost: false;
-    property <bool> from-highlight: false;
+    private property <bool> cost: root.data.metric == Metric.cost;
+    private property <bool> records: root.data.metric == Metric.records;
+    private property <string> metric-name: root.cost ? "费用" : root.records ? "记录" : "Token";
     callback browse-change(bool, string, bool);
-    function compare(cost: bool) {
-        root.from-highlight = false;
-        root.compare-cost = cost;
-        root.from-cost = cost;
+    function compare() {
+        root.compare-metric = root.data.metric;
         root.compare-model = root.data.by-model;
         root.comparison-open = true;
     }
@@ -161,7 +161,7 @@ export component Overview inherits Window {
     callback custom-range();
     callback select-source(int);
     callback select-model(int);
-    callback select-metric(bool);
+    callback select-metric(Metric);
     callback select-calendar(bool);
     callback select-group(int);
     callback calendar-step(int);
@@ -360,83 +360,26 @@ export component Overview inherits Window {
             }
             metrics := Rectangle {
                 height: 120px;
-                property <length> headline-width: (self.width - 2 * root.gap - (root.narrow ? self.width * 0.36 : root.rank-width)) / 2;
-                property <length> link-inset: self.headline-width < 245px ? 9px : 15px;
-                MetricButton {
-                    x: 0px; width: metrics.headline-width;
-                    caption: "总 Token"; value: root.data.total; unit: root.data.total-unit; note: root.data.records;
-                    selected: !root.data.cost;
-                    activate => { root.select-metric(false); }
-                }
-                spending := MetricButton {
-                    x: metrics.headline-width + root.gap; width: metrics.headline-width;
-                    warning: root.data.fees.has-unpriced-details;
-                    caption: "预估费用 · USD"; value: root.data.spent; note: root.data.price-note;
-                    selected: root.data.cost;
-                    activate => { root.select-metric(true); }
+                cards := UsageCards {
+                    x: 0px; y: 0px; height: 92px; width: parent.width;
+                    data: root.data.summary; metric: root.data.metric; gap: root.gap;
+                    select-metric(metric) => { root.select-metric(metric); }
                 }
                 FeeDetailsButton {
-                    x: spending.x + spending.width - self.width - 10px;
-                    y: 7px; width: 27px; height: 25px;
+                    x: cards.card-width - self.width - (root.narrow ? 6px : 10px);
+                    y: 6px; width: 27px; height: 25px;
                     clicked => { root.fees-open = true; }
                 }
-                token-comparison := CompareLink {
-                    x: metrics.link-inset; y: 90px;
-                    width: metrics.headline-width - 2 * metrics.link-inset;
-                    title: "Token"; metric: root.data.comparison.tokens;
-                    visible: self.metric.summary != "";
+                comparison := CompareLink {
+                    x: 0px; y: cards.height + 4px;
+                    width: parent.width; height: parent.height - self.y;
+                    title: root.metric-name;
+                    metric: root.cost ? root.data.comparison.cost
+                        : root.records ? root.data.comparison.records : root.data.comparison.tokens;
+                    by-model: root.data.by-model;
+                    pending: root.data.pending;
                     description: root.compare-detail(self.metric);
-                    pressed => { root.compare(false); }
-                }
-                cost-comparison := CompareLink {
-                    x: spending.x + metrics.link-inset; y: 90px;
-                    width: metrics.headline-width - 2 * metrics.link-inset;
-                    title: "费用"; metric: root.data.comparison.cost;
-                    visible: self.metric.summary != "";
-                    description: root.compare-detail(self.metric);
-                    pressed => { root.compare(true); }
-                }
-                highlight := PressTarget {
-                    x: spending.x + spending.width + root.gap;
-                    width: parent.width - self.x;
-                    border-radius: 12px;
-                    background: self.down && !Appearance.high-contrast ? Appearance.selection
-                        : self.hovered ? SurfaceColors.hover : SurfaceColors.plate;
-                    property <ChangeMetric> metric: root.data.cost ? root.data.comparison.cost : root.data.comparison.tokens;
-                    property <[ChangeItem]> rows: root.data.by-model ? self.metric.models : self.metric.sources;
-                    property <bool> comparable: self.metric.reason == "" && self.metric.summary != "";
-                    property <bool> changed-usage: self.comparable && self.rows.length > 0;
-                    property <length> inset: root.narrow ? 14px : 18px;
-                    available: self.metric.summary != "";
-                    accessible-label: link.text;
-                    accessible-description: heading.text + " · " + change.text + " " + delta.text;
-                    activate => { root.compare(root.data.cost); root.from-highlight = true; }
-                    heading := Label {
-                        x: highlight.inset; y: 12px; width: parent.width - 2 * self.x; height: 20px;
-                        color: Appearance.muted; font-size: 13px;
-                        text: highlight.changed-usage ? (root.data.cost ? "预估费用变化最大" : "用量变化最大")
-                            : highlight.available ? "周期对比" : "用量分析";
-                    }
-                    change := Label {
-                        x: highlight.inset; y: 34px; height: 47px;
-                        width: min(self.preferred-width, parent.width - 2 * self.x - delta.preferred-width - 8px);
-                        font-size: highlight.changed-usage ? (root.narrow ? 15px : 18px) : 14px;
-                        font-weight: highlight.changed-usage ? 600 : 500;
-                        wrap: highlight.changed-usage ? no-wrap : word-wrap;
-                        text: highlight.changed-usage ? highlight.rows[0].title
-                            : !highlight.available ? (root.data.pending ? "正在读取用量…" : "暂无对比数据")
-                            : highlight.comparable ? "各项与上期持平" : highlight.metric.reason;
-                    }
-                    delta := Label {
-                        x: change.x + change.width + 8px; y: change.y; height: change.height;
-                        width: self.preferred-width; font-size: change.font-size; font-weight: 600;
-                        text: highlight.changed-usage ? highlight.rows[0].brief : "";
-                    }
-                    link := Label {
-                        x: highlight.inset; y: 90px; height: 22px; width: parent.width - 2 * self.x;
-                        text: !highlight.available ? "" : highlight.comparable ? "查看变化来源  ›" : "查看对比详情  ›";
-                        font-size: 13px; font-weight: 600; color: Appearance.accent;
-                    }
+                    activate => { root.compare(); }
                 }
             }
 
@@ -447,7 +390,7 @@ export component Overview inherits Window {
                     y: 0px;
                     width: root.narrow ? parent.width : parent.width - ranking.width - root.gap;
                     height: root.report-height;
-                    Label { x: 16px; y: 10px; height: 30px; text: root.data.calendar ? (root.data.cost ? "费用日历" : "用量日历") : (root.data.cost ? "费用趋势" : "用量趋势"); font-size: 16px; font-weight: 600; }
+                    Label { x: 16px; y: 10px; height: 30px; text: (root.cost ? "费用" : root.records ? "记录" : "用量") + (root.data.calendar ? "日历" : "趋势"); font-size: 16px; font-weight: 600; }
                     HorizontalLayout {
                         x: parent.width - self.width - 14px;
                         y: 10px;
@@ -655,7 +598,7 @@ export component Overview inherits Window {
                     property <length> rows-step: self.height >= 355px ? 55px : 49px;
                     property <length> pager-top: self.height - 42px;
                     property <bool> has-pages: root.data.page != "";
-                    Label { x: 16px; y: 10px; height: 30px; text: root.data.cost ? "费用排行" : "Token 排行"; font-size: 16px; font-weight: 600; }
+                    Label { x: 16px; y: 10px; height: 30px; text: root.data.metric == Metric.tokens ? "Token 排行" : root.metric-name + "排行"; font-size: 16px; font-weight: 600; }
                     SegmentGroup {
                         x: parent.width - self.width - 14px; y: 10px;
                         width: 104px; height: 30px;
@@ -664,8 +607,8 @@ export component Overview inherits Window {
                     }
                     Label {
                         x: 16px; y: 39px; height: 20px; font-size: 12px; color: Appearance.muted;
-                        text: root.data.by-model ? "单价 · USD / 百万 Token"
-                            : root.data.cost ? "按预估费用排序" : "按 Token 用量排序";
+                        text: root.records ? "按用量记录数排序" : root.data.by-model ? "单价 · USD / 百万 Token"
+                            : root.cost ? "按预估费用排序" : "按 Token 用量排序";
                     }
                     Rectangle {
                         x: 14px;
@@ -686,8 +629,8 @@ export component Overview inherits Window {
                             accessible-role: button;
                             accessible-enabled: rank-focus.enabled;
                             accessible-label: (root.data.by-model ? "筛选模型 " : "筛选工具 ") + row.title;
-                            accessible-description: (root.data.cost
-                                ? "预估费用 " + row.primary + "，" + row.secondary + " Token"
+                            accessible-description: (root.records ? row.primary + "，预估费用 " + row.secondary
+                                : root.cost ? "预估费用 " + row.primary + "，" + row.secondary + " Token"
                                 : row.primary + " Token，预估费用 " + row.secondary) + "，" + row.note;
                             accessible-action-default => { if rank-focus.enabled { root.select-rank-row(root.data.by-model, row.key); } }
                             Label { x: 4px; y: 0px; width: parent.width - 101px; height: 20px; text: row.title; font-size: 13px; font-weight: 600; }
@@ -806,18 +749,18 @@ export component Overview inherits Window {
         }
         if footer.expanded : Composition {
             x: 20px; y: 38px; width: parent.width - 40px; height: 51px;
-            values: [root.data.input, root.data.output, root.data.cache-read, root.data.cache-write];
+            values: [root.data.summary.input, root.data.summary.output, root.data.summary.cache-read, root.data.summary.cache-write];
         }
     }
 
-    if !root.comparison-open && root.overview-open && (token-comparison.active || cost-comparison.active) : Panel {
+    if !root.comparison-open && root.overview-open && comparison.available && comparison.description != "" && (comparison.hovered || comparison.focused) : Panel {
         x: 20px;
         y: toolbar.height + content.padding-top + filters.height + content.spacing + metrics.height + scroll.content-y;
         width: min(parent.width - 40px, 670px);
         height: 52px;
         Label {
             x: 12px; width: parent.width - 24px; font-size: 12px; wrap: word-wrap;
-            text: (cost-comparison.active ? cost-comparison.description : token-comparison.description)
+            text: comparison.description
                 + (root.data.comparison.current == "" ? "" : "\n本期 " + root.data.comparison.current + "    ·    点击查看变化");
         }
     }
@@ -830,16 +773,12 @@ export component Overview inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             view: root.data.comparison;
-            cost <=> root.compare-cost;
+            selected <=> root.compare-metric;
             by-model <=> root.compare-model;
-            browse(key) => { root.browse-change(root.compare-model, key, root.compare-cost); }
+            browse(key) => { root.browse-change(root.compare-model, key, root.compare-metric == Metric.cost); }
             close(keyboard) => {
                 root.comparison-open = false;
-                if keyboard {
-                    if root.from-highlight { highlight.regain-focus(); }
-                    else if root.from-cost { cost-comparison.regain-focus(); }
-                    else { token-comparison.regain-focus(); }
-                }
+                if keyboard { comparison.regain-focus(); }
             }
         }
     }

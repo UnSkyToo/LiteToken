@@ -1,8 +1,9 @@
 use chrono::{Datelike, NaiveDate};
 
-use crate::domain::{Breakdown, GroupBy, Period, Totals};
+use crate::domain::{Breakdown, CacheSample, GroupBy, Period, Totals};
 use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD, usd};
 
+use super::slint_main::UsageSummary;
 use super::{DateBounds, Metric};
 
 pub(super) fn session_title(
@@ -36,6 +37,31 @@ pub(super) fn token_count(value: Option<u64>) -> String {
     let (mut number, unit) = token_parts(value);
     number.push_str(unit);
     number
+}
+
+pub(super) fn usage_summary(totals: Option<&Totals>) -> UsageSummary {
+    let (number, unit) = token_parts(totals.and_then(|total| total.total));
+    UsageSummary {
+        total: number.into(),
+        total_unit: unit.into(),
+        records: format_count(totals.map(|total| total.records)).into(),
+        spent: usd(totals.and_then(|total| total.estimated_usd)).into(),
+        price_note: price_note(totals).into(),
+        unpriced: totals.is_some_and(|t| t.records > t.priced_records),
+        input: token_count(totals.and_then(|total| total.fresh_input)).into(),
+        output: token_count(totals.and_then(|total| total.output)).into(),
+        cache_read: token_count(totals.and_then(|total| total.cache_read)).into(),
+        cache_write: token_count(totals.and_then(|total| total.cache_write)).into(),
+        cache_rate: totals
+            .and_then(|total| cache_hit_rate(total.cache_sample))
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        cache_records: format_count(totals.map(|total| total.cache_sample.records)).into(),
+    }
+}
+
+pub(super) fn cache_hit_rate(sample: CacheSample) -> Option<String> {
+    (sample.input > 0).then(|| format!("{:.1}%", sample.read as f64 * 100.0 / sample.input as f64))
 }
 
 pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
@@ -73,6 +99,7 @@ impl Metric {
     pub(super) fn unit(self) -> &'static str {
         match self {
             Self::Tokens => "Token",
+            Self::Records => "条",
             Self::Cost => "USD",
         }
     }
@@ -80,6 +107,7 @@ impl Metric {
     pub(super) fn value(self, totals: &Totals) -> Option<u128> {
         match self {
             Self::Tokens => totals.total.map(u128::from),
+            Self::Records => Some(totals.records.into()),
             Self::Cost => totals.estimated_usd,
         }
     }
@@ -91,13 +119,14 @@ impl Metric {
     pub(super) fn detail_value(self, value: Option<u128>) -> String {
         match self {
             Self::Tokens => format!("{} Token", token_count(value.map(|v| v as u64))),
+            Self::Records => format!("{} 条记录", format_count(value.map(|v| v as u64))),
             Self::Cost => usd(value),
         }
     }
 
     pub(super) fn tick(self, value: u128) -> String {
         match self {
-            Self::Tokens => token_count(Some(value as u64)),
+            Self::Tokens | Self::Records => token_count(Some(value as u64)),
             Self::Cost => compact_usd(Some(value)),
         }
     }
@@ -151,19 +180,25 @@ pub(super) struct TrendBar {
 }
 
 impl TrendBar {
-    pub(super) fn tooltip(self, metric: Metric) -> (String, String) {
+    pub(super) fn date_label(self) -> String {
         let start = self.start.format("%Y-%m-%d");
-        let date = if self.start == self.end {
+        if self.start == self.end {
             start.to_string()
         } else {
             format!("{start} 至 {}", self.end.format("%Y-%m-%d"))
-        };
-        let value = if metric == Metric::Cost && self.value.is_none() {
+        }
+    }
+
+    pub(super) fn value_label(self, metric: Metric) -> String {
+        if metric == Metric::Cost && self.value.is_none() {
             "未计价".to_owned()
         } else {
             metric.detail_value(self.value)
-        };
-        (date, value)
+        }
+    }
+
+    pub(super) fn tooltip(self, metric: Metric) -> (String, String) {
+        (self.date_label(), self.value_label(metric))
     }
 }
 

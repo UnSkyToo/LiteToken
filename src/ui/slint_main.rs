@@ -23,16 +23,16 @@ use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
-    TrendBar, date_text, empty_trend, format_count, model_name, period_label, price_note,
-    review_price_note, token_count, token_parts,
+    TrendBar, cache_hit_rate, date_text, empty_trend, format_count, model_name, period_label,
+    review_price_note, token_count, usage_summary,
 };
 use super::win32::{
     WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
     set_window_icons, work_area,
 };
 use super::{
-    Action, Chart, GroupBy, Kind, Main, Metric, NaiveDate, Query, Range, Rank, Surface, Ui,
-    handle_action, slint_dialogs, sync_details, sync_status, today, usage_details, with_ui,
+    Action, Chart, GroupBy, Kind, Main, NaiveDate, Query, Range, Rank, Surface, Ui, handle_action,
+    slint_dialogs, sync_details, sync_status, today, usage_details, with_ui,
 };
 
 slint::include_modules!();
@@ -184,13 +184,7 @@ fn hook_controls(window: &Overview) {
             dispatch(Action::Model(model));
         }
     });
-    window.on_select_metric(|cost| {
-        dispatch(Action::Metric(if cost {
-            Metric::Cost
-        } else {
-            Metric::Tokens
-        }))
-    });
+    window.on_select_metric(|metric| dispatch(Action::Metric(metric)));
     window.on_select_calendar(|calendar| {
         dispatch(Action::Chart(if calendar {
             Chart::Calendar
@@ -460,7 +454,7 @@ pub(super) fn refresh() {
     apply_appearance(window.global::<Appearance>());
     let motion_enabled = appearance.get_motion_enabled();
     let old = window.get_data();
-    let changed = report_changed || old.cost != state.cost || old.calendar != state.calendar;
+    let changed = report_changed || old.metric != state.metric || old.calendar != state.calendar;
     window.set_data(state);
     window.set_usage_details(usage);
     if window.get_manage_open() {
@@ -542,7 +536,8 @@ fn snapshot(
         status: sync_status::footer(&ui.sync, ui.settings_error, &main.surface, report).into(),
         busy: ui.sync.busy(),
         pending: main.surface.pending(),
-        cost: main.metric == Metric::Cost,
+        summary: usage_summary(report.map(|report| &report.totals)),
+        metric: main.metric,
         calendar: main.chart == Chart::Calendar,
         group: match main.group {
             GroupBy::Day => 0,
@@ -557,19 +552,6 @@ fn snapshot(
         state.range_caption = format!("{} · 正在更新", state.range_caption).into();
     } else if main.surface.failed() && report.is_some() {
         state.range_caption = format!("{} · 上次结果", state.range_caption).into();
-    }
-    let totals = report.map(|report| &report.totals);
-    let (number, unit) = token_parts(totals.and_then(|totals| totals.total));
-    state.total = number.into();
-    state.total_unit = unit.into();
-    state.spent = usd(totals.and_then(|totals| totals.estimated_usd)).into();
-    state.input = token_count(totals.and_then(|totals| totals.fresh_input)).into();
-    state.output = token_count(totals.and_then(|totals| totals.output)).into();
-    state.cache_read = token_count(totals.and_then(|totals| totals.cache_read)).into();
-    state.cache_write = token_count(totals.and_then(|totals| totals.cache_write)).into();
-    state.price_note = price_note(totals).into();
-    if let Some(totals) = totals {
-        state.records = format!("{} 条用量记录", format_count(Some(totals.records))).into();
     }
     if state.calendar {
         fill_calendar(&mut state, main);
@@ -678,11 +660,9 @@ fn fee_view(
             format_count(Some(count))
         )
         .into(),
-        cache_ratio: if cache.input == 0 {
-            "不可计算".into()
-        } else {
-            format!("{:.1}%", cache.read as f64 * 100.0 / cache.input as f64).into()
-        },
+        cache_ratio: cache_hit_rate(cache)
+            .unwrap_or_else(|| "不可计算".into())
+            .into(),
         cache_coverage: format!(
             "有效 {} / {} 条",
             format_count(Some(cache.records)),
@@ -913,8 +893,11 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                     app_label(&row.name)
                 };
                 let missing = row.totals.records.saturating_sub(row.totals.priced_records);
+                let usage = token_count(row.totals.total);
                 let note = if missing > 0 && row.totals.priced_records > 0 {
                     format!("{} 条未计价", format_count(Some(missing)))
+                } else if main.metric == Metric::Records {
+                    format!("{usage} Token")
                 } else if main.rank == Rank::Sources || row.totals.estimated_usd.is_none() {
                     format!("{} 条记录", format_count(Some(row.totals.records)))
                 } else if row.totals.recorded_cost_records > 0 {
@@ -933,7 +916,6 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                         },
                     )
                 };
-                let usage = token_count(row.totals.total);
                 let cost = row
                     .totals
                     .estimated_usd
@@ -941,6 +923,10 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 let (primary, secondary) = match main.metric {
                     Metric::Tokens => (usage, cost),
                     Metric::Cost => (cost, usage),
+                    Metric::Records => (
+                        format!("{} 条", format_count(Some(row.totals.records))),
+                        cost,
+                    ),
                 };
                 let value = main.metric.value(&row.totals).unwrap_or(0);
                 RankingRow {
@@ -1009,7 +995,7 @@ mod tests {
     fn ranking(main: &Main, size: i32) -> OverviewData {
         let mut state = OverviewData {
             by_model: main.rank == Rank::Models,
-            cost: main.metric == Metric::Cost,
+            metric: main.metric,
             ..OverviewData::default()
         };
         fill_ranking(
@@ -1058,6 +1044,14 @@ mod tests {
         main.rank_page = 1;
         assert!(!main.set_metric(Metric::Cost));
         assert_eq!(first(&main).key, "A");
+        assert_eq!(first(&main).ratio, 0.25);
+        assert!(main.set_metric(Metric::Records));
+        let b = first(&main);
+        assert_eq!(b.key, "B");
+        assert_eq!(b.primary, "4 条");
+        assert_eq!(b.secondary, "$8.00");
+        assert_eq!(b.note, "3 条未计价");
+        main.rank_page = 1;
         assert_eq!(first(&main).ratio, 0.25);
         assert!(main.set_metric(Metric::Tokens));
         assert_eq!(first(&main).key, "A");
@@ -1140,10 +1134,15 @@ mod tests {
         };
         main.apply_report(Query::default(), Box::new(report), Default::default());
         let view = fee_view(&main, &sync, None, false);
+        let summary = usage_summary(main.displayed_report().map(|report| &report.totals));
+        assert_eq!(summary.cache_rate, view.cache_ratio);
+        assert_eq!(summary.cache_records, "2");
         assert_eq!(view.cache_ratio, "62.5%");
         assert_eq!(view.cache_coverage, "有效 2 / 5 条");
         main.apply_report(Query::default(), Box::default(), Default::default());
         let empty = fee_view(&main, &sync, None, false);
+        let summary = usage_summary(main.displayed_report().map(|report| &report.totals));
+        assert_eq!(summary.cache_rate, "—");
         assert_eq!(empty.cache_ratio, "不可计算");
         assert_eq!(empty.cache_coverage, "有效 0 / 0 条");
     }
@@ -1247,7 +1246,7 @@ mod tests {
         main.set_metric(Metric::Cost);
         let mut data = OverviewData {
             calendar: true,
-            cost: true,
+            metric: Metric::Cost,
             ..Default::default()
         };
         fill_calendar(&mut data, &main);
@@ -1303,6 +1302,7 @@ mod tests {
                 .map(|(date, count)| Period {
                     date,
                     totals: Totals {
+                        records: count,
                         total: Some(count),
                         estimated_usd: Some(u128::from(count) * UNITS_PER_USD),
                         ..Totals::default()
@@ -1316,6 +1316,7 @@ mod tests {
 
         for (metric, value, peak) in [
             (Metric::Tokens, "8 Token", "8"),
+            (Metric::Records, "8 条记录", "8"),
             (Metric::Cost, "$8.00", "$8.00"),
         ] {
             main.metric = metric;
@@ -1336,7 +1337,7 @@ mod tests {
             assert!(first.selected);
             assert!(!state.bars.row_data(57).unwrap().selected);
             // Edge tooltips must stay within the plot and leave drilling intact.
-            state.cost = metric == Metric::Cost;
+            state.metric = metric;
             state.unit = metric.unit().into();
             app.set_data(state);
             window.take_snapshot().unwrap();
@@ -1396,6 +1397,11 @@ mod tests {
 
     #[test]
     fn dashboard_and_tray_share_metrics_and_keep_navigation_actions() {
+        use crate::domain::{CacheSample, Period, Report, Totals};
+        use crate::pricing::UNITS_PER_USD;
+        use crate::ui::{Quick, slint_quick};
+        use slint::Model;
+
         set_platform(Box::new(OffscreenPlatform)).unwrap();
         let app = Overview::new().unwrap();
         let tray = QuickPanel::new().unwrap();
@@ -1405,30 +1411,49 @@ mod tests {
         let volumes = [148, 205, 127, 316, 174, 96, 182];
         let start = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let mut main = Main::new();
-        let report = crate::domain::Report {
-            series: volumes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| crate::domain::Period {
-                    date: start + Days::new(i as u64),
-                    totals: crate::domain::Totals {
-                        total: Some(n * 1_000),
-                        ..Default::default()
-                    },
-                })
-                .collect(),
+        let daily: Vec<_> = volumes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Period {
+                date: start + Days::new(i as u64),
+                totals: Totals {
+                    records: [4, 5, 2, 7, 4, 2, 4][i],
+                    total: Some(n * 1_000),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let report = Report {
+            totals: Totals {
+                total: Some(1_248_000),
+                records: 28,
+                priced_records: 28,
+                estimated_usd: Some(1280 * UNITS_PER_USD / 100),
+                input: Some(1_060_600),
+                fresh_input: Some(362_300),
+                output: Some(187_400),
+                cache_read: Some(636_300),
+                cache_write: Some(62_000),
+                cache_sample: CacheSample {
+                    records: 28,
+                    input: 1_060_600,
+                    read: 636_300,
+                },
+                ..Default::default()
+            },
+            series: daily.clone(),
+            daily,
             models: [
-                ("gpt-5.4", 532, 420),
-                ("claude-sonnet-4-6", 382, 660),
-                ("gemini-3-pro", 226, 170),
-                ("deepseek-v3.2", 108, 30),
+                ("gpt-5.4", 532, 420, 8),
+                ("claude-sonnet-4-6", 382, 660, 10),
+                ("gemini-3-pro", 226, 170, 6),
+                ("deepseek-v3.2", 108, 30, 4),
             ]
-            .map(|(model, tokens, cents)| {
-                ranked(
-                    model,
-                    tokens * 1000,
-                    Some(cents * crate::pricing::UNITS_PER_USD / 100),
-                )
+            .map(|(model, tokens, cents, count)| {
+                let mut row = ranked(model, tokens * 1000, Some(cents * UNITS_PER_USD / 100));
+                row.totals.records = count;
+                row.totals.priced_records = count;
+                row
             })
             .to_vec(),
             ..Default::default()
@@ -1446,17 +1471,9 @@ mod tests {
             by_model: true,
             period: 1,
             range_caption: "2026-12-15  —  2026-12-21".into(),
-            total: "124.8".into(),
-            total_unit: "万".into(),
-            spent: "$12.80".into(),
             unit: "Token".into(),
             status: "最近检查 12-21 14:32 · 数据覆盖 2026-12-15  —  2026-12-21".into(),
-            records: "28 条用量记录".into(),
-            price_note: "按标准 API 单价".into(),
-            input: "36.2万".into(),
-            output: "18.7万".into(),
-            cache_read: "63.6万".into(),
-            cache_write: "6.2万".into(),
+            summary: usage_summary(main.displayed_report().map(|report| &report.totals)),
             sources: list(vec!["全部工具".into()]),
             models: list(vec!["全部模型".into()]),
             comparison: ChangeView {
@@ -1465,6 +1482,15 @@ mod tests {
                     models: list(vec![ChangeItem {
                         title: "gpt-5.4".into(),
                         brief: "+16.4万".into(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                records: ChangeMetric {
+                    summary: "+8  ·  +40.0%".into(),
+                    models: list(vec![ChangeItem {
+                        title: "claude-sonnet-4-6".into(),
+                        brief: "+6".into(),
                         ..Default::default()
                     }]),
                     ..Default::default()
@@ -1480,21 +1506,29 @@ mod tests {
         fill_plot(&mut data, &main);
         fill_ranking(&mut data, &main, app.get_rank_capacity());
         app.set_data(data.clone());
-        let metric = Rc::new(Cell::new(false));
+        let metric = Rc::new(Cell::new(None));
         let target = metric.clone();
-        app.on_select_metric(move |cost| target.set(cost));
+        app.on_select_metric(move |value| target.set(Some(value)));
         let target = metric.clone();
-        tray.on_select_cost(move |cost| target.set(cost));
+        tray.on_select_metric(move |value| target.set(Some(value)));
         capture_window(window, "dashboard");
-        press(window, 475., 160.);
-        assert!(metric.get());
-        press(window, 78., 169.);
-        assert!(!metric.get());
+        for (x, expected) in [
+            (110., Some(Metric::Cost)),
+            (400., Some(Metric::Records)),
+            (650., Some(Metric::Tokens)),
+            (970., None),
+        ] {
+            press(window, x, 160.);
+            assert_eq!(metric.take(), expected);
+        }
+        press(window, 258., 130.);
+        assert!(app.get_fees_open());
+        assert!(app.invoke_dismiss_dialog());
         press(window, 928., 645.);
         assert!(app.get_counters_open());
         capture_window(window, "composition");
         app.set_counters_open(false);
-        press(window, 880., 184.);
+        press(window, 1020., 222.);
         assert!(app.get_comparison_open());
         app.set_comparison_open(false);
         let navigated = Rc::new(Cell::new(-1));
@@ -1507,13 +1541,32 @@ mod tests {
         press(window, 370., 26.);
         assert_eq!(navigated.get(), 1);
         window.dispatch_event(WindowEvent::PointerExited);
+        main.set_metric(Metric::Records);
+        let mut records = OverviewData {
+            metric: main.metric,
+            unit: main.metric.unit().into(),
+            ..data.clone()
+        };
+        fill_plot(&mut records, &main);
+        fill_ranking(&mut records, &main, app.get_rank_capacity());
+        assert_eq!(records.axis_peak, "7");
+        assert_eq!(records.ranks.row_data(0).unwrap().primary, "10 条");
+        main.calendar_month = Some(start);
+        fill_calendar(&mut records, &main);
+        assert_eq!(
+            records.days.row_data(17).unwrap().detail,
+            "2026-12-18 · 7 条记录"
+        );
+        app.set_data(records);
+        capture_window(window, "dashboard-records");
+        app.set_data(data.clone());
         app.global::<Appearance>().set_dark(true);
         capture_window(window, "dashboard-dark");
         window.set_size(PhysicalSize::new(680, 520));
         capture_window(window, "dashboard-narrow");
         data.comparison.tokens.reason = "部分日期没有记录，无法确认数据覆盖".into();
         data.comparison.tokens.summary = "暂无法比较".into();
-        data.cost = true;
+        data.metric = Metric::Cost;
         data.comparison.cost.reason = "部分记录未计价，仅列已计价小计".into();
         data.comparison.cost.summary = "暂无法比较".into();
         data.calendar = true;
@@ -1527,38 +1580,25 @@ mod tests {
         let quick = tray.window();
         quick.set_size(PhysicalSize::new(344, 460));
         quick.dispatch_event(WindowEvent::WindowActiveChanged(true));
-        tray.set_data(QuickData {
-            period: 1,
-            activity: "14:32 已检查".into(),
-            total: data.total,
-            total_unit: data.total_unit,
-            spent: data.spent,
-            input: data.input,
-            output: data.output,
-            cache_read: data.cache_read,
-            cache_write: data.cache_write,
-            records: "28 条记录".into(),
-            price_note: data.price_note,
-            peak: data.axis_peak,
-            zero: data.axis_zero,
-            middle: data.axis_middle,
-            labels: list((15..=21).map(|d| format!("12/{d}").into()).collect()),
-            bars: list(
-                volumes
-                    .map(|n| QuickBar {
-                        ratio: n as f32 / 316.,
-                        present: true,
-                        ..Default::default()
-                    })
-                    .to_vec(),
-            ),
-            ..Default::default()
+        let mut panel = slint_quick::report_view(&Quick {
+            surface: Surface::default(),
+            range: Range::Week,
+            metric: Metric::Tokens,
+            report: main.report.take(),
         });
+        assert_eq!(panel.summary, data.summary);
+        assert_eq!(panel.summary.cache_rate, "60.0%");
+        panel.activity = "14:32 已检查".into();
+        tray.set_data(panel);
         capture_window(quick, "tray");
-        press(quick, 247., 121.);
-        assert!(metric.get());
-        press(quick, 80., 125.);
-        assert!(!metric.get());
+        for (x, y, expected) in [
+            (80., 121., Metric::Cost),
+            (247., 121., Metric::Records),
+            (80., 204., Metric::Tokens),
+        ] {
+            press(quick, x, y);
+            assert_eq!(metric.take(), Some(expected));
+        }
         quick.dispatch_event(WindowEvent::PointerExited);
         tray.global::<Appearance>().set_dark(true);
         capture_window(quick, "tray-dark");
@@ -1613,10 +1653,21 @@ mod tests {
             ..Default::default()
         };
         let mut data = OverviewData {
-            total: "100.0万".into(),
-            spent: "$12.00".into(),
-            records: "120 条用量记录".into(),
-            price_note: "按标准 API 单价".into(),
+            metric: Metric::Cost,
+            summary: UsageSummary {
+                total: "100.0".into(),
+                total_unit: "万".into(),
+                spent: "$12.00".into(),
+                records: "120".into(),
+                price_note: "按标准 API 单价".into(),
+                cache_records: "110".into(),
+                cache_rate: "75.0%".into(),
+                input: "23.0万".into(),
+                output: "4.0万".into(),
+                cache_read: "69.0万".into(),
+                cache_write: "4.0万".into(),
+                ..Default::default()
+            },
             range_caption: "2026-12-09  —  2026-12-15".into(),
             by_model: true,
             comparison: ChangeView {
@@ -1628,12 +1679,13 @@ mod tests {
                     ..Default::default()
                 },
                 cost: metric,
+                ..Default::default()
             },
             ..Default::default()
         };
         app.set_data(data.clone());
         capture("overview");
-        click(418., 211.);
+        click(418., 221.);
         capture("comparison");
         assert!(app.get_comparison_open());
         let browsed = Rc::new(Cell::new(false));

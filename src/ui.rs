@@ -22,6 +22,7 @@ use crate::app::{Backend, ReportTarget as Kind, SettingsError, SyncStatus, Theme
 use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion, SourcePaths};
 
 use icon::AppIcons;
+use slint_main::Metric;
 pub use win32::run;
 use win32::{quit, tray_anchor};
 
@@ -62,18 +63,12 @@ enum Chart {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Metric {
-    Tokens,
-    Cost,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rank {
     Models,
     Sources,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Action {
     Settings,
     Sync,
@@ -800,7 +795,12 @@ fn refresh(kind: Kind) {
 
 fn handle_action(kind: Kind, action: Action) {
     match action {
-        Action::Settings => slint_dialogs::show_settings(),
+        Action::Settings => {
+            if kind == Kind::Quick {
+                activate_main(None);
+            }
+            slint_dialogs::show_settings();
+        }
         Action::Sync => {
             with_ui(|ui| {
                 ui.main.usage_details.recheck_labels();
@@ -819,7 +819,12 @@ fn handle_action(kind: Kind, action: Action) {
         Action::Range(range) => {
             with_ui(|ui| match kind {
                 Kind::Main => ui.main.range = range,
-                Kind::Quick => ui.quick.range = range,
+                Kind::Quick => {
+                    if ui.quick.range != range {
+                        ui.quick.report = None;
+                    }
+                    ui.quick.range = range;
+                }
             });
             request(kind);
         }

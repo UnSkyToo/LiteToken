@@ -2,7 +2,7 @@
 //! reconcile to the exact total before we show a ranking of contributors.
 use super::slint_main::{ChangeItem, ChangeMetric, ChangeView, list};
 use super::usage_details::exact_cost;
-use super::view::{format_count, model_name, token_count};
+use super::view::{format_count, model_name};
 use super::{Metric, Ui};
 use crate::app::SyncStatus;
 use crate::domain::{
@@ -93,6 +93,7 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
         current: current.into(),
         previous: previous.into(),
         tokens: metric_view(pair, Metric::Tokens, issue, &shown.data.totals),
+        records: metric_view(pair, Metric::Records, issue, &shown.data.totals),
         cost: metric_view(pair, Metric::Cost, issue, &shown.data.totals),
     }
 }
@@ -103,10 +104,7 @@ fn delta(metric: Metric, now: u128, old: u128) -> String {
     }
     let sign = if now > old { "+" } else { "−" };
     let diff = now.abs_diff(old);
-    let amount = match metric {
-        Metric::Tokens => token_count(Some(diff as u64)),
-        Metric::Cost => metric.tick(diff),
-    };
+    let amount = metric.tick(diff);
     if old == 0 {
         return format!("新增 {amount}");
     }
@@ -123,7 +121,7 @@ fn delta(metric: Metric, now: u128, old: u128) -> String {
 
 fn exact(metric: Metric, n: u128) -> String {
     match metric {
-        Metric::Tokens => format_count(Some(n as u64)),
+        Metric::Tokens | Metric::Records => format_count(Some(n as u64)),
         Metric::Cost => exact_cost(n),
     }
 }
@@ -345,6 +343,38 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn record_changes_include_unpriced_and_incomplete_rows() {
+        use slint::Model;
+
+        let period = |records| {
+            let totals = Totals {
+                records,
+                incomplete: true,
+                ..Default::default()
+            };
+            let row = Breakdown {
+                name: "item".into(),
+                totals: totals.clone(),
+            };
+            ComparisonPeriod {
+                totals,
+                models: vec![row.clone()],
+                sources: vec![row],
+                ..Default::default()
+            }
+        };
+        let pair = PeriodComparison {
+            status: ComparisonStatus::Ready,
+            current: period(28),
+            previous: period(20),
+        };
+        let change = metric_view(&pair, Metric::Records, "", &pair.current.totals);
+        assert_eq!(change.summary, "+8  ·  +40.0%");
+        assert_eq!(change.models.row_data(0).unwrap().change, "+8");
+        assert_eq!(change.sources.row_data(0).unwrap().current, "28");
+    }
+
     #[test]
     fn zero_cost_future_event_still_prevents_drill_into_a_different_period() {
         let totals = Totals {

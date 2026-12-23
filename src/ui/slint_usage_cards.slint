@@ -1,0 +1,155 @@
+import { PressTarget } from "slint_dashboard.slint";
+import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
+
+export enum Metric { tokens, records, cost }
+
+export struct UsageSummary {
+    total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool,
+    input: string, output: string, cache-read: string, cache-write: string, cache-rate: string, cache-records: string,
+}
+
+component UsageCard inherits Rectangle {
+    in property <bool> tray;
+    in property <string> caption;
+    in property <string> amount;
+    in property <string> unit;
+    in property <string> note;
+    in property <string> short-note: root.note;
+    in property <string> second-note;
+    in property <bool> stacked;
+    out property <bool> needs-wrap: detail-size.preferred-width > note.width;
+    in property <bool> selectable: true;
+    in property <bool> selected;
+    in property <bool> warning;
+    in property <bool> show-selection;
+    callback activate();
+    private property <length> pad: root.tray ? (self.width < 135px ? 7px : 10px)
+        : self.width < 180px ? 10px : self.width < 245px ? 13px : 18px;
+    private property <length> available-width: self.width - 2 * pad;
+    private property <string> detail: root.short-note + (root.second-note != "" ? " · " + root.second-note : "");
+    private property <bool> tight: self.height <= 68px;
+    private property <length> line: root.tight || root.stacked ? (root.tray ? 14px : 16px) : root.tray ? 17px : 19px;
+    private property <length> value-size: root.tray ? (root.tight ? 17px : 20px)
+        : self.width < 180px ? 23px : self.width < 245px ? 26px : 30px;
+    private property <bool> compact: root.tray || self.width < 180px;
+    background: SurfaceColors.plate;
+    border-radius: root.tray ? 11px : 12px;
+    if root.selectable : PressTarget {
+        accessible-label: root.caption + " · " + root.amount + root.unit;
+        accessible-description: root.note + " " + root.second-note + " · 切换趋势指标";
+        accessible-checkable: true; accessible-checked: root.selected;
+        border-radius: root.border-radius;
+        background: self.down && !Appearance.high-contrast ? Appearance.selection
+            : self.hovered ? SurfaceColors.hover : transparent;
+        activate => { root.activate(); }
+    }
+    caption := Label {
+        x: root.pad; y: number.y - root.line;
+        width: self.preferred-width; height: root.line;
+        text: root.caption; font-size: root.tight ? 11px : root.compact ? 12px : 13px;
+        color: !root.tray && root.selected ? Appearance.ink : Appearance.muted;
+        font-weight: !root.tray && root.selected ? 600 : 400;
+    }
+    if !root.tray && root.selected : Rectangle {
+        x: caption.x + caption.width + 6px; y: caption.y + (caption.height - self.height) / 2;
+        width: 6px; height: 6px; border-radius: 3px;
+        background: Appearance.high-contrast ? Appearance.ink : Appearance.bar;
+    }
+    measure := Label {
+        visible: false; text: root.amount;
+        font-family: "Segoe UI"; font-weight: 600; font-size: root.tray ? 20px : 30px;
+    }
+    number := Label {
+        x: root.pad; y: (parent.height - self.height - (root.stacked ? root.line : 0px)) / 2;
+        height: root.tray ? (root.tight ? 21px : 26px) : root.value-size + 8px;
+        width: root.available-width - suffix.preferred-width - (root.unit != "" ? 3px : 0px);
+        text: root.amount; font-weight: 600;
+        font-family: "Segoe UI";
+        font-size: min(root.value-size, max(12px,
+            floor(measure.font-size / 1px * self.width / max(measure.preferred-width, 1px)) * 1px));
+    }
+    suffix := Label {
+        x: number.x + min(number.width, number.preferred-width) + 3px;
+        y: number.y + (root.compact ? 2px : 4px); width: self.preferred-width; height: number.height;
+        text: root.unit; font-size: root.tight ? 12px : root.compact ? 14px : 17px;
+    }
+    if root.warning : Rectangle {
+        x: root.pad; y: note.y + 6px; width: 5px; height: 5px; border-radius: 3px;
+        background: SurfaceColors.warning;
+    }
+    detail-size := Label {
+        visible: false; text: root.detail; font-size: root.compact ? 11px : 12px;
+        font-family: root.compact && root.second-note != "" ? "Segoe UI" : "Microsoft YaHei UI";
+        letter-spacing: root.compact && root.second-note != "" ? -0.2px : 0px;
+    }
+    note := Label {
+        x: root.pad + (root.warning ? 9px : 0px);
+        y: number.y + number.height;
+        width: parent.width - self.x - 6px; height: root.line;
+        text: root.stacked ? root.note : root.detail; color: Appearance.muted;
+        font-family: root.stacked ? "Microsoft YaHei UI" : detail-size.font-family;
+        letter-spacing: root.stacked ? 0px : detail-size.letter-spacing;
+        font-size: root.compact && (root.tight || root.second-note != "" ||
+            detail-size.preferred-width * 12 / 11 > self.width) ? 11px : 12px;
+    }
+    if root.stacked && root.second-note != "" : Label {
+        x: root.pad; y: note.y + root.line; width: root.available-width; height: root.line;
+        text: root.second-note; color: Appearance.muted; font-size: detail-size.font-size;
+    }
+    if root.show-selection && root.selected : Rectangle {
+        height: 2px; x: root.pad; width: root.available-width;
+        y: parent.height - self.height; background: Appearance.bar;
+    }
+}
+
+export component UsageCards inherits Rectangle {
+    in property <UsageSummary> data;
+    in property <Metric> metric;
+    in property <bool> tray;
+    in property <bool> tight;
+    in property <bool> hide-trend;
+    in property <length> gap: 7px;
+    out property <length> card-width: root.tray ? (self.width - root.gap) / 2 : (self.width - 3 * root.gap) / 4;
+    private property <length> step: root.card-width + root.gap;
+    private property <length> top-height: root.tray ? (root.tight ? 60px : 70px) : root.height;
+    private property <length> second-y: root.tray ? root.top-height + (root.tight ? 5px : root.gap) : 0px;
+    private property <bool> wrap-notes: tokens.needs-wrap || cache.needs-wrap;
+    callback select-metric(Metric);
+
+    UsageCard {
+        x: 0px; y: 0px; width: root.card-width; height: root.top-height;
+        tray: root.tray; show-selection: root.hide-trend;
+        stacked: !root.tray && root.wrap-notes;
+        caption: "预估费用 · USD"; selected: root.metric == Metric.cost;
+        amount: root.data.spent; note: root.data.price-note; warning: root.data.unpriced;
+        activate => { root.select-metric(Metric.cost); }
+    }
+    UsageCard {
+        x: root.step; y: 0px; width: root.card-width; height: root.top-height;
+        tray: root.tray; show-selection: root.hide-trend;
+        stacked: !root.tray && root.wrap-notes;
+        caption: "总记录数"; selected: root.metric == Metric.records;
+        amount: root.data.records; note: "缓存样本 " + root.data.cache-records + " 条";
+        activate => { root.select-metric(Metric.records); }
+    }
+    tokens := UsageCard {
+        x: root.tray ? 0px : 2 * root.step; y: root.second-y;
+        width: root.card-width; height: root.height - self.y;
+        tray: root.tray; show-selection: root.hide-trend;
+        caption: "总 Token"; selected: root.metric == Metric.tokens;
+        amount: root.data.total; unit: root.data.total-unit;
+        note: "新增输入 " + root.data.input;
+        short-note: root.tray || self.width < 180px ? "输入 " + root.data.input : self.note;
+        second-note: "输出 " + root.data.output;
+        stacked: root.wrap-notes;
+        activate => { root.select-metric(Metric.tokens); }
+    }
+    cache := UsageCard {
+        x: root.tray ? root.step : 3 * root.step; y: root.second-y;
+        width: root.card-width; height: root.height - self.y;
+        tray: root.tray;
+        caption: "缓存命中率"; amount: root.data.cache-rate; selectable: false;
+        note: "创建 " + root.data.cache-write; second-note: "命中 " + root.data.cache-read;
+        stacked: root.wrap-notes;
+    }
+}

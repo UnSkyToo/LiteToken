@@ -100,61 +100,7 @@ export component ToolButton inherits PressTarget {
             cross-axis-self-alignment: center; stroke: root.ink;
             commands: "M8 2 L12 2 L12.7 4 L14 4.8 L16.1 4.5 L18 7.8 L16.6 9.2 L16.6 10.8 L18 12.2 L16.1 15.5 L14 15.2 L12.7 16 L12 18 L8 18 L7.3 16 L6 15.2 L3.9 15.5 L2 12.2 L3.4 10.8 L3.4 9.2 L2 7.8 L3.9 4.5 L6 4.8 L7.3 4 Z M13 10 A3 3 0 1 1 7 10 A3 3 0 1 1 13 10 Z";
         }
-        Label { text: root.text; color: root.ink; font-size: 13px; height: 32px; }
-    }
-}
-
-export component MetricButton inherits PressTarget {
-    in property <bool> selected;
-    in property <bool> warning;
-    in property <string> caption;
-    in property <string> value;
-    in property <string> unit;
-    in property <string> note;
-    private property <length> inset: self.width < 245px ? 12px : 18px;
-    accessible-label: root.caption + " · " + root.value + root.unit;
-    accessible-description: root.note + (root.selected ? "，当前指标" : "，点击切换指标");
-    accessible-checkable: true;
-    accessible-checked: root.selected;
-    border-radius: 12px;
-    background: self.down && !Appearance.high-contrast ? Appearance.selection
-        : self.hovered ? SurfaceColors.hover : SurfaceColors.plate;
-    caption := Label {
-        x: root.inset; y: 11px; width: self.preferred-width; height: 19px;
-        text: root.caption; color: root.selected ? Appearance.ink : Appearance.muted;
-        font-size: 13px; font-weight: root.selected ? 600 : 400;
-    }
-    if root.selected : Rectangle {
-        x: caption.x + caption.width + 7px; y: 18px;
-        width: 6px; height: 6px; border-radius: 3px;
-        background: Appearance.high-contrast ? Appearance.ink : Appearance.bar;
-    }
-    measure := Label {
-        visible: false; text: root.value;
-        font-family: "Segoe UI"; font-weight: 600; font-size: 32px;
-    }
-    number := Label {
-        x: root.inset; y: 29px;
-        width: parent.width - 2 * self.x - suffix.preferred-width - (root.unit == "" ? 0px : 5px);
-        height: 39px;
-        text: root.value; font-weight: 600; font-family: "Segoe UI";
-        font-size: min(root.width < 245px ? 26px : 32px,
-            max(14px, floor(32 * self.width / max(measure.preferred-width, 1px)) * 1px));
-    }
-    suffix := Label {
-        x: number.x + min(number.width, number.preferred-width) + 5px;
-        y: number.y + 4px;
-        height: number.height; width: self.preferred-width;
-        text: root.unit; font-size: root.width < 245px ? 15px : 18px; font-weight: 500;
-    }
-    if root.warning : Rectangle {
-        x: root.inset; y: 76px; width: 5px; height: 5px; border-radius: 3px;
-        background: SurfaceColors.warning;
-    }
-    Label {
-        x: root.inset + (root.warning ? 9px : 0px); y: 69px;
-        width: parent.width - self.x - root.inset; height: 18px;
-        text: root.note; color: Appearance.muted; font-size: 12px;
+        if root.text != "" : Label { text: root.text; color: root.ink; font-size: 13px; height: 32px; }
     }
 }
 

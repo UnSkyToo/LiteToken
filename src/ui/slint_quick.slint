@@ -1,14 +1,14 @@
-import { PressTarget, SyncGlyph } from "slint_dashboard.slint";
+import { PressTarget, SyncGlyph, ToolAction, ToolButton } from "slint_dashboard.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
+import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 
 export struct QuickBar {
     ratio: float, date: string, value: string, present: bool,
 }
 
 export struct QuickData {
-    period: int, cost: bool, activity: string, busy: bool,
-    total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool,
-    input: string, output: string, cache-read: string, cache-write: string,
+    period: int, metric: Metric, activity: string, busy: bool,
+    summary: UsageSummary,
     empty: string, peak: string, middle: string, zero: string,
     hourly: bool, labels: [string], bars: [QuickBar],
 }
@@ -38,81 +38,11 @@ component TraySwitch inherits Rectangle {
         background: self.hovered && root.selected != i ? Appearance.panel.with-alpha(0.35) : transparent;
         Label {
             text: name; horizontal-alignment: center;
-            font-size: root.labels.length == 2 || root.width < 268px ? 12px : 13px;
+            font-size: root.width < 268px ? 12px : 13px;
             font-weight: i == root.selected ? 600 : 400;
             color: i == root.selected ? Appearance.active-ink : option.hovered ? Appearance.ink : Appearance.muted;
         }
         activate => { root.choose(i); }
-    }
-}
-
-component TrayMetric inherits PressTarget {
-    in property <string> caption;
-    in property <string> amount;
-    in property <string> unit;
-    in property <string> note;
-    in property <bool> selected;
-    in property <bool> warning;
-    in property <bool> show-selection;
-    private property <length> pad: self.width < 135px ? 7px : 12px;
-    private property <length> available-width: self.width - 2 * pad;
-    accessible-label: root.caption + " · " + root.amount + root.unit;
-    accessible-description: root.note + " · 切换趋势指标";
-    accessible-checkable: true; accessible-checked: root.selected;
-    background: self.down && !Appearance.high-contrast ? Appearance.selection
-        : self.hovered && !Appearance.high-contrast ? (Appearance.dark ? SurfaceColors.plate.brighter(0.10) : SurfaceColors.plate.darker(0.03)) : SurfaceColors.plate;
-    border-radius: 11px;
-    Label {
-        x: root.pad; y: (parent.height - 45px) / 2 - 10px;
-        width: root.available-width; height: 17px;
-        text: root.caption; font-size: 12px; color: Appearance.muted;
-    }
-    measure := Label {
-        visible: false; text: root.amount;
-        font-family: "Segoe UI"; font-weight: 600; font-size: 22px;
-    }
-    number := Label {
-        x: root.pad; y: (parent.height - self.height) / 2; height: 30px;
-        width: root.available-width - suffix.preferred-width - (root.unit != "" ? 3px : 0px);
-        text: root.amount; font-weight: 600;
-        font-family: "Segoe UI"; font-size: min(root.height < 80px ? 19px : 22px, max(13px, floor(22 * self.width / max(measure.preferred-width, 1px)) * 1px));
-    }
-    suffix := Label {
-        x: number.x + min(number.width, number.preferred-width) + 3px;
-        y: number.y + 3px; width: self.preferred-width; height: number.height;
-        text: root.unit; font-size: root.width < 135px ? 12px : 14px;
-    }
-    if root.warning : Rectangle {
-        x: root.pad; y: note.y + 6px; width: 5px; height: 5px; border-radius: 3px;
-        background: SurfaceColors.warning;
-    }
-    note := Label {
-        x: root.pad + (root.warning ? 9px : 0px);
-        y: (parent.height + 45px) / 2 - 7px;
-        width: parent.width - self.x - root.pad; height: 17px;
-        text: root.note; color: Appearance.muted;
-        font-size: root.width < 135px ? 11px : 12px;
-    }
-    if root.show-selection && root.selected : Rectangle {
-        height: 2px; x: root.pad; width: root.available-width;
-        y: parent.height - self.height; background: Appearance.bar;
-    }
-}
-
-component TrayPair inherits Rectangle {
-    in property <[string]> labels;
-    in property <[string]> values;
-    private property <length> pad: self.width < 135px ? 6px : 12px;
-    background: SurfaceColors.plate; border-radius: 11px;
-    for caption[i] in root.labels : HorizontalLayout {
-        x: root.pad; y: (parent.height - 18px) / 2 + (i == 0 ? -1 : 1) * parent.height * 0.19;
-        height: 18px; width: parent.width - 2 * self.x;
-        spacing: 3px;
-        Label { text: caption; font-size: root.width < 135px ? 11px : 12px; color: Appearance.muted; }
-        Label {
-            text: root.values[i]; font-size: root.width < 135px ? 11px : 13px;
-            horizontal-stretch: 1; horizontal-alignment: right; font-weight: 500;
-        }
     }
 }
 
@@ -147,7 +77,8 @@ component TrayCommand inherits PressTarget {
 
 component TrayTrend inherits Rectangle {
     in property <QuickData> data;
-    callback select-cost(bool);
+    in property <string> period-name;
+    callback select-metric(Metric);
     in-out property <int> pinned: -1;
     private property <int> hovered: -1;
     private property <int> current: self.hovered >= 0 ? self.hovered : self.pinned;
@@ -155,9 +86,9 @@ component TrayTrend inherits Rectangle {
     private property <int> n: self.data.bars.length;
     private property <bool> inspecting: self.current >= 0 && self.current < self.n && self.data.bars[self.current].present;
     private property <int> period: self.data.period;
-    private property <bool> cost: self.data.cost;
+    private property <Metric> metric: self.data.metric;
     changed period => { root.reset(); }
-    changed cost => { root.reset(); }
+    changed metric => { root.reset(); }
     changed n => { root.reset(); }
     function reset() { root.pinned = -1; root.hovered = -1; }
     function seek(direction: int) {
@@ -170,14 +101,15 @@ component TrayTrend inherits Rectangle {
     background: SurfaceColors.plate; border-radius: 11px;
     Label {
         x: 12px; y: root.tight ? 6px : 10px; width: parent.width - switcher.width - 26px; height: 28px;
-        text: (root.data.hourly ? "每小时" : "") + (root.cost ? "费用趋势" : "用量趋势");
+        text: parent.width < 284px ? "使用趋势" : "使用趋势 · " + root.period-name;
         font-size: parent.width < 265px ? 12px : 13px; font-weight: 600;
     }
     switcher := TraySwitch {
         x: parent.width - self.width - 12px; y: root.tight ? 6px : 10px;
-        width: parent.width < 265px ? 94px : 110px; height: 28px;
-        labels: ["Token", "费用"]; selected: root.cost ? 1 : 0;
-        choose(i) => { root.select-cost(i == 1); }
+        width: parent.width < 284px ? 136px : 156px; height: 28px;
+        labels: ["Token", "记录", "费用"];
+        selected: root.metric == Metric.tokens ? 0 : root.metric == Metric.records ? 1 : 2;
+        choose(i) => { root.select-metric([Metric.tokens, Metric.records, Metric.cost][i]); }
     }
     if root.data.empty != "" : Label {
         x: 8px; y: 36px; width: parent.width - 16px; height: parent.height - 43px;
@@ -199,7 +131,7 @@ component TrayTrend inherits Rectangle {
             x: 52px; width: parent.width - self.x;
             height: parent.height;
             accessible-role: slider;
-            accessible-label: (root.cost ? "费用" : "Token") + "趋势，左右键查看时段";
+            accessible-label: switcher.labels[switcher.selected] + "趋势，左右键查看时段";
             accessible-value: root.inspecting ? root.data.bars[root.current].date + " " + root.data.bars[root.current].value : "";
             accessible-action-increment => { root.seek(1); }
             accessible-action-decrement => { root.seek(-1); }
@@ -303,7 +235,8 @@ export component QuickPanel inherits Window {
     private property <length> inset: self.width < 295px ? 8px : 14px;
     private property <length> gap: root.tight ? 6px : 10px;
     callback select-range(int);
-    callback select-cost(bool);
+    callback select-metric(Metric);
+    callback settings();
     callback open-main();
     callback sync-now();
     callback quit();
@@ -321,12 +254,19 @@ export component QuickPanel inherits Window {
             x: root.inset + 29px; width: 86px;
             text: "LiteToken"; font-family: "Segoe UI"; font-size: 16px; font-weight: 600;
         }
+        settings := ToolButton {
+            x: parent.width - root.inset + 6px - self.width;
+            y: (parent.height - self.height) / 2;
+            width: 32px; action: ToolAction.settings;
+            accessible-label: "设置";
+            activate => { root.settings(); }
+        }
         // Do not shrink the hit area when the status changes to the action on hover.
         status-width := Label { visible: false; text: root.data.activity; font-size: 12px; }
         sync := PressTarget {
-            x: parent.width - self.width - root.inset + 4px;
+            x: settings.x - self.width;
             y: (parent.height - self.height) / 2;
-            width: min(parent.width - 2 * root.inset - 105px, max(84px, status-width.preferred-width + 36px)); height: 32px;
+            width: min(settings.x - root.inset - 98px, max(84px, status-width.preferred-width + 36px)); height: 32px;
             available: !root.data.busy;
             accessible-label: root.data.busy ? "正在同步" : "立即同步";
             accessible-description: root.data.activity;
@@ -351,44 +291,20 @@ export component QuickPanel inherits Window {
         labels: ["今天", "近 7 天", "近 30 天", "全部"]; selected: root.data.period;
         choose(i) => { root.select-range(i); }
     }
-    metrics := HorizontalLayout {
+    metrics := UsageCards {
         x: root.inset; width: parent.width - 2 * self.x;
         y: dates.y + dates.height + root.gap;
-        height: root.tight ? 70px : 86px;
-        spacing: 7px;
-        TrayMetric {
-            width: (metrics.width - metrics.spacing) / 2;
-            caption: "总 Token"; selected: !root.data.cost;
-            amount: root.data.total; unit: root.data.total-unit; note: root.data.records;
-            show-selection: root.height < 350px;
-            activate => { root.select-cost(false); }
-        }
-        TrayMetric {
-            width: (metrics.width - metrics.spacing) / 2;
-            caption: "预估费用 · USD"; selected: root.data.cost;
-            amount: root.data.spent; note: root.data.price-note; warning: root.data.unpriced;
-            show-selection: root.height < 350px;
-            activate => { root.select-cost(true); }
-        }
-    }
-    parts := HorizontalLayout {
-        x: root.inset; width: parent.width - 2 * self.x;
-        y: metrics.y + metrics.height + (root.tight ? 5px : 7px);
-        height: root.tight ? 49px : 59px; spacing: 7px;
-        TrayPair {
-            width: (parts.width - parts.spacing) / 2;
-            labels: ["新增输入", "输出"]; values: [root.data.input, root.data.output];
-        }
-        TrayPair {
-            width: (parts.width - parts.spacing) / 2;
-            labels: ["缓存读取", "缓存写入"]; values: [root.data.cache-read, root.data.cache-write];
-        }
+        height: root.tight ? 133px : 153px;
+        tray: true; tight: root.tight; hide-trend: root.height < 350px;
+        data: root.data.summary; metric: root.data.metric;
+        select-metric(metric) => { root.select-metric(metric); }
     }
     if root.height >= 350px : TrayTrend {
         x: root.inset; width: parent.width - 2 * self.x;
-        y: parts.y + parts.height + root.gap; height: commands.y - self.y - (root.tight ? 4px : 8px);
+        y: metrics.y + metrics.height + root.gap; height: commands.y - self.y - (root.tight ? 4px : 8px);
         data: root.data;
-        select-cost(cost) => { root.select-cost(cost); }
+        period-name: dates.labels[root.data.period];
+        select-metric(metric) => { root.select-metric(metric); }
     }
     commands := HorizontalLayout {
         x: root.inset - 5px; width: parent.width - 2 * self.x;

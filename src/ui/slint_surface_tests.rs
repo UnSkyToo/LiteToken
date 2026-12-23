@@ -19,12 +19,21 @@ fn app(width: u32, height: u32) -> Overview {
         status: "最近检查 12-21 14:32 · 数据覆盖 2026-12-15  —  2026-12-21".into(),
         sources: list(vec!["全部工具".into()]),
         models: list(vec!["全部模型".into()]),
-        total: "124.8".into(),
-        total_unit: "万".into(),
-        spent: "$12.80".into(),
         by_model: true,
-        records: "28 条用量记录".into(),
-        price_note: "3 条未计价".into(),
+        summary: UsageSummary {
+            total: "124.8".into(),
+            total_unit: "万".into(),
+            spent: "$12.80".into(),
+            records: "28".into(),
+            price_note: "3 条未计价".into(),
+            unpriced: true,
+            input: "36.2万".into(),
+            output: "18.8万".into(),
+            cache_read: "63.6万".into(),
+            cache_write: "6.2万".into(),
+            cache_rate: "60.0%".into(),
+            cache_records: "28".into(),
+        },
         ..Default::default()
     });
     app
@@ -55,16 +64,29 @@ fn overview_filters_still_open_and_accept_keyboard_selection() {
     }
 }
 
+fn large_summary() -> UsageSummary {
+    UsageSummary {
+        total: "244.2".into(),
+        total_unit: "亿".into(),
+        records: "98,124".into(),
+        cache_records: "95,400".into(),
+        cache_rate: "96.9%".into(),
+        spent: "$15,482.16".into(),
+        price_note: "2,489 条未计价".into(),
+        unpriced: true,
+        input: "7.5亿".into(),
+        output: "6430.0万".into(),
+        cache_read: "235.9亿".into(),
+        cache_write: "1170.0万".into(),
+    }
+}
+
 #[test]
 fn overview_actions_and_chart_remain_reachable_across_scales() {
     let app = app(1120, 664);
     let w = app.window();
     let mut data = app.get_data();
-    data.total = "244.2".into();
-    data.total_unit = "亿".into();
-    data.spent = "$15,482.16".into();
-    data.records = "98,124 条用量记录".into();
-    data.price_note = "2,489 条未计价".into();
+    data.summary = large_summary();
     data.fees.has_unpriced_details = true;
     data.unit = "Token".into();
     data.axis_peak = "52.0亿".into();
@@ -107,6 +129,14 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     let out = action.clone();
     app.on_load_data(move || out.set(14));
     let out = action.clone();
+    app.on_select_metric(move |metric| {
+        out.set(match metric {
+            Metric::Cost => 21,
+            Metric::Records => 22,
+            Metric::Tokens => 23,
+        });
+    });
+    let out = action.clone();
     app.on_drill_usage(move |a, b| {
         assert_eq!(a, b);
         out.set(NaiveDate::from_num_days_from_ce_opt(a).unwrap().day() as i32);
@@ -128,6 +158,9 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
         });
         capture_window(w, name);
         check(401., 351., 18);
+        for (x, expected) in [(84., 21), (408., 22), (650., 23), (930., -1)] {
+            check(x, 153., expected);
+        }
         for (i, x) in [49., 111., 179., 245., 318.].into_iter().enumerate() {
             check(x, 82., i as i32);
         }
@@ -149,6 +182,33 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     w.take_snapshot().unwrap();
     check(889., 27., -1);
     check(401., 351., -1);
+}
+
+#[test]
+fn narrow_cards_keep_the_fee_button_and_metric_targets_separate() {
+    let app = app(680, 520);
+    let window = app.window();
+    let mut data = app.get_data();
+    data.summary = large_summary();
+    data.metric = Metric::Cost;
+    data.plot_empty = "这个范围内暂无可计价记录".into();
+    app.set_data(data);
+    let selected = Rc::new(Cell::new(None));
+    let out = selected.clone();
+    app.on_select_metric(move |metric| out.set(Some(metric)));
+    capture_window(window, "dashboard-narrow-long");
+    for (x, expected) in [
+        (74., Some(Metric::Cost)),
+        (242., Some(Metric::Records)),
+        (392., Some(Metric::Tokens)),
+        (574., None),
+    ] {
+        press(window, x, 178.);
+        assert_eq!(selected.take(), expected);
+    }
+    press(window, 153., 152.);
+    assert_eq!(selected.get(), None);
+    assert!(app.get_fees_open());
 }
 
 fn escape(window: &slint::Window) {
@@ -612,6 +672,78 @@ fn startup_error_remains_dismissible_without_a_dashboard() {
 }
 
 #[test]
+fn tray_today_keeps_the_cache_summary_when_switching_trends() {
+    use crate::domain::{CacheSample, Period, Report, Totals};
+    use crate::pricing::UNITS_PER_USD;
+    use crate::ui::{DisplayedReport, Quick, slint_quick};
+    use slint::Model;
+
+    set_platform(Box::new(OffscreenPlatform)).unwrap();
+    let tray = QuickPanel::new().unwrap();
+    let window = tray.window();
+    window.set_size(PhysicalSize::new(344, 460));
+    let date = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+    let weights = [
+        0, 0, 2, 0, 0, 0, 0, 0, 3, 0, 26, 125, 166, 12, 74, 141, 232, 79, 110, 30, 0, 0, 0, 0,
+    ];
+    let counts = |n: u64| Totals {
+        records: 5 * n,
+        priced_records: 5 * n,
+        estimated_usd: Some(84 * UNITS_PER_USD / 100 * u128::from(n)),
+        fresh_input: Some(14_400 * n),
+        cache_write: Some(1_700 * n),
+        cache_read: Some(1_650_000 * n),
+        input: Some(1_666_100 * n),
+        output: Some(2_400 * n),
+        total: Some(1_668_500 * n),
+        cache_sample: CacheSample {
+            records: 5 * n,
+            input: 1_666_100 * u128::from(n),
+            read: 1_650_000 * u128::from(n),
+        },
+        ..Default::default()
+    };
+    let totals = counts(weights.iter().sum());
+    let report = Report {
+        series: vec![Period {
+            date,
+            totals: totals.clone(),
+        }],
+        totals,
+        hourly: weights.map(counts).to_vec(),
+        ..Default::default()
+    };
+    let mut quick = Quick {
+        surface: Surface::default(),
+        range: Range::Today,
+        metric: Metric::Tokens,
+        report: Some(DisplayedReport {
+            query: Query {
+                start: Some(date),
+                end: Some(date),
+                ..Default::default()
+            },
+            data: Box::new(report),
+            version: Default::default(),
+        }),
+    };
+    for (metric, name, tooltip) in [
+        (Metric::Tokens, "tray-today", "3.9亿 Token"),
+        (Metric::Records, "tray-records", "1,160 条记录"),
+        (Metric::Cost, "tray-cost", "$194.88"),
+    ] {
+        quick.metric = metric;
+        let mut data = slint_quick::report_view(&quick);
+        data.activity = "19:30 已检查".into();
+        assert_eq!(data.summary.cache_rate, "99.0%");
+        assert_eq!(data.summary.cache_records, "5,000");
+        assert_eq!(data.bars.row_data(16).unwrap().value, tooltip);
+        tray.set_data(data);
+        capture_window(window, name);
+    }
+}
+
+#[test]
 fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     set_platform(Box::new(OffscreenPlatform)).unwrap();
     let tray = QuickPanel::new().unwrap();
@@ -623,13 +755,21 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     let out = pressed.clone();
     tray.on_select_range(move |i| out.set(i));
     let out = pressed.clone();
-    tray.on_select_cost(move |cost| out.set(if cost { 5 } else { 4 }));
+    tray.on_select_metric(move |metric| {
+        out.set(match metric {
+            Metric::Tokens => 4,
+            Metric::Records => 5,
+            Metric::Cost => 6,
+        })
+    });
     let out = pressed.clone();
-    tray.on_sync_now(move || out.set(6));
+    tray.on_sync_now(move || out.set(7));
     let out = pressed.clone();
-    tray.on_open_main(move || out.set(7));
+    tray.on_open_main(move || out.set(8));
     let out = pressed.clone();
-    tray.on_quit(move || out.set(8));
+    tray.on_quit(move || out.set(9));
+    let out = pressed.clone();
+    tray.on_settings(move || out.set(10));
     let check = |x, y, expected| {
         press(window, x, y);
         assert_eq!(pressed.replace(-1), expected, "coordinate {x},{y}");
@@ -641,16 +781,7 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     let mut data = QuickData {
         period: 3,
         activity: "14:32 已检查".into(),
-        total: "244.2".into(),
-        total_unit: "亿".into(),
-        records: "98,124 条记录".into(),
-        spent: "$15,482.16".into(),
-        price_note: "2,489 条未计价".into(),
-        unpriced: true,
-        input: "7.5亿".into(),
-        output: "6430.0万".into(),
-        cache_read: "235.9亿".into(),
-        cache_write: "1170.0万".into(),
+        summary: large_summary(),
         peak: "52.0亿".into(),
         middle: "26.0亿".into(),
         zero: "0".into(),
@@ -696,13 +827,16 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
         check(x, 63., index as i32);
     }
     for (x, y, action) in [
-        (55., 138., 4),
+        (55., 138., 6),
         (266., 136., 5),
-        (234., 277., 4),
-        (293., 277., 5),
-        (263., 25., 6),
-        (61., 434., 7),
-        (294., 436., 8),
+        (55., 204., 4),
+        (190., 277., 4),
+        (240., 277., 5),
+        (293., 277., 6),
+        (263., 25., 7),
+        (61., 434., 8),
+        (294., 436., 9),
+        (319., 25., 10),
     ] {
         check(x, y, action);
     }
@@ -716,9 +850,12 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
         window.dispatch_event(WindowEvent::PointerExited);
         capture_window(window, name);
         check(52., 63., 0);
-        check(293., 277., 5);
-        check(263., 25., 6);
-        check(294., 436., 8);
+        check(190., 277., 4);
+        check(240., 277., 5);
+        check(293., 277., 6);
+        check(263., 25., 7);
+        check(294., 436., 9);
+        check(319., 25., 10);
     }
     data.busy = true;
     data.activity = "正在同步…".into();
@@ -732,7 +869,8 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     tray.set_data(data);
     window.set_size(PhysicalSize::new(250, 350));
     capture_window(window, "tray-compact");
-    check(208., 16., 6);
-    check(44., 329., 7);
-    check(211., 329., 8);
+    check(186., 16., 7);
+    check(44., 329., 8);
+    check(211., 329., 9);
+    check(233., 16., 10);
 }
