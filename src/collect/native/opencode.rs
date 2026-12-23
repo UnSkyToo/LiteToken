@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufRead, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 use super::{
@@ -22,6 +22,9 @@ pub(in crate::collect) use directories::directory_paths;
 mod directory_tests;
 
 const MAX_MESSAGE_BYTES: usize = super::super::MAX_LINE;
+// Only the non-billable metadata check may stream beyond the normal message
+// budget. Never deserialize large messages into usage or attribution objects.
+const MAX_INSPECTION_BYTES: u64 = 64 * 1024 * 1024;
 
 fn roots(configured: &str) -> Vec<PathBuf> {
     let data = nonempty_env("XDG_DATA_HOME")
@@ -263,12 +266,58 @@ fn read_titles(
     Ok(())
 }
 
-const V1: &str = "SELECT id, session_id, time_created, time_updated, NULL AS kind,
-    CASE WHEN length(CAST(data AS BLOB)) <= 2097152 THEN data END AS body, 1 AS layout
-    FROM message";
+// octet_length reads the column size without materializing a long text value.
+// Only expose a blob locator for ordinary rowid tables with an unshadowed alias.
+fn v1_query(db: &Connection) -> String {
+    let has_rowid = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main'
+           AND name='message' AND type='table' AND wr=0)
+           AND NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('message') WHERE name='_rowid_' COLLATE NOCASE)",
+        [], |row| row.get(0),
+    ).unwrap_or(false);
+    let locator = if has_rowid {
+        "CASE WHEN octet_length(data)>?1 AND typeof(data)='text' THEN _rowid_ END"
+    } else {
+        "NULL"
+    };
+    format!(
+        "SELECT id, session_id, time_created, time_updated, NULL AS kind,
+        CASE WHEN octet_length(data)<=?1 THEN data END AS body, 1 AS layout,
+        {locator} AS oversized_row FROM message"
+    )
+}
+
 const V2: &str = "SELECT id, session_id, time_created, time_updated, type AS kind,
-    CASE WHEN length(CAST(data AS BLOB)) <= 2097152 THEN data END AS body, 2 AS layout
+    CASE WHEN octet_length(data)<=?1 THEN data END AS body, 2 AS layout, NULL AS oversized_row
     FROM session_message WHERE type IN ('assistant','compaction')";
+
+// Check a complete JSON document, not a prefix or a substring in user content.
+// serde skips unrelated strings and arrays without retaining their contents.
+#[derive(Deserialize)]
+struct MessageMetadata {
+    role: Option<String>,
+    #[serde(alias = "usage")]
+    tokens: Option<IgnoredAny>,
+    cost: Option<IgnoredAny>,
+    message: Option<Box<MessageMetadata>>,
+}
+
+fn non_usage_message(reader: impl Read, length: u64) -> bool {
+    if length > MAX_INSPECTION_BYTES {
+        return false;
+    }
+    let Ok(outer) = serde_json::from_reader::<_, MessageMetadata>(reader) else {
+        return false;
+    };
+    let value = outer.message.as_deref().unwrap_or(&outer);
+    value.role.as_deref() == Some("user")
+        && outer.role.as_deref().is_none_or(|r| r == "user")
+        && value.message.is_none()
+        && outer.tokens.is_none()
+        && outer.cost.is_none()
+        && value.tokens.is_none()
+        && value.cost.is_none()
+}
 
 // A database stamp includes changes to titles and unrelated tables. Check
 // ordered blocks from the same read snapshot, including *all* bytes used by
@@ -356,9 +405,12 @@ fn scan_database(
     };
     let query = match layouts {
         (true, true) => {
-            format!("{V1} UNION ALL {V2} ORDER BY id, session_id, layout DESC")
+            format!(
+                "{} UNION ALL {V2} ORDER BY id, session_id, layout DESC",
+                v1_query(&connection)
+            )
         }
-        (true, false) => format!("{V1} ORDER BY id"),
+        (true, false) => format!("{} ORDER BY id", v1_query(&connection)),
         (false, true) => format!("{V2} ORDER BY id"),
         (false, false) => return Err(ScanError::File),
     };
@@ -374,11 +426,14 @@ fn scan_database(
     let mut pending: Option<(IngestEvent, u8)> = None;
     let mut buffered_bytes = 0;
     let mut proof = super::MessageProof::default();
+    let skipped_before = stats.skipped;
     {
         use siphasher::sip128::{Hasher128, SipHasher24};
         use std::hash::Hash;
         let mut statement = connection.prepare(&query).map_err(source_error)?;
-        let mut rows = statement.query([]).map_err(source_error)?;
+        let mut rows = statement
+            .query([MAX_MESSAGE_BYTES as i64])
+            .map_err(source_error)?;
         let mut block = Vec::with_capacity(256);
         loop {
             let mut bytes = 0;
@@ -387,6 +442,18 @@ fn scan_database(
                     break;
                 };
                 let Ok(item) = Input::read(row) else {
+                    if let Ok(rowid) = row.get::<_, i64>(7)
+                        && let Ok(blob) =
+                            connection.blob_open("main", "message", "data", rowid, true)
+                    {
+                        let length = blob.len() as u64;
+                        if non_usage_message(
+                            BufReader::with_capacity(super::super::READ_BUFFER, blob),
+                            length,
+                        ) {
+                            continue;
+                        }
+                    }
                     stats.skipped += 1;
                     continue;
                 };
@@ -475,6 +542,7 @@ fn scan_database(
     }
     let cursor = if database_stamp(path)? == stamp {
         proof.change = before
+            .filter(|_| stats.skipped == skipped_before)
             .filter(|s| marker(path).as_ref() == Some(s))
             .map(|s| super::super::change::verified(&s));
         Some(Cursor {
@@ -724,9 +792,17 @@ fn json_data(reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
 
 pub(super) fn json_message(
     reader: &mut impl BufRead,
+    length: u64,
     path: &Path,
     batch: &mut Batch<'_>,
 ) -> Result<bool, ScanError> {
+    if length > MAX_MESSAGE_BYTES as u64 {
+        if !non_usage_message(reader, length) {
+            batch.skip();
+            return Ok(false);
+        }
+        return Ok(true);
+    }
     let Some(data) = json_data(reader)? else {
         batch.skip();
         return Ok(true);

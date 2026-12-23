@@ -232,7 +232,7 @@ fn scan_file(
         batch.observe_gemini = Some((identity, batch.key.clone()));
     }
     let complete = match format {
-        Format::OpenCodeJson => opencode::json_message(&mut reader, path, &mut batch),
+        Format::OpenCodeJson => opencode::json_message(&mut reader, length, path, &mut batch),
         Format::GeminiJson => gemini::document(&mut reader, revision, &mut batch),
         Format::GeminiJsonl | Format::AntigravityJsonl => unreachable!(),
     }?;

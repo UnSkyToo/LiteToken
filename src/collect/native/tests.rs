@@ -27,6 +27,88 @@ fn report(store: &Store, source: Source) -> crate::domain::Report {
 }
 
 #[test]
+fn opencode_streams_only_confirmed_large_user_messages_out_of_skip_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("超长 消息.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);"
+    ).unwrap();
+    let text = "x".repeat(super::super::MAX_LINE);
+    let large = format!(r#"{{"role":"user","parts":["{text}"]}}"#);
+    let reply =
+        r#"{"role":"assistant","time":{"completed":1001},"tokens":{"input":12,"output":3}}"#;
+    let add = |id: &str, body: &str| {
+        db.execute(
+            "INSERT INTO message VALUES (?1,'s',1000,1001,?2)",
+            params![id, body],
+        )
+        .unwrap();
+    };
+    add("a", &large);
+    add("b", &format!(r#"{{"message":{large}}}"#));
+    add("c", reply);
+    let mut store = Store::open(&dir.path().join("usage.db")).unwrap();
+    let first = collect(Source::OpenCode, &path, &mut store);
+    assert_eq!((first.skipped, first.io_errors, first.changes), (0, 0, 1));
+    // Usage metadata after a very long unrelated string must still be seen.
+    add(
+        "d",
+        &format!(r#"{{"role":"user","text":"{text}","cost":1}}"#),
+    );
+    add(
+        "e",
+        &format!(r#"{{"role":"user","text":"{text}","message":{reply}}}"#),
+    );
+    add("f", &format!(r#"{{"role":"assistant","text":"{text}"}}"#));
+    add("g", &large[..large.len() - 1]);
+    db.execute(
+        "INSERT INTO session_message VALUES ('h','s','assistant',1000,1001,?1)",
+        [&large],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_message VALUES ('z','s','assistant',1000,1001,?1)",
+        [reply],
+    )
+    .unwrap();
+    let second = collect(Source::OpenCode, &path, &mut store);
+    assert_eq!(
+        (second.skipped, second.io_errors, second.changes),
+        (5, 0, 1)
+    );
+    let totals = report(&store, Source::OpenCode).totals;
+    assert_eq!((totals.records, totals.total), (2, Some(30)));
+    let again = collect(Source::OpenCode, &path, &mut store);
+    assert_eq!((again.skipped, again.changes), (5, 0));
+    db.execute("UPDATE message SET data=?1 WHERE id='a'", [reply])
+        .unwrap();
+    assert_eq!(collect(Source::OpenCode, &path, &mut store).changes, 1);
+    assert_eq!(report(&store, Source::OpenCode).totals.total, Some(45));
+}
+
+#[test]
+fn opencode_large_json_user_and_unverified_messages_stay_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("超长 消息.json");
+    let mut store = Store::open(&dir.path().join("usage.db")).unwrap();
+    let text = "x".repeat(super::super::MAX_LINE);
+    for (tail, expected) in [
+        (r#""role":"user""#, 0),
+        (r#""role":"user","tokens":{"input":7}"#, 1),
+        (r#""role":"user","role":"assistant""#, 1),
+        (r#""note":"user""#, 1),
+    ] {
+        std::fs::write(&path, format!(r#"{{"body":"{text}",{tail}}}"#)).unwrap();
+        let stats = collect(Source::OpenCode, &path, &mut store);
+        assert_eq!((stats.skipped, stats.changes), (expected, 0), "{tail}");
+    }
+    assert_eq!(report(&store, Source::OpenCode).totals.records, 0);
+}
+
+#[test]
 fn opencode_mixed_layout_uses_completed_revision_and_corroborates_zero_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("合成 双表.db");
