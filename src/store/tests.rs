@@ -288,6 +288,7 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
     for sort in [UsageSort::Cost, UsageSort::Tokens] {
         for unpriced_only in [false, true] {
             let options = UsageOptions {
+                local_hour: None,
                 sort,
                 unpriced_only,
             };
@@ -354,6 +355,7 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
         },
         &zone,
         UsageOptions {
+            local_hour: None,
             sort: UsageSort::Time,
             unpriced_only: true,
         },

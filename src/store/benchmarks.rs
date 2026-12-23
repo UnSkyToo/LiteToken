@@ -88,6 +88,7 @@ fn query_latency() {
                     .usage_page(
                         &query,
                         UsageOptions {
+                            local_hour: None,
                             sort,
                             unpriced_only: false,
                         },

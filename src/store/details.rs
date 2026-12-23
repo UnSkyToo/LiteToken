@@ -9,8 +9,8 @@ use crate::pricing::PagePricing;
 use crate::reporting::event_totals;
 
 use super::read::{
-    EVENT_COLUMNS, event_tokens, filter_events, in_range, local_date, recorded_cost,
-    small_source_model, snapshot_version, source_model_range, timestamp_bounds,
+    EVENT_COLUMNS, detail_time, event_tokens, filter_events, recorded_cost, small_source_model,
+    snapshot_version, source_model_range, timestamp_bounds,
 };
 use super::{encode_count, rollups};
 
@@ -206,10 +206,7 @@ fn read_page(
             // Date conversion, allocating strings and building all display
             // fields are only needed for contenders. A hidden candidate must
             // never tighten the cutoff for subsequent rows.
-            let Some(date) = local_date(timezone, timestamp) else {
-                continue;
-            };
-            if !in_range(query, date) {
+            if detail_time(timezone, timestamp, query, options.local_hour).is_none() {
                 continue;
             }
             let mut totals = event_totals(

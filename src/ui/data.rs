@@ -3,11 +3,11 @@
 use super::{
     Ui,
     slint_main::{self, DataView},
-    view::date_text,
+    usage_details::period_text,
     with_ui,
 };
 use crate::app::DataJob;
-use crate::domain::{Query, ReportVersion, app_label};
+use crate::domain::{Query, ReportVersion, UsageOptions, app_label};
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -101,24 +101,24 @@ fn picker(owner: HWND, export: bool, open: bool) -> Result<Option<PathBuf>, Stri
     Ok(Some(file))
 }
 
-fn export_query(ui: &Ui, details: bool) -> Option<(Query, ReportVersion, Option<bool>)> {
+fn export_query(ui: &Ui, details: bool) -> Option<(Query, ReportVersion, Option<UsageOptions>)> {
     if ui.main.surface.failed() || ui.main.surface.pending() {
         return None;
     }
     let report = ui.main.report.as_ref()?;
     if details {
-        let (q, only) = ui.main.usage_details.export(&report.query)?;
-        Some((q, report.version, Some(only)))
+        let (q, options) = ui.main.usage_details.export(&report.query)?;
+        Some((q, report.version, Some(options)))
     } else {
         Some((report.query.clone(), report.version, None))
     }
 }
 
 pub(super) fn view(ui: &Ui) -> DataView {
-    let scope = |query: &Query| {
+    let scope = |query: &Query, hour: Option<u32>| {
         format!(
             "{} · {} · {}",
-            date_text((query.start, query.end)),
+            period_text((query.start, query.end), hour),
             query.source.as_deref().map_or("全部工具", app_label),
             query
                 .model
@@ -134,14 +134,15 @@ pub(super) fn view(ui: &Ui) -> DataView {
         busy: ui.data.active,
         summary: summary
             .as_ref()
-            .map(|(q, _, _)| scope(q))
+            .map(|(q, _, _)| scope(q, None))
             .unwrap_or_default()
             .into(),
         details: details
             .as_ref()
-            .map(|(q, _, only)| {
-                let mut s = scope(q);
-                if *only == Some(true) {
+            .map(|(q, _, options)| {
+                let options = options.unwrap_or_default();
+                let mut s = scope(q, options.local_hour);
+                if options.unpriced_only {
                     s.push_str(" · 只看未计价");
                 }
                 s
@@ -192,12 +193,12 @@ pub(super) fn action(kind: i32) {
                 Ok(None)
             }
             1 | 2 => {
-                let (query, version, unpriced_only) = export.ok_or("请等待当前报表加载完成。")?;
+                let (query, version, options) = export.ok_or("请等待当前报表加载完成。")?;
                 let Some(destination) = picker(owner, true, false)? else {
                     return Ok(None);
                 };
                 if with_ui(|ui| export_query(ui, kind == 2))
-                    != Some(Some((query.clone(), version, unpriced_only)))
+                    != Some(Some((query.clone(), version, options)))
                 {
                     return Err("报表已变化，请重新导出。".into());
                 }
@@ -205,7 +206,7 @@ pub(super) fn action(kind: i32) {
                     destination,
                     query,
                     version,
-                    unpriced_only,
+                    options,
                 }))
             }
             3 => Ok(picker(owner, false, false)?.map(DataJob::Backup)),

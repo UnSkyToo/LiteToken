@@ -74,6 +74,11 @@ fn cutoffs_split_both_hours_and_leave_the_overview_intact() {
     let mut rolled = report(&store, &q, now, false);
     assert_eq!(raw, rolled);
     let pair = rolled.comparison.take().unwrap();
+    let slots = std::mem::take(&mut rolled.hourly);
+    assert_eq!(slots.len(), 24);
+    assert_eq!(slots[0].total, Some(970_000));
+    assert_eq!(slots[14].total, Some(30_999));
+    assert_eq!(slots[15].total, Some(1));
     assert_eq!(rolled, store.report_in_timezone(&q, &Utc).unwrap());
     assert_eq!(rolled.totals.total, Some(1_001_000));
     assert_eq!(pair.status, Ready);
@@ -212,6 +217,9 @@ fn main_reader_fixes_one_snapshot_and_review_policy_and_can_cancel() {
         .unwrap()
         .unwrap();
     let cmp = report.comparison.take().unwrap();
+    assert_eq!(report.hourly.len(), 24);
+    assert_eq!(report.hourly[0], report.totals);
+    report.hourly.clear();
     assert_eq!(report, reader.report(&q, true).unwrap());
     assert!(second.generation > first.generation);
     assert_eq!(cmp.previous.totals.total, Some(2));

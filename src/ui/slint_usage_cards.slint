@@ -1,7 +1,7 @@
 import { PressTarget } from "slint_dashboard.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 
-export enum Metric { tokens, records, cost }
+export enum Metric { tokens, records, cost, cache }
 
 export struct UsageSummary {
     total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool,
@@ -22,6 +22,16 @@ component UsageCard inherits Rectangle {
     in property <bool> selected;
     in property <bool> warning;
     in property <bool> show-selection;
+    in property <string> explanation;
+    private property <bool> hovering;
+    private property <bool> ready;
+    out property <bool> showing-help: self.ready && self.hovering;
+    changed hovering => { root.ready = false; }
+    Timer {
+        interval: 450ms;
+        running: !root.tray && root.explanation != "" && root.hovering && !root.ready;
+        triggered => { root.ready = true; }
+    }
     callback activate();
     private property <length> pad: root.tray ? (self.width < 135px ? 7px : 10px)
         : self.width < 180px ? 10px : self.width < 245px ? 13px : 18px;
@@ -32,28 +42,37 @@ component UsageCard inherits Rectangle {
     private property <length> value-size: root.tray ? (root.tight ? 17px : 20px)
         : self.width < 180px ? 23px : self.width < 245px ? 26px : 30px;
     private property <bool> compact: root.tray || self.width < 180px;
-    background: SurfaceColors.plate;
+    background: root.tray ? SurfaceColors.plate : root.selected && !Appearance.high-contrast ? Appearance.selection : Appearance.panel;
+    border-width: !root.tray && Appearance.high-contrast ? 1px : 0px;
+    border-color: Appearance.ink;
     border-radius: root.tray ? 11px : 12px;
     if root.selectable : PressTarget {
         accessible-label: root.caption + " · " + root.amount + root.unit;
-        accessible-description: root.note + " " + root.second-note + " · 切换趋势指标";
+        accessible-description: root.note + " " + root.second-note + " " + root.explanation + " · 切换趋势指标";
+        changed hovered => { root.hovering = self.hovered; }
         accessible-checkable: true; accessible-checked: root.selected;
         border-radius: root.border-radius;
         background: self.down && !Appearance.high-contrast ? Appearance.selection
-            : self.hovered ? SurfaceColors.hover : transparent;
+            : self.hovered ? (root.tray ? SurfaceColors.hover : Appearance.bar.with-alpha(0.06)) : transparent;
         activate => { root.activate(); }
     }
     caption := Label {
         x: root.pad; y: number.y - root.line;
         width: self.preferred-width; height: root.line;
         text: root.caption; font-size: root.tight ? 11px : root.compact ? 12px : 13px;
-        color: !root.tray && root.selected ? Appearance.ink : Appearance.muted;
+        color: !root.tray && root.selected ? Appearance.accent : Appearance.muted;
         font-weight: !root.tray && root.selected ? 600 : 400;
     }
-    if !root.tray && root.selected : Rectangle {
+    if !root.tray && root.explanation != "" : Rectangle {
         x: caption.x + caption.width + 6px; y: caption.y + (caption.height - self.height) / 2;
-        width: 6px; height: 6px; border-radius: 3px;
-        background: Appearance.high-contrast ? Appearance.ink : Appearance.bar;
+        width: 13px; height: 13px; border-radius: 7px;
+        border-width: 1px; border-color: root.hovering ? Appearance.accent : Appearance.muted;
+        Label { text: "?"; font-family: "Segoe UI"; font-size: 10px; horizontal-alignment: center;
+            color: root.hovering ? Appearance.accent : Appearance.muted; }
+    }
+    if !root.tray && root.selected : Rectangle {
+        x: root.pad; y: parent.height - 3px; width: 32px; height: 3px;
+        background: Appearance.high-contrast ? Appearance.ink : Appearance.bar; border-radius: 1.5px;
     }
     measure := Label {
         visible: false; text: root.amount;
@@ -115,8 +134,11 @@ export component UsageCards inherits Rectangle {
     private property <length> second-y: root.tray ? root.top-height + (root.tight ? 5px : root.gap) : 0px;
     private property <bool> wrap-notes: tokens.needs-wrap || cache.needs-wrap;
     callback select-metric(Metric);
+    out property <string> help: cost-card.showing-help ? cost-card.explanation : cache.showing-help ? cache.explanation : "";
+    out property <bool> help-left: cost-card.showing-help;
 
-    UsageCard {
+    cost-card := UsageCard {
+        explanation: root.tray ? "" : "优先使用日志记录的金额，其余按参考单价估算。未计价记录不计入金额，可在费用详情核对。";
         x: 0px; y: 0px; width: root.card-width; height: root.top-height;
         tray: root.tray; show-selection: root.hide-trend;
         stacked: !root.tray && root.wrap-notes;
@@ -129,7 +151,9 @@ export component UsageCards inherits Rectangle {
         tray: root.tray; show-selection: root.hide-trend;
         stacked: !root.tray && root.wrap-notes;
         caption: "总记录数"; selected: root.metric == Metric.records;
-        amount: root.data.records; note: "缓存样本 " + root.data.cache-records + " 条";
+        amount: root.data.records;
+        note: !root.tray && root.data.cache-records == root.data.records && root.data.cache-records != "—" && root.data.cache-records != "0"
+            ? "全部为有效缓存样本" : "缓存样本 " + root.data.cache-records + " 条";
         activate => { root.select-metric(Metric.records); }
     }
     tokens := UsageCard {
@@ -148,7 +172,10 @@ export component UsageCards inherits Rectangle {
         x: root.tray ? root.step : 3 * root.step; y: root.second-y;
         width: root.card-width; height: root.height - self.y;
         tray: root.tray;
-        caption: "缓存命中率"; amount: root.data.cache-rate; selectable: false;
+        caption: "缓存命中率"; amount: root.data.cache-rate; selectable: !root.tray;
+        selected: !root.tray && root.metric == Metric.cache;
+        explanation: root.tray ? "" : "有效样本的缓存读取量 ÷ 同批总输入量，按 Token 计算。缺失的读取量不计入，明确上报的零值计入。";
+        activate => { root.select-metric(Metric.cache); }
         note: "创建 " + root.data.cache-write; second-note: "命中 " + root.data.cache-read;
         stacked: root.wrap-notes;
     }

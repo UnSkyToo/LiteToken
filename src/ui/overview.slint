@@ -21,7 +21,7 @@ export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 export { SyncDetailsView } from "slint_sync_details.slint";
 export { RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView } from "slint_usage_details.slint";
 
-export struct PlotBar { ratio: float, label: string, detail: string, present: bool, selected: bool, start-day: int, end-day: int }
+export struct PlotBar { ratio: float, label: string, detail: string, present: bool, unavailable: bool, selected: bool, start-day: int, end-day: int }
 export struct RankingCapacity { with-pager: int, without-pager: int }
 export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, has-records: bool, day: int }
 export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float }
@@ -30,6 +30,7 @@ export struct OverviewData {
     sources: [string], models: [string], summary: UsageSummary,
     pending: bool, busy: bool, status: string,
     metric: Metric, calendar: bool, group: int, unit: string,
+    has-hours: bool, hourly: bool, today-note: string, peak-label: string,
     bars: [PlotBar], axis-peak: string, axis-middle: string, axis-zero: string,
     plot-start: string, plot-end: string, plot-empty: string,
     days: [CalendarCell], calendar-title: string, can-prev: bool, can-next: bool,
@@ -124,7 +125,8 @@ export component Overview inherits Window {
     property <bool> compare-model: true;
     private property <bool> cost: root.data.metric == Metric.cost;
     private property <bool> records: root.data.metric == Metric.records;
-    private property <string> metric-name: root.cost ? "费用" : root.records ? "记录" : "Token";
+    private property <bool> cache: root.data.metric == Metric.cache;
+    private property <string> metric-name: root.cache ? "缓存命中率" : root.cost ? "费用" : root.records ? "记录" : "Token";
     callback browse-change(bool, string, bool);
     function compare() {
         root.compare-metric = root.data.metric;
@@ -167,6 +169,7 @@ export component Overview inherits Window {
     callback calendar-step(int);
     callback show-usage(bool);
     callback drill-usage(int, int);
+    callback drill-hour(int);
     callback close-usage();
     callback select-ranking(bool);
     callback select-rank-row(bool, string);
@@ -234,6 +237,14 @@ export component Overview inherits Window {
         root.close-sync-details();
         if from-keyboard && root.sync-opened-with-keyboard {
             sync-focus.focus();
+        }
+    }
+
+    function drill-bar(bar: PlotBar, index: int) {
+        if bar.present && !root.data.pending {
+            root.overview-position = scroll.content-y;
+            if root.data.hourly { root.drill-hour(index); }
+            else { root.drill-usage(bar.start-day, bar.end-day); }
         }
     }
 
@@ -370,11 +381,26 @@ export component Overview inherits Window {
                     y: 6px; width: 27px; height: 25px;
                     clicked => { root.fees-open = true; }
                 }
+                property <bool> sync-issue: root.data.comparison.sync-issue;
+                property <bool> fee-issue: root.cost && root.data.comparison.cost.unpriced;
+                if metrics.sync-issue || metrics.fee-issue : Tab {
+                    x: parent.width - self.width; y: cards.height + 4px;
+                    width: 92px; height: parent.height - self.y;
+                    text: metrics.sync-issue ? "同步详情  ›" : "费用详情  ›";
+                    emphasis: true;
+                    activate => {
+                        if metrics.sync-issue {
+                            root.open-sync-details(false);
+                            if root.data.comparison.sync-tool >= 0 { root.select-sync-tool(root.data.comparison.sync-tool); }
+                        }
+                        else { root.fees-open = true; }
+                    }
+                }
                 comparison := CompareLink {
                     x: 0px; y: cards.height + 4px;
-                    width: parent.width; height: parent.height - self.y;
-                    title: root.metric-name;
-                    metric: root.cost ? root.data.comparison.cost
+                    width: parent.width - (metrics.sync-issue || metrics.fee-issue ? 92px : 0px); height: parent.height - self.y;
+                    title: root.metric-name; rate: root.cache;
+                    metric: root.cache ? root.data.comparison.cache : root.cost ? root.data.comparison.cost
                         : root.records ? root.data.comparison.records : root.data.comparison.tokens;
                     by-model: root.data.by-model;
                     pending: root.data.pending;
@@ -386,22 +412,27 @@ export component Overview inherits Window {
             Rectangle {
                 height: root.narrow ? graph.height + ranking.height + root.gap : graph.height;
                 graph := Region {
+                    background: Appearance.panel;
                     x: 0px;
                     y: 0px;
                     width: root.narrow ? parent.width : parent.width - ranking.width - root.gap;
                     height: root.report-height;
-                    Label { x: 16px; y: 10px; height: 30px; text: (root.cost ? "费用" : root.records ? "记录" : "用量") + (root.data.calendar ? "日历" : "趋势"); font-size: 16px; font-weight: 600; }
-                    HorizontalLayout {
+                    graph-title := Label { x: 16px; y: 10px; height: 30px; width: self.preferred-width; text: (root.cache ? "缓存命中率" : root.cost ? "费用" : root.records ? "记录" : "用量") + (root.data.calendar ? "日历" : "趋势"); font-size: 16px; font-weight: 600; }
+                    view-controls := HorizontalLayout {
                         x: parent.width - self.width - 14px;
                         y: 10px;
-                        width: root.data.calendar ? 110px : 251px;
+                        width: root.data.calendar ? 110px : root.data.has-hours ? 295px : 251px;
                         height: 30px;
                         spacing: 8px;
                         if !root.data.calendar : SegmentGroup {
-                            width: 133px;
+                            width: root.data.has-hours ? 177px : 133px;
+                            if root.data.has-hours : Choice {
+                                text: "按小时"; min-width: 49px; selected: root.data.hourly;
+                                chosen => { root.hover-detail = ""; root.select-group(-1); }
+                            }
                             for title[index] in ["按日", "按周", "按月"] : Choice {
                                 text: title;
-                                selected: root.data.group == index;
+                                selected: !root.data.hourly && root.data.group == index;
                                 chosen => { root.hover-detail = ""; root.select-group(index); }
                             }
                         }
@@ -410,6 +441,13 @@ export component Overview inherits Window {
                             Choice { text: "趋势"; selected: !root.data.calendar; chosen => { root.hover-detail = ""; root.select-calendar(false); } }
                             Choice { text: "日历"; selected: root.data.calendar; chosen => { root.hover-detail = ""; root.select-calendar(true); } }
                         }
+                    }
+                    if !root.data.calendar && root.data.today-note != "" : Caption {
+                        x: graph-title.x + graph-title.width + 10px; y: 10px; height: 30px;
+                        width: view-controls.x - self.x - 4px;
+                        font-size: 11px;
+                        text: self.width >= 92px ? root.data.today-note : "今日未结束";
+                        visible: self.width >= 56px;
                     }
                     plot := Rectangle {
                         x: 16px;
@@ -447,7 +485,7 @@ export component Overview inherits Window {
                                     for level in [0, 1, 2] : Rectangle {
                                         y: (parent.height - 1px) * level / 2;
                                         height: 1px;
-                                        background: SurfaceColors.grid;
+                                        background: Appearance.grid;
                                     }
                                     for bar[index] in root.data.bars : Rectangle {
                                         x: index * parent.width / max(1, root.data.bars.length);
@@ -456,21 +494,21 @@ export component Overview inherits Window {
                                         background: hit.has-hover && !Appearance.high-contrast ? Appearance.bar.with-alpha(0.09) : transparent;
                                         accessible-enabled: bar.present && !root.data.pending;
                                         accessible-label: bar.present ? "查看用量明细 · " + bar.detail : "暂无用量";
-                                        accessible-action-default => { if bar.present { root.drill-to-usage(bar.start-day, bar.end-day); } }
+                                        accessible-action-default => { root.drill-bar(bar, index); }
                                         Rectangle {
                                             x: (parent.width - self.width) / 2;
-                                            width: min(38px, max(2px, parent.width * 0.62));
+                                            width: min(46px, max(2px, parent.width * 0.69));
                                             height: bar.present ? max(2px, (parent.height - 1px) * bar.ratio) : 1px;
                                             y: parent.height - self.height;
                                             border-radius: min(5px, self.width / 2);
-                                            background: !bar.present ? SurfaceColors.grid : hit.has-hover ? Appearance.accent : bar.selected ? Appearance.bar : SurfaceColors.graph;
+                                            background: !bar.present ? transparent : bar.unavailable ? Appearance.muted.with-alpha(0.48) : hit.has-hover ? Appearance.accent : bar.selected ? Appearance.bar : SurfaceColors.graph;
                                             animate height { duration: 180ms; easing: ease-out; enabled: Appearance.motion-enabled; }
                                             animate background { duration: 95ms; enabled: Appearance.motion-enabled; }
                                         }
                                         if bar.selected && root.hover-detail == "" : Label {
                                             x: clamp((parent.width - self.width) / 2, -parent.x, grid.width - parent.x - self.width);
                                             width: 94px; y: -25px; height: 21px;
-                                            text: root.data.axis-peak; color: Appearance.accent;
+                                            text: root.data.peak-label == "" ? root.data.axis-peak : root.data.peak-label; color: Appearance.accent;
                                             font-size: 12px; font-weight: 600;
                                             horizontal-alignment: center;
                                         }
@@ -485,7 +523,7 @@ export component Overview inherits Window {
                                         hit := TouchArea {
                                             enabled: bar.present;
                                             mouse-cursor: pointer;
-                                            clicked => { root.drill-to-usage(bar.start-day, bar.end-day); }
+                                            clicked => { root.drill-bar(bar, index); }
                                             changed has-hover => {
                                                 if self.has-hover {
                                                 root.hover-index = index;
@@ -510,7 +548,14 @@ export component Overview inherits Window {
                                         text: root.hover-detail; font-size: 12px; font-weight: 500;
                                     }
                                 }
-                                if root.data.bars.length > 7 : Rectangle {
+                                if root.data.hourly : Rectangle {
+                                    x: grid.x; y: parent.height + 5px; width: grid.width; height: 19px;
+                                    for hour[i] in ["00:00", "06:00", "12:00", "18:00", "24:00"] : Caption {
+                                        width: 42px; x: clamp(i * parent.width / 4 - self.width / 2, 0px, parent.width - self.width);
+                                        text: hour; font-size: 11px; horizontal-alignment: center;
+                                    }
+                                }
+                                if !root.data.hourly && root.data.bars.length > 7 : Rectangle {
                                     x: grid.x; y: parent.height + 5px; width: grid.width; height: 19px;
                                     Caption {
                                         x: 0px; width: parent.width / 4;
@@ -590,6 +635,7 @@ export component Overview inherits Window {
                 }
 
                 ranking := Region {
+                    background: Appearance.panel;
                     x: root.narrow ? 0px : graph.width + root.gap;
                     y: root.narrow ? graph.height + root.gap : 0px;
                     width: root.narrow ? parent.width : root.rank-width;
@@ -607,7 +653,7 @@ export component Overview inherits Window {
                     }
                     Label {
                         x: 16px; y: 39px; height: 20px; font-size: 12px; color: Appearance.muted;
-                        text: root.records ? "按用量记录数排序" : root.data.by-model ? "单价 · USD / 百万 Token"
+                        text: root.cache ? "按命中率排序 · 有效输入为样本量" : root.records ? "按用量记录数排序" : root.data.by-model ? "单价 · USD / 百万 Token"
                             : root.cost ? "按预估费用排序" : "按 Token 用量排序";
                     }
                     Rectangle {
@@ -629,7 +675,8 @@ export component Overview inherits Window {
                             accessible-role: button;
                             accessible-enabled: rank-focus.enabled;
                             accessible-label: (root.data.by-model ? "筛选模型 " : "筛选工具 ") + row.title;
-                            accessible-description: (root.records ? row.primary + "，预估费用 " + row.secondary
+                            accessible-description: (root.cache ? "命中率 " + row.primary + "，" + row.secondary
+                                : root.records ? row.primary + "，预估费用 " + row.secondary
                                 : root.cost ? "预估费用 " + row.primary + "，" + row.secondary + " Token"
                                 : row.primary + " Token，预估费用 " + row.secondary) + "，" + row.note;
                             accessible-action-default => { if rank-focus.enabled { root.select-rank-row(root.data.by-model, row.key); } }
@@ -753,6 +800,14 @@ export component Overview inherits Window {
         }
     }
 
+    if root.overview-open && cards.help != "" && !root.comparison-open && !root.fees-open
+        && !root.manage-open && !root.sync-details-view.open && !root.about-open && !root.editor-open : Panel {
+        width: min(330px, root.width - 40px); height: 64px;
+        x: cards.help-left ? 20px : root.width - self.width - 20px;
+        y: toolbar.height + content.padding-top + filters.height + content.spacing + cards.height + scroll.content-y + 3px;
+        drop-shadow-color: SurfaceColors.shadow; drop-shadow-blur: 9px; drop-shadow-offset-y: 2px;
+        Label { x: 14px; width: parent.width - 28px; text: cards.help; font-size: 12px; wrap: word-wrap; }
+    }
     if !root.comparison-open && root.overview-open && comparison.available && comparison.description != "" && (comparison.hovered || comparison.focused) : Panel {
         x: 20px;
         y: toolbar.height + content.padding-top + filters.height + content.spacing + metrics.height + scroll.content-y;

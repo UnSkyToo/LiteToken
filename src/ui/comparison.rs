@@ -2,9 +2,9 @@
 //! reconcile to the exact total before we show a ranking of contributors.
 use super::slint_main::{ChangeItem, ChangeMetric, ChangeView, list};
 use super::usage_details::exact_cost;
-use super::view::{format_count, model_name};
+use super::view::{FULL_RATE, format_count, model_name, rate_text};
 use super::{Metric, Ui};
-use crate::app::SyncStatus;
+use crate::app::{SourceSync, SyncStatus};
 use crate::domain::{
     Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Source, Totals, app_label,
 };
@@ -27,17 +27,35 @@ fn problem(status: ComparisonStatus) -> &'static str {
     }
 }
 
-fn source_warning(pair: &PeriodComparison, mut available: impl FnMut(Source) -> bool) -> bool {
-    // Only tools observed in one of these windows can contribute a change.
-    // An offline tool's old rows must never be presented as a real decrease.
-    Source::ALL.into_iter().any(|tool| {
-        pair.current
-            .sources
-            .iter()
-            .chain(&pair.previous.sources)
-            .any(|row| row.name == tool.id())
-            && !available(tool)
-    })
+fn source_warning(
+    pair: &PeriodComparison,
+    mut recent: impl FnMut(Source) -> Option<SourceSync>,
+) -> Option<(usize, String)> {
+    // Check both periods, so an offline source cannot look like a real drop.
+    Source::ALL
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, tool)| {
+            if !pair
+                .current
+                .sources
+                .iter()
+                .chain(&pair.previous.sources)
+                .any(|row| row.name == tool.id())
+            {
+                return None;
+            }
+            let message = match recent(tool) {
+                None => "尚无检查结果".to_string(),
+                Some(row) if !row.found => "未找到来源".to_string(),
+                Some(row) if row.io_errors > 0 => format!("读取异常 {} 项", row.io_errors),
+                Some(row) if row.conflicts > 0 => format!("来源冲突 {} 条", row.conflicts),
+                Some(row) if row.skipped > 0 => format!("同步跳过 {} 条记录", row.skipped),
+                Some(row) if row.files == 0 => "没有可读取的日志".to_string(),
+                Some(_) => return None,
+            };
+            Some((index, format!("{} · {message}", tool.label())))
+        })
 }
 
 pub(super) fn view(ui: &Ui) -> ChangeView {
@@ -47,6 +65,9 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
     let Some(pair) = shown.data.comparison.as_deref() else {
         return ChangeView::default();
     };
+    let mut sync_issue = false;
+    let mut sync_tool = -1;
+    let source_issue;
     let issue = if ui.main.surface.failed() {
         "读取失败，当前显示上次结果"
     } else if ui.main.surface.pending() {
@@ -56,16 +77,20 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
     } else if matches!(
         ui.sync,
         SyncStatus::Failed | SyncStatus::ConfigError | SyncStatus::IncompatibleDatabase
-    ) || source_warning(pair, |source| {
-        ui.backend.source_sync(source).1.is_some_and(|row| {
-            row.found
-                && row.files > 0
-                && row.io_errors == 0
-                && row.skipped == 0
-                && row.conflicts == 0
-        })
-    }) {
-        "来源离线、存在异常或冲突，请查看同步详情"
+    ) {
+        sync_issue = true;
+        match ui.sync {
+            SyncStatus::ConfigError => "配置读取失败",
+            SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
+            _ => "同步失败，当前使用上次结果",
+        }
+    } else if let Some((index, message)) =
+        source_warning(pair, |source| ui.backend.source_sync(source).1)
+    {
+        sync_issue = true;
+        sync_tool = index as i32;
+        source_issue = message;
+        &source_issue
     } else {
         problem(pair.status)
     };
@@ -89,12 +114,15 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
         shown.query.model.as_deref().map_or("全部模型", model_name)
     );
     ChangeView {
+        sync_issue,
+        sync_tool,
         scope: scope.into(),
         current: current.into(),
         previous: previous.into(),
         tokens: metric_view(pair, Metric::Tokens, issue, &shown.data.totals),
         records: metric_view(pair, Metric::Records, issue, &shown.data.totals),
         cost: metric_view(pair, Metric::Cost, issue, &shown.data.totals),
+        cache: metric_view(pair, Metric::Cache, issue, &shown.data.totals),
     }
 }
 
@@ -104,6 +132,14 @@ fn delta(metric: Metric, now: u128, old: u128) -> String {
     }
     let sign = if now > old { "+" } else { "−" };
     let diff = now.abs_diff(old);
+    if metric == Metric::Cache {
+        let points = diff as f64 * 100.0 / FULL_RATE as f64;
+        return if points < 0.05 {
+            format!("{sign}<0.1 个百分点")
+        } else {
+            format!("{sign}{points:.1} 个百分点")
+        };
+    }
     let amount = metric.tick(diff);
     if old == 0 {
         return format!("新增 {amount}");
@@ -123,6 +159,7 @@ fn exact(metric: Metric, n: u128) -> String {
     match metric {
         Metric::Tokens | Metric::Records => format_count(Some(n as u64)),
         Metric::Cost => exact_cost(n),
+        Metric::Cache => rate_text(n),
     }
 }
 fn metric_view(
@@ -148,7 +185,13 @@ fn metric_view(
         baseline: value(old).into(),
         ..Default::default()
     };
-    if show {
+    if show && metric == Metric::Cache {
+        result.coverage = format!(
+            "有效缓存样本  本期 {}/{} 条  ·  上期 {}/{} 条",
+            a.cache_sample.records, a.records, b.cache_sample.records, b.records
+        )
+        .into();
+    } else if show {
         result.coverage = format!(
             "计价覆盖  本期 {}/{} 条  ·  上期 {}/{} 条",
             a.priced_records, a.records, b.priced_records, b.records
@@ -157,14 +200,20 @@ fn metric_view(
     }
     let issue = if !problem.is_empty() {
         problem
-    } else if shown.records != a.records || metric.value(shown) != now {
+    } else if shown.records != a.records
+        || metric.value(shown) != now
+        || (metric == Metric::Cache && shown.cache_sample != a.cache_sample)
+    {
         "本期有截止时间以后的记录"
     } else if metric == Metric::Tokens && (a.incomplete || b.incomplete) {
         "部分记录的 Token 计数不完整"
     } else if metric == Metric::Cost
         && (a.priced_records < a.records || b.priced_records < b.records)
     {
+        result.unpriced = true;
         "部分记录未计价，仅列已计价小计"
+    } else if metric == Metric::Cache && (now.is_none() || old.is_none()) {
+        "本期或上期没有有效缓存样本"
     } else if now.is_none() || old.is_none() {
         "暂无可比数据"
     } else {
@@ -183,6 +232,20 @@ fn metric_view(
     }
     let now = now.unwrap();
     let old = old.unwrap();
+    if metric == Metric::Cache {
+        result.summary = delta(metric, now, old).into();
+        result.models = list(rate_changes(
+            &pair.current.models,
+            &pair.previous.models,
+            true,
+        ));
+        result.sources = list(rate_changes(
+            &pair.current.sources,
+            &pair.previous.sources,
+            false,
+        ));
+        return result;
+    }
     let models = contributors(
         metric,
         &pair.current.models,
@@ -206,6 +269,47 @@ fn metric_view(
         result.reason = "分组数据无法与总量核对".into();
     }
     result
+}
+
+// Rates are non-additive. Compare only groups sampled in both periods
+// and never add their percentage point changes into an "other" row.
+fn rate_changes(current: &[Breakdown], previous: &[Breakdown], models: bool) -> Vec<ChangeItem> {
+    let previous: BTreeMap<_, _> = previous
+        .iter()
+        .filter_map(|r| Some((r.name.as_str(), Metric::Cache.value(&r.totals)?)))
+        .collect();
+    let mut changes: Vec<_> = current
+        .iter()
+        .filter_map(|r| {
+            let name = r.name.as_str();
+            let a = Metric::Cache.value(&r.totals)?;
+            let b = *previous.get(name)?;
+            (a != b).then_some((name, a, b))
+        })
+        .collect();
+    changes.sort_unstable_by_key(|&(name, a, b)| (std::cmp::Reverse(a.abs_diff(b)), name));
+    changes
+        .into_iter()
+        .take(5)
+        .map(|(name, a, b)| {
+            let change = delta(Metric::Cache, a, b);
+            ChangeItem {
+                key: name.into(),
+                title: (if models {
+                    model_name(name)
+                } else {
+                    app_label(name)
+                })
+                .into(),
+                current: rate_text(a).into(),
+                previous: rate_text(b).into(),
+                change: change.as_str().into(),
+                brief: change.into(),
+                increase: a > b,
+                can_browse: true,
+            }
+        })
+        .collect()
 }
 
 fn contributors(
@@ -288,17 +392,82 @@ mod tests {
             name: "claude".into(),
             totals: Totals::default(),
         });
-        assert!(!source_warning(&pair, |s| s == Source::Claude));
+        let good = || SourceSync {
+            found: true,
+            files: 1,
+            paths: Vec::new(),
+            checked_at: 1,
+            last_success_at: Some(1),
+            compressed_files: 0,
+            skipped: 0,
+            io_errors: 0,
+            conflicts: 0,
+        };
+        assert!(source_warning(&pair, |s| (s == Source::Claude).then(good)).is_none());
         pair.previous.sources.push(Breakdown {
             name: "gemini".into(),
             totals: Totals::default(),
         });
-        assert!(source_warning(&pair, |s| s == Source::Claude));
-        assert!(!source_warning(&pair, |s| matches!(
-            s,
-            Source::Claude | Source::Gemini
-        )));
+        let (index, reason) = source_warning(&pair, |s| (s == Source::Claude).then(good)).unwrap();
+        assert_eq!(Source::ALL[index], Source::Gemini);
+        assert!(reason.contains("Gemini"));
+        assert!(
+            source_warning(&pair, |s| matches!(s, Source::Claude | Source::Gemini)
+                .then(good))
+            .is_none()
+        );
+        let (_, reason) = source_warning(&pair, |_| {
+            Some(SourceSync {
+                skipped: 53,
+                ..good()
+            })
+        })
+        .unwrap();
+        assert!(reason.contains("跳过 53 条"));
     }
+    #[test]
+    fn rates_use_paired_totals_and_percentage_points_without_adding_subgroups() {
+        use crate::domain::CacheSample;
+        use slint::Model;
+        let totals = |read, input| Totals {
+            records: 3,
+            cache_sample: CacheSample {
+                input,
+                read,
+                records: 2,
+            },
+            ..Default::default()
+        };
+        let row = |name: &str, read, input| Breakdown {
+            name: name.into(),
+            totals: totals(read, input),
+        };
+        let mut pair = PeriodComparison {
+            status: ComparisonStatus::Ready,
+            current: ComparisonPeriod {
+                totals: totals(90, 110),
+                models: vec![row("a", 90, 100), row("b", 0, 10), row("c", 0, 0)],
+                ..Default::default()
+            },
+            previous: ComparisonPeriod {
+                totals: totals(55, 110),
+                models: vec![row("a", 50, 100), row("b", 5, 10)],
+                ..Default::default()
+            },
+        };
+        let compare = |p: &PeriodComparison| metric_view(p, Metric::Cache, "", &p.current.totals);
+        let change = compare(&pair);
+        assert_eq!(change.value, "81.8%");
+        assert_eq!(change.summary, "+31.8 个百分点");
+        assert_eq!(change.models.row_count(), 2);
+        assert_eq!(change.models.row_data(0).unwrap().change, "−50.0 个百分点");
+        assert_eq!(change.models.row_data(1).unwrap().change, "+40.0 个百分点");
+        pair.previous.totals.cache_sample = CacheSample::default();
+        assert!(!compare(&pair).reason.is_empty());
+        assert_eq!(compare(&pair).baseline, "—");
+        assert_eq!(delta(Metric::Cache, FULL_RATE / 2, 0), "+50.0 个百分点");
+    }
+
     #[test]
     fn zero_is_distinct_from_missing_and_unpriced_values_hide_only_cost_delta() {
         assert_eq!(delta(Metric::Tokens, 0, 0), "持平");

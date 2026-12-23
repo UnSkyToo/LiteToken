@@ -103,6 +103,84 @@ fn escape_formula_prefixes_even_after_whitespace_or_byte_order_mark() {
 }
 
 #[test]
+fn hourly_export_matches_local_pages_in_a_fractional_time_zone() {
+    use crate::domain::{UsagePosition, UsageSort};
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let zone = FixedOffset::west_opt(3 * 3600 + 1800).unwrap();
+    let start = zone.with_ymd_and_hms(2024, 2, 29, 23, 0, 0).unwrap();
+    let day = start.date_naive();
+    let q = Query {
+        start: Some(day),
+        end: Some(day),
+        ..Default::default()
+    };
+    let samples: Vec<_> = [
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1800, 3599, 3600, 86400,
+    ]
+    .into_iter()
+    .map(|offset| event(start.timestamp() + offset))
+    .collect();
+    write(&mut store, &samples);
+    store.refresh_rollups().unwrap();
+    for sort in [UsageSort::Time, UsageSort::Tokens, UsageSort::Cost] {
+        let options = UsageOptions {
+            local_hour: Some(23),
+            sort,
+            unpriced_only: false,
+        };
+        let page = |position| {
+            crate::store::details::page(&store.connection, &q, &zone, options, &position, false)
+                .unwrap()
+        };
+        let first = page(UsagePosition::First);
+        assert!(first.has_next);
+        let second = page(UsagePosition::Next(
+            first.rows.last().unwrap().cursor.clone(),
+        ));
+        assert!(!second.has_next && second.has_previous);
+        let back = page(UsagePosition::Previous(second.rows[0].cursor.clone()));
+        assert_eq!(back.rows[0].cursor, first.rows[0].cursor);
+        let mut stamps: Vec<_> = first
+            .rows
+            .iter()
+            .chain(&second.rows)
+            .map(|r| r.cursor.timestamp)
+            .collect();
+        stamps.sort_unstable();
+        assert_eq!(
+            stamps,
+            samples[1..16]
+                .iter()
+                .map(|e| e.timestamp)
+                .collect::<Vec<_>>()
+        );
+        let mut buf = Vec::new();
+        assert_eq!(
+            stream(&store.connection, &q, false, Some(options), &zone, &mut buf).unwrap(),
+            15
+        );
+        let csv = String::from_utf8(buf).unwrap();
+        assert!(csv.lines().skip(1).all(|r| r.contains(",23:")));
+        let only = UsageOptions {
+            unpriced_only: true,
+            ..options
+        };
+        assert_eq!(
+            stream(
+                &store.connection,
+                &q,
+                false,
+                Some(only),
+                &zone,
+                &mut Vec::new()
+            )
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
 fn summary_uses_local_day_boundaries_and_expected_review_policy() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let zone = FixedOffset::east_opt(5 * 3600 + 45 * 60).unwrap();
@@ -195,7 +273,7 @@ fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
             &store.connection,
             &query,
             false,
-            Some(false),
+            Some(UsageOptions::default()),
             &Utc,
             &mut buf
         )
@@ -227,7 +305,15 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
     let path = file.path().to_owned();
     let query = Query::default();
     assert_eq!(
-        stream(&tx, &query, false, Some(false), &Utc, &mut file).unwrap(),
+        stream(
+            &tx,
+            &query,
+            false,
+            Some(UsageOptions::default()),
+            &Utc,
+            &mut file
+        )
+        .unwrap(),
         1
     );
     tx.commit().unwrap();

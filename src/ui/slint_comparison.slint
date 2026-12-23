@@ -10,12 +10,13 @@ export struct ChangeItem {
 }
 
 export struct ChangeMetric {
-    summary: string, value: string, baseline: string, reason: string, coverage: string,
+    unpriced: bool, summary: string, value: string, baseline: string, reason: string, coverage: string,
     models: [ChangeItem], sources: [ChangeItem],
 }
 
 export struct ChangeView {
     scope: string, current: string, previous: string, tokens: ChangeMetric, records: ChangeMetric, cost: ChangeMetric,
+    cache: ChangeMetric, sync-issue: bool, sync-tool: int,
 }
 
 export component CompareLink inherits PressTarget {
@@ -23,6 +24,7 @@ export component CompareLink inherits PressTarget {
     in property <string> title;
     in property <string> description;
     in property <bool> by-model;
+    in property <bool> rate;
     in property <bool> pending;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <bool> comparable: root.available && root.metric.reason == "";
@@ -48,7 +50,7 @@ export component CompareLink inherits PressTarget {
         detail := Label {
             horizontal-stretch: 0;
             text: root.has-change ? (root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
-                : root.comparable ? "各项与上期持平" : root.metric.reason;
+                : root.comparable ? (root.rate ? "没有可对比的分组变化" : "各项与上期持平") : root.metric.reason;
             font-size: 12px; color: Appearance.muted;
         }
         delta := Label {
@@ -57,7 +59,7 @@ export component CompareLink inherits PressTarget {
         }
         Rectangle { horizontal-stretch: 1; }
         link := Label {
-            text: !root.available ? "" : root.comparable ? "查看变化来源  ›" : "查看对比详情  ›";
+            text: !root.available ? "" : root.comparable && !root.rate ? "查看变化来源  ›" : "查看对比详情  ›";
             font-size: 12px; color: Appearance.accent; font-weight: 600;
         }
     }
@@ -67,7 +69,8 @@ export component ComparisonPanel inherits Sheet {
     in property <ChangeView> view;
     in-out property <Metric> selected;
     in-out property <bool> by-model;
-    private property <ChangeMetric> metric: root.selected == Metric.cost ? root.view.cost
+    private property <bool> rate: root.selected == Metric.cache;
+    private property <ChangeMetric> metric: root.rate ? root.view.cache : root.selected == Metric.cost ? root.view.cost
         : root.selected == Metric.records ? root.view.records : root.view.tokens;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <int> expanded: -1;
@@ -79,10 +82,11 @@ export component ComparisonPanel inherits Sheet {
     HorizontalLayout {
         height: 32px; spacing: 14px;
         SegmentGroup {
-            width: 184px;
+            width: 260px;
             Choice { text: "Token"; selected: root.selected == Metric.tokens; chosen => { root.selected = Metric.tokens; } }
             Choice { text: "记录"; selected: root.selected == Metric.records; chosen => { root.selected = Metric.records; } }
             Choice { text: "费用"; selected: root.selected == Metric.cost; chosen => { root.selected = Metric.cost; } }
+            Choice { text: "命中率"; min-width: 66px; selected: root.rate; chosen => { root.selected = Metric.cache; } }
         }
         Label {
             horizontal-stretch: 1; horizontal-alignment: right;
@@ -93,11 +97,11 @@ export component ComparisonPanel inherits Sheet {
     SummaryBand {
         height: 92px;
         SummaryValue {
-            caption: root.selected == Metric.cost ? "上期已计价 · USD" : root.selected == Metric.records ? "上期记录数" : "上期 Token";
+            caption: root.rate ? "上期缓存命中率" : root.selected == Metric.cost ? "上期已计价 · USD" : root.selected == Metric.records ? "上期记录数" : "上期 Token";
             value: root.metric.baseline; note: root.view.previous;
         }
         SummaryValue {
-            caption: root.selected == Metric.cost ? "本期已计价 · USD" : root.selected == Metric.records ? "本期记录数" : "本期 Token";
+            caption: root.rate ? "本期缓存命中率" : root.selected == Metric.cost ? "本期已计价 · USD" : root.selected == Metric.records ? "本期记录数" : "本期 Token";
             value: root.metric.value; note: root.view.current; emphasize: true;
         }
     }
@@ -107,8 +111,8 @@ export component ComparisonPanel inherits Sheet {
     }
     if root.metric.reason == "" : HorizontalLayout {
         height: 30px; spacing: 8px;
-        Label { text: "变化来源"; font-weight: 600; }
-        Caption { text: "按变化量绝对值排序"; horizontal-stretch: 1; }
+        Label { text: root.rate ? "命中率变化" : "变化来源"; font-weight: 600; }
+        Caption { text: root.rate ? "仅比较两期都有样本的分组，按变化幅度取前五" : "按变化量绝对值排序"; horizontal-stretch: 1; }
         SegmentGroup {
             width: 104px;
             Choice { text: "模型"; selected: root.by-model; chosen => { root.by-model = true; } }
@@ -178,7 +182,7 @@ export component ComparisonPanel inherits Sheet {
     }
     if root.metric.reason != "" || root.rows.length == 0 : Label {
         vertical-stretch: 1;
-        text: root.metric.reason != "" ? root.metric.reason : "各项用量均与上期相同";
+        text: root.metric.reason != "" ? root.metric.reason : root.rate ? "没有两期均有样本且命中率发生变化的分组" : "各项用量均与上期相同";
         color: Appearance.muted; wrap: word-wrap; horizontal-alignment: center;
     }
 }

@@ -57,6 +57,7 @@ fn detail_latency() {
         ] {
             let reader = ReportReader::open(&path).unwrap();
             let options = UsageOptions {
+                local_hour: None,
                 sort,
                 unpriced_only,
             };

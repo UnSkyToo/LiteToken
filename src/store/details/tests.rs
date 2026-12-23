@@ -7,11 +7,13 @@ use super::*;
 use crate::store::{ReportReader, Store, read::event_usage};
 
 const TOKENS: UsageOptions = UsageOptions {
+    local_hour: None,
     sort: UsageSort::Tokens,
     unpriced_only: false,
 };
 
 const COST: UsageOptions = UsageOptions {
+    local_hour: None,
     sort: UsageSort::Cost,
     unpriced_only: false,
 };
@@ -205,6 +207,7 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_and_policy_switches
                             &tz,
                             UsageOptions {
                                 unpriced_only,
+                                local_hour: None,
                                 sort,
                             },
                             &pos,
@@ -574,6 +577,7 @@ fn cross_page_corrections_require_a_new_report_and_preserve_all_24_events() {
             .usage_page(
                 &all,
                 UsageOptions {
+                    local_hour: None,
                     sort,
                     unpriced_only: false,
                 },

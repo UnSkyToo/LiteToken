@@ -345,14 +345,18 @@ fn read_range(
     if should_yield() {
         return Ok(None);
     }
-    let mut hourly = Vec::new();
+    // Populate clock slots from the same filtered snapshot as the comparison.
+    // The previous period is excluded by in_range below before accumulating.
+    let by_hour =
+        !matches!(mode, ReportMode::Standard) && query.start.is_some() && query.start == query.end;
+    let mut hourly = if by_hour {
+        vec![Totals::default(); 24]
+    } else {
+        Vec::new()
+    };
     let mut comparison = match mode {
-        ReportMode::Standard => None,
+        ReportMode::Standard | ReportMode::Tray => None,
         ReportMode::Compare(now) => Some(Windows::new(query, timezone, now)),
-        ReportMode::Tray => {
-            hourly.resize(24, Totals::default());
-            None
-        }
     };
     let mut windows = comparison.as_mut().and_then(|result| result.as_mut().ok());
     let extended;
@@ -371,7 +375,6 @@ fn read_range(
         return Ok(None);
     }
     let mut result = ReportBuilder::new(codex_review_luna);
-    let by_hour = !hourly.is_empty();
     let include = |date, timestamp, app: &str, model: &str, totals: &Totals, review| {
         if let Some(pair) = &mut windows {
             pair.add(date, timestamp, app, model, totals);
@@ -589,6 +592,19 @@ pub(super) fn timestamp_bounds(query: &Query) -> (i64, i64) {
     (earliest, latest)
 }
 
+// A local hour can be split across UTC hours, repeated, or skipped altogether.
+// Use the same local civil time for the on-screen page and every exported row.
+pub(super) fn detail_time(
+    timezone: &impl TimeZone,
+    timestamp: i64,
+    query: &Query,
+    hour: Option<u32>,
+) -> Option<(NaiveDate, chrono::FixedOffset)> {
+    let (local, offset) = local_clock(timezone, timestamp)?;
+    (in_range(query, local.date()) && hour.is_none_or(|h| h == local.hour()))
+        .then_some((local.date(), offset))
+}
+
 pub(super) fn local_date(timezone: &impl TimeZone, timestamp: i64) -> Option<NaiveDate> {
     local_date_and_offset(timezone, timestamp).map(|(day, _)| day)
 }
@@ -597,10 +613,14 @@ pub(super) fn local_date_and_offset(
     timezone: &impl TimeZone,
     timestamp: i64,
 ) -> Option<(NaiveDate, chrono::FixedOffset)> {
+    local_clock(timezone, timestamp).map(|(local, offset)| (local.date(), offset))
+}
+
+fn local_clock(
+    timezone: &impl TimeZone,
+    timestamp: i64,
+) -> Option<(NaiveDateTime, chrono::FixedOffset)> {
     let instant = timezone.timestamp_opt(timestamp, 0).single()?;
     let offset = instant.offset().fix();
-    Some((
-        instant.naive_utc().checked_add_offset(offset)?.date(),
-        offset,
-    ))
+    Some((instant.naive_utc().checked_add_offset(offset)?, offset))
 }

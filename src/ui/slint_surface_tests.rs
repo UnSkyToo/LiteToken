@@ -40,6 +40,338 @@ fn app(width: u32, height: u32) -> Overview {
 }
 
 #[test]
+fn overview_context_help_waits_for_hover_and_disappears_on_exit() {
+    use slint::platform::{Platform, WindowAdapter, update_timers_and_animations};
+
+    struct Clock(Rc<Cell<u64>>);
+    impl Platform for Clock {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            OffscreenPlatform.create_window_adapter()
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            Duration::from_millis(self.0.get())
+        }
+    }
+    let time = Rc::new(Cell::new(0));
+    set_platform(Box::new(Clock(time.clone()))).unwrap();
+    let panel = Overview::new().unwrap();
+    let w = panel.window();
+    w.set_size(PhysicalSize::new(1120, 664));
+    w.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    panel.set_data(OverviewData {
+        summary: large_summary(),
+        ..Default::default()
+    });
+    let frame = || {
+        update_timers_and_animations();
+        w.take_snapshot().unwrap()
+    };
+    let rest = frame();
+    for (x, name) in [(130., "fee-help"), (930., "cache-help")] {
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, 129.),
+        });
+        let hovered = frame();
+        time.set(time.get() + 500);
+        let explanation = frame();
+        assert!(hovered.as_bytes() != explanation.as_bytes());
+        capture_window(w, name);
+        w.dispatch_event(WindowEvent::PointerExited);
+        assert!(frame().as_bytes() == rest.as_bytes());
+    }
+}
+
+#[test]
+fn dense_cache_columns_use_weighted_inputs_before_rounding() {
+    use crate::domain::{CacheSample, Period, Report, Totals};
+    use slint::Model;
+
+    let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut main = Main::new();
+    main.set_metric(Metric::Cache);
+    let values = [(0, 100, 90), (1, 900, 0), (59, 10, 10)];
+    let series = values
+        .into_iter()
+        .map(|(offset, input, read)| Period {
+            date: start + Days::new(offset),
+            totals: Totals {
+                records: 1,
+                cache_sample: CacheSample {
+                    records: 1,
+                    input,
+                    read,
+                },
+                ..Default::default()
+            },
+        })
+        .collect();
+    main.apply_report(
+        Query {
+            start: Some(start),
+            end: Some(start + Days::new(59)),
+            ..Default::default()
+        },
+        Box::new(Report {
+            series,
+            ..Default::default()
+        }),
+        Default::default(),
+    );
+    let mut view = OverviewData::default();
+    fill_plot(&mut view, &main);
+    assert_eq!(view.bars.row_count(), 58);
+    // The first two days share a column. 90 / 1,000 is 9%, not the mean of 90% and 0%.
+    let first = view.bars.row_data(0).unwrap();
+    assert!(first.detail.contains("9.0%"));
+    assert_eq!(first.ratio, 0.09);
+    assert_eq!(first.end_day - first.start_day, 1);
+    assert!(view.bars.row_data(57).unwrap().selected);
+}
+
+#[test]
+fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
+    use crate::domain::{Breakdown, CacheSample, Period, Report, Totals};
+    use slint::Model;
+    let app = app(1120, 664);
+    let w = app.window();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+    let point = |count: u64, percent: Option<u64>| {
+        let input = 40_000 * count;
+        let read = percent.map(|p| input * p / 100);
+        Totals {
+            records: count,
+            priced_records: count,
+            estimated_usd: Some(u128::from(count) * crate::pricing::UNITS_PER_USD / 100),
+            input: Some(input),
+            fresh_input: Some(input - read.unwrap_or_default()),
+            cache_read: read,
+            cache_write: Some(0),
+            output: Some(count * 500),
+            total: Some(input + count * 500),
+            cache_sample: read
+                .map(|read| CacheSample {
+                    records: count,
+                    input: input.into(),
+                    read: read.into(),
+                })
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    };
+    let weights = [
+        0, 0, 5, 0, 0, 0, 0, 24, 41, 72, 54, 86, 64, 37, 90, 125, 186, 87, 53, 29, 18, 0, 0, 0,
+    ];
+    let rates = [Some(94), Some(73), Some(45), Some(0), None];
+    let group = [
+        0, 0, 3, 0, 0, 0, 0, 2, 1, 0, 1, 0, 0, 2, 1, 0, 0, 1, 0, 4, 1, 0, 0, 0,
+    ];
+    let hours: Vec<_> = weights
+        .iter()
+        .zip(group)
+        .map(|(&n, i)| point(n, rates[i]))
+        .collect();
+    let series: Vec<_> = hours
+        .iter()
+        .map(|t| Period {
+            date: day,
+            totals: t.clone(),
+        })
+        .collect();
+    let totals = period_buckets(&series, GroupBy::Day, (Some(day), Some(day)), 1)
+        .pop()
+        .unwrap()
+        .unwrap()
+        .totals;
+    let models = [
+        "gpt-5.4",
+        "claude-sonnet-4-6",
+        "gemini-3-pro",
+        "deepseek-v3.2",
+        "local-model",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, name)| Breakdown {
+        name: name.into(),
+        totals: point(
+            weights
+                .iter()
+                .zip(group)
+                .filter(|(_, g)| *g == i)
+                .map(|(n, _)| *n)
+                .sum(),
+            rates[i],
+        ),
+    })
+    .collect();
+    let daily = vec![Period {
+        date: day,
+        totals: totals.clone(),
+    }];
+    let mut main = Main::new();
+    main.apply_report(
+        Query {
+            start: Some(day),
+            end: Some(day),
+            ..Default::default()
+        },
+        Box::new(Report {
+            totals,
+            daily: daily.clone(),
+            series: daily,
+            models,
+            hourly: hours,
+            ..Default::default()
+        }),
+        Default::default(),
+    );
+    let mut data = app.get_data();
+    data.period = 0;
+    data.range_caption = "2026-12-23".into();
+    data.status = "最近检查 12-23 20:35 · 数据覆盖 2026-12-23".into();
+    data.today_note = "今日截至 20:35".into();
+    data.summary = usage_summary(main.displayed_report().map(|r| &r.totals));
+    data.comparison.scope = "全部工具  /  全部模型".into();
+    data.comparison.previous = "2026-12-22 00:00  –  2026-12-22 20:35".into();
+    data.comparison.current = "2026-12-23 00:00  –  2026-12-23 20:35".into();
+    data.comparison.cache = ChangeMetric {
+        value: data.summary.cache_rate.clone(),
+        baseline: "79.7%".into(),
+        summary: "+4.2 个百分点".into(),
+        coverage: "有效缓存样本  本期 942/971 条  ·  上期 850/889 条".into(),
+        models: list(vec![ChangeItem {
+            title: "gpt-5.4".into(),
+            key: "gpt-5.4".into(),
+            previous: "85.9%".into(),
+            current: "94.0%".into(),
+            change: "+8.1 个百分点".into(),
+            brief: "+8.1 个百分点".into(),
+            can_browse: true,
+            increase: true,
+        }]),
+        ..Default::default()
+    };
+    for metric in [Metric::Cost, Metric::Records, Metric::Tokens, Metric::Cache] {
+        main.set_metric(metric);
+        data.metric = metric;
+        data.unit = metric.unit().into();
+        fill_plot(&mut data, &main);
+        fill_ranking(&mut data, &main, app.get_rank_capacity());
+        assert!(data.hourly && data.has_hours);
+        assert_eq!(data.bars.row_count(), 24);
+        assert!(!data.bars.row_data(0).unwrap().present);
+        assert!(
+            data.bars
+                .row_data(16)
+                .unwrap()
+                .detail
+                .starts_with("16:00 – 17:00")
+        );
+    }
+    assert_eq!(data.axis_peak, "100%");
+    assert_eq!(data.axis_middle, "50%");
+    assert_eq!(data.ranks.row_data(0).unwrap().primary, "94.0%");
+    assert_eq!(data.ranks.row_data(3).unwrap().primary, "0.0%");
+    assert_eq!(data.ranks.row_data(4).unwrap().primary, "—");
+    assert!(data.bars.row_data(2).unwrap().detail.contains("0.0%"));
+    assert!(data.bars.row_data(19).unwrap().unavailable);
+    assert!(!data.bars.row_data(2).unwrap().unavailable);
+    app.set_data(data.clone());
+    let selected = Rc::new(Cell::new(-2));
+    let out = selected.clone();
+    app.on_drill_hour(move |hour| out.set(hour));
+    let out = selected.clone();
+    app.on_select_group(move |group| out.set(group));
+    capture_window(w, "cache-hours");
+    press(w, 1024., 222.);
+    assert!(app.get_comparison_open());
+    capture_window(w, "cache-comparison");
+    assert!(app.invoke_dismiss_dialog());
+    w.dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(512., 370.),
+    });
+    capture_window(w, "cache-hour-tip");
+    press(w, 512., 370.);
+    assert_eq!(selected.replace(-2), 16);
+    press(w, 118., 370.);
+    assert_eq!(selected.get(), -2);
+    press(w, 431., 268.);
+    assert_eq!(selected.replace(-2), -1);
+    press(w, 485., 268.);
+    assert_eq!(selected.replace(-2), 0);
+    main.prefer_hours = false;
+    fill_plot(&mut data, &main);
+    assert!(!data.hourly);
+    assert_eq!(data.bars.row_count(), 1);
+    assert!(
+        data.bars
+            .row_data(0)
+            .unwrap()
+            .detail
+            .contains(data.summary.cache_rate.as_str())
+    );
+    main.prefer_hours = true;
+    fill_plot(&mut data, &main);
+    w.dispatch_event(WindowEvent::PointerExited);
+    app.global::<Appearance>().set_dark(true);
+    app.set_data(data.clone());
+    capture_window(w, "cache-dark");
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "cache-narrow");
+    data.calendar = true;
+    fill_calendar(&mut data, &main);
+    assert!(
+        data.days
+            .row_data(22)
+            .unwrap()
+            .detail
+            .contains(data.summary.cache_rate.as_str())
+    );
+}
+
+#[test]
+fn comparison_remedies_keep_the_original_comparison_available() {
+    let app = app(1120, 664);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.comparison.sync_issue = true;
+    data.comparison.sync_tool = 2;
+    data.comparison.tokens = ChangeMetric {
+        summary: "暂无法比较".into(),
+        reason: "OpenCode · 同步跳过 53 条记录".into(),
+        ..Default::default()
+    };
+    let opened = Rc::new(Cell::new(false));
+    let out = opened.clone();
+    app.on_sync_details(move || out.set(true));
+    let selected = Rc::new(Cell::new(-1));
+    let out = selected.clone();
+    app.on_select_sync_tool(move |i| out.set(i));
+    app.set_data(data.clone());
+    capture_window(w, "sync-issue");
+    press(w, 1060., 221.);
+    assert!(opened.get() && selected.get() == 2);
+    assert!(!app.get_comparison_open());
+    press(w, 959., 221.);
+    assert!(app.get_comparison_open());
+    app.set_comparison_open(false);
+    data.metric = Metric::Cost;
+    data.comparison.sync_issue = false;
+    data.comparison.cost = ChangeMetric {
+        unpriced: true,
+        summary: "暂无法比较".into(),
+        reason: "部分记录未计价，仅列已计价小计".into(),
+        ..Default::default()
+    };
+    app.set_data(data);
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "pricing-issue");
+    press(w, 622., 243.);
+    assert!(app.get_fees_open());
+}
+
+#[test]
 fn overview_filters_still_open_and_accept_keyboard_selection() {
     let app = app(1120, 664);
     let w = app.window();
@@ -100,6 +432,7 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
                 let date = NaiveDate::from_ymd_opt(2026, 12, 15 + index as u32).unwrap();
                 PlotBar {
                     present: true,
+                    unavailable: false,
                     selected: n == 520,
                     label: period_label(date, GroupBy::Day).into(),
                     detail: format!("{date} · {:.1}亿 Token", n as f32 / 10.).into(),
@@ -134,6 +467,7 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
             Metric::Cost => 21,
             Metric::Records => 22,
             Metric::Tokens => 23,
+            Metric::Cache => 24,
         });
     });
     let out = action.clone();
@@ -158,7 +492,7 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
         });
         capture_window(w, name);
         check(401., 351., 18);
-        for (x, expected) in [(84., 21), (408., 22), (650., 23), (930., -1)] {
+        for (x, expected) in [(84., 21), (408., 22), (650., 23), (930., 24)] {
             check(x, 153., expected);
         }
         for (i, x) in [49., 111., 179., 245., 318.].into_iter().enumerate() {
@@ -201,7 +535,7 @@ fn narrow_cards_keep_the_fee_button_and_metric_targets_separate() {
         (74., Some(Metric::Cost)),
         (242., Some(Metric::Records)),
         (392., Some(Metric::Tokens)),
-        (574., None),
+        (574., Some(Metric::Cache)),
     ] {
         press(window, x, 178.);
         assert_eq!(selected.take(), expected);
@@ -760,6 +1094,7 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
             Metric::Tokens => 4,
             Metric::Records => 5,
             Metric::Cost => 6,
+            Metric::Cache => panic!("tray cache card must remain read-only"),
         })
     });
     let out = pressed.clone();

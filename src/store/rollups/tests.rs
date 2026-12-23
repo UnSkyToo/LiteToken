@@ -67,6 +67,19 @@ fn tray_local_hours_match_the_day_before_and_after_maintenance() {
                     report_snapshot(&store.connection, &q, &tz, luna, ReportMode::Tray, || false)
                         .unwrap()
                         .unwrap();
+                let (_, main) = report_snapshot(
+                    &store.connection,
+                    &q,
+                    &tz,
+                    luna,
+                    ReportMode::Compare(day.and_hms_opt(14, 20, 0).unwrap()),
+                    || false,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(main.hourly, tray.hourly);
+                assert_eq!(main.totals, tray.totals);
+                assert_eq!(main.comparison.unwrap().current.totals.records, 3);
                 let plain = report_in_timezone(&store.connection, &q, &tz, luna).unwrap();
                 assert!(plain.hourly.is_empty());
                 assert_eq!(tray.totals, plain.totals);

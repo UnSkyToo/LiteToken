@@ -906,7 +906,7 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
             destination: csv.clone(),
             query: q.clone(),
             version,
-            unpriced_only: Some(false),
+            options: Some(Default::default()),
         })
         .unwrap();
     let Update::DataFinished(result) = receive(&backend) else {

@@ -176,6 +176,8 @@ pub enum UsageSort {
 pub struct UsageOptions {
     pub sort: UsageSort,
     pub unpriced_only: bool,
+    /// Local wall-clock hour (0..=23) for a drill-down, including both folds.
+    pub local_hour: Option<u32>,
 }
 
 /// Opaque identity of the committed usage and pricing policy used for a read.
@@ -346,8 +348,7 @@ pub struct FeeGap {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Report {
     pub totals: Totals,
-    /// Local clock hours 0..23 for a single-day tray query. Empty when a
-    /// saved daily total cannot be placed in an hour.
+    /// Local clock hours 0..23 in a single-day tray or overview report.
     pub hourly: Vec<Totals>,
     pub series: Vec<Period>,
     pub daily: Vec<Period>,

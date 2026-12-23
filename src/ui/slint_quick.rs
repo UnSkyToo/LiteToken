@@ -343,7 +343,7 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds) {
                     return QuickBar::default();
                 };
                 let date = if data.hourly {
-                    format!("{index:02}:00 – {:02}:00", index + 1)
+                    super::view::hour_label(index as u32)
                 } else {
                     bar.date_label()
                 };

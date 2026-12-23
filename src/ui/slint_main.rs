@@ -23,8 +23,8 @@ use crate::domain::{Source, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
-    TrendBar, cache_hit_rate, date_text, empty_trend, format_count, model_name, period_label,
-    review_price_note, token_count, usage_summary,
+    FULL_RATE, TrendBar, cache_hit_rate, date_text, empty_trend, format_count, hour_label,
+    model_name, period_label, review_price_note, sample_count, token_count, usage_summary,
 };
 use super::win32::{
     WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
@@ -193,8 +193,12 @@ fn hook_controls(window: &Overview) {
         }))
     });
     window.on_select_group(|index| {
-        if let Some(&group) = [GroupBy::Day, GroupBy::Week, GroupBy::Month].get(index as usize) {
-            dispatch(Action::Group(group));
+        if index == -1 {
+            dispatch(Action::Group(None));
+        } else if let Some(&group) =
+            [GroupBy::Day, GroupBy::Week, GroupBy::Month].get(index as usize)
+        {
+            dispatch(Action::Group(Some(group)));
         }
     });
     window.on_calendar_step(|delta| {
@@ -211,6 +215,7 @@ fn hook_controls(window: &Overview) {
     });
     window.on_show_usage(usage_details::open);
     window.on_drill_usage(usage_details::drill);
+    window.on_drill_hour(usage_details::drill_hour);
     window.on_close_usage(usage_details::close);
     window.on_select_ranking(|models| {
         dispatch(Action::Rank(if models {
@@ -553,6 +558,24 @@ fn snapshot(
     } else if main.surface.failed() && report.is_some() {
         state.range_caption = format!("{} · 上次结果", state.range_caption).into();
     }
+    if report
+        .and_then(|r| r.daily.last())
+        .is_some_and(|p| p.date == today())
+    {
+        state.today_note = match &ui.sync {
+            SyncStatus::Finished(summary) => {
+                chrono::DateTime::from_timestamp(summary.checked_at, 0)
+                    .map(|utc| utc.with_timezone(&chrono::Local))
+                    .filter(|t| t.date_naive() == today())
+                    .map_or_else(
+                        || "今日未结束".to_owned(),
+                        |t| format!("今日截至 {}", t.format("%H:%M")),
+                    )
+            }
+            _ => "今日未结束".to_owned(),
+        }
+        .into();
+    }
     if state.calendar {
         fill_calendar(&mut state, main);
     } else {
@@ -699,9 +722,11 @@ fn fee_view(
 }
 
 fn fill_plot(state: &mut OverviewData, main: &Main) {
-    let points = main
-        .displayed_report()
-        .map_or(&[][..], |report| &report.series[..]);
+    let report = main.displayed_report();
+    let points = report.map_or(&[][..], |report| &report.series[..]);
+    let hours = report.map_or(&[][..], |report| &report.hourly[..]);
+    state.has_hours = hours.len() == 24;
+    state.hourly = state.has_hours && main.prefer_hours;
     if let Some(reason) = empty_trend(points, main.metric) {
         state.plot_empty = if main.surface.failed() {
             "报表读取失败"
@@ -718,7 +743,21 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
     let (start, end) = bounds;
     let start = group.period_start(start.unwrap_or(points[0].date));
     let end = group.period_start(end.unwrap_or(points[points.len() - 1].date));
-    let columns = period_buckets(points, group, bounds, 58);
+    let columns = if state.hourly {
+        let date = bounds.0.unwrap_or(points[0].date);
+        hours
+            .iter()
+            .map(|totals| {
+                (totals.records > 0).then(|| crate::domain::DateBucket {
+                    start: date,
+                    end: date,
+                    totals: totals.clone(),
+                })
+            })
+            .collect()
+    } else {
+        period_buckets(points, group, bounds, 58)
+    };
     let label_each = columns.len() <= 7;
     let peak = columns
         .iter()
@@ -732,8 +771,17 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
             .and_then(|bucket| main.metric.value(&bucket.totals))
             .is_some_and(|value| value == peak && peak > 0)
     });
-    state.axis_peak = main.metric.tick(peak).into();
-    state.axis_middle = main.metric.tick(peak / 2).into();
+    let scale = if main.metric == Metric::Cache {
+        FULL_RATE
+    } else {
+        peak
+    };
+    state.peak_label = main.metric.tick(peak).into();
+    state.axis_peak = main.metric.tick(scale).into();
+    let middle = main.metric.tick(scale / 2);
+    if middle != main.metric.tick(0) && middle != state.axis_peak.as_str() {
+        state.axis_middle = middle.into();
+    }
     state.axis_zero = main.metric.tick(0).into();
     state.plot_start = period_label(start, group).into();
     state.plot_end = if start == end {
@@ -754,8 +802,22 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
                         value,
                     }
                     .tooltip(main.metric);
+                    let date = if state.hourly {
+                        hour_label(offset as u32)
+                    } else {
+                        date
+                    };
+                    let detail = if main.metric == Metric::Cache && value.is_some() {
+                        format!(
+                            "{detail} · 有效输入 {}",
+                            sample_count(bucket.totals.cache_sample.input)
+                        )
+                    } else {
+                        detail
+                    };
                     return PlotBar {
-                        ratio: (value.unwrap_or(0) as f64 / peak.max(1) as f64) as f32,
+                        unavailable: value.is_none(),
+                        ratio: (value.unwrap_or(0) as f64 / scale.max(1) as f64) as f32,
                         present: true,
                         label: period_label(bucket.start, group).into(),
                         detail: format!("{date} · {detail}").into(),
@@ -817,6 +879,11 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
         .max()
         .unwrap_or(0)
         .max(1);
+    let peak = if main.metric == Metric::Cache {
+        FULL_RATE
+    } else {
+        peak
+    };
     let mut day = month;
     let weekday = month.weekday().num_days_from_monday();
     let mut cells = Vec::with_capacity(31);
@@ -882,6 +949,11 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
         .and_then(|row| main.metric.value(&row.totals))
         .unwrap_or(0)
         .max(1);
+    let peak = if main.metric == Metric::Cache {
+        FULL_RATE
+    } else {
+        peak
+    };
     state.ranks = list(
         rows.into_iter()
             .skip(page * page_size)
@@ -894,7 +966,18 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 };
                 let missing = row.totals.records.saturating_sub(row.totals.priced_records);
                 let usage = token_count(row.totals.total);
-                let note = if missing > 0 && row.totals.priced_records > 0 {
+                let sample = row.totals.cache_sample;
+                let note = if main.metric == Metric::Cache {
+                    if sample.input == 0 {
+                        "无有效缓存样本".to_owned()
+                    } else {
+                        format!(
+                            "有效输入 {} · {} 条",
+                            sample_count(sample.input),
+                            format_count(Some(sample.records))
+                        )
+                    }
+                } else if missing > 0 && row.totals.priced_records > 0 {
                     format!("{} 条未计价", format_count(Some(missing)))
                 } else if main.metric == Metric::Records {
                     format!("{usage} Token")
@@ -923,6 +1006,14 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 let (primary, secondary) = match main.metric {
                     Metric::Tokens => (usage, cost),
                     Metric::Cost => (cost, usage),
+                    Metric::Cache => (
+                        cache_hit_rate(sample).unwrap_or_else(|| "—".into()),
+                        if sample.input > 0 {
+                            format!("命中 {}", sample_count(sample.read))
+                        } else {
+                            String::new()
+                        },
+                    ),
                     Metric::Records => (
                         format!("{} 条", format_count(Some(row.totals.records))),
                         cost,
@@ -1516,7 +1607,7 @@ mod tests {
             (110., Some(Metric::Cost)),
             (400., Some(Metric::Records)),
             (650., Some(Metric::Tokens)),
-            (970., None),
+            (970., Some(Metric::Cache)),
         ] {
             press(window, x, 160.);
             assert_eq!(metric.take(), expected);

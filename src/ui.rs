@@ -78,7 +78,7 @@ enum Action {
     Source(Option<String>),
     Model(Option<String>),
     ToggleRankModel(String),
-    Group(GroupBy),
+    Group(Option<GroupBy>),
     Chart(Chart),
     Metric(Metric),
     Rank(Rank),
@@ -124,6 +124,7 @@ struct Main {
     source: Option<String>,
     model: Option<String>,
     group: GroupBy,
+    prefer_hours: bool,
     chart: Chart,
     metric: Metric,
     rank: Rank,
@@ -142,6 +143,7 @@ impl Main {
             source: None,
             model: None,
             group: GroupBy::Day,
+            prefer_hours: true,
             chart: Chart::Trend,
             metric: Metric::Tokens,
             rank: Rank::Models,
@@ -450,6 +452,7 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
             ui.main.chart = Chart::Trend;
             ui.main.set_metric(metric);
             ui.main.group = GroupBy::Day;
+            ui.main.prefer_hours = true;
             ui.main.calendar_month = None;
             ui.main.usage_details.leave();
             if ui.analysis.take().is_some() {
@@ -818,7 +821,10 @@ fn handle_action(kind: Kind, action: Action) {
         Action::Exit => quit(),
         Action::Range(range) => {
             with_ui(|ui| match kind {
-                Kind::Main => ui.main.range = range,
+                Kind::Main => {
+                    ui.main.prefer_hours = true;
+                    ui.main.range = range;
+                }
                 Kind::Quick => {
                     if ui.quick.range != range {
                         ui.quick.report = None;
@@ -848,8 +854,15 @@ fn handle_action(kind: Kind, action: Action) {
             }
         }
         Action::Group(group) => {
-            with_ui(|ui| ui.main.group = group);
-            request(kind);
+            let reload = with_ui(|ui| {
+                ui.main.prefer_hours = group.is_none();
+                group.is_some_and(|group| std::mem::replace(&mut ui.main.group, group) != group)
+            });
+            if reload == Some(true) {
+                request(kind);
+            } else {
+                refresh(kind);
+            }
         }
         Action::Chart(chart) => {
             change_main_chart(|main| std::mem::replace(&mut main.chart, chart) != chart);

@@ -60,8 +60,39 @@ pub(super) fn usage_summary(totals: Option<&Totals>) -> UsageSummary {
     }
 }
 
+// Keep the ratio unrounded until display. Unlike additive metrics, bucket
+// and group rates must always be derived from their merged input/read sums.
+pub(super) const FULL_RATE: u128 = 1_000_000_000_000;
+
+pub(super) fn rate_value(sample: CacheSample) -> Option<u128> {
+    if sample.input == 0 || sample.read > sample.input {
+        return None;
+    }
+    Some(match sample.read.checked_mul(FULL_RATE) {
+        Some(scaled) => {
+            scaled / sample.input + u128::from(scaled % sample.input >= sample.input.div_ceil(2))
+        }
+        None => ((sample.read as f64 / sample.input as f64) * FULL_RATE as f64).round() as u128,
+    })
+}
+
+pub(super) fn rate_text(value: u128) -> String {
+    format!("{:.1}%", 100.0 * value as f64 / FULL_RATE as f64)
+}
+
 pub(super) fn cache_hit_rate(sample: CacheSample) -> Option<String> {
-    (sample.input > 0).then(|| format!("{:.1}%", sample.read as f64 * 100.0 / sample.input as f64))
+    rate_value(sample).map(rate_text)
+}
+
+pub(super) fn sample_count(n: u128) -> String {
+    match u64::try_from(n) {
+        Ok(count) => token_count(Some(count)),
+        Err(_) => format!("{:.1}万亿", n as f64 / 1e12),
+    }
+}
+
+pub(super) fn hour_label(hour: u32) -> String {
+    format!("{hour:02}:00 – {:02}:00", hour + 1)
 }
 
 pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
@@ -101,6 +132,7 @@ impl Metric {
             Self::Tokens => "Token",
             Self::Records => "条",
             Self::Cost => "USD",
+            Self::Cache => "%",
         }
     }
 
@@ -109,6 +141,7 @@ impl Metric {
             Self::Tokens => totals.total.map(u128::from),
             Self::Records => Some(totals.records.into()),
             Self::Cost => totals.estimated_usd,
+            Self::Cache => rate_value(totals.cache_sample),
         }
     }
 
@@ -121,6 +154,7 @@ impl Metric {
             Self::Tokens => format!("{} Token", token_count(value.map(|v| v as u64))),
             Self::Records => format!("{} 条记录", format_count(value.map(|v| v as u64))),
             Self::Cost => usd(value),
+            Self::Cache => value.map_or_else(|| "无有效样本".into(), rate_text),
         }
     }
 
@@ -128,6 +162,13 @@ impl Metric {
         match self {
             Self::Tokens | Self::Records => token_count(Some(value as u64)),
             Self::Cost => compact_usd(Some(value)),
+            Self::Cache => {
+                if value.is_multiple_of(FULL_RATE / 100) {
+                    format!("{}%", value / (FULL_RATE / 100))
+                } else {
+                    rate_text(value)
+                }
+            }
         }
     }
 }
@@ -205,6 +246,12 @@ impl TrendBar {
 pub(super) fn empty_trend(series: &[Period], metric: Metric) -> Option<&'static str> {
     if series.is_empty() {
         Some("这个范围内暂无用量")
+    } else if metric == Metric::Cache
+        && !series
+            .iter()
+            .any(|point| metric.value(&point.totals).is_some())
+    {
+        Some("这个范围内暂无有效缓存样本")
     } else if metric == Metric::Cost
         && !series
             .iter()

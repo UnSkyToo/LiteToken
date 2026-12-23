@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 
 use super::{ReportReader, read};
 use crate::{
-    domain::{PriceBasis, Query, ReportVersion, Totals},
+    domain::{PriceBasis, Query, ReportVersion, Totals, UsageOptions},
     pricing::UNITS_PER_USD,
     reporting::merge_totals,
 };
@@ -32,6 +32,25 @@ pub fn csv(
     query: &Query,
     expected: ReportVersion,
     unpriced_only: Option<bool>,
+) -> Result<u64, String> {
+    csv_with_options(
+        live_db,
+        destination,
+        query,
+        expected,
+        unpriced_only.map(|unpriced_only| UsageOptions {
+            unpriced_only,
+            ..Default::default()
+        }),
+    )
+}
+
+pub(crate) fn csv_with_options(
+    live_db: &Path,
+    destination: &Path,
+    query: &Query,
+    expected: ReportVersion,
+    options: Option<UsageOptions>,
 ) -> Result<u64, String> {
     if !destination
         .extension()
@@ -63,7 +82,7 @@ pub fn csv(
             &tx,
             query,
             expected.review_luna,
-            unpriced_only,
+            options,
             &Local,
             &mut writer,
         )?;
@@ -109,13 +128,14 @@ fn stream(
     db: &Connection,
     query: &Query,
     review_luna: bool,
-    unpriced_only: Option<bool>,
+    options: Option<UsageOptions>,
     timezone: &impl TimeZone,
     writer: &mut impl Write,
 ) -> Result<u64, String> {
     let mut output = Csv::new(writer, query).map_err(|_| WRITE_ERROR)?;
     let mut days = BTreeMap::<NaiveDate, Groups>::new();
-    let details = unpriced_only.is_some();
+    let details = options.is_some();
+    let options = options.unwrap_or_default();
     // Stream raw events for both modes. Hourly projections omit extended
     // writes and cannot identify the exact offset of each event.
     let mut sql = format!(
@@ -129,8 +149,8 @@ fn stream(
     let mut rows = statement.query(args.as_slice()).map_err(|_| READ_ERROR)?;
     while let Some(row) = rows.next().map_err(|_| READ_ERROR)? {
         let timestamp = row.get(0).map_err(|_| READ_ERROR)?;
-        let Some((date, offset)) = read::local_date_and_offset(timezone, timestamp)
-            .filter(|(date, _)| read::in_range(query, *date))
+        let Some((date, offset)) =
+            read::detail_time(timezone, timestamp, query, options.local_hour)
         else {
             continue;
         };
@@ -140,7 +160,7 @@ fn stream(
         // Native pricing may treat an omitted read as free of cache hits.
         // Keep the observed field separate from that pricing convention.
         totals.cache_read = tokens.cache_read;
-        if unpriced_only == Some(true) && price.amount.is_ok() {
+        if options.unpriced_only && price.amount.is_ok() {
             continue;
         }
         let model = model.unwrap_or_default();

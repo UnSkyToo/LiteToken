@@ -27,11 +27,18 @@ pub(super) struct Details {
 }
 
 impl Details {
-    pub(super) fn export(&self, report: &Query) -> Option<(Query, bool)> {
+    pub(super) fn export(&self, report: &Query) -> Option<(Query, UsageOptions)> {
         if self.open && (self.pending.is_some() || self.waiting_for_sync || self.failed) {
             return None;
         }
-        Some((self.query(report), self.open && self.options.unpriced_only))
+        Some((
+            self.query(report),
+            if self.open {
+                self.options
+            } else {
+                UsageOptions::default()
+            },
+        ))
     }
 
     fn open_at(&mut self, period: Option<(NaiveDate, NaiveDate)>) {
@@ -42,7 +49,10 @@ impl Details {
 
     pub(super) fn leave(&mut self) {
         *self = Self {
-            options: self.options,
+            options: UsageOptions {
+                local_hour: None,
+                ..self.options
+            },
             ..Self::default()
         };
     }
@@ -71,6 +81,7 @@ impl Details {
 
     pub(super) fn clear_period(&mut self) {
         self.period = None;
+        self.options.local_hour = None;
     }
 
     fn begin(&mut self, id: u64, number: usize) {
@@ -228,6 +239,37 @@ pub(super) fn drill(start: i32, end: i32) {
     }
 }
 
+pub(super) fn drill_hour(hour: i32) {
+    let selected = with_ui(|ui| {
+        let main = &mut ui.main;
+        let shown = main.report.as_ref()?;
+        let day = shown.query.start?;
+        if main.surface.load != ReportLoad::Idle
+            || shown.query.end != Some(day)
+            || !main.prefer_hours
+            || !(0..24).contains(&hour)
+            || shown.data.hourly.get(hour as usize)?.records == 0
+        {
+            return None;
+        }
+        main.usage_details.open_at(Some((day, day)));
+        main.usage_details.options.local_hour = Some(hour as u32);
+        Some(())
+    })
+    .flatten();
+    if selected.is_some() {
+        first_page();
+    }
+}
+
+pub(super) fn period_text(dates: super::DateBounds, hour: Option<u32>) -> String {
+    let date = date_text(dates);
+    match hour {
+        Some(h) => format!("{date}  {}", super::view::hour_label(h)),
+        None => date,
+    }
+}
+
 pub(super) fn clear_period() {
     with_ui(|ui| ui.main.usage_details.clear_period());
     first_page();
@@ -354,7 +396,7 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
                 })
                 .collect(),
         ),
-        scope: date_text(dates).into(),
+        scope: period_text(dates, details.options.local_hour).into(),
         filters: format!(
             "{} · {}",
             source.map_or("全部工具", app_label),
@@ -583,8 +625,31 @@ mod tests {
         assert!(details.apply(12, Some(UsagePage::default())));
         assert_eq!(
             details.export(&Query::default()),
-            Some((Query::default(), true))
+            Some((Query::default(), details.options))
         );
+    }
+
+    #[test]
+    fn hour_survives_refresh_and_sort_but_is_cleared_on_leave() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let q = Query::default();
+        let mut details = Details::default();
+        details.open_at(Some((day, day)));
+        details.options.local_hour = Some(23);
+        details.options.sort = UsageSort::Cost;
+        details.cancel();
+        let (export, options) = details.export(&q).unwrap();
+        assert_eq!(options.local_hour, Some(23));
+        assert_eq!(
+            period_text((export.start, export.end), options.local_hour),
+            "2026-12-23  23:00 – 24:00"
+        );
+        details.clear_period();
+        assert_eq!(details.export(&q).unwrap().1.local_hour, None);
+        details.options.local_hour = Some(1);
+        details.leave();
+        assert_eq!(details.options.sort, UsageSort::Cost);
+        assert_eq!(details.options.local_hour, None);
     }
 
     #[test]
