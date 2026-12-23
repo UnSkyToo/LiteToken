@@ -749,17 +749,9 @@ fn fee_view(
         .collect();
     let (parts, composition_note) = token_parts_view(totals);
     FeeView {
-        tokens: token_count(totals.total).into(),
         parts,
         composition_note,
         available: true,
-        scope: format!(
-            "{} · {} · {}",
-            date_text(main.displayed_dates()),
-            shown.query.source.as_deref().map_or("全部工具", app_label),
-            shown.query.model.as_deref().map_or("全部模型", model_name)
-        )
-        .into(),
         data_range: report
             .daily
             .first()
@@ -776,15 +768,17 @@ fn fee_view(
         } else {
             format!("{:.1}%", priced as f64 * 100.0 / count as f64).into()
         },
+        priced_fraction: if count == 0 {
+            0.0
+        } else {
+            (priced as f64 / count as f64).min(1.0) as f32
+        },
         priced_note: format!(
-            "{} / {} 条逐条记录",
+            "已计价 {} / {} 条",
             format_count(Some(priced)),
             format_count(Some(count))
         )
         .into(),
-        cache_ratio: cache_hit_rate(cache)
-            .unwrap_or_else(|| "不可计算".into())
-            .into(),
         cache_coverage: format!(
             "有效 {} / {} 条",
             format_count(Some(cache.records)),
@@ -793,7 +787,6 @@ fn fee_view(
         .into(),
         unpriced: format_count(Some(unpriced)).into(),
         has_unpriced_details: unpriced > 0,
-        total: usd(totals.estimated_usd).into(),
         recorded: usd(report.fees.recorded_usd).into(),
         reference: usd(report.fees.reference_usd).into(),
         review_amount: report
@@ -1320,15 +1313,13 @@ mod tests {
         main.apply_report(Query::default(), Box::new(report), Default::default());
         let view = fee_view(&main, &sync, None, false);
         let summary = usage_summary(main.displayed_report().map(|report| &report.totals));
-        assert_eq!(summary.cache_rate, view.cache_ratio);
+        assert_eq!(summary.cache_rate, "62.5%");
         assert_eq!(summary.cache_records, "2");
-        assert_eq!(view.cache_ratio, "62.5%");
         assert_eq!(view.cache_coverage, "有效 2 / 5 条");
         main.apply_report(Query::default(), Box::default(), Default::default());
         let empty = fee_view(&main, &sync, None, false);
         let summary = usage_summary(main.displayed_report().map(|report| &report.totals));
         assert_eq!(summary.cache_rate, "—");
-        assert_eq!(empty.cache_ratio, "不可计算");
         assert_eq!(empty.cache_coverage, "有效 0 / 0 条");
     }
 
@@ -1401,7 +1392,8 @@ mod tests {
         let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
         let view = fee_view(&main, &sync, None, false);
         assert_eq!(view.coverage, "66.7%");
-        assert_eq!(view.priced_note, "2 / 3 条逐条记录");
+        assert_eq!(view.priced_note, "已计价 2 / 3 条");
+        assert_eq!(view.priced_fraction, 2. / 3.);
         assert_eq!(view.unpriced, "1");
         assert!(view.has_unpriced_details);
         assert_eq!(view.gaps.row_count(), 1);
@@ -1409,10 +1401,11 @@ mod tests {
     }
 
     #[test]
-    fn fee_dialog_rejects_stale_pricing_and_explains_unreadable_settings() {
+    fn composition_rejects_stale_pricing_and_explains_unreadable_settings() {
         let mut main = Main::new();
         let mut previous = crate::domain::Report::default();
         previous.totals.estimated_usd = Some(crate::pricing::UNITS_PER_USD);
+        previous.fees.reference_usd = previous.totals.estimated_usd;
         main.apply_report(Query::default(), Box::new(previous), Default::default());
         let broken = fee_view(&main, &SyncStatus::ConfigError, None, true);
         assert!(broken.available && !broken.review_enabled && !broken.review_luna);
@@ -1424,7 +1417,7 @@ mod tests {
         main.surface.load = crate::ui::ReportLoad::Failed;
         let failed = fee_view(&main, &sync, None, true);
         assert!(!failed.review_luna && !failed.review_enabled && !failed.review_updating);
-        assert_eq!(failed.total, broken.total);
+        assert_eq!(failed.reference, broken.reference);
         assert!(failed.error.as_str().contains("上次结果"));
     }
 
@@ -1905,10 +1898,6 @@ mod tests {
             assert_eq!(metric.take(), expected);
         }
         press(window, 1046., 632.);
-        assert!(app.get_fees_open());
-        capture_window(window, "composition");
-        assert!(app.invoke_dismiss_dialog());
-        press(window, 933., 632.);
         assert!(app.get_comparison_open());
         app.set_comparison_open(false);
         let navigated = Rc::new(Cell::new(-1));

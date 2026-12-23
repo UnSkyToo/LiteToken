@@ -63,7 +63,8 @@ export component CompareLink inherits PressTarget {
         Rectangle { horizontal-stretch: 1; }
         link := Label {
             min-width: self.preferred-width;
-            text: !root.available ? "" : root.compact ? "查看对比  ›" : root.comparable && !root.rate ? "查看变化来源  ›" : "查看对比详情  ›";
+            text: !root.available ? "" : !root.comparable ? "查看原因  ›"
+                : root.compact ? "查看对比  ›" : root.rate ? "查看对比详情  ›" : "查看变化来源  ›";
             font-size: 12px; color: root.hovered || root.focused ? Appearance.accent : Appearance.muted; font-weight: 500;
         }
     }

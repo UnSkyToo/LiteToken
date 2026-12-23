@@ -116,6 +116,7 @@ component DetailLine inherits HorizontalLayout {
 }
 
 export component UsageDetailsPanel inherits Rectangle {
+    in property <bool> from-composition;
     in property <bool> covered;
     changed covered => { if !root.covered { keys.focus(); } }
     in property <UsageDetailsView> data;
@@ -142,6 +143,10 @@ export component UsageDetailsPanel inherits Rectangle {
             spacing: DesktopStyle.gutter;
             HorizontalLayout {
                 height: 30px; spacing: 12px;
+                if root.from-composition : ActionButton {
+                    text: "‹  返回构成"; width: 94px;
+                    activate => { root.back(); }
+                }
                 Label { text: "用量明细"; font-size: DesktopStyle.title; font-weight: 600; }
                 Caption { text: root.data.scope; }
                 if root.data.has-period : ActionButton {

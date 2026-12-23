@@ -147,7 +147,7 @@ export component UsageCards inherits Rectangle {
     out property <length> help-y: root.help-left ? root.top-height : root.height;
 
     cost-card := UsageCard {
-        explanation: root.tray ? "" : "优先使用日志记录的金额，其余按参考单价估算。未计价记录不计入金额，可在「用量与费用」核对。";
+        explanation: root.tray ? "" : "优先使用日志金额，其余按参考单价估算。未计价记录不计入金额，可在「分析 → 构成」核对。";
         x: 0px; y: 0px; width: root.card-width; height: root.top-height;
         tray: root.tray; show-selection: root.hide-trend;
         caption: "预估费用 · USD"; selected: root.metric == Metric.cost;

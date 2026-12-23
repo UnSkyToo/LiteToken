@@ -433,7 +433,7 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "pricing-issue");
     press(w, 600., 308.);
-    assert!(app.get_fees_open());
+    assert!(app.get_comparison_open());
 }
 
 #[test]
@@ -513,7 +513,6 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     let w = app.window();
     let mut data = app.get_data();
     data.summary = large_summary();
-    data.fees.has_unpriced_details = true;
     data.unit = "亿 Token".into();
     data.peak_label = "52.0亿".into();
     data.initial_index = 3;
@@ -740,13 +739,14 @@ fn compact_overview_centers_the_footer_and_exports_from_settings() {
 }
 
 #[test]
-fn narrow_cards_keep_the_breakdown_and_metric_targets_separate() {
+fn narrow_cards_keep_comparison_and_metric_targets_separate() {
     let app = app(680, 520);
     let window = app.window();
     let mut data = app.get_data();
     data.summary = large_summary();
     data.metric = Metric::Cost;
     data.plot_empty = "这个范围内暂无可计价记录".into();
+    data.comparison.cost.summary = "暂无法比较".into();
     app.set_data(data);
     let selected = Rc::new(Cell::new(None));
     let out = selected.clone();
@@ -763,7 +763,7 @@ fn narrow_cards_keep_the_breakdown_and_metric_targets_separate() {
     }
     press(window, 604., 308.);
     assert_eq!(selected.get(), None);
-    assert!(app.get_fees_open());
+    assert!(app.get_comparison_open());
 }
 
 #[test]
@@ -1005,10 +1005,43 @@ fn record_and_about_close_without_losing_details() {
     assert!(app.get_usage_details().open);
 }
 
+fn hook_analysis_navigation(app: &Overview) {
+    let weak = app.as_weak();
+    app.on_analysis_action(move |code| {
+        let app = weak.unwrap();
+        let mut data = app.get_data();
+        match code {
+            0 => {
+                data.analysis = AnalysisView {
+                    open: true,
+                    scope: "近 7 天 · 全部工具 · 全部模型".into(),
+                    ..Default::default()
+                }
+            }
+            2 => data.analysis = AnalysisView::default(),
+            3 | 4 => data.analysis.directory = code == 4,
+            _ => panic!("unexpected analysis action {code}"),
+        }
+        app.set_data(data);
+    });
+}
+
+fn open_composition(app: &Overview) {
+    let w = app.window();
+    w.take_snapshot().unwrap();
+    press(w, 117., 24.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_data().analysis.open && !app.get_composition_open());
+    press(w, 165., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_composition_open());
+}
+
 #[test]
 fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
     let app = app(680, 520);
     let w = app.window();
+    hook_analysis_navigation(&app);
     let mut data = app.get_data();
     data.fees.available = true;
     data.fees.review_enabled = true;
@@ -1030,20 +1063,18 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
         w.take_snapshot().unwrap();
         escape(w);
         assert!(!app.get_export_open());
-        w.take_snapshot().unwrap();
-        press(w, 608., 308.);
-        assert!(app.get_fees_open());
-        w.take_snapshot().unwrap();
-        press(w, 81., 469.);
+        open_composition(&app);
+        press(w, 602., 149.);
         assert!(app.get_editor_open());
         assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
         capture_window(w, name);
         press(w, 213., 201.);
         escape(w);
-        assert!(!saved.get() && app.get_fees_open() && !app.get_editor_open());
+        assert!(!saved.get() && app.get_composition_open() && !app.get_editor_open());
         w.take_snapshot().unwrap();
         escape(w);
-        assert!(!app.get_fees_open());
+        w.take_snapshot().unwrap();
+        assert!(!app.get_data().analysis.open && !app.get_composition_open());
     }
 }
 
@@ -1249,14 +1280,83 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
 }
 
 #[test]
-fn fees_show_explanations_and_open_only_unpriced_rows() {
-    let app = app(950, 610);
+fn composition_uses_the_overview_report_and_separate_denominators() {
+    use crate::domain::{CacheSample, FeeDetails, Report};
+    use slint::Model;
+    let app = app(1000, 600);
+    hook_analysis_navigation(&app);
+    let w = app.window();
+    let totals = Totals {
+        records: 100_000,
+        priced_records: 100_000,
+        input: Some(15_600_000),
+        fresh_input: Some(13_500_000),
+        cache_read: Some(2_000_000),
+        cache_write: Some(100_000),
+        output: Some(1_400_000),
+        total: Some(17_000_000),
+        cache_sample: CacheSample {
+            records: 100_000,
+            input: 15_600_000,
+            read: 2_000_000,
+        },
+        estimated_usd: Some(58_150_000_000_000),
+        ..Default::default()
+    };
+    let mut data = app.get_data();
+    data.summary = usage_summary(Some(&totals));
+    let report = Report {
+        totals,
+        fees: FeeDetails {
+            reference_usd: Some(58_150_000_000_000),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut main = Main::new();
+    main.apply_report(Query::default(), Box::new(report), Default::default());
+    data.fees = fee_view(
+        &main,
+        &SyncStatus::Finished(Default::default()),
+        None,
+        false,
+    );
+    assert_eq!(data.summary.cache_rate, "12.8%");
+    assert_eq!(data.fees.parts.row_data(1).unwrap().share, "11.8%");
+    assert_eq!(data.fees.reference, data.summary.spent);
+    assert_eq!(data.fees.coverage, "100.0%");
+    assert!(!data.fees.has_unpriced_details);
+    app.set_data(data);
+    open_composition(&app);
+    capture_window(w, "composition-priced");
+    // A comparison opens a filtered session browser, not the whole report.
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_composition_open());
+    app.set_comparison_open(true);
+    let mut scoped = app.get_data();
+    scoped.analysis = AnalysisView {
+        open: true,
+        scope: "近 7 天 · Codex CLI · gpt-5.4".into(),
+        ..Default::default()
+    };
+    app.set_data(scoped);
+    capture_window(w, "analysis-from-comparison");
+    press(w, 165., 68.);
+    assert!(!app.get_composition_open());
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_comparison_open() && !app.get_data().analysis.open);
+}
+
+#[test]
+fn composition_preserves_the_route_to_settings_and_unpriced_details() {
+    let app = app(1000, 600);
+    hook_analysis_navigation(&app);
     let w = app.window();
     let mut data = app.get_data();
     data.fees = FeeView {
         available: true,
-        scope: "近 7 天 · 全部工具 · 全部模型".into(),
-        tokens: "124.8万".into(),
         parts: token_parts_view(&Totals {
             records: 28,
             input: Some(1_060_000),
@@ -1268,19 +1368,18 @@ fn fees_show_explanations_and_open_only_unpriced_rows() {
             ..Default::default()
         })
         .0,
-        data_range: "2026-12-15 — 2026-12-21".into(),
+        data_range: "数据覆盖 · 2026-12-15 — 2026-12-21".into(),
         coverage: "89.3%".into(),
-        priced_note: "25 / 28 条逐条记录".into(),
-        total: "$12.80".into(),
+        priced_note: "已计价 25 / 28 条".into(),
+        priced_fraction: 25. / 28.,
         recorded: "$2.40".into(),
         reference: "$10.40".into(),
-        cache_ratio: "59.8%".into(),
         cache_coverage: "有效 18 / 28 条".into(),
         unpriced: "3".into(),
         has_unpriced_details: true,
         review_enabled: true,
         review_amount: "$0.00 · 3 条".into(),
-        review_range: "2026-12-15 — 2026-12-21".into(),
+        review_range: "2026-12-16 — 2026-12-20".into(),
         gaps: list(vec![FeeGapRow {
             title: "custom-model".into(),
             reason: "OpenCode · 模型未收录单价 3 条".into(),
@@ -1289,23 +1388,61 @@ fn fees_show_explanations_and_open_only_unpriced_rows() {
         ..Default::default()
     };
     app.set_data(data);
-    let only = Rc::new(Cell::new(false));
-    let out = only.clone();
-    app.on_show_usage(move |flag| out.set(flag));
+    let weak = app.as_weak();
+    app.on_show_usage(move |only| {
+        assert!(only);
+        weak.unwrap().set_usage_details(UsageDetailsView {
+            open: true,
+            unpriced_only: true,
+            ..Default::default()
+        });
+    });
+    let weak = app.as_weak();
+    app.on_close_usage(move || weak.unwrap().set_usage_details(Default::default()));
+    open_composition(&app);
+    capture_window(w, "composition");
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "composition-narrow");
+    app.global::<Appearance>().set_dark(true);
+    w.set_size(PhysicalSize::new(1000, 600));
+    capture_window(w, "composition-dark");
+    app.global::<Appearance>().set_dark(false);
     w.take_snapshot().unwrap();
-    press(w, 876., 578.);
-    capture_window(w, "fees");
-    assert!(app.get_fees_open());
-    press(w, 179., 560.);
+    press(w, 917., 125.);
     w.take_snapshot().unwrap();
     assert!(app.get_editor_open());
     assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
     escape(w);
-    assert!(!app.get_editor_open() && app.get_fees_open());
+    assert!(!app.get_editor_open() && app.get_composition_open());
+    let mut data = app.get_data();
+    data.pending = true;
+    app.set_data(data.clone());
     w.take_snapshot().unwrap();
-    press(w, 730., 560.);
-    assert!(only.get());
-    assert!(!app.get_fees_open());
+    press(w, 889., 556.);
+    assert!(!app.get_usage_details().open);
+    data.pending = false;
+    app.set_data(data);
+    w.take_snapshot().unwrap();
+    press(w, 889., 556.);
+    capture_window(w, "composition-details");
+    assert!(app.get_usage_details().open && app.get_usage_details().unpriced_only);
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_usage_details().open && app.get_composition_open());
+    press(w, 889., 556.);
+    w.take_snapshot().unwrap();
+    press(w, 60., 65.);
+    assert!(!app.get_usage_details().open && app.get_composition_open());
+    w.take_snapshot().unwrap();
+    press(w, 108., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_data().analysis.directory && !app.get_composition_open());
+    press(w, 165., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_composition_open());
+    press(w, 50., 68.);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_data().analysis.directory && !app.get_composition_open());
 }
 
 #[test]

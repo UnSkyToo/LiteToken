@@ -11,7 +11,7 @@ export { DataView }
 import { AnalysisPanel, AnalysisLine, AnalysisView } from "slint_analysis.slint";
 export { AnalysisLine, AnalysisView }
 import { DateCalendar, DateEditor, SettingsEditor, SettingsPage, SourceInputs } from "slint_dialogs.slint";
-import { UsageAndFees, FeeView } from "slint_fees.slint";
+import { FeeView } from "slint_fees.slint";
 import { SyncDetailsPanel, SyncDetailsView } from "slint_sync_details.slint";
 import { RecordFeePanel, RecordFeeView, UsageDetailsPanel, UsageDetailsView } from "slint_usage_details.slint";
 export { Appearance, SettingsPage, SystemPalette }
@@ -184,7 +184,7 @@ export component Overview inherits OverviewWindow {
     property <bool> has-reading: !root.data.calendar && root.data.plot-empty == ""
         && root.reading-index >= 0 && root.reading-index < root.data.bars.length
         && root.data.bars[root.reading-index].present;
-    out property <bool> fees-open: false;
+    out property <bool> composition-open: false;
     in-out property <bool> comparison-open: false;
     property <Metric> compare-metric;
     property <bool> compare-model: true;
@@ -251,13 +251,16 @@ export component Overview inherits OverviewWindow {
         root.hover-index = -1;
     }
     cancel-inspection => {
-        if root.hover-index < 0 || !root.overview-open || root.editor-open || root.fees-open
+        if root.hover-index < 0 || !root.overview-open || root.editor-open
             || root.comparison-open || root.sync-details-view.open { return false; }
         root.reset-inspection();
         return true;
     }
     changed data => {
         root.reset-inspection();
+        if !root.data.analysis.open || root.data.analysis.can-back || root.comparison-open {
+            root.composition-open = false;
+        }
         // ComboBox also writes its current-index when its options or selection change.
         source-filter.current-index = root.data.source-index;
         model-filter.current-index = root.data.model-index;
@@ -294,7 +297,6 @@ export component Overview inherits OverviewWindow {
         if root.editor-open { root.close-editor(); }
         else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
-        else if root.fees-open { root.fees-open = false; }
         else if root.comparison-open && !root.data.analysis.open { root.comparison-open = false; }
         else { return false; }
         return true;
@@ -351,11 +353,13 @@ export component Overview inherits OverviewWindow {
                 }
                 Tab {
                     text: "分析"; primary: true; width: 66px;
-                    accessible-description: "按会话和工作目录查看用量与费用";
-                    selected: root.data.analysis.open;
-                    available: !root.data.pending;
+                    accessible-description: "查看会话、目录和用量费用构成";
+                    selected: root.data.analysis.open && !root.details-open;
+                    available: !root.data.pending || root.composition-open;
                     activate => {
-                        if !root.data.analysis.open {
+                        if root.details-open && root.composition-open {
+                            root.close-usage();
+                        } else if !root.data.analysis.open {
                             if root.overview-open { root.overview-position = scroll.content-y; }
                             if root.details-open { root.close-usage(); }
                             root.analysis-action(0);
@@ -461,19 +465,9 @@ export component Overview inherits OverviewWindow {
                     data: root.data.summary; metric: root.data.metric; gap: 8px;
                     select-metric(metric) => { root.select-metric(metric); }
                 }
-                breakdown := ToolButton {
-                    x: parent.width - self.width;
-                    y: (root.stacked ? cards.height : graph.height) + (report.footer-height - self.height) / 2;
-                    height: 30px; width: 112px;
-                    action: ToolAction.breakdown; text: "用量与费用";
-                    background: self.hovered ? SurfaceColors.plate : transparent;
-                    border-radius: 8px;
-                    accessible-description: "查看 Token 构成、计价覆盖率和未计价原因";
-                    activate => { root.fees-open = true; }
-                }
                 comparison := CompareLink {
-                    x: 0px; y: breakdown.y;
-                    width: breakdown.x - 6px; height: breakdown.height;
+                    x: 0px; width: parent.width; height: 30px;
+                    y: (root.stacked ? cards.height : graph.height) + (report.footer-height - self.height) / 2;
                     sync-issue: root.data.comparison.sync-issue;
                     title: root.metric-name; rate: root.cache;
                     metric: root.cache ? root.data.comparison.cache : root.cost ? root.data.comparison.cost
@@ -740,7 +734,7 @@ export component Overview inherits OverviewWindow {
                             bar: root.data.bars[root.reading-index];
                             metric: root.cost ? "预估费用 · USD" : root.records ? "总记录数" : root.cache ? "缓存命中率" : "总 Token";
                             available: !root.data.pending && root.overview-open && !root.comparison-open
-                                && !root.sync-details-view.open && !root.fees-open && !root.editor-open;
+                                && !root.sync-details-view.open && !root.editor-open;
                             activate => { root.drill-bar(self.bar, root.reading-index); }
                         }
                     }
@@ -820,7 +814,7 @@ export component Overview inherits OverviewWindow {
                                 }
                             }
                             rank-focus := FocusScope {
-                                enabled: !root.fees-open && !root.sync-details-view.open
+                                enabled: !root.sync-details-view.open
                                     && root.overview-open && !root.comparison-open && !root.editor-open;
                                 key-pressed(event) => {
                                     if event.text == Key.Return || event.text == " " {
@@ -852,6 +846,7 @@ export component Overview inherits OverviewWindow {
         x: root.margin; y: toolbar.height + content.padding-top;
         width: parent.width - 2 * root.margin; height: scroll.height - content.padding-top - root.bottom-margin;
         back => { root.close-usage(); }
+        from-composition: root.composition-open;
         covered: root.record-fee-open || root.editor-open || root.sync-details-view.open;
         export-report => { root.settings(SettingsPage.reports); }
         data: root.usage-details;
@@ -864,7 +859,7 @@ export component Overview inherits OverviewWindow {
         open-record(index) => { root.open-record-fee(index); }
     }
 
-    if root.overview-open && cards.help != "" && !root.comparison-open && !root.fees-open
+    if root.overview-open && cards.help != "" && !root.comparison-open
         && !root.sync-details-view.open && !root.editor-open : Panel {
         width: min(330px, root.width - 2 * root.margin); height: 64px;
         x: root.margin + (cards.help-left ? 0px : max(0px, cards.width - self.width));
@@ -901,38 +896,21 @@ export component Overview inherits OverviewWindow {
             }
         }
     }
-    if root.data.analysis.open : AnalysisPanel {
+    if root.data.analysis.open && !root.details-open : AnalysisPanel {
         x: root.margin; y: toolbar.height + content.padding-top;
         width: parent.width - 2 * root.margin; height: scroll.height - content.padding-top - root.bottom-margin;
         view: root.data.analysis;
+        fees: root.data.fees;
+        report-pending: root.data.pending;
+        composition <=> root.composition-open;
+        pricing => { root.settings(SettingsPage.pricing); }
+        view-unpriced => { root.show-usage(true); }
         from-comparison: root.comparison-open;
         covered: root.record-fee-open || root.editor-open || root.sync-details-view.open;
         export-report => { root.settings(SettingsPage.reports); }
         action(i) => { root.analysis-action(i); }
         save-name(value) => { root.name-group(value); }
         verify-directory(value) => { root.verify-directory(value); }
-    }
-    if root.fees-open : Rectangle {
-        background: Appearance.scrim;
-        TouchArea { clicked => { root.fees-open = false; } }
-        UsageAndFees {
-            width: min(parent.width - 32px, 718px);
-            height: min(parent.height - 30px, 638px);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            data: root.data.fees;
-            pending: root.data.pending;
-            view-unpriced => {
-                root.fees-open = false;
-                root.overview-position = scroll.content-y;
-                root.show-usage(true);
-            }
-            close(keyboard) => {
-                root.fees-open = false;
-                if keyboard { breakdown.regain-focus(); }
-            }
-            pricing => { root.settings(SettingsPage.pricing); }
-        }
     }
 
     if root.sync-details-view.open : Rectangle {
@@ -985,9 +963,9 @@ export component Overview inherits OverviewWindow {
             version: root.app-version;
             file-data: root.file-data;
             page <=> root.settings-page;
-            return-to: root.fees-open ? "用量与费用" : root.sync-details-view.open ? "同步详情"
-                : root.data.analysis.open ? "分析" : root.details-open ? "明细" : "概览";
-            from-analysis: root.data.analysis.open;
+            return-to: root.sync-details-view.open ? "同步详情" : root.details-open ? "明细"
+                : root.composition-open ? "构成" : root.data.analysis.open ? "分析" : "概览";
+            from-analysis: root.data.analysis.open && !root.composition-open;
             data-action(index) => { root.data-action(index); }
             close => { root.close-editor(); }
             preview-theme(index) => { root.preview-theme(index); }

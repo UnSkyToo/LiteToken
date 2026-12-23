@@ -67,7 +67,7 @@ export component Tab inherits PressTarget {
     }
 }
 
-export enum ToolAction { sync, download, breakdown, settings }
+export enum ToolAction { sync, download, settings }
 
 component ToolGlyph inherits Path {
     width: 16px; height: 16px;
@@ -98,10 +98,6 @@ export component ToolButton inherits PressTarget {
         }
         if root.action == ToolAction.download : DownloadGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
-        }
-        if root.action == ToolAction.breakdown : ToolGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink;
-            commands: "M8.5 2.5 A7.6 7.6 0 1 0 17.5 11.5 H8.5 Z M11.5 2 A7 7 0 0 1 18 8.5 H11.5 Z";
         }
         if root.action == ToolAction.settings : ToolGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
