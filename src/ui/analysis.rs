@@ -4,7 +4,7 @@ use super::{
     Metric, Ui,
     slint_main::{self, AnalysisLine, AnalysisView, list},
     usage_details,
-    view::{date_text, model_name, token_count},
+    view::{analysis_tokens, date_text, model_name},
     with_ui,
 };
 use crate::domain::{ReportVersion, Totals, app_label};
@@ -454,12 +454,16 @@ fn coverage(known: &Totals, total: &Totals) -> (String, String) {
     {
         (
             format!("{:.1}%", 100.0 * known as f64 / all as f64),
-            format!("{} / {}", token_count(Some(known)), token_count(Some(all))),
+            format!(
+                "{} / {}",
+                analysis_tokens(Some(known)),
+                analysis_tokens(Some(all))
+            ),
         )
     } else {
         (
             "—".into(),
-            format!("已识别 {}，总量不完整或为零", token_count(Some(known))),
+            format!("已识别 {}，总量不完整或为零", analysis_tokens(Some(known))),
         )
     }
 }
@@ -473,7 +477,7 @@ fn directory_summary(result: &Analysis, cost: bool) -> (String, String) {
                 amount(totals)
             }
         } else {
-            token_count(if totals.records == 0 {
+            analysis_tokens(if totals.records == 0 {
                 Some(0)
             } else {
                 totals.total
@@ -559,7 +563,7 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
 fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> AnalysisView {
     let selected = state.selected_review.and_then(|i| data.reviews.get(i));
     view.scope = "Codex · 全部历史和模型 · 按父会话核对，不受主窗口筛选影响".into();
-    view.total = format!(
+    view.review_title = format!(
         "{} 个会话待确认 · 共 {} 个会话",
         data.pending_reviews, data.group_count
     )
@@ -572,7 +576,7 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
             .map(String::as_str)
             .unwrap_or("")
             .into();
-        view.total = format!(
+        view.review_title = format!(
             "{} 条历史用量  ·  {} 个子代理提供线索",
             review.records, review.children
         )
@@ -632,6 +636,25 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
         view.notice = "没有符合条件的待核对会话。".into()
     }
     view
+}
+
+fn fill_cards(view: &mut AnalysisView, result: &Analysis, in_directory: bool) {
+    let sum = &result.matched;
+    // The report totals also include other models and tools when this
+    // browser was opened from a comparison row. Use only the matched set.
+    view.summary = super::view::usage_summary(Some(sum));
+    view.token_value = analysis_tokens(sum.total).into();
+    view.group_note = if view.events {
+        "按时间倒序".into()
+    } else {
+        let dimension = if view.directory { "目录" } else { "会话" };
+        format!("{} 个{dimension}分组", result.group_count).into()
+    };
+    if !view.events && !in_directory {
+        let (percent, counts) = coverage(&result.identified, sum);
+        view.share = percent.into();
+        view.share_note = counts.into();
+    }
 }
 
 pub(super) fn view(ui: &Ui) -> AnalysisView {
@@ -736,26 +759,12 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     } else {
         "人工确认".into()
     };
-    let sum = &result.matched;
-    view.total = token_count(sum.total).into();
-    view.amount = amount(sum).into();
-    if !events && !in_directory {
-        let (percent, counts) = coverage(&result.identified, sum);
-        view.share = percent.into();
-        view.share_note = counts.into();
-    } else {
-        view.share = result.group_count.to_string().into();
-    }
+    fill_cards(&mut view, result, in_directory);
     if directory || in_directory {
         let (first, second) = directory_summary(result, choice.cost);
         view.coverage = first.into();
         view.extra_coverage = second.into();
     }
-    view.missing = if sum.priced_records < sum.records {
-        format!("* {} 条未计价", sum.records - sum.priced_records).into()
-    } else {
-        Default::default()
-    };
     let rows = if events {
         result
             .events
@@ -781,7 +790,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                     when(Some(item.cursor.timestamp))
                 )
                 .into(),
-                tokens: token_count(item.totals.total).into(),
+                tokens: analysis_tokens(item.totals.total).into(),
                 cost: amount(&item.totals).into(),
                 enabled: true,
             })
@@ -810,7 +819,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                     inferred: item.inferred_records != 0,
                     description: format!("{source}  ·  {} 条  ·  {span}", item.totals.records)
                         .into(),
-                    tokens: token_count(item.totals.total).into(),
+                    tokens: analysis_tokens(item.totals.total).into(),
                     cost: amount(&item.totals).into(),
                     enabled: true,
                 }
@@ -824,6 +833,51 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_cards_use_the_matched_totals_not_one_page_or_the_entire_report() {
+        let mut data = Analysis {
+            matched: Totals {
+                records: 90,
+                priced_records: 81,
+                total: Some(1_248_000),
+                estimated_usd: Some(12_800_000_000_000),
+                cache_sample: crate::domain::CacheSample {
+                    input: 1000,
+                    read: 285,
+                    records: 17,
+                },
+                ..Default::default()
+            },
+            identified: Totals {
+                total: Some(936_000),
+                ..Default::default()
+            },
+            page: 1,
+            group_count: 60,
+            ..Default::default()
+        };
+        let mut view = AnalysisView {
+            filtered: true,
+            directory: true,
+            ..Default::default()
+        };
+        fill_cards(&mut view, &data, false);
+        assert_eq!(view.token_value, "124.80万");
+        assert_eq!(view.summary.records, "90");
+        assert_eq!(view.group_note, "60 个目录分组");
+        assert_eq!(view.summary.spent, "$12.80");
+        assert!(view.summary.unpriced && view.summary.price_note.contains("9 条未计价"));
+        assert_eq!(view.summary.cache_rate, "28.5%");
+        assert_eq!(view.summary.cache_records, "17");
+        assert_eq!(view.share, "75.0%");
+        assert_eq!(view.share_note, "93.60万 / 124.80万");
+        data.matched.incomplete = true;
+        data.matched.cache_sample = Default::default();
+        fill_cards(&mut view, &data, false);
+        assert_eq!(view.share, "—");
+        assert_eq!(view.summary.cache_rate, "—");
+    }
 
     #[test]
     fn midnight_rollover_resets_drilldown_and_parent_pages_without_database_changes() {

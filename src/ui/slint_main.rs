@@ -775,6 +775,7 @@ fn fee_view(
     FeeView {
         parts,
         composition_note,
+        token_value: super::view::analysis_tokens(totals.total).into(),
         available: true,
         data_range: report
             .daily
@@ -2149,9 +2150,9 @@ mod tests {
         app.on_browse_change(move |model, key, cost| {
             target.set(model && key == "claude-sonnet-4-6" && cost);
         });
-        click(210., 315.);
+        click(210., 253.);
         capture("change-expanded");
-        click(420., 417.);
+        click(420., 354.);
         assert!(browsed.get());
         escape();
         assert!(!app.get_comparison_open());
@@ -2176,8 +2177,11 @@ mod tests {
         data.analysis = AnalysisView {
             open: true,
             scope: "2026-12-09 — 2026-12-15 · 全部工具 · 全部模型".into(),
-            total: "100.0万".into(),
-            amount: "$12.00".into(),
+            summary: UsageSummary {
+                total: "100.0万".into(), spent: "$12.00".into(), records: "70".into(),
+                price_note: "按标准 API 单价".into(), cache_rate: "85.7%".into(), cache_records: "70".into(), ..Default::default()
+            },
+            group_note: "7 个会话分组".into(),
             share: "72.0%".into(),
             share_note: "72.0万 / 100.0万".into(),
             rows: list(
@@ -2212,6 +2216,9 @@ mod tests {
         let long = r"C:\开发工作区\桌面应用\内部工具\统计与计费\带有空格的 Windows 路径\历史数据\导入测试\示例项目\客户端";
         let mut dirs = data.clone();
         dirs.analysis.directory = true;
+        dirs.analysis.group_note = "6 个目录分组".into();
+        dirs.analysis.summary.records = "60".into();
+        dirs.analysis.summary.cache_records = "60".into();
         dirs.analysis.can_infer = true;
         dirs.analysis.include_inferred = true;
         dirs.analysis.include_agents = true;
@@ -2253,19 +2260,19 @@ mod tests {
         dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
         app.set_data(dirs.clone());
         capture("directories");
-        click(334., 241.);
+        click(334., 205.);
         assert_eq!(action.get(), -2);
         action.set(0);
-        click(256., 241.);
+        click(256., 205.);
         assert_eq!(action.get(), -1);
-        click(180., 301.);
+        click(180., 252.);
         assert_eq!(action.get(), 10);
         dirs.analysis.extra_coverage =
             "历史继承推断 6.0万  ·  父子目录一致推断 2.0万  ·  人工确认 2.0万 Token".into();
         dirs.analysis.coverage = "直接确认 45.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
         app.set_data(dirs.clone());
         capture("lineage");
-        click(516., 76.);
+        click(165., 205.);
         assert_eq!(action.get(), -3);
         dirs.analysis = AnalysisView {
             open: true,
@@ -2274,7 +2281,7 @@ mod tests {
             can_back: true,
             parent_title: "人工确认工作目录".into(),
             scope: "Codex · 全部历史和模型 · 按父会话核对，不受主窗口筛选影响".into(),
-            total: "2 个会话待确认 · 共 3 个会话".into(),
+            review_title: "2 个会话待确认 · 共 3 个会话".into(),
             coverage: "原始日志缺失。子代理启动目录仅供参考，请确认父会话全程使用了此目录。".into(),
             rows: list(
                 [long, r"C:\开发 目录\客户端", r"D:\项目归档\工具箱"]
@@ -2305,7 +2312,7 @@ mod tests {
         dirs.analysis.deciding = true;
         dirs.analysis.decision = "确认此目录".into();
         dirs.analysis.directory_path = long.into();
-        dirs.analysis.total = "12 条历史用量  ·  2 个子代理提供线索".into();
+        dirs.analysis.review_title = "12 条历史用量  ·  2 个子代理提供线索".into();
         dirs.analysis.page = "核对后再确认，操作可以撤销。".into();
         dirs.analysis.rows = list(vec![AnalysisLine {
             title: long.into(),
@@ -2326,9 +2333,12 @@ mod tests {
         data.analysis.can_name = true;
         data.analysis.parent_title = "客户端".into();
         data.analysis.directory_path = long.into();
-        data.analysis.total = "15.0万".into();
-        data.analysis.amount = "$1.80".into();
-        data.analysis.share = "1".into();
+        data.analysis.summary.total = "15.0万".into();
+        data.analysis.summary.spent = "$1.80".into();
+        data.analysis.summary.records = "10".into();
+        data.analysis.summary.cache_records = "10".into();
+        data.analysis.group_note = "1 个会话分组".into();
+        data.analysis.share = "".into();
         data.analysis.share_note = "".into();
         data.analysis.coverage = "直接确认 0  ·  按轮次推断 15.0万 Token".into();
         data.analysis.rows = list(vec![AnalysisLine {
@@ -2344,7 +2354,7 @@ mod tests {
         data.analysis.page = "第 1 / 1 页 · 1 项".into();
         app.set_data(data);
         capture("directory-sessions");
-        click(614., 148.);
+        click(614., 232.);
         assert_eq!(COPIED.take(), long);
         click(59., 76.);
         assert_eq!(action.get(), 1);

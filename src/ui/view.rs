@@ -39,6 +39,22 @@ pub(super) fn token_count(value: Option<u64>) -> String {
     number
 }
 
+// Keep the same precision on every analysis tab. Compare unrounded totals.
+pub(super) fn analysis_tokens(value: Option<u64>) -> String {
+    let Some(count) = value.filter(|n| *n >= 10_000) else {
+        return format_count(value);
+    };
+    let (unit, divisor) = if count >= 1_000_000_000_000 {
+        ("万亿", 1_000_000_000_000)
+    } else if count >= 100_000_000 {
+        ("亿", 100_000_000)
+    } else {
+        ("万", 10_000)
+    };
+    let hundredths = (u128::from(count) * 100 + divisor / 2) / divisor;
+    format!("{}.{:02}{unit}", hundredths / 100, hundredths % 100)
+}
+
 pub(super) fn usage_summary(totals: Option<&Totals>) -> UsageSummary {
     let (number, unit) = token_parts(totals.and_then(|total| total.total));
     UsageSummary {

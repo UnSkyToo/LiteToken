@@ -396,12 +396,10 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     );
 }
 
-#[test]
-fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
+fn comparison_sample() -> (Main, ChangeView, ChangeView) {
     use crate::app::{SourceSync, SyncSummary};
     use crate::domain::{Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Report};
     use crate::pricing::UNITS_PER_USD;
-    use slint::Model;
 
     // Synthetic groups: compare the same raw counts, including a true decrease
     // and zero-cost review traffic. Format amounts only after reconciliation.
@@ -454,7 +452,7 @@ fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
         }
         p
     };
-    let current = period(
+    let mut current = period(
         17,
         &[
             (2_980_500_000, 9750, 187620, 984),
@@ -474,9 +472,21 @@ fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
             (111_044_527, 774, 0, 930),
         ],
     );
+    let sum = &mut current.totals;
+    let input = u64::try_from(sum.cache_sample.input).unwrap();
+    let read = u64::try_from(sum.cache_sample.read).unwrap();
+    sum.input = Some(input);
+    sum.cache_read = Some(read);
+    sum.cache_write = Some(0);
+    sum.fresh_input = Some(input - read);
+    sum.output = Some(sum.total.unwrap() - input);
     let mut main = Main::new();
     let report = Report {
         totals: current.totals.clone(),
+        fees: crate::domain::FeeDetails {
+            reference_usd: current.totals.estimated_usd,
+            ..Default::default()
+        },
         comparison: Some(Box::new(PeriodComparison {
             current,
             previous,
@@ -502,11 +512,174 @@ fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
     let render = |n| crate::ui::comparison::report_view(&main, &sync, |t| checked(t, n));
     let ok = render(0);
     let partial = render(3);
+    (main, ok, partial)
+}
+
+#[test]
+fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
+    let (main, comparison, _) = comparison_sample();
+    let report = main.displayed_report().unwrap();
+    let app = app(1000, 600);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.range_caption = "2026-12-17  —  2026-12-23".into();
+    data.metric = Metric::Tokens;
+    data.summary = usage_summary(Some(&report.totals));
+    data.fees = fee_view(
+        &main,
+        &SyncStatus::Finished(Default::default()),
+        None,
+        false,
+    );
+    assert_eq!(data.summary.records, comparison.records.card_value);
+    assert_eq!(data.summary.spent, comparison.cost.card_value);
+    assert_eq!(data.summary.cache_rate, comparison.cache.card_value);
+    assert_eq!(data.fees.token_value, comparison.tokens.card_value);
+    let current = &report.comparison.as_ref().unwrap().current;
+    data.comparison = comparison;
+    let browser = |directory: bool| {
+        let titles = if directory {
+            [
+                r"C:\项目\LiteToken",
+                r"D:\开发\桌面客户端",
+                r"C:\项目\数据分析",
+                r"D:\开发\工具箱",
+                r"C:\项目\日志测试",
+            ]
+        } else {
+            [
+                "优化用量统计与增量同步",
+                "调整主窗口与托盘",
+                "核对缓存命中率",
+                "分析来源和费用",
+                "补充发布验证",
+            ]
+        };
+        let rows = current
+            .models
+            .iter()
+            .zip(titles)
+            .map(|(model, title)| AnalysisLine {
+                title: title.into(),
+                description: format!(
+                    "{} · {} 条 · 2026-12-17 至 2026-12-23",
+                    model.name,
+                    format_count(Some(model.totals.records))
+                )
+                .into(),
+                tokens: crate::ui::view::analysis_tokens(model.totals.total).into(),
+                cost: usd(model.totals.estimated_usd).into(),
+                evidence: if directory {
+                    "直接确认".into()
+                } else {
+                    Default::default()
+                },
+                enabled: true,
+                ..Default::default()
+            })
+            .collect();
+        AnalysisView {
+            open: true,
+            directory,
+            scope: format!("{}  ·  全部工具  ·  全部模型", data.range_caption).into(),
+            summary: data.summary.clone(),
+            token_value: data.fees.token_value.clone(),
+            group_note: if directory {
+                "5 个目录分组"
+            } else {
+                "5 个会话分组"
+            }
+            .into(),
+            can_infer: directory,
+            include_inferred: true,
+            include_agents: true,
+            review_button: "人工确认".into(),
+            coverage: if directory {
+                "直接确认 46.61亿 Token".into()
+            } else {
+                Default::default()
+            },
+            share: "100.0%".into(),
+            share_note: "46.61亿 / 46.61亿".into(),
+            page: "第 1 / 1 页 · 5 项".into(),
+            rows: list(rows),
+            ..Default::default()
+        }
+    };
+    let sessions = browser(false);
+    let folders = browser(true);
+    data.analysis = sessions.clone();
+    let weak = app.as_weak();
+    app.on_analysis_action(move |code| {
+        let app = weak.unwrap();
+        let mut data = app.get_data();
+        data.analysis = match code {
+            3 => sessions.clone(),
+            4 => folders.clone(),
+            _ => panic!("unexpected action {code}"),
+        };
+        app.set_data(data);
+    });
+    app.set_data(data);
+    for (factor, width, height) in [
+        (1., 1000, 600),
+        (1., 680, 520),
+        (1.5, 1020, 780),
+        (2., 2000, 1200),
+    ] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: factor,
+        });
+        w.set_size(PhysicalSize::new(width, height));
+        w.take_snapshot().unwrap();
+        for (x, name) in [
+            (45., "sessions"),
+            (108., "folders"),
+            (168., "parts"),
+            (228., "compare"),
+        ] {
+            press(w, x, 68.);
+            w.dispatch_event(WindowEvent::PointerExited);
+            let frame = w.take_snapshot().unwrap();
+            if width == 1000 {
+                capture_window(w, &format!("aligned-{name}"));
+            }
+            let pixel = |x: f32, y: f32| {
+                frame.as_slice()[(y * factor) as usize * width as usize + (x * factor) as usize]
+            };
+            let canvas = pixel(2., 2.);
+            let logical_width = width as f32 / factor;
+            for index in 0..4 {
+                let col = 36. + index as f32 * ((logical_width - 32. - 30.) / 4. + 10.);
+                for y in [92., 180., 185., 225.] {
+                    assert_eq!(pixel(col, y), canvas, "{name} {factor} {index} y={y}");
+                }
+                for y in [96., 175., 191., 218., 236.] {
+                    assert_ne!(pixel(col, y), canvas, "{name} {factor} {index} y={y}");
+                }
+            }
+            let h = height as f32 / factor;
+            assert_eq!(pixel(43., h - 48.), canvas, "{name} footer");
+            assert_ne!(pixel(43., h - 58.), canvas, "{name} body");
+            assert_eq!(app.get_comparison_open(), name == "compare");
+            assert_eq!(app.get_composition_open(), name == "parts");
+            if name == "folders" || name == "sessions" {
+                assert_eq!(app.get_data().analysis.directory, name == "folders");
+            }
+        }
+    }
+}
+
+#[test]
+fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
+    use slint::Model;
+    let (_, ok, partial) = comparison_sample();
     assert!(ok.partial.is_empty());
     assert!(partial.partial.contains("OpenCode") && partial.partial.contains("跳过 3 条"));
     assert!(!partial.sync_issue);
     assert_eq!(partial.tokens.summary, ok.tokens.summary);
     assert_eq!(partial.tokens.net, "+417,585,230");
+    assert_eq!(partial.periods, "本期 12/17–12/23  ·  上期 12/10–12/16");
     assert_eq!(partial.tokens.card_value, "46.61亿");
     assert_eq!(partial.tokens.card_baseline, "42.43亿");
     assert_eq!(partial.tokens.relative, "+9.84%");
@@ -526,6 +699,17 @@ fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
     w.take_snapshot().unwrap();
     press(w, 510., 580.);
     capture_window(w, "cards");
+    press(w, 350., 69.);
+    capture_window(w, "cards-periods");
+    escape(w);
+    assert!(
+        app.get_comparison_open(),
+        "Esc closes only the aligned periods"
+    );
+    press(w, 939., 574.);
+    w.take_snapshot().unwrap();
+    press(w, 49., 340.);
+    assert!(app.get_comparison_open());
     for (x, name) in [
         (130., "cards-cost"),
         (380., "cards-records"),
@@ -541,7 +725,7 @@ fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
     data.comparison = partial;
     app.set_data(data);
     capture_window(w, "cards-partial");
-    press(w, 865., 104.);
+    press(w, 865., 572.);
     assert_eq!(selected.get(), 2);
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "cards-narrow");
@@ -638,10 +822,10 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
         !app.get_data().analysis.open,
         "summary must not request session data"
     );
-    press(w, 148., 315.);
+    press(w, 148., 253.);
     capture_window(w, "comparison-tool-expanded");
     for keyboard in [false, true] {
-        press(w, 484., 417.);
+        press(w, 484., 354.);
         w.take_snapshot().unwrap();
         assert_eq!(selected.take(), Some((false, "codex".into(), true)));
         assert!(app.get_data().analysis.filtered && !app.get_comparison_open());
@@ -665,17 +849,17 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
     ]);
     app.set_data(refreshed);
     capture_window(w, "comparison-reordered");
-    press(w, 484., 455.);
+    press(w, 484., 398.);
     w.take_snapshot().unwrap();
     assert_eq!(selected.take(), Some((false, "codex".into(), true)));
     escape(w);
     w.take_snapshot().unwrap();
-    press(w, 907., 235.); // Models
+    press(w, 143., 205.); // Models
     press(w, 626., 165.); // Token card
     w.take_snapshot().unwrap();
-    press(w, 148., 315.);
+    press(w, 148., 253.);
     w.take_snapshot().unwrap();
-    press(w, 484., 417.);
+    press(w, 484., 354.);
     w.take_snapshot().unwrap();
     assert_eq!(selected.take(), Some((true, "gpt-5.4".into(), false)));
     escape(w);
@@ -696,9 +880,9 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "comparison-narrow");
-    press(w, 100., 345.);
+    press(w, 100., 251.);
     capture_window(w, "comparison-narrow-expanded");
-    press(w, 340., 447.);
+    press(w, 340., 345.);
     w.take_snapshot().unwrap();
     assert_eq!(selected.take(), Some((true, "gpt-5.4".into(), false)));
     escape(w);
@@ -1396,7 +1580,7 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
         escape(w);
         assert!(!app.get_export_open());
         open_composition(&app);
-        press(w, 602., 149.);
+        press(w, 602., 205.);
         assert!(app.get_editor_open());
         assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
         capture_window(w, name);
@@ -1737,6 +1921,7 @@ fn composition_uses_the_overview_report_and_separate_denominators() {
     app.set_data(data);
     open_composition(&app);
     capture_window(w, "composition-priced");
+    assert_eq!(app.get_data().fees.token_value, "1700.00万");
     // A comparison opens a filtered session browser, not the whole report.
     escape(w);
     w.take_snapshot().unwrap();
@@ -1768,6 +1953,7 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
     hook_analysis_navigation(&app);
     let w = app.window();
     let mut data = app.get_data();
+    data.summary.cache_records = "18".into();
     data.fees = FeeView {
         available: true,
         parts: token_parts_view(&Totals {
@@ -1821,7 +2007,7 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
     capture_window(w, "composition-dark");
     app.global::<Appearance>().set_dark(false);
     w.take_snapshot().unwrap();
-    press(w, 917., 125.);
+    press(w, 917., 205.);
     w.take_snapshot().unwrap();
     assert!(app.get_editor_open());
     assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
@@ -1831,18 +2017,18 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
     data.pending = true;
     app.set_data(data.clone());
     w.take_snapshot().unwrap();
-    press(w, 889., 556.);
+    press(w, 901., 572.);
     assert!(!app.get_usage_details().open);
     data.pending = false;
     app.set_data(data);
     w.take_snapshot().unwrap();
-    press(w, 889., 556.);
+    press(w, 901., 572.);
     capture_window(w, "composition-details");
     assert!(app.get_usage_details().open && app.get_usage_details().unpriced_only);
     escape(w);
     w.take_snapshot().unwrap();
     assert!(!app.get_usage_details().open && app.get_composition_open());
-    press(w, 889., 556.);
+    press(w, 901., 572.);
     w.take_snapshot().unwrap();
     press(w, 60., 65.);
     assert!(!app.get_usage_details().open && app.get_composition_open());
@@ -1901,8 +2087,16 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
         include_inferred: true,
         include_agents: true,
         scope: "近 7 天 · 全部工具 · 全部模型".into(),
-        total: "124.8万".into(),
-        amount: "$12.80".into(),
+        summary: UsageSummary {
+            total: "124.8万".into(),
+            spent: "$12.80".into(),
+            records: "28".into(),
+            price_note: "按标准 API 单价".into(),
+            cache_rate: "60.0%".into(),
+            cache_records: "28".into(),
+            ..Default::default()
+        },
+        group_note: "4 个目录分组".into(),
         share: "90.0%".into(),
         share_note: "112.3万 / 124.8万".into(),
         coverage: "直接确认 92.3万  ·  按会话推断 12.0万  ·  按轮次推断 8.0万 Token".into(),
@@ -1953,9 +2147,18 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
     app.on_analysis_action(move |code| out.set(code));
     app.set_data(data.clone());
     capture_window(w, "directory-wide");
-    press(w, 1006., 239.);
+    press(w, 118., 205.);
+    capture_window(w, "directory-evidence");
+    escape(w);
+    assert_eq!(action.get(), -9, "Esc closes the evidence only");
+    press(w, 118., 131.);
+    assert_eq!(action.replace(-9), 6, "cost card sorts the list");
+    press(w, 405., 131.);
+    press(w, 914., 131.);
+    assert_eq!(action.get(), -9, "records and cache cards are read-only");
+    press(w, 1006., 205.);
     assert_eq!(action.get(), 6);
-    press(w, 896., 239.);
+    press(w, 896., 205.);
     assert_eq!(action.get(), 5);
     data.analysis.can_back = true;
     data.analysis.can_infer = false;
@@ -1967,7 +2170,7 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
     data.analysis.share_note = "".into();
     app.set_data(data);
     w.take_snapshot().unwrap();
-    press(w, 921., 76.);
+    press(w, 993., 68.);
     w.take_snapshot().unwrap();
     escape(w);
     assert_eq!(action.get(), 5, "first Escape cancels naming");

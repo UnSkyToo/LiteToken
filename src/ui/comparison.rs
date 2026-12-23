@@ -16,6 +16,23 @@ fn bounds(p: &ComparisonPeriod) -> String {
     format!("{start}  –  {end}")
 }
 
+// The stored interval excludes its endpoint. A full calendar day ends
+// at the next midnight, which is not a second day in the short caption.
+fn period_caption(p: &ComparisonPeriod, years: bool) -> String {
+    let first = p.start.date();
+    let last = if p.end.time() == chrono::NaiveTime::MIN && p.end > p.start {
+        p.end.date().pred_opt().unwrap_or(first)
+    } else {
+        p.end.date()
+    };
+    let format = if years { "%Y/%m/%d" } else { "%m/%d" };
+    if first == last {
+        first.format(format).to_string()
+    } else {
+        format!("{}–{}", first.format(format), last.format(format))
+    }
+}
+
 fn problem(status: ComparisonStatus) -> &'static str {
     match status {
         ComparisonStatus::NotApplicable => "此范围没有可用的上一周期",
@@ -153,7 +170,19 @@ pub(super) fn report_view(
         shown.query.source.as_deref().map_or("全部工具", app_label),
         shown.query.model.as_deref().map_or("全部模型", model_name)
     );
+    let periods = if unavailable {
+        String::new()
+    } else {
+        use chrono::Datelike;
+        let years = pair.previous.start.year() != pair.current.end.year();
+        format!(
+            "本期 {}  ·  上期 {}",
+            period_caption(&pair.current, years),
+            period_caption(&pair.previous, years)
+        )
+    };
     ChangeView {
+        periods: periods.into(),
         sync_issue,
         sync_tool,
         partial: partial.into(),
@@ -213,17 +242,7 @@ fn delta(metric: Metric, now: u128, old: u128) -> String {
 fn card_value(metric: Metric, value: Option<u128>) -> String {
     let Some(v) = value else { return "—".into() };
     match metric {
-        Metric::Tokens if v >= 10_000 => {
-            let (unit, divisor) = if v >= 1_000_000_000_000 {
-                ("万亿", 1_000_000_000_000)
-            } else if v >= 100_000_000 {
-                ("亿", 100_000_000)
-            } else {
-                ("万", 10_000)
-            };
-            let hundredths = (v * 100 + divisor / 2) / divisor;
-            format!("{}.{:02}{unit}", hundredths / 100, hundredths % 100)
-        }
+        Metric::Tokens => super::view::analysis_tokens(u64::try_from(v).ok()),
         Metric::Cost => crate::pricing::usd(Some(v)),
         _ => exact(metric, v),
     }
@@ -487,6 +506,23 @@ fn contributors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_periods_include_the_last_partial_day_but_exclude_a_midnight_cutoff() {
+        let day = |year, month, date| chrono::NaiveDate::from_ymd_opt(year, month, date).unwrap();
+        let mut p = ComparisonPeriod {
+            start: day(2026, 12, 31).and_hms_opt(0, 0, 0).unwrap(),
+            end: day(2027, 1, 1).and_hms_opt(0, 0, 0).unwrap(),
+            ..Default::default()
+        };
+        assert_eq!(period_caption(&p, true), "2026/12/31");
+        p.end += chrono::Duration::minutes(1);
+        assert_eq!(period_caption(&p, true), "2026/12/31–2027/01/01");
+        p.start = day(2027, 1, 1).and_hms_opt(0, 0, 0).unwrap();
+        p.end = day(2027, 1, 8).and_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(period_caption(&p, false), "01/01–01/07");
+        assert!(bounds(&p).contains("2027-01-08 00:00"));
+    }
+
     #[test]
     fn offline_previous_source_blocks_a_false_drop_but_unused_tools_do_not() {
         let mut pair = PeriodComparison::default();
