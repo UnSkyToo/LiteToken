@@ -238,9 +238,16 @@ pub(super) fn action(code: i32) {
     }
     let mut fee = None;
     with_ui(|ui| {
-        if code == 0 {
+        // The overview can enter comparison directly. Start the first group
+        // query only when the user actually selects sessions or directories.
+        if code == 0 || (ui.analysis.is_none() && matches!(code, 3 | 4)) {
             ui.analysis = Some(State {
                 selection: Selection {
+                    dimension: if code == 4 {
+                        Dimension::Directory
+                    } else {
+                        Dimension::Session
+                    },
                     cost: ui.main.metric == Metric::Cost,
                     ..Default::default()
                 },
@@ -645,6 +652,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         .is_some_and(|q| q.source.as_deref().is_none_or(|s| s == "codex"));
     let mut view = AnalysisView {
         open: true,
+        filtered: state.filter.is_some(),
         directory,
         can_infer: directory && codex && !choice.review,
         reviewing: choice.review,

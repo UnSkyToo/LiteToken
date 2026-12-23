@@ -1,22 +1,23 @@
 import { ScrollView } from "std-widgets.slint";
 import { Metric } from "slint_usage_cards.slint";
-import { Appearance, Choice, Label, SegmentGroup, SurfaceColors } from "slint_controls.slint";
-import { Caption, Rule, Sheet, SummaryBand, SummaryValue, TableHeading } from "slint_surfaces.slint";
+import { Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { Caption, Rule, TableHeading } from "slint_surfaces.slint";
 import { PressTarget, Tab } from "slint_dashboard.slint";
 
 export struct ChangeItem {
     title: string, previous: string, current: string, change: string, increase: bool,
-    key: string, brief: string, can-browse: bool,
+    key: string, brief: string, can-browse: bool, magnitude: float,
 }
 
 export struct ChangeMetric {
     unpriced: bool, summary: string, value: string, baseline: string, reason: string, coverage: string,
+    card-value: string, card-baseline: string, relative: string, net: string,
     models: [ChangeItem], sources: [ChangeItem],
 }
 
 export struct ChangeView {
     scope: string, current: string, previous: string, tokens: ChangeMetric, records: ChangeMetric, cost: ChangeMetric,
-    cache: ChangeMetric, sync-issue: bool, sync-tool: int,
+    cache: ChangeMetric, sync-issue: bool, sync-tool: int, partial: string,
 }
 
 export component CompareLink inherits PressTarget {
@@ -27,11 +28,13 @@ export component CompareLink inherits PressTarget {
     in property <bool> rate;
     in property <bool> pending;
     in property <bool> sync-issue;
+    in property <bool> partial;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <bool> compact: root.width < 580px;
-    private property <bool> comparable: root.available && root.metric.reason == "";
+    private property <bool> has-result: root.metric.summary != "";
+    private property <bool> comparable: root.has-result && root.metric.reason == "";
     private property <bool> has-change: root.comparable && root.rows.length > 0;
-    available: root.metric.summary != "";
+    available: root.has-result || !root.pending;
     accessible-label: summary.text + "，" + detail.text + " " + delta.text + "，" + link.text;
     accessible-description: root.description;
     background: root.hovered && !Appearance.high-contrast ? Appearance.soft : transparent;
@@ -39,13 +42,13 @@ export component CompareLink inherits PressTarget {
     HorizontalLayout {
         padding-left: 9px; padding-right: 9px; spacing: root.width < 750px ? 10px : 16px;
         summary := Label {
-            text: root.available ? root.title + (root.comparable ? " 较上期  " : "  ") + root.metric.summary
+            text: root.has-result ? (root.partial && root.comparable ? "仅已入库 · " : "") + root.title + (root.comparable ? " 较上期  " : "  ") + root.metric.summary
                 : root.pending ? "正在读取用量…" : "暂无对比数据";
             color: root.comparable ? Appearance.ink : Appearance.muted;
             font-size: 12px; font-weight: 500;
             max-width: root.width * (root.compact ? 0.53 : 0.43);
         }
-        if root.available && !root.sync-issue : Rectangle {
+        if root.has-result && !root.sync-issue : Rectangle {
             width: 1px; height: 13px; cross-axis-self-alignment: center;
             background: SurfaceColors.grid;
         }
@@ -63,132 +66,252 @@ export component CompareLink inherits PressTarget {
         Rectangle { horizontal-stretch: 1; }
         link := Label {
             min-width: self.preferred-width;
-            text: !root.available ? "" : !root.comparable ? "查看原因  ›"
+            text: !root.available ? "" : !root.has-result ? "查看对比  ›" : !root.comparable ? "查看原因  ›"
                 : root.compact ? "查看对比  ›" : root.rate ? "查看对比详情  ›" : "查看变化来源  ›";
             font-size: 12px; color: root.hovered || root.focused ? Appearance.accent : Appearance.muted; font-weight: 500;
         }
     }
 }
 
-export component ComparisonPanel inherits Sheet {
+component ChangeCard inherits PressTarget {
+    in property <ChangeMetric> data;
+    in property <string> caption;
+    in property <bool> selected;
+    in property <bool> pending;
+    private property <bool> compact: root.width < 192px;
+    private property <length> pad: root.compact ? 10px : 13px;
+    private property <string> now: root.data.card-value != "" ? root.data.card-value
+        : root.data.value != "" ? root.data.value : "—";
+    private property <string> old: root.data.card-baseline != "" ? root.data.card-baseline
+        : root.data.baseline != "" ? root.data.baseline : "—";
+    private property <string> difference: root.pending ? "更新中" : root.data.reason != "" ?
+        (root.data.unpriced ? "未计全" : "暂无对比") : root.data.relative;
+    accessible-label: root.caption + "，本期 " + root.data.value + "，上期 " + root.data.baseline + "，" + root.difference;
+    accessible-description: root.data.reason;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    border-radius: DesktopStyle.corner;
+    border-width: root.focused || (root.selected && Appearance.high-contrast) ? 2px :
+        root.selected || Appearance.high-contrast ? 1px : 0px;
+    border-color: root.focused ? Appearance.accent : Appearance.high-contrast ?
+        (root.selected ? Appearance.selection : Appearance.ink) : Appearance.bar.with-alpha(Appearance.dark ? 0.60 : 0.45);
+    background: root.selected && !Appearance.high-contrast ? Appearance.selection :
+        root.hovered ? SurfaceColors.hover : SurfaceColors.plate;
+    Label {
+        x: root.pad; y: 8px; height: 18px; width: parent.width - 2 * root.pad - 17px;
+        text: root.caption; font-size: 12px; font-weight: root.selected ? 600 : 400;
+        color: root.selected ? Appearance.accent : Appearance.muted;
+    }
+    if root.selected : Path {
+        x: root.width - root.pad - 14px; y: 10px; width: 14px; height: 14px;
+        viewbox-width: 14; viewbox-height: 14;
+        commands: "M1.5 7 L5.4 10.6 L12.5 3.3"; stroke: Appearance.accent; stroke-width: 1.8px;
+    }
+    measure := Label { visible: false; text: root.now; font-family: "Segoe UI"; font-size: 22px; font-weight: 600; }
+    Label {
+        x: root.pad; y: root.compact ? 26px : 28px; width: parent.width - 2 * root.pad; height: 29px;
+        text: root.now; font-family: "Segoe UI"; font-weight: 600;
+        font-size: clamp(floor(22 * self.width / max(1px, measure.preferred-width)) * 1px, 12px, root.compact ? 20px : 22px);
+    }
+    Caption {
+        x: root.pad; y: root.compact ? 54px : 60px; height: 18px;
+        width: root.compact ? root.width - 2 * root.pad : change.x - root.pad - 4px;
+        text: "上期 " + root.old; font-size: root.compact ? 11px : 12px;
+    }
+    change := Label {
+        x: root.compact ? root.pad : parent.width - root.pad - self.width;
+        width: min(parent.width - 2 * root.pad, self.preferred-width);
+        y: root.compact ? 72px : 60px; height: 18px;
+        text: root.difference; font-size: 12px; font-weight: 600;
+        color: root.data.reason != "" ? Appearance.muted : root.selected ? Appearance.accent : Appearance.ink;
+    }
+}
+
+component ChangeBar inherits Rectangle {
+    in property <float> magnitude;
+    in property <bool> increase;
+    height: 18px;
+    Rectangle {
+        width: 1px; height: parent.height; x: (parent.width - 1px) / 2;
+        background: Appearance.muted.with-alpha(0.55);
+    }
+    if root.magnitude > 0 : Rectangle {
+        width: max(2px, (parent.width - 2px) * root.magnitude / 2);
+        x: root.increase ? (parent.width + 1px) / 2 : (parent.width - 1px) / 2 - self.width;
+        height: 6px; y: 6px; border-radius: 2px;
+        background: root.increase ? SurfaceColors.graph : Appearance.muted.with-alpha(0.78);
+    }
+}
+
+export component ComparisonPanel inherits VerticalLayout {
     in property <ChangeView> view;
+    in property <bool> pending;
     in-out property <Metric> selected;
     in-out property <bool> by-model;
+    callback browse(bool, string, bool);
+    callback sync-details();
+    private property <bool> compact: self.width < 810px;
     private property <bool> rate: root.selected == Metric.cache;
     private property <ChangeMetric> metric: root.rate ? root.view.cache : root.selected == Metric.cost ? root.view.cost
         : root.selected == Metric.records ? root.view.records : root.view.tokens;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
-    private property <int> expanded: -1;
-    changed by-model => { root.expanded = -1; }
-    changed selected => { root.expanded = -1; }
-    callback browse(string);
-    title: "周期对比";
-    subtitle: root.view.scope;
+    private property <bool> comparable: !root.pending && root.metric.summary != "" && root.metric.reason == "";
+    private property <string> unit: root.rate ? "缓存命中率" : root.selected == Metric.cost ? "费用" : root.selected == Metric.records ? "记录" : "Token";
+    private property <length> column-width: root.compact ? 110px : min(164px, root.width * 0.15);
+    private property <length> bar-width: root.compact ? 98px : min(270px, root.width * 0.2);
+    private property <string> expanded-key;
+    changed by-model => { root.expanded-key = ""; }
+    changed selected => { root.expanded-key = ""; }
+    spacing: root.compact ? 6px : 8px;
+
     HorizontalLayout {
-        height: 32px; spacing: 14px;
-        SegmentGroup {
-            width: 260px;
-            Choice { text: "Token"; selected: root.selected == Metric.tokens; chosen => { root.selected = Metric.tokens; } }
-            Choice { text: "记录"; selected: root.selected == Metric.records; chosen => { root.selected = Metric.records; } }
-            Choice { text: "费用"; selected: root.selected == Metric.cost; chosen => { root.selected = Metric.cost; } }
-            Choice { text: "命中率"; min-width: 66px; selected: root.rate; chosen => { root.selected = Metric.cache; } }
+        height: 22px; spacing: 8px;
+        Caption {
+            horizontal-stretch: 1; font-size: root.compact ? 11px : 12px;
+            text: root.view.current == "" ? "周期对比" :
+                "上期 " + root.view.previous + "    ·    本期 " + root.view.current;
         }
-        Label {
-            horizontal-stretch: 1; horizontal-alignment: right;
-            text: root.metric.reason != "" ? root.metric.summary : "净变化    " + root.metric.summary;
-            font-size: 15px; font-weight: 600;
+        if root.view.partial == "" && root.view.current != "" : Caption {
+            text: root.compact ? "不含截止时刻" : "按本地时间对齐 · 不含截止时刻";
         }
-    }
-    SummaryBand {
-        height: 92px;
-        SummaryValue {
-            caption: root.rate ? "上期缓存命中率" : root.selected == Metric.cost ? "上期已计价 · USD" : root.selected == Metric.records ? "上期记录数" : "上期 Token";
-            value: root.metric.baseline; note: root.view.previous;
-        }
-        SummaryValue {
-            caption: root.rate ? "本期缓存命中率" : root.selected == Metric.cost ? "本期已计价 · USD" : root.selected == Metric.records ? "本期记录数" : "本期 Token";
-            value: root.metric.value; note: root.view.current; emphasize: true;
+        if root.view.partial != "" : Tab {
+            width: root.compact ? 148px : min(355px, root.width - 492px); height: 22px;
+            text: root.compact ? "仅按已入库记录对比  ›" : "仅按已入库记录对比 · " + root.view.partial + "  ›";
+            accessible-description: root.view.partial + "，查看同步详情";
+            activate => { root.sync-details(); }
         }
     }
-    Caption {
-        height: 18px;
-        text: root.metric.coverage == "" ? "按本地日期比较，截止时刻不计入用量。" : root.metric.coverage + "    ·    截止时刻不计入用量";
+    HorizontalLayout {
+        height: root.compact ? 98px : 88px; spacing: root.compact ? 7px : DesktopStyle.gutter;
+        for item in [
+            {kind: Metric.cost, caption: root.view.cost.unpriced ? "已计价 · USD" : "预估费用 · USD", data: root.view.cost},
+            {kind: Metric.records, caption: "总记录数", data: root.view.records},
+            {kind: Metric.tokens, caption: "总 Token", data: root.view.tokens},
+            {kind: Metric.cache, caption: "缓存命中率", data: root.view.cache}
+        ] : ChangeCard {
+            data: item.data; caption: item.caption; pending: root.pending;
+            width: (root.width - 3 * (root.compact ? 7px : DesktopStyle.gutter)) / 4;
+            selected: root.selected == item.kind;
+            activate => { root.selected = item.kind; }
+        }
     }
-    if root.metric.reason == "" : HorizontalLayout {
-        height: 30px; spacing: 8px;
-        Label { text: root.rate ? "命中率变化" : "变化来源"; font-weight: 600; }
-        Caption { text: root.rate ? "仅比较两期都有样本的分组，按变化幅度取前五" : "按变化量绝对值排序"; horizontal-stretch: 1; }
+    HorizontalLayout {
+        height: 30px; spacing: 10px;
+        Label { text: root.rate ? "命中率变化" : root.unit + (root.selected == Metric.tokens ? " " : "") + "变化来源"; font-size: DesktopStyle.heading; font-weight: 600; }
+        Caption {
+            text: root.metric.coverage; horizontal-stretch: 1; font-size: root.compact ? 11px : 12px;
+        }
         SegmentGroup {
             width: 104px;
             Choice { text: "模型"; selected: root.by-model; chosen => { root.by-model = true; } }
             Choice { text: "工具"; selected: !root.by-model; chosen => { root.by-model = false; } }
         }
     }
-    if root.metric.reason == "" && root.rows.length > 0 : TableHeading {
+    if root.comparable && root.rows.length > 0 : TableHeading {
         height: 30px;
         HorizontalLayout {
             padding-left: 12px; padding-right: 38px; spacing: 8px;
             Caption { text: root.by-model ? "模型" : "工具"; horizontal-stretch: 1; }
-            for heading in ["上期", "本期", "变化"] : Caption {
-                text: heading; width: 108px; horizontal-alignment: right;
+            Caption { text: "减少    /    增加"; width: root.bar-width; horizontal-alignment: center; }
+            for heading in ["上期", "本期", root.rate ? "百分点变化" : "增减"] : Caption {
+                text: heading; width: root.column-width; horizontal-alignment: right;
             }
         }
     }
-    if root.metric.reason == "" && root.rows.length > 0 : changes := ScrollView {
-        content-width: self.visible-width;
-        VerticalLayout {
-            width: changes.visible-width;
-            for row[i] in root.rows : line := Rectangle {
-                property <bool> expanded: root.expanded == i;
-                height: self.expanded ? (row.can-browse ? 145px : 118px) : 38px;
-                background: self.expanded ? SurfaceColors.plate : transparent;
-                border-radius: 7px;
-                changed expanded => {
-                    if self.expanded {
-                        changes.content-y = clamp(changes.content-y, -self.y, max(-self.y, changes.visible-height - self.y - self.height));
-                    }
-                }
-                PressTarget {
-                    x: 0px; y: 0px; height: line.expanded ? 42px : 38px;
-                    accessible-label: row.title + " · 上期 " + row.previous + " · 本期 " + row.current + " · 变化 " + row.change;
-                    accessible-description: line.expanded ? "收起核对" : "展开核对";
-                    activate => { root.expanded = line.expanded ? -1 : i; }
-                    HorizontalLayout {
-                        padding-left: 12px; padding-right: 10px; spacing: 8px;
-                        Label {
-                            text: row.title; horizontal-stretch: 1; font-size: 13px;
-                            font-weight: line.expanded ? 600 : 500;
-                            wrap: line.expanded ? char-wrap : no-wrap;
+    if root.comparable && root.rows.length > 0 : Region {
+        vertical-stretch: 1; clip: true;
+        changes := ScrollView {
+            content-width: self.visible-width;
+            VerticalLayout {
+                width: changes.visible-width;
+                for row in root.rows : line := Rectangle {
+                    property <string> identity: row.key == "" ? "label:" + row.title : "key:" + row.key;
+                    property <bool> expanded: root.expanded-key == self.identity;
+                    height: self.expanded ? (row.can-browse ? (root.compact ? 136px : 145px) : 118px) : 38px;
+                    background: self.expanded ? DesktopStyle.inset : transparent;
+                    border-radius: 7px;
+                    changed expanded => {
+                        if self.expanded {
+                            changes.content-y = clamp(changes.content-y, -self.y, max(-self.y, changes.visible-height - self.y - self.height));
                         }
-                        if !line.expanded : Label { text: row.previous; width: 108px; horizontal-alignment: right; font-size: 12px; }
-                        if !line.expanded : Label { text: row.current; width: 108px; horizontal-alignment: right; font-size: 12px; }
-                        if !line.expanded : Label {
-                            text: row.change; width: 108px; horizontal-alignment: right;
-                            color: row.increase ? Appearance.accent : Appearance.ink; font-size: 13px; font-weight: 600;
+                    }
+                    PressTarget {
+                        x: 0px; y: 0px; height: line.expanded ? 42px : 38px;
+                        accessible-label: row.title + " · 上期 " + row.previous + " · 本期 " + row.current + " · 变化 " + row.change;
+                        accessible-description: line.expanded ? "收起核对" : "展开核对";
+                        accessible-expandable: true; accessible-expanded: line.expanded;
+                        activate => { root.expanded-key = line.expanded ? "" : line.identity; }
+                        changed focused => {
+                            if self.focused {
+                                changes.content-y = clamp(changes.content-y, -line.y, max(-line.y, changes.visible-height - line.y - line.height));
+                            }
                         }
-                        Label { text: line.expanded ? "−" : "+"; width: 20px; color: Appearance.accent; horizontal-alignment: center; }
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 10px; spacing: 8px;
+                            Label {
+                                text: row.title; horizontal-stretch: 1; font-size: 13px;
+                                font-weight: line.expanded ? 600 : 500;
+                                wrap: line.expanded ? char-wrap : no-wrap;
+                            }
+                            if !line.expanded : ChangeBar {
+                                width: root.bar-width; cross-axis-self-alignment: center;
+                                magnitude: row.magnitude; increase: row.increase;
+                            }
+                            if !line.expanded : Label { text: row.previous; width: root.column-width; horizontal-alignment: right; font-size: 12px; }
+                            if !line.expanded : Label { text: row.current; width: root.column-width; horizontal-alignment: right; font-size: 12px; }
+                            if !line.expanded : Label {
+                                text: row.change; width: root.column-width; horizontal-alignment: right;
+                                color: row.increase ? Appearance.accent : Appearance.ink; font-size: 13px; font-weight: 600;
+                            }
+                            Label { text: line.expanded ? "−" : "+"; width: 20px; color: Appearance.accent; horizontal-alignment: center; }
+                        }
                     }
+                    if line.expanded : VerticalLayout {
+                        x: 12px; y: 42px; width: parent.width - 24px; height: parent.height - 50px;
+                        for value[j] in [row.previous, row.current, row.change] : HorizontalLayout {
+                            height: 21px;
+                            Caption { text: ["上期", "本期", "变化"][j]; width: 70px; }
+                            Label { text: value; horizontal-stretch: 1; font-size: 13px; horizontal-alignment: right; }
+                        }
+                        if row.can-browse : Tab {
+                            text: "查看本期分析  ›"; height: 30px; emphasis: true;
+                            accessible-description: "查看本期的会话和工作目录";
+                            activate => { root.browse(root.by-model, row.key, root.selected == Metric.cost); }
+                        }
+                    }
+                    Rule { y: parent.height - 1px; }
                 }
-                if line.expanded : VerticalLayout {
-                    x: 12px; y: 42px; width: parent.width - 24px; height: parent.height - 50px;
-                    for value[j] in [row.previous, row.current, row.change] : HorizontalLayout {
-                        height: 21px;
-                        Caption { text: ["上期", "本期", "变化"][j]; width: 70px; }
-                        Label { text: value; horizontal-stretch: 1; font-size: 13px; horizontal-alignment: right; }
-                    }
-                    if row.can-browse : Tab {
-                        text: "查看本期分析  ›"; height: 30px; emphasis: true;
-                        accessible-description: "查看本期的会话和工作目录";
-                        activate => { root.browse(row.key); }
-                    }
-                }
-                Rule { y: parent.height - 1px; }
             }
         }
     }
-    if root.metric.reason != "" || root.rows.length == 0 : Label {
+    if root.comparable || (root.view.current != "" && root.metric.value != "") : Region {
+        height: 34px;
+        HorizontalLayout {
+            padding-left: 12px; padding-right: 38px; spacing: 8px;
+            Label { text: root.rate ? "整体命中率" : root.metric.unpriced ? "已计价小计" : "合计"; font-weight: 600; font-size: 13px; horizontal-stretch: 1; }
+            Caption {
+                width: root.bar-width; font-size: 11px; horizontal-alignment: center;
+                text: !root.comparable ? "上期 / 本期" : root.rate ? "两期有效样本" : "按变化绝对值排序";
+            }
+            for amount[i] in [root.metric.baseline, root.metric.value, root.comparable ? root.metric.net : "—"] : Rectangle {
+                width: root.column-width;
+                measure := Label { visible: false; text: amount; font-size: 13px; font-weight: 600; }
+                Label {
+                    x: 0px; width: parent.width;
+                    text: amount; horizontal-alignment: right; font-weight: 600;
+                    color: i == 2 && root.comparable ? Appearance.accent : Appearance.ink;
+                    font-size: clamp(floor(13 * parent.width / max(1px, measure.preferred-width)) * 1px, 10px, root.compact ? 12px : 13px);
+                }
+            }
+        }
+    }
+    if !root.comparable || root.rows.length == 0 : Region {
         vertical-stretch: 1;
-        text: root.metric.reason != "" ? root.metric.reason : root.rate ? "没有两期均有样本且命中率发生变化的分组" : "各项用量均与上期相同";
-        color: Appearance.muted; wrap: word-wrap; horizontal-alignment: center;
+        Label {
+            x: 16px; width: parent.width - 32px;
+            text: root.pending ? "正在更新报表…" : root.metric.reason != "" ? root.metric.reason
+                : !root.comparable ? "当前范围暂无对比数据" : root.rate ? "没有两期均有样本且命中率发生变化的分组" : "各项用量均与上期相同";
+            color: Appearance.muted; wrap: word-wrap; horizontal-alignment: center;
+        }
     }
 }

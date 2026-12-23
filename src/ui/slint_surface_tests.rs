@@ -242,13 +242,15 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     data.check_label = "20:35".into();
     data.check_minute = 20 * 60 + 35;
     data.summary = usage_summary(main.displayed_report().map(|r| &r.totals));
-    data.comparison.scope = "全部工具  /  全部模型".into();
+    data.comparison.scope = "全部工具  ·  全部模型".into();
     data.comparison.previous = "2026-12-22 00:00  –  2026-12-22 20:35".into();
     data.comparison.current = "2026-12-23 00:00  –  2026-12-23 20:35".into();
     data.comparison.cache = ChangeMetric {
         value: data.summary.cache_rate.clone(),
         baseline: "79.7%".into(),
         summary: "+4.2 个百分点".into(),
+        relative: "+4.2 个百分点".into(),
+        net: "+4.2 个百分点".into(),
         coverage: "有效缓存样本  本期 942/971 条  ·  上期 850/889 条".into(),
         models: list(vec![ChangeItem {
             title: "gpt-5.4".into(),
@@ -257,6 +259,7 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
             current: "94.0%".into(),
             change: "+8.1 个百分点".into(),
             brief: "+8.1 个百分点".into(),
+            magnitude: 1.,
             can_browse: true,
             increase: true,
         }]),
@@ -307,7 +310,10 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     press(w, 942., 632.);
     assert!(app.get_comparison_open());
     capture_window(w, "cache-comparison");
-    assert!(app.invoke_dismiss_dialog());
+    assert!(!app.invoke_dismiss_dialog());
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_comparison_open());
     w.dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(905., 370.),
     });
@@ -391,6 +397,319 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
 }
 
 #[test]
+fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
+    use crate::app::{SourceSync, SyncSummary};
+    use crate::domain::{Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Report};
+    use crate::pricing::UNITS_PER_USD;
+    use slint::Model;
+
+    // Synthetic groups: compare the same raw counts, including a true decrease
+    // and zero-cost review traffic. Format amounts only after reconciliation.
+    let period = |day, values: &[(u64, u64, u64, u64)]| {
+        let start = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let mut p = ComparisonPeriod {
+            start: start.and_hms_opt(0, 0, 0).unwrap(),
+            end: (start + chrono::Days::new(6))
+                .and_hms_opt(17, 47, 0)
+                .unwrap(),
+            ..Default::default()
+        };
+        for ((model, source), &(total, records, cents, permille)) in [
+            ("gpt-5.4", "codex"),
+            ("claude-sonnet-4-6", "claude"),
+            ("gemini-3-pro", "gemini"),
+            ("deepseek-v3.2", "opencode"),
+            ("codex-auto-review", "codex"),
+        ]
+        .into_iter()
+        .zip(values)
+        {
+            let mut counts = Totals::default();
+            let input = u128::from(total) * 96 / 100;
+            let read = input * u128::from(permille) / 1000;
+            let index = p
+                .sources
+                .iter()
+                .position(|r| r.name == source)
+                .unwrap_or_else(|| {
+                    p.sources.push(Breakdown {
+                        name: source.into(),
+                        totals: Totals::default(),
+                    });
+                    p.sources.len() - 1
+                });
+            for t in [&mut counts, &mut p.totals, &mut p.sources[index].totals] {
+                t.records += records;
+                t.priced_records += records;
+                *t.total.get_or_insert(0) += total;
+                *t.estimated_usd.get_or_insert(0) += u128::from(cents) * UNITS_PER_USD / 100;
+                t.cache_sample.records += records;
+                t.cache_sample.input += input;
+                t.cache_sample.read += read;
+            }
+            p.models.push(Breakdown {
+                name: model.into(),
+                totals: counts,
+            });
+        }
+        p
+    };
+    let current = period(
+        17,
+        &[
+            (2_980_500_000, 9750, 187620, 984),
+            (742_800_000, 2860, 42204, 940),
+            (553_700_000, 1890, 12266, 965),
+            (289_000_000, 1234, 3859, 898),
+            (95_029_757, 990, 0, 925),
+        ],
+    );
+    let previous = period(
+        10,
+        &[
+            (2_589_400_000, 8400, 163550, 976),
+            (848_000_000, 2870, 48134, 947),
+            (430_000_000, 1580, 9871, 935),
+            (265_000_000, 1100, 3170, 857),
+            (111_044_527, 774, 0, 930),
+        ],
+    );
+    let mut main = Main::new();
+    let report = Report {
+        totals: current.totals.clone(),
+        comparison: Some(Box::new(PeriodComparison {
+            current,
+            previous,
+            status: ComparisonStatus::Ready,
+        })),
+        ..Default::default()
+    };
+    main.apply_report(Query::default(), Box::new(report), Default::default());
+    let sync = SyncStatus::Finished(SyncSummary::default());
+    let checked = |tool, skipped| {
+        Some(SourceSync {
+            found: true,
+            files: 1,
+            compressed_files: 0,
+            checked_at: 1,
+            last_success_at: Some(1),
+            paths: vec![],
+            skipped: if tool == Source::OpenCode { skipped } else { 0 },
+            io_errors: 0,
+            conflicts: 0,
+        })
+    };
+    let render = |n| crate::ui::comparison::report_view(&main, &sync, |t| checked(t, n));
+    let ok = render(0);
+    let partial = render(3);
+    assert!(ok.partial.is_empty());
+    assert!(partial.partial.contains("OpenCode") && partial.partial.contains("跳过 3 条"));
+    assert!(!partial.sync_issue);
+    assert_eq!(partial.tokens.summary, ok.tokens.summary);
+    assert_eq!(partial.tokens.net, "+417,585,230");
+    assert_eq!(partial.tokens.card_value, "46.61亿");
+    assert_eq!(partial.tokens.card_baseline, "42.43亿");
+    assert_eq!(partial.tokens.relative, "+9.84%");
+    assert_eq!(partial.records.relative, "+13.58%");
+    assert_eq!(partial.tokens.models.row_count(), 5);
+    assert_eq!(partial.tokens.sources.row_count(), 4);
+    assert_eq!(partial.tokens.models.row_data(0).unwrap().magnitude, 1.);
+    assert!(partial.cache.relative.ends_with("个百分点"));
+    assert_eq!(partial.cost.net, "+$212.24");
+    let app = app(1000, 600);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.range_caption = "2026-12-17  —  2026-12-23".into();
+    data.metric = Metric::Tokens;
+    data.comparison = ok;
+    app.set_data(data.clone());
+    w.take_snapshot().unwrap();
+    press(w, 510., 580.);
+    capture_window(w, "cards");
+    for (x, name) in [
+        (130., "cards-cost"),
+        (380., "cards-records"),
+        (869., "cards-cache"),
+        (612., "cards-token"),
+    ] {
+        press(w, x, 164.);
+        capture_window(w, name);
+    }
+    let selected = Rc::new(Cell::new(-1));
+    let out = selected.clone();
+    app.on_select_sync_tool(move |n| out.set(n));
+    data.comparison = partial;
+    app.set_data(data);
+    capture_window(w, "cards-partial");
+    press(w, 865., 104.);
+    assert_eq!(selected.get(), 2);
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "cards-narrow");
+    app.global::<Appearance>().set_dark(true);
+    w.set_size(PhysicalSize::new(1000, 600));
+    capture_window(w, "cards-dark");
+}
+
+#[test]
+fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
+    let app = app(1000, 600);
+    hook_analysis_navigation(&app);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.metric = Metric::Cost;
+    data.by_model = false;
+    data.summary.unpriced = false;
+    data.summary.price_note = "按标准 API 单价".into();
+    let change = |key: &str, name: &str, old: &str, new: &str, delta: &str| ChangeItem {
+        key: key.into(),
+        title: name.into(),
+        previous: old.into(),
+        current: new.into(),
+        change: delta.into(),
+        brief: delta.into(),
+        increase: delta.starts_with('+'),
+        can_browse: true,
+        ..Default::default()
+    };
+    data.comparison = ChangeView {
+        scope: "全部工具  ·  全部模型".into(),
+        previous: "2026-12-08 00:00  –  2026-12-14 14:32".into(),
+        current: "2026-12-15 00:00  –  2026-12-21 14:32".into(),
+        cost: ChangeMetric {
+            value: "$12.80".into(),
+            baseline: "$10.00".into(),
+            summary: "+$2.80  ·  +28.0%".into(),
+            coverage: "计价覆盖  本期 28/28 条  ·  上期 25/25 条".into(),
+            sources: list(vec![
+                change("codex", "Codex CLI", "$4.00", "$8.20", "+$4.20"),
+                change("claude", "Claude Code", "$4.00", "$2.10", "−$1.90"),
+                change("gemini", "Gemini CLI", "$2.00", "$2.50", "+$0.50"),
+            ]),
+            models: list(vec![
+                change("gpt-5.4", "gpt-5.4", "$4.00", "$8.20", "+$4.20"),
+                change(
+                    "claude-sonnet-4-6",
+                    "claude-sonnet-4-6",
+                    "$4.00",
+                    "$2.10",
+                    "−$1.90",
+                ),
+                change("gemini-3-pro", "gemini-3-pro", "$2.00", "$2.50", "+$0.50"),
+            ]),
+            ..Default::default()
+        },
+        tokens: ChangeMetric {
+            value: "1,248,000".into(),
+            baseline: "1,040,000".into(),
+            summary: "+20.8万  ·  +20.0%".into(),
+            coverage: "计价覆盖  本期 28/28 条  ·  上期 25/25 条".into(),
+            models: list(vec![change(
+                "gpt-5.4",
+                "gpt-5.4",
+                "1,040,000",
+                "1,248,000",
+                "+208,000",
+            )]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    app.set_data(data);
+    let selected = Rc::new(Cell::new(None));
+    let out = selected.clone();
+    let weak = app.as_weak();
+    app.on_browse_change(move |model, key, cost| {
+        out.set(Some((model, key.to_string(), cost)));
+        let app = weak.unwrap();
+        let mut data = app.get_data();
+        data.analysis = AnalysisView {
+            open: true,
+            filtered: true,
+            scope: "近 7 天 · Codex CLI · 全部模型".into(),
+            ..Default::default()
+        };
+        app.set_data(data);
+    });
+    w.take_snapshot().unwrap();
+    press(w, 914., 580.);
+    capture_window(w, "comparison-default");
+    assert!(app.get_comparison_open());
+    assert!(
+        !app.get_data().analysis.open,
+        "summary must not request session data"
+    );
+    press(w, 148., 315.);
+    capture_window(w, "comparison-tool-expanded");
+    for keyboard in [false, true] {
+        press(w, 484., 417.);
+        w.take_snapshot().unwrap();
+        assert_eq!(selected.take(), Some((false, "codex".into(), true)));
+        assert!(app.get_data().analysis.filtered && !app.get_comparison_open());
+        if keyboard {
+            escape(w);
+        } else {
+            press(w, 206., 68.);
+            w.take_snapshot().unwrap();
+            assert!(app.get_data().analysis.directory);
+            press(w, 60., 68.);
+        }
+        w.take_snapshot().unwrap();
+        assert!(app.get_comparison_open() && !app.get_data().analysis.open);
+    }
+    // A refresh changes the order. The expanded action must still belong to Codex.
+    let mut refreshed = app.get_data();
+    refreshed.comparison.cost.sources = list(vec![
+        change("claude", "Claude Code", "$2.00", "$7.20", "+$5.20"),
+        change("codex", "Codex CLI", "$6.00", "$3.50", "−$2.50"),
+        change("gemini", "Gemini CLI", "$2.00", "$2.10", "+$0.10"),
+    ]);
+    app.set_data(refreshed);
+    capture_window(w, "comparison-reordered");
+    press(w, 484., 455.);
+    w.take_snapshot().unwrap();
+    assert_eq!(selected.take(), Some((false, "codex".into(), true)));
+    escape(w);
+    w.take_snapshot().unwrap();
+    press(w, 907., 235.); // Models
+    press(w, 626., 165.); // Token card
+    w.take_snapshot().unwrap();
+    press(w, 148., 315.);
+    w.take_snapshot().unwrap();
+    press(w, 484., 417.);
+    w.take_snapshot().unwrap();
+    assert_eq!(selected.take(), Some((true, "gpt-5.4".into(), false)));
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_comparison_open());
+    assert_eq!(app.get_data().metric, Metric::Cost);
+    assert!(!app.get_data().by_model);
+    // On the report-only route the user can switch sections before a browser exists.
+    press(w, 166., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_composition_open() && !app.get_data().analysis.open);
+    press(w, 108., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_data().analysis.open && app.get_data().analysis.directory);
+    press(w, 228., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_comparison_open());
+    app.global::<Appearance>().set_dark(true);
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "comparison-narrow");
+    press(w, 100., 345.);
+    capture_window(w, "comparison-narrow-expanded");
+    press(w, 340., 447.);
+    w.take_snapshot().unwrap();
+    assert_eq!(selected.take(), Some((true, "gpt-5.4".into(), false)));
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_comparison_open());
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_data().analysis.open && !app.get_comparison_open());
+}
+
+#[test]
 fn comparison_remedies_keep_the_original_comparison_available() {
     let app = app(1120, 664);
     let w = app.window();
@@ -420,12 +739,18 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     assert!(!app.get_comparison_open());
     press(w, 837., 632.);
     assert!(app.get_comparison_open());
-    app.set_comparison_open(false);
+    capture_window(w, "comparison-sync-issue");
+    escape(w);
     data.metric = Metric::Cost;
     data.comparison.sync_issue = false;
+    data.comparison.previous = "2026-12-08 00:00  –  2026-12-14 14:32".into();
+    data.comparison.current = "2026-12-15 00:00  –  2026-12-21 14:32".into();
     data.comparison.cost = ChangeMetric {
         unpriced: true,
         summary: "暂无法比较".into(),
+        value: "$12.80".into(),
+        baseline: "$10.00".into(),
+        coverage: "计价覆盖  本期 25/28 条  ·  上期 25/25 条".into(),
         reason: "部分记录未计价，仅列已计价小计".into(),
         ..Default::default()
     };
@@ -434,6 +759,10 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     capture_window(w, "pricing-issue");
     press(w, 600., 308.);
     assert!(app.get_comparison_open());
+    capture_window(w, "comparison-unpriced");
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_comparison_open());
 }
 
 #[test]
@@ -1019,7 +1348,10 @@ fn hook_analysis_navigation(app: &Overview) {
                 }
             }
             2 => data.analysis = AnalysisView::default(),
-            3 | 4 => data.analysis.directory = code == 4,
+            3 | 4 => {
+                data.analysis.open = true;
+                data.analysis.directory = code == 4;
+            }
             _ => panic!("unexpected analysis action {code}"),
         }
         app.set_data(data);
@@ -1333,10 +1665,15 @@ fn composition_uses_the_overview_report_and_separate_denominators() {
     escape(w);
     w.take_snapshot().unwrap();
     assert!(!app.get_composition_open());
-    app.set_comparison_open(true);
+    press(w, 117., 24.);
+    w.take_snapshot().unwrap();
+    press(w, 226., 68.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_comparison_open());
     let mut scoped = app.get_data();
     scoped.analysis = AnalysisView {
         open: true,
+        filtered: true,
         scope: "近 7 天 · Codex CLI · gpt-5.4".into(),
         ..Default::default()
     };

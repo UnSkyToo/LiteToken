@@ -4,11 +4,11 @@ import { ActionButton, Caption } from "slint_surfaces.slint";
 import { PressTarget, SyncButton, Tab, ToolAction, ToolButton } from "slint_dashboard.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 export { Metric, UsageSummary }
-import { ChangeItem, ChangeMetric, ChangeView, CompareLink, ComparisonPanel } from "slint_comparison.slint";
+import { ChangeItem, ChangeMetric, ChangeView, CompareLink } from "slint_comparison.slint";
 export { ChangeItem, ChangeMetric, ChangeView }
 import { DataView } from "slint_data.slint";
 export { DataView }
-import { AnalysisPanel, AnalysisLine, AnalysisView } from "slint_analysis.slint";
+import { AnalysisPanel, AnalysisLine, AnalysisSection, AnalysisView } from "slint_analysis.slint";
 export { AnalysisLine, AnalysisView }
 import { DateCalendar, DateEditor, SettingsEditor, SettingsPage, SourceInputs } from "slint_dialogs.slint";
 import { FeeView } from "slint_fees.slint";
@@ -175,7 +175,10 @@ export component Overview inherits OverviewWindow {
     property <length> gap: DesktopStyle.gutter;
     property <length> margin: 16px;
     property <length> bottom-margin: 12px;
-    property <bool> overview-open: !root.details-open && !root.data.analysis.open;
+    // Report-only sections can open without loading a session or directory list.
+    property <AnalysisSection> section: AnalysisSection.browser;
+    property <bool> analysis-open: root.data.analysis.open || root.section != AnalysisSection.browser;
+    property <bool> overview-open: !root.details-open && !root.analysis-open;
     property <bool> inline-range: root.width >= 864px;
     property <string> hover-detail;
     // The plot, axis labels and detail action form a single hover area.
@@ -184,19 +187,19 @@ export component Overview inherits OverviewWindow {
     property <bool> has-reading: !root.data.calendar && root.data.plot-empty == ""
         && root.reading-index >= 0 && root.reading-index < root.data.bars.length
         && root.data.bars[root.reading-index].present;
-    out property <bool> composition-open: false;
-    in-out property <bool> comparison-open: false;
-    property <Metric> compare-metric;
-    property <bool> compare-model: true;
+    out property <bool> composition-open: root.section == AnalysisSection.composition;
+    out property <bool> comparison-open: root.section == AnalysisSection.comparison && !root.data.analysis.filtered;
     private property <bool> cost: root.data.metric == Metric.cost;
     private property <bool> records: root.data.metric == Metric.records;
     private property <bool> cache: root.data.metric == Metric.cache;
     private property <string> metric-name: root.cache ? "缓存命中率" : root.cost ? "费用" : root.records ? "记录" : "Token";
     callback browse-change(bool, string, bool);
     function compare() {
-        root.compare-metric = root.data.metric;
-        root.compare-model = root.data.by-model;
-        root.comparison-open = true;
+        root.overview-position = scroll.content-y;
+        root.section = AnalysisSection.comparison;
+    }
+    public function reset-analysis() {
+        root.section = AnalysisSection.browser;
     }
     function compare-detail(metric: ChangeMetric) -> string {
         return root.data.comparison.previous == "" ? metric.reason :
@@ -252,15 +255,12 @@ export component Overview inherits OverviewWindow {
     }
     cancel-inspection => {
         if root.hover-index < 0 || !root.overview-open || root.editor-open
-            || root.comparison-open || root.sync-details-view.open { return false; }
+            || root.sync-details-view.open { return false; }
         root.reset-inspection();
         return true;
     }
     changed data => {
         root.reset-inspection();
-        if !root.data.analysis.open || root.data.analysis.can-back || root.comparison-open {
-            root.composition-open = false;
-        }
         // ComboBox also writes its current-index when its options or selection change.
         source-filter.current-index = root.data.source-index;
         model-filter.current-index = root.data.model-index;
@@ -297,7 +297,6 @@ export component Overview inherits OverviewWindow {
         if root.editor-open { root.close-editor(); }
         else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
-        else if root.comparison-open && !root.data.analysis.open { root.comparison-open = false; }
         else { return false; }
         return true;
     }
@@ -305,7 +304,7 @@ export component Overview inherits OverviewWindow {
     function open-sync-details(from-keyboard: bool) {
         root.sync-opened-with-keyboard = from-keyboard;
         root.sync-details();
-        if root.data.comparison.sync-issue && root.data.comparison.sync-tool >= 0 {
+        if (root.data.comparison.sync-issue || root.data.comparison.partial != "") && root.data.comparison.sync-tool >= 0 {
             root.select-sync-tool(root.data.comparison.sync-tool);
         }
     }
@@ -333,7 +332,7 @@ export component Overview inherits OverviewWindow {
     }
 
     function go-home() {
-        root.comparison-open = false;
+        root.reset-analysis();
         if root.data.analysis.open { root.analysis-action(2); }
         if root.details-open { root.close-usage(); }
     }
@@ -353,13 +352,13 @@ export component Overview inherits OverviewWindow {
                 }
                 Tab {
                     text: "分析"; primary: true; width: 66px;
-                    accessible-description: "查看会话、目录和用量费用构成";
-                    selected: root.data.analysis.open && !root.details-open;
-                    available: !root.data.pending || root.composition-open;
+                    accessible-description: "查看会话、目录、构成和周期对比";
+                    selected: root.analysis-open && !root.details-open;
+                    available: !root.data.pending || root.analysis-open;
                     activate => {
                         if root.details-open && root.composition-open {
                             root.close-usage();
-                        } else if !root.data.analysis.open {
+                        } else if !root.analysis-open {
                             if root.overview-open { root.overview-position = scroll.content-y; }
                             if root.details-open { root.close-usage(); }
                             root.analysis-action(0);
@@ -469,6 +468,7 @@ export component Overview inherits OverviewWindow {
                     x: 0px; width: parent.width; height: 30px;
                     y: (root.stacked ? cards.height : graph.height) + (report.footer-height - self.height) / 2;
                     sync-issue: root.data.comparison.sync-issue;
+                    partial: root.data.comparison.partial != "";
                     title: root.metric-name; rate: root.cache;
                     metric: root.cache ? root.data.comparison.cache : root.cost ? root.data.comparison.cost
                         : root.records ? root.data.comparison.records : root.data.comparison.tokens;
@@ -733,7 +733,7 @@ export component Overview inherits OverviewWindow {
                             width: parent.width; height: 60px;
                             bar: root.data.bars[root.reading-index];
                             metric: root.cost ? "预估费用 · USD" : root.records ? "总记录数" : root.cache ? "缓存命中率" : "总 Token";
-                            available: !root.data.pending && root.overview-open && !root.comparison-open
+                            available: !root.data.pending && root.overview-open
                                 && !root.sync-details-view.open && !root.editor-open;
                             activate => { root.drill-bar(self.bar, root.reading-index); }
                         }
@@ -815,7 +815,7 @@ export component Overview inherits OverviewWindow {
                             }
                             rank-focus := FocusScope {
                                 enabled: !root.sync-details-view.open
-                                    && root.overview-open && !root.comparison-open && !root.editor-open;
+                                    && root.overview-open && !root.editor-open;
                                 key-pressed(event) => {
                                     if event.text == Key.Return || event.text == " " {
                                         root.select-rank-row(root.data.by-model, row.key);
@@ -859,7 +859,7 @@ export component Overview inherits OverviewWindow {
         open-record(index) => { root.open-record-fee(index); }
     }
 
-    if root.overview-open && cards.help != "" && !root.comparison-open
+    if root.overview-open && cards.help != ""
         && !root.sync-details-view.open && !root.editor-open : Panel {
         width: min(330px, root.width - 2 * root.margin); height: 64px;
         x: root.margin + (cards.help-left ? 0px : max(0px, cards.width - self.width));
@@ -867,7 +867,7 @@ export component Overview inherits OverviewWindow {
         drop-shadow-color: SurfaceColors.shadow; drop-shadow-blur: 9px; drop-shadow-offset-y: 2px;
         Label { x: 14px; width: parent.width - 28px; text: cards.help; font-size: 12px; wrap: word-wrap; }
     }
-    if !root.comparison-open && root.overview-open && comparison.available && comparison.description != "" && (comparison.hovered || comparison.focused) : Panel {
+    if root.overview-open && comparison.available && comparison.description != "" && (comparison.hovered || comparison.focused) : Panel {
         x: root.margin;
         y: toolbar.height + report.y + comparison.y + scroll.content-y - self.height - 3px;
         width: min(parent.width - 2 * root.margin, 670px);
@@ -878,34 +878,30 @@ export component Overview inherits OverviewWindow {
                 + (root.data.comparison.current == "" ? "" : "\n本期 " + root.data.comparison.current + "    ·    点击查看变化");
         }
     }
-    if root.comparison-open && !root.data.analysis.open : Rectangle {
-        background: Appearance.scrim;
-        TouchArea { clicked => { root.comparison-open = false; } }
-        ComparisonPanel {
-            width: min(parent.width - 32px, 680px);
-            height: min(parent.height - 32px, 506px);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            view: root.data.comparison;
-            selected <=> root.compare-metric;
-            by-model <=> root.compare-model;
-            browse(key) => { root.browse-change(root.compare-model, key, root.compare-metric == Metric.cost); }
-            close(keyboard) => {
-                root.comparison-open = false;
-                if keyboard { comparison.regain-focus(); }
-            }
-        }
-    }
-    if root.data.analysis.open && !root.details-open : AnalysisPanel {
+    if root.analysis-open && !root.details-open : AnalysisPanel {
         x: root.margin; y: toolbar.height + content.padding-top;
         width: parent.width - 2 * root.margin; height: scroll.height - content.padding-top - root.bottom-margin;
         view: root.data.analysis;
         fees: root.data.fees;
         report-pending: root.data.pending;
-        composition <=> root.composition-open;
+        section <=> root.section;
+        comparison: root.data.comparison;
+        range-caption: root.data.range-caption;
+        compare-metric: root.data.metric;
+        compare-model: root.data.by-model;
+        browse-change(model, key, cost) => { root.browse-change(model, key, cost); }
+        sync-details => { root.open-sync-details(false); }
+        close(keyboard) => {
+            if root.data.analysis.filtered {
+                root.analysis-action(2);
+            } else {
+                let restore-summary = keyboard && root.comparison-open;
+                root.go-home();
+                if restore-summary { comparison.regain-focus(); }
+            }
+        }
         pricing => { root.settings(SettingsPage.pricing); }
         view-unpriced => { root.show-usage(true); }
-        from-comparison: root.comparison-open;
         covered: root.record-fee-open || root.editor-open || root.sync-details-view.open;
         export-report => { root.settings(SettingsPage.reports); }
         action(i) => { root.analysis-action(i); }
@@ -964,8 +960,8 @@ export component Overview inherits OverviewWindow {
             file-data: root.file-data;
             page <=> root.settings-page;
             return-to: root.sync-details-view.open ? "同步详情" : root.details-open ? "明细"
-                : root.composition-open ? "构成" : root.data.analysis.open ? "分析" : "概览";
-            from-analysis: root.data.analysis.open && !root.composition-open;
+                : root.composition-open ? "构成" : root.comparison-open ? "对比" : root.analysis-open ? "分析" : "概览";
+            from-analysis: root.data.analysis.open && !root.composition-open && !root.comparison-open;
             data-action(index) => { root.data-action(index); }
             close => { root.close-editor(); }
             preview-theme(index) => { root.preview-theme(index); }

@@ -1899,7 +1899,7 @@ mod tests {
         }
         press(window, 1046., 632.);
         assert!(app.get_comparison_open());
-        app.set_comparison_open(false);
+        app.invoke_reset_analysis();
         let navigated = Rc::new(Cell::new(-1));
         let target = navigated.clone();
         app.on_analysis_action(move |action| target.set(action));
@@ -1976,7 +1976,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_analysis_and_data_dialogs_support_drill_down_and_keyboard_exit() {
+    fn comparison_and_analysis_pages_support_drill_down_and_keyboard_exit() {
         set_platform(Box::new(OffscreenPlatform)).unwrap();
         let app = Overview::new().unwrap();
         let window = app.window();
@@ -2003,9 +2003,12 @@ mod tests {
             current: "$12.00".into(),
             change: "+$8.00".into(),
             increase: true,
+            magnitude: 1.,
         };
         let metric = ChangeMetric {
             summary: "+$6.00  ·  +100.0%".into(),
+            relative: "+100.0%".into(),
+            net: "+$6.00".into(),
             value: "$12.00".into(),
             baseline: "$6.00".into(),
             coverage: "计价覆盖  本期 120/120 条  ·  上期 100/100 条".into(),
@@ -2016,6 +2019,7 @@ mod tests {
                     previous: "$2.00".into(),
                     current: "$0.00".into(),
                     change: "−$2.00".into(),
+                    magnitude: 0.25,
                     ..Default::default()
                 },
             ]),
@@ -2040,7 +2044,7 @@ mod tests {
             range_caption: "2026-12-09  —  2026-12-15".into(),
             by_model: true,
             comparison: ChangeView {
-                scope: "全部工具 / 全部模型".into(),
+                scope: "全部工具  ·  全部模型".into(),
                 current: "2026-12-09 00:00  –  2026-12-15 14:00".into(),
                 previous: "2026-12-02 00:00  –  2026-12-08 14:00".into(),
                 tokens: ChangeMetric {
@@ -2062,9 +2066,9 @@ mod tests {
         app.on_browse_change(move |model, key, cost| {
             target.set(model && key == "claude-sonnet-4-6" && cost);
         });
-        click(210., 383.);
+        click(210., 315.);
         capture("change-expanded");
-        click(420., 492.);
+        click(420., 417.);
         assert!(browsed.get());
         escape();
         assert!(!app.get_comparison_open());

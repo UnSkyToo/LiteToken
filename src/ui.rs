@@ -443,7 +443,7 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
     if selection.is_some()
         && let Some(window) = slint_main::main_window()
     {
-        window.set_comparison_open(false);
+        window.invoke_reset_analysis();
         window.invoke_close_record_fee();
     }
     let (open, hwnd) = with_ui(|ui| {

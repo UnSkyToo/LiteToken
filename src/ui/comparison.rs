@@ -3,7 +3,7 @@
 use super::slint_main::{ChangeItem, ChangeMetric, ChangeView, list};
 use super::usage_details::exact_cost;
 use super::view::{FULL_RATE, format_count, model_name, rate_text};
-use super::{Metric, Ui};
+use super::{Main, Metric, Ui};
 use crate::app::{SourceSync, SyncStatus};
 use crate::domain::{
     Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Source, Totals, app_label,
@@ -27,39 +27,72 @@ fn problem(status: ComparisonStatus) -> &'static str {
     }
 }
 
+enum SourceWarning {
+    Blocked(usize, String),
+    Partial(usize, String),
+}
+
 fn source_warning(
     pair: &PeriodComparison,
     mut recent: impl FnMut(Source) -> Option<SourceSync>,
-) -> Option<(usize, String)> {
-    // Check both periods, so an offline source cannot look like a real drop.
-    Source::ALL
-        .into_iter()
-        .enumerate()
-        .find_map(|(index, tool)| {
-            if !pair
-                .current
-                .sources
-                .iter()
-                .chain(&pair.previous.sources)
-                .any(|row| row.name == tool.id())
-            {
-                return None;
+) -> Option<SourceWarning> {
+    // Skips belong to the last source scan, not necessarily to these dates.
+    // Inspect both periods and let any hard failure take priority over skips.
+    let mut first = None;
+    let mut skipped = 0u128;
+    let mut tools = 0;
+    for (index, tool) in Source::ALL.into_iter().enumerate() {
+        if !pair
+            .current
+            .sources
+            .iter()
+            .chain(&pair.previous.sources)
+            .any(|row| row.name == tool.id())
+        {
+            continue;
+        }
+        let reason = match recent(tool) {
+            None => "尚无检查结果".to_string(),
+            Some(row) if !row.found => "未找到来源".to_string(),
+            Some(row) if row.io_errors > 0 => format!("读取异常 {} 项", row.io_errors),
+            Some(row) if row.conflicts > 0 => format!("来源冲突 {} 条", row.conflicts),
+            Some(row) if row.files == 0 => "没有可读取的日志".to_string(),
+            Some(row) => {
+                if row.skipped != 0 {
+                    first.get_or_insert(index);
+                    skipped += u128::from(row.skipped);
+                    tools += 1;
+                }
+                continue;
             }
-            let message = match recent(tool) {
-                None => "尚无检查结果".to_string(),
-                Some(row) if !row.found => "未找到来源".to_string(),
-                Some(row) if row.io_errors > 0 => format!("读取异常 {} 项", row.io_errors),
-                Some(row) if row.conflicts > 0 => format!("来源冲突 {} 条", row.conflicts),
-                Some(row) if row.skipped > 0 => format!("同步跳过 {} 条记录", row.skipped),
-                Some(row) if row.files == 0 => "没有可读取的日志".to_string(),
-                Some(_) => return None,
-            };
-            Some((index, format!("{} · {message}", tool.label())))
-        })
+        };
+        return Some(SourceWarning::Blocked(
+            index,
+            format!("{} · {reason}", tool.label()),
+        ));
+    }
+    first.map(|index| {
+        let source = if tools == 1 {
+            Source::ALL[index].label().to_owned()
+        } else {
+            format!("{tools} 个工具")
+        };
+        SourceWarning::Partial(index, format!("{source} 最近检查跳过 {skipped} 条"))
+    })
 }
 
 pub(super) fn view(ui: &Ui) -> ChangeView {
-    let Some(shown) = &ui.main.report else {
+    report_view(&ui.main, &ui.sync, |source| {
+        ui.backend.source_sync(source).1
+    })
+}
+
+pub(super) fn report_view(
+    main: &Main,
+    sync: &SyncStatus,
+    recent: impl FnMut(Source) -> Option<SourceSync>,
+) -> ChangeView {
+    let Some(shown) = &main.report else {
         return ChangeView::default();
     };
     let Some(pair) = shown.data.comparison.as_deref() else {
@@ -67,32 +100,39 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
     };
     let mut sync_issue = false;
     let mut sync_tool = -1;
+    let mut partial = String::new();
     let source_issue;
-    let issue = if ui.main.surface.failed() {
+    let issue = if main.surface.failed() {
         "读取失败，当前显示上次结果"
-    } else if ui.main.surface.pending() {
+    } else if main.surface.pending() {
         "正在更新报表"
-    } else if ui.sync.busy() {
+    } else if sync.busy() {
         "正在同步，完成后再比较"
     } else if matches!(
-        ui.sync,
+        sync,
         SyncStatus::Failed | SyncStatus::ConfigError | SyncStatus::IncompatibleDatabase
     ) {
         sync_issue = true;
-        match ui.sync {
+        match sync {
             SyncStatus::ConfigError => "配置读取失败",
             SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
             _ => "同步失败，当前使用上次结果",
         }
-    } else if let Some((index, message)) =
-        source_warning(pair, |source| ui.backend.source_sync(source).1)
-    {
-        sync_issue = true;
-        sync_tool = index as i32;
-        source_issue = message;
-        &source_issue
     } else {
-        problem(pair.status)
+        match source_warning(pair, recent) {
+            Some(SourceWarning::Blocked(index, message)) => {
+                sync_issue = true;
+                sync_tool = index as i32;
+                source_issue = message;
+                &source_issue
+            }
+            Some(SourceWarning::Partial(index, message)) => {
+                sync_tool = index as i32;
+                partial = message;
+                problem(pair.status)
+            }
+            None => problem(pair.status),
+        }
     };
     let unavailable = matches!(
         pair.status,
@@ -109,13 +149,14 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
         bounds(&pair.previous)
     };
     let scope = format!(
-        "{}  /  {}",
+        "{}  ·  {}",
         shown.query.source.as_deref().map_or("全部工具", app_label),
         shown.query.model.as_deref().map_or("全部模型", model_name)
     );
     ChangeView {
         sync_issue,
         sync_tool,
+        partial: partial.into(),
         scope: scope.into(),
         current: current.into(),
         previous: previous.into(),
@@ -124,6 +165,28 @@ pub(super) fn view(ui: &Ui) -> ChangeView {
         cost: metric_view(pair, Metric::Cost, issue, &shown.data.totals),
         cache: metric_view(pair, Metric::Cache, issue, &shown.data.totals),
     }
+}
+
+fn relative(now: u128, old: u128) -> String {
+    if now == old {
+        return "持平".into();
+    }
+    if old == 0 {
+        return "新增".into();
+    }
+    let sign = if now > old { "+" } else { "−" };
+    let percent = now.abs_diff(old) as f64 * 100.0 / old as f64;
+    if percent < 0.005 {
+        return format!("{sign}<0.01%");
+    }
+    if percent > 99999.9 {
+        return format!("{sign}>99999%");
+    }
+    let mut digits = format!("{percent:.2}");
+    if digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{sign}{digits}%")
 }
 
 fn delta(metric: Metric, now: u128, old: u128) -> String {
@@ -144,15 +207,34 @@ fn delta(metric: Metric, now: u128, old: u128) -> String {
     if old == 0 {
         return format!("新增 {amount}");
     }
-    let relative = diff as f64 * 100.0 / old as f64;
-    let percent = if relative < 0.05 {
-        "<0.1".to_owned()
-    } else if relative > 99999.9 {
-        ">99999".to_owned()
-    } else {
-        format!("{relative:.1}")
-    };
-    format!("{sign}{amount}  ·  {sign}{percent}%")
+    format!("{sign}{amount}  ·  {}", relative(now, old))
+}
+
+fn card_value(metric: Metric, value: Option<u128>) -> String {
+    let Some(v) = value else { return "—".into() };
+    match metric {
+        Metric::Tokens if v >= 10_000 => {
+            let (unit, divisor) = if v >= 1_000_000_000_000 {
+                ("万亿", 1_000_000_000_000)
+            } else if v >= 100_000_000 {
+                ("亿", 100_000_000)
+            } else {
+                ("万", 10_000)
+            };
+            let hundredths = (v * 100 + divisor / 2) / divisor;
+            format!("{}.{:02}{unit}", hundredths / 100, hundredths % 100)
+        }
+        Metric::Cost => crate::pricing::usd(Some(v)),
+        _ => exact(metric, v),
+    }
+}
+
+fn signed_amount(metric: Metric, now: u128, old: u128) -> String {
+    if metric == Metric::Cache || now == old {
+        return delta(metric, now, old);
+    }
+    let sign = if now > old { "+" } else { "−" };
+    format!("{sign}{}", exact(metric, now.abs_diff(old)))
 }
 
 fn exact(metric: Metric, n: u128) -> String {
@@ -183,6 +265,12 @@ fn metric_view(
     let mut result = ChangeMetric {
         value: value(now).into(),
         baseline: value(old).into(),
+        card_value: card_value(metric, if !show { metric.value(shown) } else { now }).into(),
+        card_baseline: card_value(metric, old.filter(|_| show && b.records > 0)).into(),
+        unpriced: metric == Metric::Cost
+            && (a.priced_records < a.records
+                || b.priced_records < b.records
+                || shown.priced_records < shown.records),
         ..Default::default()
     };
     if show && metric == Metric::Cache {
@@ -210,7 +298,6 @@ fn metric_view(
     } else if metric == Metric::Cost
         && (a.priced_records < a.records || b.priced_records < b.records)
     {
-        result.unpriced = true;
         "部分记录未计价，仅列已计价小计"
     } else if metric == Metric::Cache && (now.is_none() || old.is_none()) {
         "本期或上期没有有效缓存样本"
@@ -234,6 +321,8 @@ fn metric_view(
     let old = old.unwrap();
     if metric == Metric::Cache {
         result.summary = delta(metric, now, old).into();
+        result.relative = result.summary.clone();
+        result.net = result.summary.clone();
         result.models = list(rate_changes(
             &pair.current.models,
             &pair.previous.models,
@@ -262,6 +351,8 @@ fn metric_view(
     );
     if let (Some(models), Some(sources)) = (models, sources) {
         result.summary = delta(metric, now, old).into();
+        result.relative = relative(now, old).into();
+        result.net = signed_amount(metric, now, old).into();
         result.models = list(models);
         result.sources = list(sources);
     } else {
@@ -288,6 +379,7 @@ fn rate_changes(current: &[Breakdown], previous: &[Breakdown], models: bool) -> 
         })
         .collect();
     changes.sort_unstable_by_key(|&(name, a, b)| (std::cmp::Reverse(a.abs_diff(b)), name));
+    let peak = changes.first().map_or(1, |(_, a, b)| a.abs_diff(*b));
     changes
         .into_iter()
         .take(5)
@@ -306,6 +398,7 @@ fn rate_changes(current: &[Breakdown], previous: &[Breakdown], models: bool) -> 
                 change: change.as_str().into(),
                 brief: change.into(),
                 increase: a > b,
+                magnitude: (a.abs_diff(b) as f64 / peak as f64) as f32,
                 can_browse: true,
             }
         })
@@ -339,6 +432,17 @@ fn contributors(
         .filter(|(_, (a, b, _))| a != b)
         .collect::<Vec<_>>();
     rows.sort_unstable_by_key(|(name, (a, b, _))| (std::cmp::Reverse(a.abs_diff(*b)), *name));
+    let rest = (rows.len() > 5).then(|| {
+        rows[5..]
+            .iter()
+            .fold((0u128, 0u128), |(a, b), (_, (x, y, _))| (a + x, b + y))
+    });
+    // Normalize before formatting. The combined tail can exceed the first individual change.
+    let peak = rows
+        .first()
+        .map_or(0, |(_, (a, b, _))| a.abs_diff(*b))
+        .max(rest.map_or(0, |(a, b)| a.abs_diff(b)))
+        .max(1);
     let mut result = Vec::new();
     let item = |title: &str, a: u128, b: u128| {
         let sign = if a > b {
@@ -356,6 +460,7 @@ fn contributors(
             change: format!("{sign}{}", exact(metric, diff)).into(),
             brief: format!("{sign}{}", metric.tick(diff)).into(),
             increase: a > b,
+            magnitude: (diff as f64 / peak as f64) as f32,
             ..Default::default()
         }
     };
@@ -373,10 +478,7 @@ fn contributors(
         row.can_browse = present;
         result.push(row);
     }
-    if rows.len() > 5 {
-        let (a, b) = rows[5..]
-            .iter()
-            .fold((0, 0), |(a, b), (_, (x, y, _))| (a + x, b + y));
+    if let Some((a, b)) = rest {
         result.push(item("其他变化项", a, b));
     }
     Some(result)
@@ -408,7 +510,11 @@ mod tests {
             name: "gemini".into(),
             totals: Totals::default(),
         });
-        let (index, reason) = source_warning(&pair, |s| (s == Source::Claude).then(good)).unwrap();
+        let Some(SourceWarning::Blocked(index, reason)) =
+            source_warning(&pair, |s| (s == Source::Claude).then(good))
+        else {
+            panic!("offline source")
+        };
         assert_eq!(Source::ALL[index], Source::Gemini);
         assert!(reason.contains("Gemini"));
         assert!(
@@ -416,14 +522,35 @@ mod tests {
                 .then(good))
             .is_none()
         );
-        let (_, reason) = source_warning(&pair, |_| {
+        let Some(SourceWarning::Partial(index, note)) = source_warning(&pair, |tool| {
             Some(SourceSync {
-                skipped: 53,
+                skipped: if tool == Source::Claude { 53 } else { 0 },
                 ..good()
             })
-        })
-        .unwrap();
-        assert!(reason.contains("跳过 53 条"));
+        }) else {
+            panic!("skips should allow a qualified comparison")
+        };
+        assert_eq!(Source::ALL[index], Source::Claude);
+        assert!(note.contains("跳过 53 条"));
+        for (io_errors, conflicts) in [(1, 0), (0, 1)] {
+            let warning = source_warning(&pair, |tool| {
+                Some(if tool == Source::Claude {
+                    SourceSync {
+                        skipped: 53,
+                        ..good()
+                    }
+                } else {
+                    SourceSync {
+                        io_errors,
+                        conflicts,
+                        ..good()
+                    }
+                })
+            });
+            assert!(
+                matches!(warning, Some(SourceWarning::Blocked(i,_)) if Source::ALL[i]==Source::Gemini)
+            );
+        }
     }
     #[test]
     fn rates_use_paired_totals_and_percentage_points_without_adding_subgroups() {
