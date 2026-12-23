@@ -343,8 +343,11 @@ fn attach_native_window(window: &Overview) -> bool {
     unsafe {
         let bounds = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
         let dpi = dpi(hwnd);
-        let width = scale(1_148, dpi).min(bounds.right - bounds.left - 24);
-        let height = scale(708, dpi).min(bounds.bottom - bounds.top - 24);
+        // Allow for the native Windows frame around the preferred Slint content.
+        let width =
+            scale(window.get_initial_width() + 28, dpi).min(bounds.right - bounds.left - 24);
+        let height =
+            scale(window.get_initial_height() + 44, dpi).min(bounds.bottom - bounds.top - 24);
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -536,11 +539,8 @@ fn snapshot(
         report.map_or(&[], |report| report.model_names.as_slice()),
         main.model.as_deref(),
     );
-    let (sync_caption, sync_warning) =
-        sync_status::overview_badge(&ui.sync, ui.settings_error, &main.surface, report);
     let mut state = OverviewData {
-        sync_caption: sync_caption.into(),
-        sync_warning,
+        settings_failed: ui.settings_error.is_some(),
         analysis: super::analysis::view(ui),
         comparison: super::comparison::view(ui),
         period: match main.range {
@@ -1290,7 +1290,7 @@ mod tests {
         let result = clicked.clone();
         overview.on_select_rank_row(move |by_model, key| result.set(!by_model && key == "codex"));
         window.take_snapshot().unwrap();
-        let position = LogicalPosition::new(130., 370.);
+        let position = LogicalPosition::new(130., 345.);
         let button = PointerEventButton::Left;
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
@@ -1479,7 +1479,7 @@ mod tests {
             app.set_data(data.clone());
             window.take_snapshot().unwrap();
             for (n, x) in [78., 163., 248.].into_iter().enumerate() {
-                press(window, x, 463.);
+                press(window, x, 440.);
                 let day = start.num_days_from_ce() + n as i32;
                 assert_eq!(drilled.take(), (!pending && n != 1).then_some((day, day)));
             }
@@ -1702,8 +1702,7 @@ mod tests {
             models: list(vec!["全部模型".into()]),
             check_label: "14:35".into(),
             check_minute: 14 * 60 + 35,
-            sync_warning: true,
-            sync_caption: "部分记录已跳过".into(),
+            status: "最近检查 12-23 14:35 · 跳过 53 条".into(),
             comparison: ChangeView {
                 sync_issue: true,
                 sync_tool: 2,
@@ -1731,6 +1730,13 @@ mod tests {
         let output = clicked.clone();
         app.on_drill_hour(move |h| output.set(h));
         capture_window(window, "today");
+        window.set_size(PhysicalSize::new(
+            app.get_initial_width() as u32,
+            app.get_initial_height() as u32,
+        ));
+        capture_window(window, "today-default");
+        window.set_size(PhysicalSize::new(1120, 664));
+        window.take_snapshot().unwrap();
         press(window, 1045., 570.);
         assert_eq!(clicked.replace(-1), 11);
         press(window, 785., 395.);
@@ -1867,7 +1873,6 @@ mod tests {
             },
             ..Default::default()
         };
-        data.sync_caption = "14:32 已检查".into();
         data.fees = fee_view(
             &main,
             &SyncStatus::Finished(Default::default()),
@@ -1883,6 +1888,13 @@ mod tests {
         let target = metric.clone();
         tray.on_select_metric(move |value| target.set(Some(value)));
         capture_window(window, "dashboard");
+        window.set_size(PhysicalSize::new(
+            app.get_initial_width() as u32,
+            app.get_initial_height() as u32,
+        ));
+        capture_window(window, "dashboard-default");
+        window.set_size(PhysicalSize::new(1120, 664));
+        window.take_snapshot().unwrap();
         for (x, y, expected) in [
             (110., 146., Some(Metric::Cost)),
             (320., 146., Some(Metric::Records)),
@@ -1904,9 +1916,9 @@ mod tests {
         app.on_analysis_action(move |action| target.set(action));
         let target = navigated.clone();
         app.on_show_usage(move |only| target.set(if only { 2 } else { 1 }));
-        press(window, 139., 26.);
+        press(window, 117., 24.);
         assert_eq!(navigated.get(), 0);
-        press(window, 220., 26.);
+        press(window, 184., 24.);
         assert_eq!(navigated.get(), 1);
         window.dispatch_event(WindowEvent::PointerExited);
         main.set_metric(Metric::Records);
@@ -2073,12 +2085,13 @@ mod tests {
             details: "近 7 天 · 全部工具 · 全部模型".into(),
             ..Default::default()
         });
-        app.set_export_open(true);
+        app.set_settings_page(SettingsPage::Reports);
+        app.invoke_open_editor(true);
         let action = Rc::new(Cell::new(-1));
         let pressed = action.clone();
         app.on_data_action(move |index| pressed.set(index));
         capture("files");
-        click(695., 248.);
+        click(844., 179.);
         assert_eq!(action.get(), 1);
         escape();
         assert!(!app.get_export_open());
@@ -2298,7 +2311,7 @@ mod tests {
         let has_focus_ring = || {
             let pixels = window.take_snapshot().unwrap();
             // Sample the straight section of the sync button's focus ring.
-            let pixel = pixels.as_slice()[(11 * pixels.width() + 783) as usize];
+            let pixel = pixels.as_slice()[(8 * pixels.width() + 787) as usize];
             let accent = overview.global::<Appearance>().get_accent();
             (pixel.r, pixel.g, pixel.b) == (accent.red(), accent.green(), accent.blue())
         };

@@ -1,5 +1,5 @@
-import { Appearance, DesktopStyle, Label, SurfaceColors } from "slint_controls.slint";
-import { ActionButton, Caption, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
+import { Appearance, DesktopStyle, Label } from "slint_controls.slint";
+import { ActionButton, Caption, Rule, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export struct DataView {
     size: string, summary: string, details: string, message: string,
@@ -11,7 +11,6 @@ component DataLine inherits HorizontalLayout {
     in property <string> subtitle;
     in property <string> action;
     in property <bool> enabled;
-    in property <bool> on-region;
     callback invoked();
     spacing: 12px;
     height: 62px;
@@ -24,7 +23,7 @@ component DataLine inherits HorizontalLayout {
         width: 124px; height: 32px; cross-axis-self-alignment: center;
         text: root.action; accessible-label: root.title + " · " + root.action;
         accessible-description: root.subtitle;
-        available: root.enabled; on-region: root.on-region;
+        available: root.enabled; on-region: true;
         activate => { root.invoked(); }
     }
 }
@@ -34,7 +33,7 @@ component FileStatus inherits Rectangle {
     in property <bool> exporting;
     property <bool> has-message: root.view.message != "" && root.view.export-notice == root.exporting;
     height: 54px; border-radius: DesktopStyle.corner;
-    background: root.exporting ? SurfaceColors.plate : DesktopStyle.inset;
+    background: DesktopStyle.inset;
     Caption {
         x: 12px; width: parent.width - 24px;
         text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
@@ -46,12 +45,16 @@ component FileStatus inherits Rectangle {
     }
 }
 
-export component ExportPanel inherits Sheet {
+export component ExportSettings inherits VerticalLayout {
     in property <DataView> view;
     in property <bool> from-analysis;
     callback run(int);
-    title: "导出报表";
-    subtitle: root.from-analysis ? "沿用概览筛选，不限于选中的会话或目录" : "CSV";
+    spacing: 10px;
+    Caption {
+        height: self.preferred-height; wrap: word-wrap;
+        text: root.from-analysis ? "沿用概览筛选，不限于选中的会话或目录。"
+            : "按下方显示的筛选范围导出 CSV 文件。";
+    }
     DataLine {
         title: "每日汇总";
         subtitle: root.view.summary == "" ? "请等待概览加载完成" : root.view.summary;
@@ -81,14 +84,14 @@ export component StorageSettings inherits VerticalLayout {
         }
     }
     DataLine {
-        on-region: true; title: "备份用量库";
+        title: "备份用量库";
         subtitle: "包含用量历史、归属和同步进度。";
         action: "新建备份"; enabled: !root.view.busy;
         invoked => { root.run(3); }
     }
     Rule { }
     DataLine {
-        on-region: true; title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
+        title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
         subtitle: root.view.pending ? "从托盘退出并重启后生效，生效前可以取消。" : "请仅选择可信的备份文件。";
         action: root.view.pending ? "取消恢复" : "选择备份…";
         enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }

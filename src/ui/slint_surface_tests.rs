@@ -296,6 +296,14 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     let out = selected.clone();
     app.on_select_group(move |group| out.set(group));
     capture_window(w, "cache-hours");
+    w.set_size(PhysicalSize::new(
+        app.get_initial_width() as u32,
+        app.get_initial_height() as u32,
+    ));
+    capture_window(w, "cache-default");
+    assert_eq!(app.get_rank_capacity().without_pager, 5);
+    w.set_size(PhysicalSize::new(1120, 664));
+    w.take_snapshot().unwrap();
     press(w, 942., 632.);
     assert!(app.get_comparison_open());
     capture_window(w, "cache-comparison");
@@ -386,7 +394,9 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
 fn comparison_remedies_keep_the_original_comparison_available() {
     let app = app(1120, 664);
     let w = app.window();
+    let regular = w.take_snapshot().unwrap();
     let mut data = app.get_data();
+    data.status = "最近检查 12-21 14:32 · 跳过 53 条".into();
     data.comparison.sync_issue = true;
     data.comparison.sync_tool = 2;
     data.comparison.tokens = ChangeMetric {
@@ -402,7 +412,10 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     app.on_select_sync_tool(move |i| out.set(i));
     app.set_data(data.clone());
     capture_window(w, "sync-issue");
-    press(w, 940., 27.);
+    let issue = w.take_snapshot().unwrap();
+    let toolbar = 48 * issue.width() as usize;
+    assert!(regular.as_slice()[..toolbar] == issue.as_slice()[..toolbar]);
+    press(w, 981., 24.);
     assert!(opened.get() && selected.get() == 2);
     assert!(!app.get_comparison_open());
     press(w, 837., 632.);
@@ -424,6 +437,35 @@ fn comparison_remedies_keep_the_original_comparison_available() {
 }
 
 #[test]
+fn only_the_active_overview_metric_uses_the_selection_color() {
+    let app = app(1000, 600);
+    let mut data = app.get_data();
+    let samples = [(70, 100), (270, 100), (70, 186), (270, 186)];
+    for dark in [false, true] {
+        app.global::<Appearance>().set_dark(dark);
+        for palette in 0..3 {
+            app.global::<Appearance>().set_palette_index(palette);
+            let fill = app.global::<Appearance>().get_selection();
+            for (active, metric) in [Metric::Cost, Metric::Records, Metric::Tokens, Metric::Cache]
+                .into_iter()
+                .enumerate()
+            {
+                data.metric = metric;
+                app.set_data(data.clone());
+                let frame = app.window().take_snapshot().unwrap();
+                for (i, (x, y)) in samples.into_iter().enumerate() {
+                    let pixel = frame.as_slice()[y * 1000 + x];
+                    assert_eq!(
+                        (pixel.r, pixel.g, pixel.b) == (fill.red(), fill.green(), fill.blue()),
+                        i == active
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn overview_filters_still_open_and_accept_keyboard_selection() {
     let app = app(1120, 664);
     let w = app.window();
@@ -436,9 +478,9 @@ fn overview_filters_still_open_and_accept_keyboard_selection() {
     app.on_select_source(move |index| out.set(index));
     let out = selection.clone();
     app.on_select_model(move |index| out.set(10 + index));
-    for (x, expected) in [(740., 1), (974., 11)] {
+    for (x, expected) in [(825., 1), (1060., 11)] {
         w.take_snapshot().unwrap();
-        press(w, x, 83.);
+        press(w, x, 68.);
         w.take_snapshot().unwrap();
         let text: SharedString = Key::DownArrow.into();
         w.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -517,8 +559,6 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
         out.set(13)
     });
     let out = action.clone();
-    app.on_load_data(move || out.set(14));
-    let out = action.clone();
     app.on_select_metric(move |metric| {
         out.set(match metric {
             Metric::Cost => 21,
@@ -559,16 +599,16 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
             check(x, y, expected);
         }
         for (i, x) in [49., 111., 179., 245., 318.].into_iter().enumerate() {
-            check(x, 82., i as i32);
+            check(x, 68., i as i32);
         }
         for (i, (x, y)) in [
-            (858., 129.),
-            (903., 129.),
-            (945., 129.),
-            (1003., 129.),
-            (1061., 129.),
-            (325., 310.),
-            (375., 310.),
+            (858., 119.),
+            (903., 119.),
+            (945., 119.),
+            (1003., 119.),
+            (1061., 119.),
+            (325., 300.),
+            (375., 300.),
         ]
         .into_iter()
         .enumerate()
@@ -577,9 +617,7 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
         }
         check(846., 27., 12);
         check(1068., 27., 13);
-        check(1060., 83., 14);
-        assert!(app.get_export_open());
-        app.set_export_open(false);
+        assert!(!app.get_export_open());
     }
     data.busy = true;
     data.pending = true;
@@ -588,6 +626,117 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     check(846., 27., -1);
     check(797., 351., -1);
     check(1024., 571., -1);
+}
+
+#[test]
+fn a_taller_split_overview_does_not_reduce_ranking_capacity() {
+    let app = app(1000, 520);
+    for width in [760, 1000] {
+        let mut previous = RankingCapacity::default();
+        for height in 520..=780 {
+            app.window().set_size(PhysicalSize::new(width, height));
+            let current = app.get_rank_capacity();
+            assert!(
+                current.with_pager >= previous.with_pager,
+                "paged at {width} x {height}"
+            );
+            assert!(
+                current.without_pager >= previous.without_pager,
+                "unpaged at {width} x {height}"
+            );
+            if (width, height) == (1000, 600) {
+                assert_eq!((current.with_pager, current.without_pager), (4, 5));
+            }
+            previous = current;
+        }
+        assert!(previous.without_pager >= 6);
+    }
+}
+
+#[test]
+fn compact_overview_centers_the_footer_and_exports_from_settings() {
+    let app = app(1000, 600);
+    let w = app.window();
+    assert_eq!(
+        (app.get_initial_width(), app.get_initial_height()),
+        (1000, 600)
+    );
+    let mut data = app.get_data();
+    data.comparison.tokens.summary = "暂无法比较".into();
+    data.summary = large_summary();
+    app.set_data(data);
+    let loaded = Rc::new(Cell::new(0));
+    let counter = loaded.clone();
+    app.on_load_data(move || counter.set(counter.get() + 1));
+    let command = Rc::new(Cell::new(0));
+    let out = command.clone();
+    app.on_data_action(move |kind| out.set(kind));
+    for (factor, width, height) in [
+        (1., 1000, 600),
+        (1.5, 1500, 900),
+        (2., 2000, 1200),
+        (1., 1440, 960),
+    ] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: factor,
+        });
+        w.set_size(PhysicalSize::new(width, height));
+        let image = w.take_snapshot().unwrap();
+        let band = (40. * factor) as usize;
+        let rows: Vec<_> = image
+            .as_slice()
+            .chunks_exact(width as usize)
+            .skip(height as usize - band)
+            .enumerate()
+            .filter_map(|(row, pixels)| {
+                pixels
+                    .iter()
+                    .take((220. * factor) as usize)
+                    .any(|p| p.r < 170)
+                    .then_some(row)
+            })
+            .collect();
+        let top = *rows.first().expect("footer text");
+        let bottom = band - rows.last().unwrap() - 1;
+        assert!(
+            top.abs_diff(bottom) <= (3. * factor) as usize,
+            "footer at {width} x {height}: {top} / {bottom}"
+        );
+    }
+    w.set_size(PhysicalSize::new(1000, 600));
+    w.take_snapshot().unwrap();
+    assert_eq!(loaded.get(), 0);
+    press(w, 946., 24.);
+    w.take_snapshot().unwrap();
+    assert_eq!(app.get_settings_page(), SettingsPage::Appearance);
+    press(w, 83., 258.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_export_open());
+    assert_eq!(loaded.get(), 1);
+    // An unavailable query must not launch either export.
+    press(w, 905., 172.);
+    press(w, 905., 256.);
+    assert_eq!(command.get(), 0);
+    app.set_file_data(DataView {
+        summary: "2026-12-17 — 2026-12-23 · 全部工具 · 全部模型".into(),
+        details: "2026-12-17 — 2026-12-23 · 全部工具 · 全部模型".into(),
+        ..Default::default()
+    });
+    capture_window(w, "export-default");
+    press(w, 905., 172.);
+    assert_eq!(command.replace(0), 1);
+    press(w, 905., 256.);
+    assert_eq!(command.replace(0), 2);
+    app.set_file_data(DataView {
+        busy: true,
+        ..app.get_file_data()
+    });
+    w.take_snapshot().unwrap();
+    press(w, 905., 172.);
+    press(w, 905., 256.);
+    assert_eq!(command.get(), 0);
+    escape(w);
+    assert!(!app.get_editor_open() && !app.get_export_open());
 }
 
 #[test]
@@ -672,7 +821,7 @@ fn trend_inspection_returns_to_the_peak_on_exit_or_escape() {
     w.dispatch_event(WindowEvent::PointerExited);
     check_peak();
     move_to(858., 370.);
-    app.set_export_open(true);
+    app.invoke_settings(SettingsPage::Reports);
     w.take_snapshot().unwrap();
     escape(w);
     assert!(!app.get_export_open());
@@ -733,7 +882,7 @@ fn tab_navigation_cannot_escape_the_active_dialog() {
     let app = app(680, 520);
     let w = app.window();
     for tabs in -6i32..9 {
-        app.set_export_open(true);
+        app.invoke_settings(SettingsPage::Reports);
         w.take_snapshot().unwrap();
         for _ in 0..tabs.abs() {
             let text: SharedString = if tabs < 0 { Key::Backtab } else { Key::Tab }.into();
@@ -847,7 +996,7 @@ fn record_and_about_close_without_losing_details() {
     w.take_snapshot().unwrap();
     press(w, 902., 27.);
     w.take_snapshot().unwrap();
-    press(w, 96., 257.);
+    press(w, 96., 302.);
     assert_eq!(app.get_settings_page(), SettingsPage::About);
     capture_window(w, "about");
     assert!(app.get_editor_open());
@@ -863,7 +1012,6 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
     let mut data = app.get_data();
     data.fees.available = true;
     data.fees.review_enabled = true;
-    data.sync_caption = "14:32 已检查".into();
     app.set_data(data);
     let saved = Rc::new(Cell::new(false));
     let out = saved.clone();
@@ -875,7 +1023,9 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
         w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
         w.set_size(PhysicalSize::new(width, height));
         w.take_snapshot().unwrap();
-        press(w, 637., 82.);
+        press(w, 634., 24.);
+        w.take_snapshot().unwrap();
+        press(w, 97., 258.);
         assert!(app.get_export_open());
         w.take_snapshot().unwrap();
         escape(w);
@@ -942,6 +1092,19 @@ fn settings_sections_keep_drafts_and_backup_actions_separate() {
     assert_eq!(storage.replace(-1), 5);
     press(w, 845., 151.);
     assert_eq!(storage.replace(-1), 0);
+    loaded.set(false);
+    press(w, 88., 258.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_export_open() && loaded.get());
+    assert!(!app.get_storage_open());
+    app.set_file_data(DataView {
+        summary: "近 7 天 · 全部工具 · 全部模型".into(),
+        details: "近 7 天 · 全部工具 · 全部模型".into(),
+        ..app.get_file_data()
+    });
+    capture_window(w, "settings-export-draft");
+    press(w, 845., 172.);
+    assert_eq!(storage.replace(-1), 1);
     assert!(saved.take().is_none());
     press(w, 867., 576.);
     let (_, theme, review) = saved.take().unwrap();
@@ -967,7 +1130,7 @@ fn export_is_available_on_the_detail_and_analysis_pages() {
     press(w, 643., 75.);
     assert!(app.get_export_open());
     capture_window(w, "export-filtered");
-    press(w, 555., 282.);
+    press(w, 555., 257.);
     assert_eq!(action.replace(-1), 2);
     escape(w);
     assert!(!app.get_export_open() && app.get_usage_details().open);
@@ -1150,7 +1313,7 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     let app = app(680, 520);
     let w = app.window();
     app.global::<Appearance>().set_dark(true);
-    app.set_export_open(true);
+    app.invoke_settings(SettingsPage::Reports);
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
         pending: true,
@@ -1161,7 +1324,7 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     capture_window(w, "data-narrow");
     assert!(app.invoke_dismiss_dialog());
     assert!(!app.get_export_open());
-    app.invoke_open_editor(true);
+    app.invoke_settings(SettingsPage::Appearance);
     capture_window(w, "settings-narrow");
     press(w, 91., 214.);
     capture_window(w, "settings-storage-narrow");
@@ -1169,7 +1332,7 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     press(w, 91., 170.);
     capture_window(w, "settings-pricing-narrow");
     assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
-    press(w, 91., 258.);
+    press(w, 91., 302.);
     capture_window(w, "about-narrow");
     assert!(app.invoke_dismiss_dialog());
     assert!(!app.get_editor_open());

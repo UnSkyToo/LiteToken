@@ -1,12 +1,12 @@
 import { ComboBox, ScrollView } from "std-widgets.slint";
 import { Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors, SystemPalette } from "slint_controls.slint";
 import { ActionButton, Caption } from "slint_surfaces.slint";
-import { ExportButton, PressTarget, SyncButton, Tab, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { PressTarget, SyncButton, Tab, ToolAction, ToolButton } from "slint_dashboard.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 export { Metric, UsageSummary }
 import { ChangeItem, ChangeMetric, ChangeView, CompareLink, ComparisonPanel } from "slint_comparison.slint";
 export { ChangeItem, ChangeMetric, ChangeView }
-import { ExportPanel, DataView } from "slint_data.slint";
+import { DataView } from "slint_data.slint";
 export { DataView }
 import { AnalysisPanel, AnalysisLine, AnalysisView } from "slint_analysis.slint";
 export { AnalysisLine, AnalysisView }
@@ -31,7 +31,7 @@ export struct RankingRow { key: string, title: string, note: string, primary: st
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
     sources: [string], models: [string], summary: UsageSummary,
-    pending: bool, busy: bool, status: string, sync-caption: string, sync-warning: bool,
+    pending: bool, busy: bool, status: string, settings-failed: bool,
     metric: Metric, calendar: bool, group: int, unit: string,
     has-hours: bool, hourly: bool, today-note: string, peak-label: string,
     bars: [PlotBar], initial-index: int, axis-labels: [string], check-label: string, check-minute: int,
@@ -135,8 +135,10 @@ component OverviewWindow inherits Window {
 
 export component Overview inherits OverviewWindow {
     title: "LiteToken";
-    preferred-width: 1120px;
-    preferred-height: 664px;
+    out property <int> initial-width: 1000;
+    out property <int> initial-height: 600;
+    preferred-width: root.initial-width * 1px;
+    preferred-height: root.initial-height * 1px;
     min-width: 680px;
     min-height: 520px;
     background: Appearance.canvas;
@@ -144,7 +146,6 @@ export component Overview inherits OverviewWindow {
     in property <string> app-version;
     in property <OverviewData> data;
     in property <DataView> file-data;
-    in-out property <bool> export-open: false;
     callback load-data();
     callback data-action(int);
     callback analysis-action(int);
@@ -158,6 +159,8 @@ export component Overview inherits OverviewWindow {
     in property <bool> settings-review-luna;
     in-out property <SettingsPage> settings-page;
     out property <bool> storage-open: root.editor-open && root.edit-settings && root.settings-page == SettingsPage.storage;
+    out property <bool> export-open: root.editor-open && root.edit-settings && root.settings-page == SettingsPage.reports;
+    changed export-open => { if root.export-open { root.load-data(); } }
     changed storage-open => { if root.storage-open { root.load-data(); } }
     in property <string> start-date;
     in property <string> end-date;
@@ -170,9 +173,10 @@ export component Overview inherits OverviewWindow {
     property <bool> narrow: root.width < 810px;
     property <bool> stacked: root.width < 760px;
     property <length> gap: DesktopStyle.gutter;
-    property <length> bottom-margin: 14px;
+    property <length> margin: 16px;
+    property <length> bottom-margin: 12px;
     property <bool> overview-open: !root.details-open && !root.data.analysis.open;
-    property <bool> inline-range: root.width >= 944px;
+    property <bool> inline-range: root.width >= 864px;
     property <string> hover-detail;
     // The plot, axis labels and detail action form a single hover area.
     property <int> hover-index: -1;
@@ -211,10 +215,6 @@ export component Overview inherits OverviewWindow {
     };
     callback settings(SettingsPage);
     callback save-settings(SourceInputs, int, bool);
-    function open-export() {
-        root.load-data();
-        root.export-open = true;
-    }
     callback preview-theme(int);
     callback end-theme-preview();
     callback apply-date-range(string, string);
@@ -252,7 +252,7 @@ export component Overview inherits OverviewWindow {
     }
     cancel-inspection => {
         if root.hover-index < 0 || !root.overview-open || root.editor-open || root.fees-open
-            || root.comparison-open || root.export-open || root.sync-details-view.open { return false; }
+            || root.comparison-open || root.sync-details-view.open { return false; }
         root.reset-inspection();
         return true;
     }
@@ -295,7 +295,6 @@ export component Overview inherits OverviewWindow {
         else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
         else if root.fees-open { root.fees-open = false; }
-        else if root.export-open { root.export-open = false; }
         else if root.comparison-open && !root.data.analysis.open { root.comparison-open = false; }
         else { return false; }
         return true;
@@ -338,20 +337,21 @@ export component Overview inherits OverviewWindow {
     }
 
     toolbar := Rectangle {
-        x: 0px; y: 0px; height: 54px;
+        x: 0px; y: 0px; height: 48px;
         HorizontalLayout {
-            padding-left: 20px; padding-right: 20px;
+            padding-left: root.margin; padding-right: root.margin;
             spacing: root.narrow ? 4px : 10px;
             SegmentGroup {
-                height: 36px; width: 238px; cross-axis-self-alignment: center;
+                height: 34px; width: 204px; cross-axis-self-alignment: center;
                 Tab {
                     text: root.overview-open ? "概览" : "‹ 概览";
                     accessible-label: root.overview-open ? "概览" : "返回概览";
-                    width: 68px; primary: true; selected: root.overview-open;
+                    width: 66px; primary: true; selected: root.overview-open;
                     activate => { root.go-home(); }
                 }
                 Tab {
-                    text: "会话与目录"; primary: true; width: 100px;
+                    text: "分析"; primary: true; width: 66px;
+                    accessible-description: "按会话和工作目录查看用量与费用";
                     selected: root.data.analysis.open;
                     available: !root.data.pending;
                     activate => {
@@ -363,7 +363,7 @@ export component Overview inherits OverviewWindow {
                     }
                 }
                 Tab {
-                    text: "明细"; primary: true; width: 64px; selected: root.details-open;
+                    text: "明细"; primary: true; width: 66px; selected: root.details-open;
                     activate => {
                         if !root.details-open {
                             if root.overview-open { root.overview-position = scroll.content-y; }
@@ -375,18 +375,16 @@ export component Overview inherits OverviewWindow {
             }
             Rectangle { horizontal-stretch: 1; }
             HorizontalLayout {
-                padding-top: 11px; padding-bottom: 11px; spacing: root.narrow ? 4px : 10px;
+                padding-top: 8px; padding-bottom: 8px; spacing: root.narrow ? 4px : 10px;
                 sync-button := SyncButton {
-                    width: root.data.comparison.sync-issue ? 316px : root.data.sync-warning ? 240px : 224px; height: 32px;
-                    status: root.data.comparison.sync-issue && root.data.comparison.sync-tool >= 0
-                        ? root.data.comparison.tokens.reason : root.data.sync-caption;
-                    description: root.data.status;
-                    warning: root.data.sync-warning || root.data.comparison.sync-issue; busy: root.data.busy;
+                    description: root.data.status; busy: root.data.busy;
                     sync-now => { root.sync-now(); }
                     details(keyboard) => { root.open-sync-details(keyboard); }
                 }
                 ToolButton {
-                    action: ToolAction.settings; text: "设置"; width: root.narrow ? 60px : 68px;
+                    action: ToolAction.settings;
+                    text: root.data.settings-failed ? "设置未保存" : "设置";
+                    width: root.data.settings-failed ? 108px : root.narrow ? 60px : 68px;
                     activate => { root.settings(SettingsPage.appearance); }
                 }
             }
@@ -401,16 +399,16 @@ export component Overview inherits OverviewWindow {
         content-width: self.visible-width;
         content := VerticalLayout {
             width: scroll.visible-width;
-            padding-left: 20px;
-            padding-right: 20px;
-            padding-top: 6px;
-            padding-bottom: root.height < 580px ? 6px : root.bottom-margin;
+            padding-left: root.margin;
+            padding-right: root.margin;
+            padding-top: 4px;
+            padding-bottom: root.stacked ? root.bottom-margin : 0px;
             spacing: root.gap;
             filters := Rectangle {
-                height: root.inline-range ? 34px : 56px;
+                height: root.inline-range ? 32px : 54px;
                 dates := SegmentGroup {
-                    x: 0px; y: 0px; height: 34px;
-                    width: root.narrow ? 302px : 344px;
+                    x: 0px; y: 0px; height: 32px;
+                    width: root.stacked ? 302px : min(cards.width, 360px);
                     for label[index] in ["今天", "近 7 天", "近 30 天", "全部"] : Choice {
                         text: label;
                         selected: root.data.period == index;
@@ -423,29 +421,26 @@ export component Overview inherits OverviewWindow {
                 }
                 filter-controls := HorizontalLayout {
                     x: parent.width - self.width; y: 0px;
-                    width: root.narrow ? 320px : root.width < 1020px ? 378px : 414px; height: 34px; spacing: root.narrow ? 6px : 8px;
+                    width: root.width < 960px ? 296px : 328px;
+                    height: 32px; spacing: root.narrow ? 6px : 8px;
                     source-filter := FilterBox {
-                        width: root.narrow ? 108px : 128px;
+                        width: root.narrow ? 110px : 120px;
                         model: root.data.sources;
                         label: "工具筛选";
                         selected() => { root.select-source(self.current-index); }
                     }
                     model-filter := FilterBox {
-                        width: filter-controls.width - source-filter.width - export-button.width - 2 * filter-controls.spacing;
+                        width: filter-controls.width - source-filter.width - filter-controls.spacing;
                         model: root.data.models;
                         label: "模型筛选";
                         selected() => { root.select-model(self.current-index); }
                     }
-                    export-button := ExportButton {
-                        width: root.narrow ? 62px : 70px; height: 34px;
-                        activate => { root.open-export(); }
-                    }
                 }
                 Label {
-                    x: root.inline-range ? dates.width + 14px : 0px;
-                    y: root.inline-range ? 0px : 38px;
+                    x: root.inline-range ? dates.width + root.gap : 0px;
+                    y: root.inline-range ? 0px : 36px;
                     width: root.inline-range ? filter-controls.x - self.x - 6px : parent.width;
-                    height: root.inline-range ? 34px : 18px;
+                    height: root.inline-range ? 32px : 18px;
                     text: root.data.range-caption;
                     font-size: 12px;
                     color: root.data.pending ? Appearance.accent : Appearance.muted;
@@ -454,12 +449,13 @@ export component Overview inherits OverviewWindow {
             report := Rectangle {
                 // The chart and the left column share their top and bottom edges.
                 // At small widths the same controls flow vertically, preserving focus and selection.
-                property <length> footer-height: 36px;
+                // The footer owns all space below the graph in the split layout.
+                property <length> footer-height: root.stacked ? 36px : 40px;
                 property <length> available: scroll.height - filters.height - content.padding-top
                     - content.padding-bottom - content.spacing - self.footer-height;
                 height: root.stacked ? ranking.y + ranking.height : graph.height + self.footer-height;
                 cards := UsageCards {
-                    x: 0px; y: 0px; height: root.height < 580px ? 164px : 172px;
+                    x: 0px; y: 0px; height: root.height < 640px ? 164px : 172px;
                     width: root.stacked ? parent.width :
                         clamp((parent.width - root.gap) * 0.371, root.width < 900px ? 308px : 338px, 486px);
                     data: root.data.summary; metric: root.data.metric; gap: 8px;
@@ -492,21 +488,20 @@ export component Overview inherits OverviewWindow {
                     y: root.stacked ? cards.height + report.footer-height : 0px;
                     width: parent.width - self.x;
                     height: root.stacked ? clamp(report.available - cards.height, 344px, 465px)
-                        : clamp(report.available, 350px, 760px);
+                        : max(report.available, 350px);
                     property <bool> compact: self.width < 480px;
                     graph-title := Label { x: 16px; y: 10px; height: 30px; width: self.preferred-width; text: (root.cache ? "缓存命中率" : root.cost ? "费用" : root.records ? "记录" : "用量") + (root.data.calendar ? "日历" : "趋势"); font-size: DesktopStyle.heading; font-weight: 600; }
                     view-controls := HorizontalLayout {
                         x: parent.width - self.width - 14px;
                         y: 10px;
-                        property <length> grain-width: graph.compact ? (root.data.has-hours ? 152px : 107px)
-                            : (root.data.has-hours ? 177px : 133px);
+                        property <length> grain-width: (graph.compact ? 34px : 42px) * (root.data.has-hours ? 4 : 3) + 6px;
                         width: (root.data.calendar ? 0px : self.grain-width + self.spacing) + modes.width;
                         height: 30px;
                         spacing: graph.compact ? 5px : 8px;
                         if !root.data.calendar : SegmentGroup {
                             width: view-controls.grain-width;
                             if root.data.has-hours : Choice {
-                                text: "按小时"; min-width: 49px; selected: root.data.hourly;
+                                text: "按时"; accessible-label: "按小时"; selected: root.data.hourly;
                                 chosen => { root.hover-detail = ""; root.select-group(-1); }
                             }
                             for title[index] in ["按日", "按周", "按月"] : Choice {
@@ -745,7 +740,7 @@ export component Overview inherits OverviewWindow {
                             bar: root.data.bars[root.reading-index];
                             metric: root.cost ? "预估费用 · USD" : root.records ? "总记录数" : root.cache ? "缓存命中率" : "总 Token";
                             available: !root.data.pending && root.overview-open && !root.comparison-open
-                                && !root.sync-details-view.open && !root.fees-open && !root.export-open && !root.editor-open;
+                                && !root.sync-details-view.open && !root.fees-open && !root.editor-open;
                             activate => { root.drill-bar(self.bar, root.reading-index); }
                         }
                     }
@@ -756,9 +751,11 @@ export component Overview inherits OverviewWindow {
                     y: (root.stacked ? graph.y + graph.height : cards.height) + root.gap;
                     width: cards.width;
                     height: root.stacked ? 326px : graph.height - self.y;
-                    property <bool> compact: self.height < 232px;
-                    property <length> rows-top: self.compact ? 40px : 60px;
-                    property <length> rows-step: self.compact ? 42px : self.height >= 355px ? 55px : 50px;
+                    // Increase spacing only once all rows from the shorter layout still fit.
+                    property <bool> compact: self.height < 244px;
+                    property <bool> condensed: self.height < 322px;
+                    property <length> rows-top: self.compact ? 40px : self.condensed ? 56px : 60px;
+                    property <length> rows-step: self.compact ? 42px : self.condensed ? 44px : self.height >= 355px ? 55px : 50px;
                     property <length> display-step: self.has-pages ? self.rows-step :
                         clamp((self.height - self.rows-top - 12px) / max(root.data.ranks.length, 1), self.rows-step, 72px);
                     property <length> pager-top: self.height - (self.compact ? 35px : 42px);
@@ -787,8 +784,9 @@ export component Overview inherits OverviewWindow {
                             y: index * ranking.display-step;
                             width: parent.width;
                             height: ranking.display-step - 1px;
-                            property <length> row-pad: (ranking.display-step - (ranking.compact ? 40px : 48px)) / 2;
-                            property <length> note-y: self.row-pad + (ranking.compact ? 17px : 20px);
+                            property <bool> dense: ranking.display-step < 48px;
+                            property <length> row-pad: (ranking.display-step - (self.dense ? 40px : 48px)) / 2;
+                            property <length> note-y: self.row-pad + (self.dense ? 17px : 20px);
                             border-radius: 6px;
                             border-width: rank-focus.has-focus ? 1px : 0px;
                             border-color: Appearance.accent;
@@ -807,7 +805,7 @@ export component Overview inherits OverviewWindow {
                             Label { x: parent.width - 94px; y: parent.note-y; width: 90px; height: 17px; text: row.secondary; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
                             Rectangle {
                                 x: 4px;
-                                y: parent.note-y + (ranking.compact ? 18px : 22px);
+                                y: parent.note-y + (parent.dense ? 18px : 22px);
                                 width: parent.width - 8px;
                                 height: 3px;
                                 border-radius: 2px;
@@ -823,7 +821,7 @@ export component Overview inherits OverviewWindow {
                             }
                             rank-focus := FocusScope {
                                 enabled: !root.fees-open && !root.sync-details-view.open
-                                    && root.overview-open && !root.export-open && !root.comparison-open && !root.editor-open;
+                                    && root.overview-open && !root.comparison-open && !root.editor-open;
                                 key-pressed(event) => {
                                     if event.text == Key.Return || event.text == " " {
                                         root.select-rank-row(root.data.by-model, row.key);
@@ -851,11 +849,11 @@ export component Overview inherits OverviewWindow {
     }
 
     if root.details-open : UsageDetailsPanel {
-        x: 20px; y: toolbar.height + content.padding-top;
-        width: parent.width - 40px; height: scroll.height - content.padding-top - root.bottom-margin;
+        x: root.margin; y: toolbar.height + content.padding-top;
+        width: parent.width - 2 * root.margin; height: scroll.height - content.padding-top - root.bottom-margin;
         back => { root.close-usage(); }
-        covered: root.record-fee-open || root.export-open || root.editor-open || root.sync-details-view.open;
-        export-report => { root.open-export(); }
+        covered: root.record-fee-open || root.editor-open || root.sync-details-view.open;
+        export-report => { root.settings(SettingsPage.reports); }
         data: root.usage-details;
         report-pending: root.data.pending;
         page-step(direction) => { root.usage-page-step(direction); }
@@ -867,17 +865,17 @@ export component Overview inherits OverviewWindow {
     }
 
     if root.overview-open && cards.help != "" && !root.comparison-open && !root.fees-open
-        && !root.export-open && !root.sync-details-view.open && !root.editor-open : Panel {
-        width: min(330px, root.width - 40px); height: 64px;
-        x: 20px + (cards.help-left ? 0px : max(0px, cards.width - self.width));
+        && !root.sync-details-view.open && !root.editor-open : Panel {
+        width: min(330px, root.width - 2 * root.margin); height: 64px;
+        x: root.margin + (cards.help-left ? 0px : max(0px, cards.width - self.width));
         y: toolbar.height + report.y + cards.help-y + scroll.content-y + 3px;
         drop-shadow-color: SurfaceColors.shadow; drop-shadow-blur: 9px; drop-shadow-offset-y: 2px;
         Label { x: 14px; width: parent.width - 28px; text: cards.help; font-size: 12px; wrap: word-wrap; }
     }
     if !root.comparison-open && root.overview-open && comparison.available && comparison.description != "" && (comparison.hovered || comparison.focused) : Panel {
-        x: 20px;
+        x: root.margin;
         y: toolbar.height + report.y + comparison.y + scroll.content-y - self.height - 3px;
-        width: min(parent.width - 40px, 670px);
+        width: min(parent.width - 2 * root.margin, 670px);
         height: 52px;
         Label {
             x: 12px; width: parent.width - 24px; font-size: 12px; wrap: word-wrap;
@@ -904,32 +902,15 @@ export component Overview inherits OverviewWindow {
         }
     }
     if root.data.analysis.open : AnalysisPanel {
-        x: 20px; y: toolbar.height + content.padding-top;
-        width: parent.width - 40px; height: scroll.height - content.padding-top - root.bottom-margin;
+        x: root.margin; y: toolbar.height + content.padding-top;
+        width: parent.width - 2 * root.margin; height: scroll.height - content.padding-top - root.bottom-margin;
         view: root.data.analysis;
         from-comparison: root.comparison-open;
-        covered: root.record-fee-open || root.export-open || root.editor-open || root.sync-details-view.open;
-        export-report => { root.open-export(); }
+        covered: root.record-fee-open || root.editor-open || root.sync-details-view.open;
+        export-report => { root.settings(SettingsPage.reports); }
         action(i) => { root.analysis-action(i); }
         save-name(value) => { root.name-group(value); }
         verify-directory(value) => { root.verify-directory(value); }
-    }
-    if root.export-open : Rectangle {
-        background: Appearance.scrim;
-        TouchArea { clicked => { root.export-open = false; } }
-        ExportPanel {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            width: min(650px, parent.width - 32px);
-            height: 302px;
-            from-analysis: root.data.analysis.open;
-            view: root.file-data;
-            close(keyboard) => {
-                root.export-open = false;
-                if keyboard && root.overview-open { export-button.regain-focus(); }
-            }
-            run(i) => { root.data-action(i); }
-        }
     }
     if root.fees-open : Rectangle {
         background: Appearance.scrim;
@@ -1005,7 +986,8 @@ export component Overview inherits OverviewWindow {
             file-data: root.file-data;
             page <=> root.settings-page;
             return-to: root.fees-open ? "用量与费用" : root.sync-details-view.open ? "同步详情"
-                : root.data.analysis.open ? "会话与目录" : root.details-open ? "明细" : "概览";
+                : root.data.analysis.open ? "分析" : root.details-open ? "明细" : "概览";
+            from-analysis: root.data.analysis.open;
             data-action(index) => { root.data-action(index); }
             close => { root.close-editor(); }
             preview-theme(index) => { root.preview-theme(index); }

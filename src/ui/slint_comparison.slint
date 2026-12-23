@@ -176,7 +176,8 @@ export component ComparisonPanel inherits Sheet {
                         Label { text: value; horizontal-stretch: 1; font-size: 13px; horizontal-alignment: right; }
                     }
                     if row.can-browse : Tab {
-                        text: "查看本期会话与目录  ›"; height: 30px; emphasis: true;
+                        text: "查看本期分析  ›"; height: 30px; emphasis: true;
+                        accessible-description: "查看本期的会话和工作目录";
                         activate => { root.browse(row.key); }
                     }
                 }

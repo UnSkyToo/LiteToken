@@ -1,8 +1,8 @@
 import { AboutSlint, LineEdit } from "std-widgets.slint";
 import { Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
-import { PressTarget, Wordmark } from "slint_dashboard.slint";
+import { DownloadGlyph, PressTarget, Wordmark } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
-import { DataView, StorageSettings } from "slint_data.slint";
+import { DataView, ExportSettings, StorageSettings } from "slint_data.slint";
 
 export struct SourceInputs {
     claude: string,
@@ -35,7 +35,7 @@ component PathField inherits HorizontalLayout {
     }
 }
 
-export enum SettingsPage { appearance, sources, pricing, storage, about }
+export enum SettingsPage { appearance, sources, pricing, storage, reports, about }
 
 component SectionIcon inherits Path {
     width: 17px; height: 17px;
@@ -72,6 +72,9 @@ component SectionButton inherits PressTarget {
         if root.page == SettingsPage.storage : SectionIcon {
             cross-axis-self-alignment: center; stroke: root.ink;
             commands: "M3 5 C3 1 17 1 17 5 C17 9 3 9 3 5 Z M3 5 V15 C3 19 17 19 17 15 V5 M3 10 C3 14 17 14 17 10";
+        }
+        if root.page == SettingsPage.reports : DownloadGlyph {
+            cross-axis-self-alignment: center; stroke: root.ink; width: 17px; height: 17px;
         }
         if root.page == SettingsPage.about : SectionIcon {
             cross-axis-self-alignment: center; stroke: root.ink;
@@ -123,6 +126,7 @@ export component SettingsEditor inherits Sheet {
     in property <string> version;
     in property <string> return-to;
     in property <DataView> file-data;
+    in property <bool> from-analysis;
     in-out property <SettingsPage> page;
     property <int> theme: root.initial-theme;
     property <bool> review: root.initial-review;
@@ -153,9 +157,9 @@ export component SettingsEditor inherits Sheet {
         navigation := VerticalLayout {
             width: root.width < 780px ? 134px : 166px;
             spacing: 4px; alignment: start;
-            for title[i] in ["外观", "数据来源", "计价规则", "数据与备份", "关于"] : SectionButton {
+            for title[i] in ["外观", "数据来源", "计价规则", "数据与备份", "导出报表", "关于"] : SectionButton {
                 title: title;
-                page: [SettingsPage.appearance, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage, SettingsPage.about][i];
+                page: [SettingsPage.appearance, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage, SettingsPage.reports, SettingsPage.about][i];
                 selected: root.page == self.page;
                 activate => { root.page = self.page; }
             }
@@ -167,7 +171,8 @@ export component SettingsEditor inherits Sheet {
                 Label {
                     height: 24px; font-size: DesktopStyle.heading; font-weight: 600;
                     text: root.page == SettingsPage.appearance ? "外观" : root.page == SettingsPage.sources ? "数据来源"
-                        : root.page == SettingsPage.pricing ? "计价规则" : root.page == SettingsPage.storage ? "数据与备份" : "关于 LiteToken";
+                        : root.page == SettingsPage.pricing ? "计价规则" : root.page == SettingsPage.storage ? "数据与备份"
+                        : root.page == SettingsPage.reports ? "导出报表" : "关于 LiteToken";
                 }
                 if root.page == SettingsPage.appearance : VerticalLayout {
                     spacing: 16px; alignment: start;
@@ -230,6 +235,11 @@ export component SettingsEditor inherits Sheet {
                     alignment: start; view: root.file-data;
                     run(index) => { root.data-action(index); }
                 }
+                if root.page == SettingsPage.reports : ExportSettings {
+                    alignment: start; view: root.file-data;
+                    from-analysis: root.from-analysis;
+                    run(index) => { root.data-action(index); }
+                }
                 if root.page == SettingsPage.about : VerticalLayout {
                     alignment: start; spacing: 12px;
                     Region {
@@ -255,6 +265,9 @@ export component SettingsEditor inherits Sheet {
         height: 34px; spacing: 8px;
         if root.dirty && root.page == SettingsPage.storage : Caption {
             text: "备份与恢复操作单独执行"; horizontal-stretch: 1;
+        }
+        if root.dirty && root.page == SettingsPage.reports : Caption {
+            text: "导出使用已保存的设置"; horizontal-stretch: 1;
         }
         Rectangle { horizontal-stretch: 1; }
         ActionButton {

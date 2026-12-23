@@ -42,9 +42,12 @@ component UsageCard inherits Rectangle {
         : root.stacked ? 15px : 18px;
     private property <length> value-size: root.tray ? (root.tight ? 17px : 20px) : 21px;
     private property <bool> compact: root.tray || self.width < 215px;
-    background: SurfaceColors.plate;
-    border-width: !root.tray && Appearance.high-contrast ? 1px : 0px;
-    border-color: Appearance.ink;
+    private property <bool> active: !root.tray && root.selected;
+    background: root.active && !Appearance.high-contrast ? Appearance.selection : SurfaceColors.plate;
+    border-width: root.active && Appearance.high-contrast ? 2px
+        : root.active || (!root.tray && Appearance.high-contrast) ? 1px : 0px;
+    border-color: Appearance.high-contrast ? (root.active ? Appearance.selection : Appearance.ink)
+        : Appearance.bar.with-alpha(Appearance.dark ? 0.6 : 0.45);
     border-radius: root.tray ? 11px : DesktopStyle.corner;
     if root.selectable : PressTarget {
         accessible-label: root.caption + " · " + root.amount + root.unit;
@@ -52,7 +55,9 @@ component UsageCard inherits Rectangle {
         changed hovered => { root.hovering = self.hovered; }
         accessible-checkable: true; accessible-checked: root.selected;
         border-radius: root.border-radius;
-        background: self.down && !Appearance.high-contrast ? Appearance.selection
+        background: root.active
+            ? (Appearance.high-contrast ? transparent : Appearance.bar.with-alpha(self.down ? 0.15 : self.hovered ? 0.06 : 0))
+            : self.down && !Appearance.high-contrast ? Appearance.selection
             : self.hovered ? SurfaceColors.hover : transparent;
         activate => { root.activate(); }
     }
@@ -60,8 +65,8 @@ component UsageCard inherits Rectangle {
         x: root.pad; y: number.y - root.line;
         width: self.preferred-width; height: root.line;
         text: root.caption; font-size: root.tight ? 11px : 12px;
-        color: !root.tray && root.selected ? Appearance.ink : Appearance.muted;
-        font-weight: !root.tray && root.selected ? 600 : 400;
+        color: root.active ? Appearance.accent : Appearance.muted;
+        font-weight: root.active ? 600 : 400;
     }
     if !root.tray && root.explanation != "" : Rectangle {
         x: caption.x + caption.width + 6px; y: caption.y + (caption.height - self.height) / 2;
@@ -70,7 +75,7 @@ component UsageCard inherits Rectangle {
         Label { text: "?"; font-family: "Segoe UI"; font-size: 10px; horizontal-alignment: center;
             color: root.hovering ? Appearance.accent : Appearance.muted; }
     }
-    if !root.tray && root.selected : Path {
+    if root.active : Path {
         x: parent.width - root.pad - self.width;
         y: caption.y + (caption.height - self.height) / 2;
         width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14;
@@ -165,7 +170,7 @@ export component UsageCards inherits Rectangle {
         caption: "总 Token"; selected: root.metric == Metric.tokens;
         amount: root.data.total; unit: root.data.total-unit;
         note: "新增输入 " + root.data.input;
-        short-note: root.tray || self.width < 180px ? "输入 " + root.data.input : self.note;
+        short-note: root.tray || self.width < 168px ? "输入 " + root.data.input : self.note;
         second-note: "输出 " + root.data.output;
         stacked: root.wrap-notes;
         activate => { root.select-metric(Metric.tokens); }

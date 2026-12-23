@@ -80,43 +80,6 @@ pub(super) fn footer(
     text
 }
 
-pub(super) fn overview_badge(
-    sync: &SyncStatus,
-    settings_error: Option<SettingsError>,
-    surface: &Surface,
-    report: Option<&Report>,
-) -> (String, bool) {
-    if surface.failed() {
-        return ("读取失败".into(), true);
-    }
-    if settings_error.is_some() {
-        return ("设置保存失败".into(), true);
-    }
-    if let SyncStatus::Finished(summary) = sync
-        && summary.found
-        && summary.files > 0
-        && summary.skipped == 0
-        && summary.io_errors == 0
-        && summary.conflicts == 0
-    {
-        if report.is_some_and(|r| r.totals.incomplete) {
-            return ("部分计数缺失".into(), true);
-        }
-        let time = Local
-            .timestamp_opt(summary.checked_at, 0)
-            .single()
-            .map_or_else(
-                || "已检查".into(),
-                |t| format!("{} 已检查", t.format("%H:%M")),
-            );
-        return (time, false);
-    }
-    if sync.busy() {
-        return ("同步详情".into(), false);
-    }
-    (activity(sync, settings_error, &Surface::default()), true)
-}
-
 pub(super) fn activity(
     sync: &SyncStatus,
     settings_error: Option<SettingsError>,

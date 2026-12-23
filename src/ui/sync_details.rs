@@ -32,10 +32,15 @@ pub(super) struct DetailsText {
     pub paths: String,
 }
 
-pub(super) fn selected_source(ui: &Ui) -> usize {
+fn has_warning(stats: &SourceSync) -> bool {
+    stats.io_errors != 0 || stats.skipped != 0 || stats.conflicts != 0
+}
+
+fn selected_source(filter: Option<&str>, needs_attention: impl Fn(Source) -> bool) -> usize {
     Source::ALL
         .iter()
-        .position(|source| Some(source.id()) == ui.main.source.as_deref())
+        .position(|source| Some(source.id()) == filter)
+        .or_else(|| Source::ALL.into_iter().position(needs_attention))
         .unwrap_or(0)
 }
 
@@ -44,7 +49,13 @@ pub(super) fn open() {
         let dates = ui.main.range.bounds();
         ui.sync_details = Some(Details {
             dates,
-            tool_index: selected_source(ui),
+            tool_index: selected_source(ui.main.source.as_deref(), |source| {
+                ui.backend
+                    .source_sync(source)
+                    .1
+                    .as_ref()
+                    .is_some_and(has_warning)
+            }),
             request_id: 0,
             coverage: Coverage::Loading,
         });
@@ -119,9 +130,7 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     Some(DetailsText {
         scope,
         status: recent.as_ref().map_or("尚无同步检查结果", check_status),
-        warning: recent.as_ref().is_some_and(|stats| {
-            stats.io_errors != 0 || stats.skipped != 0 || stats.conflicts != 0
-        }),
+        warning: recent.as_ref().is_some_and(has_warning),
         counts,
         checked: display_time(recent.as_ref().map(|stats| stats.checked_at)),
         last_success: display_time(recent.as_ref().and_then(|stats| stats.last_success_at)),
@@ -154,4 +163,23 @@ fn display_time(timestamp: Option<i64>) -> String {
             || "暂无".into(),
             |time| time.format("%Y-%m-%d %H:%M:%S").to_string(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_details_prefer_the_filtered_tool_then_the_first_warning() {
+        let warning = |tool| matches!(tool, Source::OpenCode | Source::Gemini);
+        assert_eq!(
+            Source::ALL[selected_source(Some("codex"), warning)],
+            Source::Codex
+        );
+        assert_eq!(
+            Source::ALL[selected_source(None, warning)],
+            Source::OpenCode
+        );
+        assert_eq!(selected_source(None, |_| false), 0);
+    }
 }

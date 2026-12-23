@@ -1,4 +1,4 @@
-import { Appearance, DesktopStyle, Label, SurfaceColors } from "slint_controls.slint";
+import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 
 export component Wordmark inherits Rectangle {
     width: 114px;
@@ -79,6 +79,10 @@ export component SyncGlyph inherits ToolGlyph {
     commands: "M16.75 8 A7 7 0 0 0 5 5 L3 7.1 M3 2.5 V7.1 H7.6 M3.25 12 A7 7 0 0 0 15 15 L17 12.9 M17 17.5 V12.9 H12.4";
 }
 
+export component DownloadGlyph inherits ToolGlyph {
+    commands: "M10 2 V12 M5.5 8 L10 12.5 L14.5 8 M2.5 12.5 V15 A2 2 0 0 0 4.5 17 H15.5 A2 2 0 0 0 17.5 15 V12.5";
+}
+
 export component ToolButton inherits PressTarget {
     in property <ToolAction> action;
     in property <string> text;
@@ -92,9 +96,8 @@ export component ToolButton inherits PressTarget {
         if root.action == ToolAction.sync : SyncGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.action == ToolAction.download : ToolGlyph {
+        if root.action == ToolAction.download : DownloadGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
-            commands: "M10 2 V12 M5.5 8 L10 12.5 L14.5 8 M2.5 12.5 V15 A2 2 0 0 0 4.5 17 H15.5 A2 2 0 0 0 17.5 15 V12.5";
         }
         if root.action == ToolAction.breakdown : ToolGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
@@ -119,15 +122,12 @@ export component ExportButton inherits ToolButton {
 }
 
 export component SyncButton inherits Rectangle {
-    in property <string> status;
     in property <string> description;
-    in property <bool> warning;
     in property <bool> busy;
     callback sync-now();
     callback details(bool);
     public function regain-focus() { keys.focus(); }
-    background: transparent;
-    border-radius: 9px;
+    width: 190px; height: 32px;
     ToolButton {
         width: 92px; x: 0px; y: 0px;
         action: ToolAction.sync;
@@ -136,29 +136,25 @@ export component SyncButton inherits Rectangle {
         activate => { root.sync-now(); }
     }
     Rectangle {
-        x: parent.width - self.width; width: min(parent.width - 94px, max(92px, text-size.preferred-width + 42px));
-        text-size := Label { visible: false; text: root.status; font-size: root.width < 214px ? 11px : 12px; }
+        x: 96px; y: 9px; width: 1px; height: 14px; background: SurfaceColors.grid;
+    }
+    Rectangle {
+        x: 101px; width: parent.width - self.x;
         border-radius: 8px;
         border-width: keys.has-focus ? 1px : 0px;
         border-color: Appearance.accent;
-        background: root.warning ? DesktopStyle.status : hit.has-hover ? SurfaceColors.plate : transparent;
-        accessible-role: button; accessible-label: "同步详情 · " + root.status; accessible-description: root.description;
+        background: hit.has-hover ? SurfaceColors.plate : transparent;
+        accessible-role: button; accessible-label: "同步详情"; accessible-description: root.description;
         accessible-action-default => { root.details(true); }
-        Rectangle {
-            x: 9px; y: (parent.height - 7px) / 2; width: 7px; height: 7px; border-radius: 4px;
-            background: Appearance.high-contrast ? Appearance.ink : root.warning ? SurfaceColors.warning
-                : root.busy ? Appearance.bar : Appearance.dark ? #69cdb1 : #22856e;
-        }
         Label {
-            x: 20px; width: parent.width - self.x - 19px;
-            text: root.status == "" ? "同步详情" : root.status;
-            color: root.warning ? DesktopStyle.status-ink : hit.has-hover ? Appearance.accent : Appearance.muted;
-            font-size: root.width < 214px ? 11px : 12px;
+            x: 9px; width: parent.width - self.x - 22px;
+            text: "同步详情"; font-size: 13px;
+            color: hit.has-hover ? Appearance.accent : Appearance.muted;
         }
         Path {
             x: parent.width - 18px; y: (parent.height - self.height) / 2;
             width: 11px; height: 7px; viewbox-width: 11; viewbox-height: 7;
-            stroke: root.warning ? DesktopStyle.status-ink : Appearance.muted; stroke-width: 1.4px;
+            stroke: hit.has-hover ? Appearance.accent : Appearance.muted; stroke-width: 1.4px;
             commands: "M1 1 L5.5 5.5 L10 1";
         }
         keys := FocusScope {
