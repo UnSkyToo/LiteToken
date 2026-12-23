@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Appearance, Label, Panel, Region } from "slint_controls.slint";
+import { Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, TableHeading } from "slint_surfaces.slint";
 
@@ -86,7 +86,7 @@ component DetailLine inherits HorizontalLayout {
     }
     if !root.heading : NumberCell {
         width: 76px; text: root.record.total; strong: true;
-        color: root.sort == 2 ? Appearance.accent : Appearance.ink;
+        color: root.sort == 2 ? Appearance.ink : Appearance.muted;
     }
     CountPair {
         heading: root.heading; stacked: root.stacked;
@@ -106,7 +106,7 @@ component DetailLine inherits HorizontalLayout {
         width: root.stacked ? 86px : 106px; alignment: center;
         NumberCell {
             height: 18px; text: root.record.cost; strong: true;
-            color: root.record.cost == "未计价" ? Appearance.warning : root.sort == 1 ? Appearance.accent : Appearance.ink;
+            color: root.record.cost == "未计价" ? Appearance.warning : root.sort == 1 ? Appearance.ink : Appearance.muted;
         }
         if root.record.cost-source != "" : Caption {
             height: 16px; horizontal-alignment: right; font-size: 11px; text: root.record.cost-source;
@@ -115,7 +115,7 @@ component DetailLine inherits HorizontalLayout {
     Label { width: 12px; horizontal-alignment: right; text: root.heading ? "" : "›"; color: Appearance.muted; font-size: 17px; }
 }
 
-export component UsageDetailsPanel inherits Panel {
+export component UsageDetailsPanel inherits Rectangle {
     in property <bool> covered;
     changed covered => { if !root.covered { keys.focus(); } }
     in property <UsageDetailsView> data;
@@ -139,10 +139,10 @@ export component UsageDetailsPanel inherits Panel {
             else { reject }
         }
         VerticalLayout {
-            padding: 16px; spacing: 9px;
+            spacing: DesktopStyle.gutter;
             HorizontalLayout {
                 height: 30px; spacing: 12px;
-                Label { text: "用量明细"; font-size: 19px; font-weight: 600; }
+                Label { text: "用量明细"; font-size: DesktopStyle.title; font-weight: 600; }
                 Caption { text: root.data.scope; }
                 if root.data.has-period : ActionButton {
                     text: "清除时段"; width: 78px;
@@ -157,7 +157,7 @@ export component UsageDetailsPanel inherits Panel {
                     toggled(on) => { root.filter-unpriced(on); }
                 }
                 ExportButton {
-                    compact: root.width < 730px; background: Appearance.soft;
+                    compact: root.width < 730px;
                     activate => { root.export-report(); }
                 }
             }
@@ -175,39 +175,43 @@ export component UsageDetailsPanel inherits Panel {
                     sort-by(index) => { root.select-sort(index); }
                 }
             }
-            rows := ScrollView {
-                content-width: self.visible-width;
-                vertical-stretch: 1;
-                VerticalLayout {
-                    width: rows.visible-width;
-                    for item[index] in root.data.rows : row := PressTarget {
-                        height: rows.visible-width < 950px ? 52px : 46px;
-                        available: !root.loading && !root.data.failed;
-                        accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
-                        accessible-description: item.date + " · " + item.tool + (item.session == "" ? "" : " · " + item.session)
-                            + " · " + item.total + " Token · " + item.cost;
-                        activate => { root.open-record(index); }
-                        changed focused => {
-                            if self.focused {
-                                rows.content-y = clamp(rows.content-y, -self.y, max(-self.y, rows.visible-height - self.y - self.height));
+            Region {
+                clip: true; vertical-stretch: 1;
+                rows := ScrollView {
+                    content-width: self.visible-width;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        width: rows.visible-width;
+                        for item[index] in root.data.rows : row := PressTarget {
+                            height: rows.visible-width < 950px ? 52px : 46px;
+                            available: !root.loading && !root.data.failed;
+                        background: self.down ? Appearance.selection : self.hovered ? SurfaceColors.hover : transparent;
+                            accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
+                            accessible-description: item.date + " · " + item.tool + (item.session == "" ? "" : " · " + item.session)
+                                + " · " + item.total + " Token · " + item.cost;
+                            activate => { root.open-record(index); }
+                            changed focused => {
+                                if self.focused {
+                                    rows.content-y = clamp(rows.content-y, -self.y, max(-self.y, rows.visible-height - self.y - self.height));
+                                }
                             }
+                            DetailLine { record: item; sort: root.data.sort; }
+                            Rule { x: 10px; width: parent.width - 20px; y: parent.height - self.height; }
                         }
-                        DetailLine { record: item; sort: root.data.sort; }
-                        Rule { y: parent.height - self.height; }
                     }
-                }
-                if root.data.rows.length == 0 : VerticalLayout {
-                    width: rows.visible-width; height: rows.visible-height;
-                    alignment: center; spacing: 12px;
-                    Label {
-                        horizontal-alignment: center; height: 24px; font-size: 14px;
-                        color: root.data.failed ? Appearance.warning : Appearance.muted;
-                        text: root.loading ? "正在读取用量明细…" : root.data.failed ? "无法读取用量明细" :
-                            root.data.unpriced-only ? "此范围内没有未计价的逐条记录" : "此范围内暂无逐条用量";
-                    }
-                    if root.data.unpriced-only && !root.loading && !root.data.failed : HorizontalLayout {
-                        alignment: center; height: 32px;
-                        ActionButton { text: "显示全部计价状态"; width: 134px; activate => { root.filter-unpriced(false); } }
+                    if root.data.rows.length == 0 : VerticalLayout {
+                        width: rows.visible-width; height: rows.visible-height;
+                        alignment: center; spacing: 12px;
+                        Label {
+                            horizontal-alignment: center; height: 24px; font-size: 14px;
+                            color: root.data.failed ? Appearance.warning : Appearance.muted;
+                            text: root.loading ? "正在读取用量明细…" : root.data.failed ? "无法读取用量明细" :
+                                root.data.unpriced-only ? "此范围内没有未计价的逐条记录" : "此范围内暂无逐条用量";
+                        }
+                        if root.data.unpriced-only && !root.loading && !root.data.failed : HorizontalLayout {
+                            alignment: center; height: 32px;
+                            ActionButton { text: "显示全部计价状态"; width: 134px; activate => { root.filter-unpriced(false); } }
+                        }
                     }
                 }
             }
@@ -255,7 +259,7 @@ export component RecordFeePanel inherits Sheet {
     if root.data.session != "" : Label {
         height: 40px; text: root.data.session; wrap: char-wrap;
         accessible-label: "会话 · " + root.data.session;
-        color: Appearance.accent; font-size: 14px; font-weight: 600;
+        color: Appearance.ink; font-size: 14px; font-weight: 600;
     }
     Label {
         height: 30px; text: root.data.model;
@@ -267,7 +271,7 @@ export component RecordFeePanel inherits Sheet {
             padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
             Label {
                 text: root.data.total; height: 30px; font-size: 22px; font-weight: 600;
-                color: root.data.total == "未计价" ? Appearance.warning : Appearance.accent;
+                color: root.data.total == "未计价" ? Appearance.warning : Appearance.ink;
             }
             Caption { height: 19px; text: root.data.note; }
         }

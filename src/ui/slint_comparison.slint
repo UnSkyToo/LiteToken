@@ -26,6 +26,7 @@ export component CompareLink inherits PressTarget {
     in property <bool> by-model;
     in property <bool> rate;
     in property <bool> pending;
+    in property <bool> sync-issue;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <bool> compact: root.width < 580px;
     private property <bool> comparable: root.available && root.metric.reason == "";
@@ -40,17 +41,17 @@ export component CompareLink inherits PressTarget {
         summary := Label {
             text: root.available ? root.title + (root.comparable ? " 较上期  " : "  ") + root.metric.summary
                 : root.pending ? "正在读取用量…" : "暂无对比数据";
-            color: root.comparable ? Appearance.accent : Appearance.muted;
+            color: root.comparable ? Appearance.ink : Appearance.muted;
             font-size: 12px; font-weight: 500;
             max-width: root.width * (root.compact ? 0.53 : 0.43);
         }
-        if root.available : Rectangle {
+        if root.available && !root.sync-issue : Rectangle {
             width: 1px; height: 13px; cross-axis-self-alignment: center;
             background: SurfaceColors.grid;
         }
         detail := Label {
             horizontal-stretch: 0; min-width: 0px;
-            text: root.has-change ? (root.compact ? "" : root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
+            text: root.sync-issue ? "" : root.has-change ? (root.compact ? "" : root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
                 : root.comparable ? (root.rate ? "没有可对比的分组变化" : "各项与上期持平") : root.metric.reason;
             font-size: 12px; color: Appearance.muted;
         }
@@ -63,7 +64,7 @@ export component CompareLink inherits PressTarget {
         link := Label {
             min-width: self.preferred-width;
             text: !root.available ? "" : root.compact ? "查看对比  ›" : root.comparable && !root.rate ? "查看变化来源  ›" : "查看对比详情  ›";
-            font-size: 12px; color: Appearance.accent; font-weight: 600;
+            font-size: 12px; color: root.hovered || root.focused ? Appearance.accent : Appearance.muted; font-weight: 500;
         }
     }
 }
@@ -139,7 +140,7 @@ export component ComparisonPanel inherits Sheet {
             for row[i] in root.rows : line := Rectangle {
                 property <bool> expanded: root.expanded == i;
                 height: self.expanded ? (row.can-browse ? 145px : 118px) : 38px;
-                background: self.expanded ? Appearance.canvas : transparent;
+                background: self.expanded ? SurfaceColors.plate : transparent;
                 border-radius: 7px;
                 changed expanded => {
                     if self.expanded {

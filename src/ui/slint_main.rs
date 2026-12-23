@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{Datelike, Days, Months};
+use chrono::{Datelike, Days, Months, Timelike};
 use litetoken::reporting::period_buckets;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::winit_030::winit::{
@@ -23,8 +23,9 @@ use crate::domain::{Source, Totals, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
-    FULL_RATE, TrendBar, cache_hit_rate, date_text, empty_trend, format_count, hour_label,
-    model_name, period_label, review_price_note, sample_count, token_count, usage_summary,
+    FULL_RATE, TrendAxis, TrendBar, cache_hit_rate, date_text, empty_trend, format_count,
+    hour_label, model_name, period_label, review_price_note, sample_count, token_count,
+    usage_summary,
 };
 use super::win32::{
     WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
@@ -107,6 +108,9 @@ pub(super) fn refresh_palette() {
     };
     if let Some(main) = main {
         main.global::<Appearance>().set_palette_index(palette);
+        if let Some(hwnd) = native_handle(main.window()) {
+            sync_caption_theme(hwnd, &main);
+        }
     }
     if let Some(quick) = quick {
         quick.global::<Appearance>().set_palette_index(palette);
@@ -321,12 +325,20 @@ pub(super) fn native_handle(window: &slint::Window) -> Option<HWND> {
     Some(native.hwnd.get() as HWND)
 }
 
+fn sync_caption_theme(hwnd: HWND, window: &Overview) {
+    let appearance = window.global::<Appearance>();
+    let rgb = |c: Color| u32::from_le_bytes([c.red(), c.green(), c.blue(), 0]);
+    let colors = (!appearance.get_high_contrast())
+        .then(|| (rgb(appearance.get_canvas()), rgb(appearance.get_ink())));
+    set_title_theme(hwnd, appearance.get_dark(), colors);
+}
+
 fn attach_native_window(window: &Overview) -> bool {
     let Some(hwnd) = native_handle(window.window()) else {
         return false;
     };
     with_ui(|ui| ui.main.surface.hwnd = hwnd);
-    set_title_theme(hwnd);
+    sync_caption_theme(hwnd, window);
     set_window_icons(hwnd);
     unsafe {
         let bounds = work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
@@ -452,7 +464,22 @@ pub(super) fn refresh() {
     };
 
     let appearance = window.global::<Appearance>();
+    let previous_theme = (
+        appearance.get_canvas(),
+        appearance.get_ink(),
+        appearance.get_high_contrast(),
+    );
     apply_appearance(window.global::<Appearance>());
+    if previous_theme
+        != (
+            appearance.get_canvas(),
+            appearance.get_ink(),
+            appearance.get_high_contrast(),
+        )
+        && let Some(hwnd) = native_handle(window.window())
+    {
+        sync_caption_theme(hwnd, &window);
+    }
     let motion_enabled = appearance.get_motion_enabled();
     let old = window.get_data();
     let changed = report_changed || old.metric != state.metric || old.calendar != state.calendar;
@@ -558,23 +585,32 @@ fn snapshot(
     } else if main.surface.failed() && report.is_some() {
         state.range_caption = format!("{} · 上次结果", state.range_caption).into();
     }
+    let current_day = today();
     if report
         .and_then(|r| r.daily.last())
-        .is_some_and(|p| p.date == today())
+        .is_some_and(|p| p.date == current_day)
     {
-        state.today_note = match &ui.sync {
+        let last_check = match &ui.sync {
             SyncStatus::Finished(summary) => {
                 chrono::DateTime::from_timestamp(summary.checked_at, 0)
                     .map(|utc| utc.with_timezone(&chrono::Local))
-                    .filter(|t| t.date_naive() == today())
-                    .map_or_else(
-                        || "今日未结束".to_owned(),
-                        |t| format!("今日截至 {}", t.format("%H:%M")),
-                    )
+                    .filter(|t| t.date_naive() == current_day)
             }
-            _ => "今日未结束".to_owned(),
+            _ => None,
+        };
+        if let Some(t) = last_check {
+            let time = t.format("%H:%M").to_string();
+            state.today_note = format!("今日截至 {time}").into();
+            if !main.surface.failed()
+                && !main.surface.pending()
+                && main.displayed_dates() == (Some(current_day), Some(current_day))
+            {
+                state.check_label = time.into();
+                state.check_minute = (t.hour() * 60 + t.minute()) as i32;
+            }
+        } else {
+            state.today_note = "今日未结束".into();
         }
-        .into();
     }
     if state.calendar {
         fill_calendar(&mut state, main);
@@ -822,30 +858,19 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         period_buckets(points, group, bounds, 58)
     };
     let label_each = columns.len() <= 7;
-    let peak = columns
+    // A tie uses the latest bucket. A measured zero is inspectable, but not a peak.
+    let best = columns
         .iter()
-        .flatten()
-        .filter_map(|bucket| main.metric.value(&bucket.totals))
-        .max()
-        .unwrap_or(0);
-    let selected = columns.iter().rposition(|bucket| {
-        bucket
-            .as_ref()
-            .and_then(|bucket| main.metric.value(&bucket.totals))
-            .is_some_and(|value| value == peak && peak > 0)
-    });
-    let scale = if main.metric == Metric::Cache {
-        FULL_RATE
-    } else {
-        peak
-    };
+        .enumerate()
+        .filter_map(|(index, bucket)| Some((main.metric.value(&bucket.as_ref()?.totals)?, index)))
+        .max();
+    let peak = best.map_or(0, |(value, _)| value);
+    state.initial_index = best.map_or(-1, |(_, index)| index as i32);
+    let axis = TrendAxis::new(main.metric, peak);
+    let scale = axis.ceiling;
+    state.unit = axis.unit.into();
     state.peak_label = main.metric.tick(peak).into();
-    state.axis_peak = main.metric.tick(scale).into();
-    let middle = main.metric.tick(scale / 2);
-    if middle != main.metric.tick(0) && middle != state.axis_peak.as_str() {
-        state.axis_middle = middle.into();
-    }
-    state.axis_zero = main.metric.tick(0).into();
+    state.axis_labels = list(axis.labels.into_iter().map(Into::into).collect());
     state.plot_start = period_label(start, group).into();
     state.plot_end = if start == end {
         SharedString::default()
@@ -870,6 +895,10 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
                     } else {
                         date
                     };
+                    let amount = match main.metric {
+                        Metric::Records | Metric::Tokens => format_count(value.map(|n| n as u64)),
+                        Metric::Cost | Metric::Cache => detail.clone(),
+                    };
                     let detail = if main.metric == Metric::Cache && value.is_some() {
                         format!(
                             "{detail} · 有效输入 {}",
@@ -884,7 +913,9 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
                         present: true,
                         label: period_label(bucket.start, group).into(),
                         detail: format!("{date} · {detail}").into(),
-                        selected: Some(offset) == selected,
+                        interval: date.into(),
+                        amount: amount.into(),
+                        selected: peak > 0 && state.initial_index == offset as i32,
                         start_day: bucket.start.num_days_from_ce(),
                         end_day: bucket.end.num_days_from_ce(),
                     };
@@ -1259,7 +1290,7 @@ mod tests {
         let result = clicked.clone();
         overview.on_select_rank_row(move |by_model, key| result.set(!by_model && key == "codex"));
         window.take_snapshot().unwrap();
-        let position = LogicalPosition::new(760., 326.);
+        let position = LogicalPosition::new(130., 370.);
         let button = PointerEventButton::Left;
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
@@ -1448,7 +1479,7 @@ mod tests {
             app.set_data(data.clone());
             window.take_snapshot().unwrap();
             for (n, x) in [78., 163., 248.].into_iter().enumerate() {
-                press(window, x, 391.);
+                press(window, x, 463.);
                 let day = start.num_days_from_ce() + n as i32;
                 assert_eq!(drilled.take(), (!pending && n != 1).then_some((day, day)));
             }
@@ -1514,7 +1545,7 @@ mod tests {
             let mut state = OverviewData::default();
             fill_plot(&mut state, &main);
             assert_eq!(state.bars.row_count(), 58);
-            assert_eq!(state.axis_peak.as_str(), peak);
+            assert_eq!(state.peak_label.as_str(), peak);
             let first = state.bars.row_data(0).unwrap();
             assert_eq!(
                 (first.start_day, first.end_day),
@@ -1532,13 +1563,21 @@ mod tests {
             state.unit = metric.unit().into();
             app.set_data(state);
             window.take_snapshot().unwrap();
+            if metric == Metric::Tokens {
+                window.dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(320., 362.),
+                    delta_x: 0.,
+                    delta_y: -160.,
+                });
+                window.take_snapshot().unwrap();
+            }
             for (x, range, edge) in [
                 (108., Some((start, next)), "first"),
                 (374., None, "empty"),
                 (639., Some((end, end)), "last"),
             ] {
                 window.dispatch_event(WindowEvent::PointerMoved {
-                    position: LogicalPosition::new(x, 389.),
+                    position: LogicalPosition::new(x, 320.),
                 });
                 capture_window(window, &format!("dense-{}-{edge}", metric.unit()));
                 if range.is_none() {
@@ -1548,13 +1587,13 @@ mod tests {
                         let visible = frame
                             .as_slice()
                             .chunks_exact(frame.width() as usize)
-                            .skip(467)
+                            .skip(388)
                             .take(19)
                             .any(|row| row[left..left + 74].iter().any(|p| p.r < 175));
                         assert!(visible, "missing date tick near x={left}");
                     }
                 }
-                press(window, x, 389.);
+                press(window, x, 320.);
                 assert_eq!(
                     drilled.take(),
                     range.map(|(a, b)| (a.num_days_from_ce(), b.num_days_from_ce()))
@@ -1584,6 +1623,136 @@ mod tests {
         let button = PointerEventButton::Left;
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    #[test]
+    fn hourly_scale_and_sync_marker_preserve_all_slots_and_navigation() {
+        use crate::domain::{CacheSample, Period, Report};
+        use slint::Model;
+
+        set_platform(Box::new(OffscreenPlatform)).unwrap();
+        let app = Overview::new().unwrap();
+        let window = app.window();
+        window.set_size(PhysicalSize::new(1120, 664));
+        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let date = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let mut hours = vec![Totals::default(); 24];
+        for (h, value) in [
+            (1, 2375),
+            (9, 7682),
+            (10, 89862),
+            (11, 104640),
+            (12, 99420),
+            (13, 1860),
+            (14, 3674),
+        ] {
+            hours[h].total = Some(value * 1000);
+            hours[h].records = 1;
+        }
+        let totals = Totals {
+            total: Some(309_513_000),
+            records: 1377,
+            priced_records: 1377,
+            fresh_input: Some(7_412_000),
+            output: Some(466_000),
+            input: Some(309_047_000),
+            cache_read: Some(301_635_000),
+            cache_write: Some(0),
+            cache_sample: CacheSample {
+                records: 1377,
+                input: 309_047_000,
+                read: 301_635_000,
+            },
+            estimated_usd: Some(174_148_000_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            hours.iter().filter_map(|h| h.total).sum::<u64>(),
+            totals.total.unwrap()
+        );
+        let report = Report {
+            series: vec![Period {
+                date,
+                totals: totals.clone(),
+            }],
+            totals: totals.clone(),
+            hourly: hours,
+            models: vec![
+                ranked("gpt-6.3-astra", 296_000_000, Some(173_864_000_000_000)),
+                ranked("gpt-5.6-luna", 10_703_000, Some(284_000_000_000)),
+                ranked("codex-auto-review", 2_810_000, Some(0)),
+            ],
+            ..Default::default()
+        };
+        let mut main = Main::new();
+        main.apply_report(
+            Query {
+                start: Some(date),
+                end: Some(date),
+                ..Default::default()
+            },
+            Box::new(report),
+            Default::default(),
+        );
+        let mut data = OverviewData {
+            by_model: true,
+            summary: usage_summary(Some(&totals)),
+            range_caption: date.to_string().into(),
+            sources: list(vec!["全部工具".into()]),
+            models: list(vec!["全部模型".into()]),
+            check_label: "14:35".into(),
+            check_minute: 14 * 60 + 35,
+            sync_warning: true,
+            sync_caption: "部分记录已跳过".into(),
+            comparison: ChangeView {
+                sync_issue: true,
+                sync_tool: 2,
+                tokens: ChangeMetric {
+                    summary: "暂无法比较".into(),
+                    reason: "OpenCode · 同步跳过 53 条记录".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fill_plot(&mut data, &main);
+        fill_ranking(&mut data, &main, app.get_rank_capacity());
+        assert_eq!(data.bars.row_count(), 24);
+        assert!(data.bars.row_data(11).unwrap().selected);
+        assert_eq!(data.bars.row_data(11).unwrap().ratio, 0.872);
+        assert_eq!(data.initial_index, 11);
+        assert_eq!(data.bars.row_data(11).unwrap().amount, "104,640,000");
+        assert_eq!(data.summary.cache_rate, "97.6%");
+        assert_eq!(data.summary.spent, "$174.15");
+        assert_eq!(data.summary.total, "3.1");
+        app.set_data(data);
+        let clicked = Rc::new(Cell::new(-1));
+        let output = clicked.clone();
+        app.on_drill_hour(move |h| output.set(h));
+        capture_window(window, "today");
+        press(window, 1045., 570.);
+        assert_eq!(clicked.replace(-1), 11);
+        press(window, 785., 395.);
+        assert_eq!(clicked.replace(-1), 11);
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(858., 398.),
+        });
+        window.take_snapshot().unwrap();
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(1045., 570.),
+        });
+        capture_window(window, "today-reading");
+        press(window, 1045., 570.);
+        assert_eq!(clicked.replace(-1), 14);
+        press(window, 858., 403.);
+        assert_eq!(clicked.replace(-1), 14);
+        window.dispatch_event(WindowEvent::PointerExited);
+        window.set_size(PhysicalSize::new(760, 520));
+        capture_window(window, "today-split-small");
+        assert_eq!(app.get_rank_capacity().without_pager, 3);
+        window.set_size(PhysicalSize::new(680, 520));
+        capture_window(window, "today-compact");
     }
 
     #[test]
@@ -1714,20 +1883,20 @@ mod tests {
         let target = metric.clone();
         tray.on_select_metric(move |value| target.set(Some(value)));
         capture_window(window, "dashboard");
-        for (x, expected) in [
-            (110., Some(Metric::Cost)),
-            (400., Some(Metric::Records)),
-            (650., Some(Metric::Tokens)),
-            (970., Some(Metric::Cache)),
+        for (x, y, expected) in [
+            (110., 146., Some(Metric::Cost)),
+            (320., 146., Some(Metric::Records)),
+            (110., 236., Some(Metric::Tokens)),
+            (320., 236., Some(Metric::Cache)),
         ] {
-            press(window, x, 160.);
+            press(window, x, y);
             assert_eq!(metric.take(), expected);
         }
-        press(window, 1046., 226.);
+        press(window, 1046., 632.);
         assert!(app.get_fees_open());
         capture_window(window, "composition");
         assert!(app.invoke_dismiss_dialog());
-        press(window, 933., 225.);
+        press(window, 933., 632.);
         assert!(app.get_comparison_open());
         app.set_comparison_open(false);
         let navigated = Rc::new(Cell::new(-1));
@@ -1735,9 +1904,9 @@ mod tests {
         app.on_analysis_action(move |action| target.set(action));
         let target = navigated.clone();
         app.on_show_usage(move |only| target.set(if only { 2 } else { 1 }));
-        press(window, 290., 26.);
+        press(window, 139., 26.);
         assert_eq!(navigated.get(), 0);
-        press(window, 370., 26.);
+        press(window, 220., 26.);
         assert_eq!(navigated.get(), 1);
         window.dispatch_event(WindowEvent::PointerExited);
         main.set_metric(Metric::Records);
@@ -1748,7 +1917,7 @@ mod tests {
         };
         fill_plot(&mut records, &main);
         fill_ranking(&mut records, &main, app.get_rank_capacity());
-        assert_eq!(records.axis_peak, "7");
+        assert_eq!(records.peak_label, "7");
         assert_eq!(records.ranks.row_data(0).unwrap().primary, "10 条");
         main.calendar_month = Some(start);
         fill_calendar(&mut records, &main);
@@ -1884,7 +2053,7 @@ mod tests {
         };
         app.set_data(data.clone());
         capture("overview");
-        click(418., 226.);
+        click(418., 578.);
         capture("comparison");
         assert!(app.get_comparison_open());
         let browsed = Rc::new(Cell::new(false));
@@ -1995,10 +2164,10 @@ mod tests {
         dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
         app.set_data(dirs.clone());
         capture("directories");
-        click(319., 257.);
+        click(334., 241.);
         assert_eq!(action.get(), -2);
         action.set(0);
-        click(244., 257.);
+        click(256., 241.);
         assert_eq!(action.get(), -1);
         click(180., 301.);
         assert_eq!(action.get(), 10);
@@ -2007,7 +2176,7 @@ mod tests {
         dirs.analysis.coverage = "直接确认 45.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
         app.set_data(dirs.clone());
         capture("lineage");
-        click(530., 100.);
+        click(516., 76.);
         assert_eq!(action.get(), -3);
         dirs.analysis = AnalysisView {
             open: true,
@@ -2086,9 +2255,9 @@ mod tests {
         data.analysis.page = "第 1 / 1 页 · 1 项".into();
         app.set_data(data);
         capture("directory-sessions");
-        click(605., 165.);
+        click(614., 148.);
         assert_eq!(COPIED.take(), long);
-        click(68., 100.);
+        click(59., 76.);
         assert_eq!(action.get(), 1);
     }
 
@@ -2178,6 +2347,7 @@ mod tests {
             bars: list(vec![PlotBar {
                 ratio: 0.7,
                 present: true,
+                selected: true,
                 ..PlotBar::default()
             }]),
             ..OverviewData::default()

@@ -85,6 +85,24 @@ export global SurfaceColors {
     out property <color> warning: Appearance.high-contrast ? Appearance.ink : Appearance.dark ? #efbd76 : #ad6a20;
 }
 
+// Desktop surfaces follow the tray's neutral base, plate and raised selection.
+// Keep the tray palette unchanged, including its three theme variants.
+export global DesktopStyle {
+    out property <color> inset: Appearance.high-contrast ? Appearance.canvas
+        : Appearance.dark ? SurfaceColors.track : Appearance.canvas;
+    out property <color> line: Appearance.high-contrast ? Appearance.ink : SurfaceColors.grid;
+    out property <color> selected: Appearance.high-contrast ? Appearance.selection : SurfaceColors.thumb;
+    out property <color> status: Appearance.high-contrast ? Appearance.canvas
+        : Appearance.dark ? #493925 : #f5eadc;
+    out property <color> status-ink: Appearance.high-contrast ? Appearance.ink
+        : Appearance.dark ? #ffd599 : #884815;
+    out property <color> stage: Appearance.canvas;
+    out property <length> corner: 11px;
+    out property <length> gutter: 10px;
+    out property <length> heading: 15px;
+    out property <length> title: 18px;
+}
+
 export component Label inherits Text {
     color: Appearance.ink;
     font-size: 14px;
@@ -100,6 +118,7 @@ export component Panel inherits Rectangle {
 }
 
 export component Region inherits Panel {
+    border-radius: DesktopStyle.corner;
     background: SurfaceColors.plate;
 }
 

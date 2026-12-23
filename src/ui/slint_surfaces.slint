@@ -1,4 +1,4 @@
-import { Appearance, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
+import { Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
 
 // Keep Escape and the close control consistent. The parent handles
@@ -8,7 +8,8 @@ export component Sheet inherits Panel {
     in property <string> subtitle;
     in property <bool> take-focus: true;
     callback close(bool);
-    border-radius: 16px;
+    background: DesktopStyle.stage;
+    border-radius: 14px;
     border-width: 1px;
     border-color: Appearance.high-contrast ? Appearance.ink : SurfaceColors.shadow;
     init => { if root.take-focus { keys.focus(); } }
@@ -27,7 +28,7 @@ export component Sheet inherits Panel {
             spacing: 10px;
             HorizontalLayout {
                 height: 32px; spacing: 12px;
-                Label { text: root.title; font-size: 20px; font-weight: 600; }
+                Label { text: root.title; font-size: DesktopStyle.title; font-weight: 600; }
                 Label { text: root.subtitle; horizontal-stretch: 1; font-size: 12px; color: Appearance.muted; }
                 CloseIcon { width: 32px; accessible-label: "关闭" + root.title; pressed(keyboard) => { root.close(keyboard); } }
             }
@@ -58,8 +59,8 @@ export component ActionButton inherits PressTarget {
     background: root.primary ? (Appearance.high-contrast ? Appearance.selection :
         root.down || root.hovered ? Appearance.accent : Appearance.bar)
         : root.down && !Appearance.high-contrast ? Appearance.selection
-        : root.quiet ? (root.hovered ? Appearance.soft : transparent)
-        : root.on-region && !Appearance.high-contrast ? (root.hovered ? Appearance.panel : SurfaceColors.thumb)
+        : root.quiet ? (root.hovered ? SurfaceColors.hover : transparent)
+        : root.on-region && !Appearance.high-contrast ? (root.hovered ? DesktopStyle.inset : SurfaceColors.thumb)
         : root.hovered ? SurfaceColors.hover : SurfaceColors.plate;
     border-width: root.focused ? 2px : Appearance.high-contrast ? 1px : 0px;
     border-color: root.focused ? Appearance.accent : Appearance.border;
@@ -107,11 +108,12 @@ export component SortHeading inherits PressTarget {
     in property <string> text;
     in property <bool> selected;
     in property <bool> align-left;
+    background: self.hovered ? DesktopStyle.inset : transparent;
     accessible-label: root.text + (root.selected ? "，当前按降序排列" : "，点击按降序排列");
     Label {
         x: 0px; width: parent.width;
         text: root.text + (root.selected ? " ↓" : "");
-        color: root.selected || root.hovered ? Appearance.accent : Appearance.muted;
+        color: root.selected ? Appearance.ink : root.hovered ? Appearance.accent : Appearance.muted;
         font-weight: root.selected ? 600 : 500;
         font-size: 12px;
         horizontal-alignment: root.align-left ? left : right;
@@ -147,16 +149,17 @@ export component SummaryValue inherits Region {
     in property <bool> emphasize;
     in property <bool> warn;
     min-width: 90px; preferred-width: 140px; horizontal-stretch: 1;
-    border-radius: 10px;
+    border-radius: DesktopStyle.corner;
     VerticalLayout {
-        padding-left: 13px; padding-right: 13px;
+        padding-left: 14px; padding-right: 14px;
         padding-top: 8px; padding-bottom: 8px;
         spacing: 2px;
         alignment: start;
-        Label { text: root.caption; height: 18px; color: Appearance.muted; font-size: 12px; }
+        Label { text: root.caption; height: 18px; color: root.emphasize ? Appearance.ink : Appearance.muted;
+            font-size: 12px; font-weight: root.emphasize ? 600 : 400; }
         Label {
-            text: root.value; height: 28px; font-size: 20px; font-weight: 600;
-            color: root.warn ? Appearance.warning : root.emphasize ? Appearance.accent : Appearance.ink;
+            text: root.value; height: 28px; font-family: "Segoe UI"; font-size: 20px; font-weight: 600;
+            color: root.warn ? Appearance.warning : Appearance.ink;
         }
         if root.note != "" : Label {
             text: root.note; font-size: 12px; height: 17px;
@@ -166,16 +169,17 @@ export component SummaryValue inherits Region {
 }
 
 export component SummaryBand inherits HorizontalLayout {
-    spacing: 8px;
+    spacing: DesktopStyle.gutter;
 }
 
 export component TableHeading inherits Region {
+    background: SurfaceColors.track;
     height: 34px;
     border-radius: 8px;
 }
 
 export component Rule inherits Rectangle {
-    background: Appearance.grid;
+    background: DesktopStyle.line;
     height: 1px;
 }
 

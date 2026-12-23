@@ -1288,11 +1288,28 @@ fn unrelated_sqlite_file_is_rejected_at_initialization_and_manual_retry() {
 fn review_runs_on_the_existing_writer_and_rechecks_version_and_policy() {
     use crate::store::analysis::Selection;
     let (dir, mut backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    // publish sends the update before calling wake. Pair them from the first
+    // report so a late labels notification can't be mistaken for a write.
+    let (sent, received) = mpsc::channel();
+    backend.set_waker(move || {
+        let _ = sent.send(thread::current().name().map(str::to_owned));
+    });
+    received.recv().unwrap(); // set_waker immediately notifies the caller.
+    let expect_wake = |worker: &str| {
+        assert_eq!(
+            received
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some(worker)
+        );
+    };
     let report = |backend: &Backend| {
         backend.request_report(ReportTarget::Main, 1, Query::default());
         let Update::Report { version, .. } = receive(backend) else {
             panic!()
         };
+        expect_wake("litetoken-report");
         version
     };
     report(&backend);
@@ -1320,13 +1337,10 @@ fn review_runs_on_the_existing_writer_and_rechecks_version_and_policy() {
     else {
         panic!()
     };
+    expect_wake("litetoken-report");
     receive_labels(&backend, 2, version);
+    expect_wake("litetoken-report");
     let review = data.reviews.remove(0);
-    let (sent, received) = mpsc::channel();
-    backend.set_waker(move || {
-        let _ = sent.send(thread::current().name().map(str::to_owned));
-    });
-    received.recv().unwrap();
     let submit = |backend: &mut Backend, expected| {
         backend
             .run_data_job(DataJob::ReviewDirectory {
@@ -1337,13 +1351,7 @@ fn review_runs_on_the_existing_writer_and_rechecks_version_and_policy() {
         assert!(
             matches!(receive(backend),Update::DirectoryReviewed(Ok(accepted)) if accepted==expected)
         );
-        assert_eq!(
-            received
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .as_deref(),
-            Some("litetoken-sync")
-        );
+        expect_wake("litetoken-sync");
     };
     backend
         .settings

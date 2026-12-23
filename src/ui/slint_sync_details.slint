@@ -1,5 +1,5 @@
 import { TextEdit } from "std-widgets.slint";
-import { Appearance, Choice, Label, Region, SegmentGroup } from "slint_controls.slint";
+import { Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup } from "slint_controls.slint";
 import { ActionButton, Caption, Sheet } from "slint_surfaces.slint";
 
 export struct SyncDetailsView {
@@ -54,7 +54,7 @@ export component SyncDetailsPanel inherits Sheet {
         VerticalLayout {
             padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
             Label {
-                text: root.view.status; font-size: 16px; font-weight: 600; height: 23px;
+                text: root.view.status; font-size: DesktopStyle.heading; font-weight: 600; height: 23px;
                 color: root.view.warning ? Appearance.warning : Appearance.ink;
             }
             if root.view.counts != "" : Caption { text: root.view.counts; height: 19px; }

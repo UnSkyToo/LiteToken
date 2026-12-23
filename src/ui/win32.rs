@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::DwmSetWindowAttribute,
+        Dwm::{
+            DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+        },
         Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
     },
     System::{
@@ -82,7 +85,7 @@ pub fn run() -> Result<(), String> {
         slint_main::configure()?;
         let instance = GetModuleHandleW(null());
         let mut icons = AppIcons::new(instance);
-        let window_icons = icons.window(GetDpiForSystem());
+        let window_icons = icons.tray(GetDpiForSystem());
         if !register_class(instance, OWNER, Some(owner_proc), window_icons) {
             return Err("无法注册 LiteToken 窗口。".into());
         }
@@ -184,7 +187,7 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
 
 fn register_tray() -> bool {
     let dpi = unsafe { GetDpiForSystem() };
-    let Some((owner, icon)) = with_ui(|ui| (ui.owner, ui.icons.window(dpi).small)) else {
+    let Some((owner, icon)) = with_ui(|ui| (ui.owner, ui.icons.tray(dpi).small)) else {
         return false;
     };
     let mut data = tray_data(owner);
@@ -480,15 +483,26 @@ pub(super) fn high_contrast() -> bool {
     success != 0 && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
 }
 
-pub(super) fn set_title_theme(hwnd: HWND) {
-    let mode = i32::from(dark() && !high_contrast());
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            20,
-            (&mode as *const i32).cast(),
-            size_of::<i32>() as u32,
-        );
+pub(super) fn set_title_theme(hwnd: HWND, dark: bool, colors: Option<(COLORREF, COLORREF)>) {
+    // Preserve native hit testing, snapping and system colors in high contrast.
+    let (canvas, ink) = colors.unwrap_or((DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT));
+    for (attribute, value) in [
+        (
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            u32::from(dark && colors.is_some()),
+        ),
+        (DWMWA_CAPTION_COLOR, canvas),
+        (DWMWA_TEXT_COLOR, ink),
+    ] {
+        // Unsupported attributes fall back to the system title bar.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
     }
 }
 

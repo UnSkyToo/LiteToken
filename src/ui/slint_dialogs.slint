@@ -1,5 +1,5 @@
 import { AboutSlint, LineEdit } from "std-widgets.slint";
-import { Appearance, Label, Panel, Region } from "slint_controls.slint";
+import { Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
 import { DataView, StorageSettings } from "slint_data.slint";
@@ -47,11 +47,13 @@ component SectionButton inherits PressTarget {
     in property <SettingsPage> page;
     in property <string> title;
     in property <bool> selected;
-    private property <color> ink: root.selected ? Appearance.selected-ink : root.hovered ? Appearance.accent : Appearance.ink;
+    private property <color> ink: root.selected ? Appearance.active-ink : root.hovered ? Appearance.accent : Appearance.muted;
     accessible-label: title;
     accessible-checkable: true; accessible-checked: selected;
     height: 40px;
-    background: root.selected ? Appearance.selection : root.hovered ? Appearance.soft : transparent;
+    background: root.selected ? DesktopStyle.selected : root.hovered ? SurfaceColors.plate : transparent;
+    drop-shadow-color: root.selected ? SurfaceColors.shadow : transparent;
+    drop-shadow-offset-y: 1px; drop-shadow-blur: 2px;
     border-radius: 9px;
     HorizontalLayout {
         padding-left: 12px; spacing: 10px;
@@ -75,7 +77,7 @@ component SectionButton inherits PressTarget {
             cross-axis-self-alignment: center; stroke: root.ink;
             commands: "M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 Z M10 6 V7.5 M8.5 10 H10 V14 H12 M8.5 14 H10";
         }
-        Label { text: root.title; color: root.ink; font-size: 14px; font-weight: root.selected ? 600 : 400; horizontal-stretch: 1; }
+        Label { text: root.title; color: root.ink; font-size: 13px; font-weight: root.selected ? 600 : 400; horizontal-stretch: 1; }
     }
 }
 
@@ -85,25 +87,29 @@ component PaletteTile inherits PressTarget {
     in property <bool> selected;
     accessible-label: name; accessible-checkable: true; accessible-checked: selected;
     horizontal-stretch: 1; border-radius: 10px;
-    border-color: self.selected || self.focused ? Appearance.accent : Appearance.border;
-    border-width: self.focused ? 2px : 1px;
-    background: self.selected ? Appearance.selection : self.hovered ? Appearance.soft : Appearance.panel;
+    border-color: self.focused ? Appearance.accent : Appearance.border;
+    border-width: self.focused ? 2px : Appearance.high-contrast ? 1px : 0px;
+    background: self.selected ? DesktopStyle.selected : self.hovered ? SurfaceColors.hover : DesktopStyle.inset;
+    drop-shadow-color: self.selected ? SurfaceColors.shadow : transparent;
+    drop-shadow-offset-y: 1px; drop-shadow-blur: 2px;
     private property <color> swatch: Appearance.high-contrast ? (root.selected ? Appearance.selected-ink : Appearance.ink) : root.tint;
+    private property <length> slot: min(27px, (root.width - 51px) / 5);
+    Rectangle { x: 13px; y: 62px; width: 5 * root.slot; height: 1px; background: SurfaceColors.grid; }
     for value[i] in [0.45, 0.78, 0.54, 1.0, 0.63] : Rectangle {
-        x: 13px + i * 14px; y: 62px - self.height;
-        width: 9px; height: value * 40px;
+        x: 13px + (i + 0.17) * root.slot; y: 62px - self.height;
+        width: 0.66 * root.slot; height: value * 40px;
         border-radius: 2.5px;
         background: root.swatch.with-alpha(i == 3 || Appearance.high-contrast ? 1 : 0.64);
     }
     Label {
         x: 13px; y: 72px; width: parent.width - 20px; height: 20px;
         text: root.name; font-size: 13px; font-weight: root.selected ? 600 : 400;
-        color: root.selected ? Appearance.selected-ink : Appearance.ink;
+        color: root.selected ? Appearance.active-ink : Appearance.ink;
     }
     if root.selected : Path {
         x: parent.width - 25px; y: 12px;
         width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14;
-        stroke-width: 1.8px; stroke: Appearance.selected-ink;
+        stroke-width: 1.8px; stroke: root.swatch;
         commands: "M1 7 L5 11 L13 3";
     }
 }
@@ -154,12 +160,12 @@ export component SettingsEditor inherits Sheet {
                 activate => { root.page = self.page; }
             }
         }
-        Panel {
+        Region {
             width: body.width - navigation.width - body.spacing;
             VerticalLayout {
                 padding: 18px; spacing: 12px;
                 Label {
-                    height: 24px; font-size: 17px; font-weight: 600;
+                    height: 24px; font-size: DesktopStyle.heading; font-weight: 600;
                     text: root.page == SettingsPage.appearance ? "外观" : root.page == SettingsPage.sources ? "数据来源"
                         : root.page == SettingsPage.pricing ? "计价规则" : root.page == SettingsPage.storage ? "数据与备份" : "关于 LiteToken";
                 }
@@ -189,7 +195,7 @@ export component SettingsEditor inherits Sheet {
                     HorizontalLayout {
                         height: 32px; alignment: start;
                         ActionButton {
-                            text: "全部恢复自动查找"; width: 138px;
+                            text: "全部恢复自动查找"; width: 138px; on-region: true;
                             activate => {
                                 root.claude-path = ""; root.codex-path = ""; root.opencode-path = "";
                                 root.gemini-path = ""; root.antigravity-path = "";
@@ -201,7 +207,7 @@ export component SettingsEditor inherits Sheet {
                     spacing: 14px; alignment: start;
                     Caption { text: "日志中的有效金额优先。其他可计价记录使用内置 API 参考单价。"; wrap: word-wrap; height: self.preferred-height; }
                     Region {
-                        height: 118px;
+                        height: 118px; background: DesktopStyle.inset;
                         VerticalLayout {
                             padding: 14px; spacing: 4px;
                             Label { text: "Codex 自动审查"; font-weight: 600; height: 22px; }
@@ -227,7 +233,7 @@ export component SettingsEditor inherits Sheet {
                 if root.page == SettingsPage.about : VerticalLayout {
                     alignment: start; spacing: 12px;
                     Region {
-                        height: 64px;
+                        height: 64px; background: DesktopStyle.inset;
                         HorizontalLayout {
                             padding-left: 14px; padding-right: 14px;
                             Wordmark { }
@@ -350,11 +356,13 @@ component CalendarGrid inherits VerticalLayout {
             height: 26px;
             accessible-label: item.date;
             accessible-description: item.selected ? "已选择" : "";
-            background: item.selected ? Appearance.selection : self.hovered ? Appearance.soft : transparent;
+            background: item.selected ? DesktopStyle.selected : self.hovered ? SurfaceColors.plate : transparent;
+            drop-shadow-color: item.selected ? SurfaceColors.shadow : transparent;
+            drop-shadow-blur: 2px; drop-shadow-offset-y: 1px;
             Label {
                 text: item.day; font-size: 13px; horizontal-alignment: center;
                 font-weight: item.selected ? 600 : 400;
-                color: item.selected ? Appearance.selected-ink : Appearance.ink;
+                color: item.selected ? Appearance.active-ink : Appearance.ink;
             }
             activate => { root.choose(item.date); }
         }
@@ -442,7 +450,7 @@ export component StartupError inherits Window {
     min-width: 320px;
     min-height: 204px;
     default-font-family: "Microsoft YaHei UI";
-    background: Appearance.panel;
+    background: DesktopStyle.stage;
     init => { keys.focus(); }
     keys := FocusScope {
         key-pressed(event) => {
@@ -453,7 +461,7 @@ export component StartupError inherits Window {
         padding: 20px;
         spacing: 10px;
         Wordmark { height: 28px; }
-        Label { text: "无法启动 LiteToken"; height: 28px; font-size: 18px; font-weight: 600; color: Appearance.warning; }
+        Label { text: "无法启动 LiteToken"; height: 28px; font-size: DesktopStyle.title; font-weight: 600; color: Appearance.warning; }
         Text { text: root.message; wrap: char-wrap; color: Appearance.ink; font-size: 13px; }
         HorizontalLayout {
             height: 32px;

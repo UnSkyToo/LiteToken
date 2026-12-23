@@ -112,6 +112,89 @@ pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
     unreachable!("the largest Token unit has no upper bound")
 }
 
+/// Presentation scale for the main chart. All grid lines use one unit.
+/// The actual values still drive peak detection, drill-down and tooltips.
+pub(super) struct TrendAxis {
+    pub ceiling: u128,
+    pub unit: String,
+    pub labels: Vec<String>,
+}
+
+impl TrendAxis {
+    pub fn new(metric: Metric, peak: u128) -> Self {
+        if metric == Metric::Cache {
+            return Self {
+                ceiling: FULL_RATE,
+                unit: String::new(),
+                labels: ["100%", "75%", "50%", "25%", "0%"]
+                    .map(String::from)
+                    .to_vec(),
+            };
+        }
+        if peak == 0 {
+            return Self {
+                ceiling: 1,
+                unit: metric.unit().into(),
+                labels: vec![String::new(), "0".into()],
+            };
+        }
+
+        // Round the step up to a short number, with at most four intervals.
+        let target = peak.div_ceil(4);
+        let power = 10u128.pow(target.ilog10());
+        let step = [1, 2, 4, 5, 8, 10]
+            .into_iter()
+            .map(|n| n * power)
+            .find(|&x| x >= target)
+            .unwrap_or(target);
+        let count = peak.div_ceil(step);
+        let ceiling = step.saturating_mul(count);
+        let base = if metric == Metric::Cost {
+            UNITS_PER_USD
+        } else {
+            1
+        };
+        let (unit, divisor) = [
+            ("万亿", 1_000_000_000_000),
+            ("亿", 100_000_000),
+            ("万", 10_000),
+        ]
+        .into_iter()
+        .find(|&(_, n)| ceiling / base >= n)
+        .unwrap_or(("", 1));
+        let label = if unit.is_empty() {
+            metric.unit().to_owned()
+        } else if metric == Metric::Records {
+            format!("{unit}条")
+        } else {
+            format!("{unit} {}", metric.unit())
+        };
+        let range = ceiling as f64 / (base * divisor) as f64;
+        let labels = (0..=count)
+            .rev()
+            .map(|i| {
+                if i == 0 {
+                    return "0".to_owned();
+                }
+                let value = range * i as f64 / count as f64;
+                if range / (count as f64) < 0.0001 || range >= 1_000_000.0 {
+                    format!("{value:.1e}")
+                } else {
+                    format!("{value:.4}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned()
+                }
+            })
+            .collect();
+        Self {
+            ceiling,
+            unit: label,
+            labels,
+        }
+    }
+}
+
 fn compact_usd(value: Option<u128>) -> String {
     if let Some(value) = value {
         for (unit, factor) in [("亿", 100_000_000), ("万", 10_000)] {
@@ -281,7 +364,31 @@ pub(super) fn model_name(name: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::token_count;
+    use super::{FULL_RATE, Metric, TrendAxis, UNITS_PER_USD, token_count};
+
+    #[test]
+    fn chart_units_are_uniform_and_always_cover_the_original_peak() {
+        let axis = TrendAxis::new(Metric::Tokens, 104_640_000);
+        assert_eq!(axis.unit, "亿 Token");
+        assert_eq!(axis.ceiling, 120_000_000);
+        assert_eq!(axis.labels, ["1.2", "0.8", "0.4", "0"]);
+        assert_eq!(TrendAxis::new(Metric::Cache, 0).ceiling, FULL_RATE);
+        for (metric, peak) in [
+            (Metric::Cost, 1),
+            (Metric::Cost, UNITS_PER_USD / 100),
+            (Metric::Tokens, 1),
+            (Metric::Records, 7),
+            (Metric::Tokens, 99_999_999),
+            (Metric::Tokens, u64::MAX as u128),
+            (Metric::Cost, u128::MAX),
+        ] {
+            let axis = TrendAxis::new(metric, peak);
+            assert!(axis.ceiling >= peak);
+            assert!((2..=5).contains(&axis.labels.len()));
+            assert_eq!(axis.labels.last().unwrap(), "0");
+            assert!(axis.labels.windows(2).all(|v| v[0] != v[1]));
+        }
+    }
 
     #[test]
     fn token_counts_use_one_decimal_when_scaled() {

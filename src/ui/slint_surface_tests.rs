@@ -74,9 +74,9 @@ fn overview_context_help_waits_for_hover_and_disappears_on_exit() {
         w.take_snapshot().unwrap()
     };
     let rest = frame();
-    for (x, name) in [(130., "fee-help"), (930., "cache-help")] {
+    for (x, y, name) in [(130., 129., "fee-help"), (322., 223., "cache-help")] {
         w.dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(x, 129.),
+            position: slint::LogicalPosition::new(x, y),
         });
         let hovered = frame();
         time.set(time.get() + 500);
@@ -130,6 +130,8 @@ fn dense_cache_columns_use_weighted_inputs_before_rounding() {
     // The first two days share a column. 90 / 1,000 is 9%, not the mean of 90% and 0%.
     let first = view.bars.row_data(0).unwrap();
     assert!(first.detail.contains("9.0%"));
+    assert_eq!(first.amount, "9.0%");
+    assert_eq!(view.initial_index, 57);
     assert_eq!(first.ratio, 0.09);
     assert_eq!(first.end_day - first.start_day, 1);
     assert!(view.bars.row_data(57).unwrap().selected);
@@ -237,6 +239,8 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     data.range_caption = "2026-12-23".into();
     data.status = "最近检查 12-23 20:35 · 数据覆盖 2026-12-23".into();
     data.today_note = "今日截至 20:35".into();
+    data.check_label = "20:35".into();
+    data.check_minute = 20 * 60 + 35;
     data.summary = usage_summary(main.displayed_report().map(|r| &r.totals));
     data.comparison.scope = "全部工具  /  全部模型".into();
     data.comparison.previous = "2026-12-22 00:00  –  2026-12-22 20:35".into();
@@ -275,14 +279,16 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
                 .starts_with("16:00 – 17:00")
         );
     }
-    assert_eq!(data.axis_peak, "100%");
-    assert_eq!(data.axis_middle, "50%");
+    assert_eq!(data.axis_labels.row_data(0).unwrap(), "100%");
+    assert_eq!(data.axis_labels.row_data(2).unwrap(), "50%");
     assert_eq!(data.ranks.row_data(0).unwrap().primary, "94.0%");
     assert_eq!(data.ranks.row_data(3).unwrap().primary, "0.0%");
     assert_eq!(data.ranks.row_data(4).unwrap().primary, "—");
     assert!(data.bars.row_data(2).unwrap().detail.contains("0.0%"));
     assert!(data.bars.row_data(19).unwrap().unavailable);
     assert!(!data.bars.row_data(2).unwrap().unavailable);
+    assert_eq!(data.bars.row_data(19).unwrap().amount, "无有效样本");
+    assert_eq!(data.bars.row_data(2).unwrap().amount, "0.0%");
     app.set_data(data.clone());
     let selected = Rc::new(Cell::new(-2));
     let out = selected.clone();
@@ -290,26 +296,45 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     let out = selected.clone();
     app.on_select_group(move |group| out.set(group));
     capture_window(w, "cache-hours");
-    press(w, 942., 225.);
+    press(w, 942., 632.);
     assert!(app.get_comparison_open());
     capture_window(w, "cache-comparison");
     assert!(app.invoke_dismiss_dialog());
     w.dispatch_event(WindowEvent::PointerMoved {
-        position: slint::LogicalPosition::new(512., 370.),
+        position: slint::LogicalPosition::new(905., 370.),
     });
     capture_window(w, "cache-hour-tip");
-    press(w, 512., 370.);
+    press(w, 905., 370.);
     assert_eq!(selected.replace(-2), 16);
-    press(w, 118., 370.);
+    press(w, 522., 370.);
     assert_eq!(selected.get(), -2);
-    press(w, 431., 268.);
+    for (x, hour) in [(570., 2), (977., 19)] {
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, 370.),
+        });
+        w.take_snapshot().unwrap();
+        w.dispatch_event(WindowEvent::PointerExited);
+        press(w, 1040., 571.);
+        assert_eq!(selected.replace(-2), hour);
+    }
+    press(w, 820., 129.);
     assert_eq!(selected.replace(-2), -1);
-    press(w, 485., 268.);
+    press(w, 870., 129.);
     assert_eq!(selected.replace(-2), 0);
     main.prefer_hours = false;
     fill_plot(&mut data, &main);
     assert!(!data.hourly);
     assert_eq!(data.bars.row_count(), 1);
+    app.set_data(data.clone());
+    w.take_snapshot().unwrap();
+    let day_selected = Rc::new(Cell::new(None));
+    let out = day_selected.clone();
+    app.on_drill_usage(move |from, to| out.set(Some((from, to))));
+    press(w, 1040., 571.);
+    assert_eq!(
+        day_selected.get(),
+        Some((day.num_days_from_ce(), day.num_days_from_ce()))
+    );
     assert!(
         data.bars
             .row_data(0)
@@ -323,7 +348,21 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     app.global::<Appearance>().set_dark(true);
     app.set_data(data.clone());
     capture_window(w, "cache-dark");
+    w.set_size(PhysicalSize::new(760, 520));
+    w.take_snapshot().unwrap();
+    let mut compact = data.clone();
+    fill_ranking(&mut compact, &main, app.get_rank_capacity());
+    assert!(compact.can_forward);
+    assert_eq!(compact.ranks.row_count(), 2);
+    app.set_data(compact);
+    capture_window(w, "cache-split-small");
+    let page = Rc::new(Cell::new(0));
+    let out = page.clone();
+    app.on_page_step(move |direction| out.set(direction));
+    press(w, 299., 458.);
+    assert_eq!(page.get(), 1);
     w.set_size(PhysicalSize::new(680, 520));
+    app.set_data(data.clone());
     capture_window(w, "cache-narrow");
     data.calendar = true;
     fill_calendar(&mut data, &main);
@@ -356,10 +395,10 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     app.on_select_sync_tool(move |i| out.set(i));
     app.set_data(data.clone());
     capture_window(w, "sync-issue");
-    press(w, 940., 225.);
+    press(w, 940., 27.);
     assert!(opened.get() && selected.get() == 2);
     assert!(!app.get_comparison_open());
-    press(w, 837., 225.);
+    press(w, 837., 632.);
     assert!(app.get_comparison_open());
     app.set_comparison_open(false);
     data.metric = Metric::Cost;
@@ -373,7 +412,7 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     app.set_data(data);
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "pricing-issue");
-    press(w, 600., 247.);
+    press(w, 600., 308.);
     assert!(app.get_fees_open());
 }
 
@@ -426,10 +465,10 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     let mut data = app.get_data();
     data.summary = large_summary();
     data.fees.has_unpriced_details = true;
-    data.unit = "Token".into();
-    data.axis_peak = "52.0亿".into();
-    data.axis_middle = "26.0亿".into();
-    data.axis_zero = "0".into();
+    data.unit = "亿 Token".into();
+    data.peak_label = "52.0亿".into();
+    data.initial_index = 3;
+    data.axis_labels = list(["52", "39", "26", "13", "0"].map(Into::into).to_vec());
     data.bars = list(
         [274, 326, 485, 520, 232, 460, 145]
             .into_iter()
@@ -442,6 +481,8 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
                     selected: n == 520,
                     label: period_label(date, GroupBy::Day).into(),
                     detail: format!("{date} · {:.1}亿 Token", n as f32 / 10.).into(),
+                    interval: date.to_string().into(),
+                    amount: format_count(Some(n as u64 * 10_000_000)).into(),
                     ratio: n as f32 / 520.,
                     start_day: date.num_days_from_ce(),
                     end_day: date.num_days_from_ce(),
@@ -497,21 +538,35 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
         w.set_size(PhysicalSize::new(width, height));
         w.take_snapshot().unwrap();
         w.dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(401., 351.),
+            position: slint::LogicalPosition::new(797., 351.),
         });
         capture_window(w, name);
-        check(401., 351., 18);
-        for (x, expected) in [(84., 21), (408., 22), (650., 23), (930., 24)] {
-            check(x, 153., expected);
+        check(797., 351., 18);
+        check(1024., 571., 18);
+        for (x, y, expected) in [
+            (84., 146., 21),
+            (320., 146., 22),
+            (84., 236., 23),
+            (320., 236., 24),
+        ] {
+            check(x, y, expected);
         }
         for (i, x) in [49., 111., 179., 245., 318.].into_iter().enumerate() {
             check(x, 82., i as i32);
         }
-        for (i, x) in [474., 517., 560., 618., 670., 1005., 1061.]
-            .into_iter()
-            .enumerate()
+        for (i, (x, y)) in [
+            (858., 129.),
+            (903., 129.),
+            (945., 129.),
+            (1003., 129.),
+            (1061., 129.),
+            (325., 310.),
+            (375., 310.),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            check(x, 268., 5 + i as i32);
+            check(x, y, 5 + i as i32);
         }
         check(846., 27., 12);
         check(1068., 27., 13);
@@ -524,7 +579,8 @@ fn overview_actions_and_chart_remain_reachable_across_scales() {
     app.set_data(data);
     w.take_snapshot().unwrap();
     check(846., 27., -1);
-    check(401., 351., -1);
+    check(797., 351., -1);
+    check(1024., 571., -1);
 }
 
 #[test]
@@ -540,16 +596,16 @@ fn narrow_cards_keep_the_breakdown_and_metric_targets_separate() {
     let out = selected.clone();
     app.on_select_metric(move |metric| out.set(Some(metric)));
     capture_window(window, "dashboard-narrow-long");
-    for (x, expected) in [
-        (74., Some(Metric::Cost)),
-        (242., Some(Metric::Records)),
-        (392., Some(Metric::Tokens)),
-        (574., Some(Metric::Cache)),
+    for (x, y, expected) in [
+        (74., 165., Some(Metric::Cost)),
+        (475., 165., Some(Metric::Records)),
+        (74., 250., Some(Metric::Tokens)),
+        (475., 250., Some(Metric::Cache)),
     ] {
-        press(window, x, 178.);
+        press(window, x, y);
         assert_eq!(selected.take(), expected);
     }
-    press(window, 604., 249.);
+    press(window, 604., 308.);
     assert_eq!(selected.get(), None);
     assert!(app.get_fees_open());
 }
@@ -663,19 +719,19 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "details-narrow");
-    press(w, 80., 166.);
+    press(w, 80., 151.);
     assert_eq!(action.get(), 0);
-    press(w, 558., 166.);
+    press(w, 558., 151.);
     assert_eq!(action.get(), 1);
-    press(w, 355., 166.);
+    press(w, 355., 151.);
     assert_eq!(action.get(), 2);
-    press(w, 166., 214.);
+    press(w, 166., 201.);
     assert_eq!(action.get(), 10);
-    press(w, 604., 474.);
+    press(w, 616., 489.);
     assert_eq!(action.get(), 21);
-    press(w, 272., 96.);
+    press(w, 223., 75.);
     assert_eq!(action.get(), 31);
-    press(w, 525., 96.);
+    press(w, 536., 75.);
     assert_eq!(action.get(), 32);
     let mut data = details();
     data.unpriced_only = true;
@@ -683,7 +739,7 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     data.rows = Default::default();
     app.set_usage_details(data);
     capture_window(w, "details-empty");
-    press(w, 340., 357.);
+    press(w, 340., 348.);
     assert_eq!(action.get(), 33);
     escape(w);
     assert_eq!(action.get(), 30);
@@ -757,7 +813,7 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
         escape(w);
         assert!(!app.get_export_open());
         w.take_snapshot().unwrap();
-        press(w, 608., 247.);
+        press(w, 608., 308.);
         assert!(app.get_fees_open());
         w.take_snapshot().unwrap();
         press(w, 81., 469.);
@@ -840,7 +896,7 @@ fn export_is_available_on_the_detail_and_analysis_pages() {
         ..Default::default()
     });
     w.take_snapshot().unwrap();
-    press(w, 627., 99.);
+    press(w, 643., 75.);
     assert!(app.get_export_open());
     capture_window(w, "export-filtered");
     press(w, 555., 282.);
@@ -852,7 +908,7 @@ fn export_is_available_on_the_detail_and_analysis_pages() {
     data.analysis.open = true;
     app.set_data(data);
     w.take_snapshot().unwrap();
-    press(w, 586., 100.);
+    press(w, 604., 76.);
     assert!(app.get_export_open());
     capture_window(w, "export-analysis");
     escape(w);
@@ -1006,7 +1062,7 @@ fn fees_show_explanations_and_open_only_unpriced_rows() {
     let out = only.clone();
     app.on_show_usage(move |flag| out.set(flag));
     w.take_snapshot().unwrap();
-    press(w, 876., 225.);
+    press(w, 876., 578.);
     capture_window(w, "fees");
     assert!(app.get_fees_open());
     press(w, 179., 560.);
@@ -1116,9 +1172,9 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
     app.on_analysis_action(move |code| out.set(code));
     app.set_data(data.clone());
     capture_window(w, "directory-wide");
-    press(w, 1006., 248.);
+    press(w, 1006., 239.);
     assert_eq!(action.get(), 6);
-    press(w, 896., 248.);
+    press(w, 896., 239.);
     assert_eq!(action.get(), 5);
     data.analysis.can_back = true;
     data.analysis.can_infer = false;
@@ -1130,7 +1186,7 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
     data.analysis.share_note = "".into();
     app.set_data(data);
     w.take_snapshot().unwrap();
-    press(w, 906., 99.);
+    press(w, 921., 76.);
     w.take_snapshot().unwrap();
     escape(w);
     assert_eq!(action.get(), 5, "first Escape cancels naming");
@@ -1159,9 +1215,9 @@ fn detail_headers_and_paging_survive_scale_changes() {
         });
         window.set_size(PhysicalSize::new(width, height));
         capture_window(window, name);
-        press(window, 558., 166.);
+        press(window, 558., 151.);
         assert_eq!(sort.replace(-1), 1);
-        press(window, 604., 474.);
+        press(window, 616., 489.);
         assert_eq!(page.replace(0), 1);
     }
 }

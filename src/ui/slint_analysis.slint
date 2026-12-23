@@ -1,5 +1,5 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Appearance, CloseIcon, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { Appearance, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget, Tab } from "slint_dashboard.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, SummaryBand, SummaryValue, TableHeading } from "slint_surfaces.slint";
 
@@ -25,6 +25,7 @@ component BrowserRow inherits PressTarget {
     in property <length> figure-width;
     height: root.compact ? 50px : 55px;
     available: root.item.enabled;
+    background: root.down ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
         + " · " + root.item.tokens + (root.item.tokens.ends-with("条") ? " · " : " Token · ") + root.item.cost;
     accessible-description: root.item.evidence + " " + root.item.description;
@@ -39,7 +40,7 @@ component BrowserRow inherits PressTarget {
                     text: root.item.short-id; font-size: 11px; width: 64px; horizontal-alignment: right;
                 }
                 if root.item.evidence != "" : Rectangle {
-                    background: root.item.inferred ? Appearance.selection : SurfaceColors.plate;
+                    background: root.item.inferred ? Appearance.selection : DesktopStyle.inset;
                     border-radius: 6px; width: min(badge.preferred-width + 14px, root.compact ? 138px : 196px);
                     height: 20px;
                     badge := Caption {
@@ -55,14 +56,14 @@ component BrowserRow inherits PressTarget {
             property <bool> active: root.sorted && (root.cost == (i == 1));
             text: value; width: root.figure-width; horizontal-alignment: right;
             font-size: 13px; font-weight: self.active ? 600 : 400;
-            color: self.active ? Appearance.accent : Appearance.ink;
+            color: self.active ? Appearance.ink : Appearance.muted;
         }
         Label { text: root.item.enabled ? "›" : ""; color: Appearance.muted; font-size: 18px; width: 12px; horizontal-alignment: center; }
     }
-    Rule { y: parent.height - 1px; }
+    Rule { x: 10px; width: parent.width - 20px; y: parent.height - 1px; }
 }
 
-export component AnalysisPanel inherits Panel {
+export component AnalysisPanel inherits Rectangle {
     in property <bool> covered;
     changed covered => { if !root.covered { keys.focus(); } }
     in property <AnalysisView> view;
@@ -102,7 +103,7 @@ export component AnalysisPanel inherits Panel {
             } else { reject }
         }
         VerticalLayout {
-            padding: 16px; spacing: 8px;
+            spacing: DesktopStyle.gutter;
             HorizontalLayout {
                 height: 32px; spacing: 8px;
                 if root.view.can-back : ActionButton {
@@ -114,7 +115,7 @@ export component AnalysisPanel inherits Panel {
                     activate => { root.navigate(2); }
                 }
                 if root.view.can-back : Label {
-                    text: root.view.parent-title; horizontal-stretch: 1; font-size: 18px; font-weight: 600;
+                    text: root.view.parent-title; horizontal-stretch: 1; font-size: DesktopStyle.title; font-weight: 600;
                 }
                 if !root.view.can-back : SegmentGroup {
                     width: 149px;
@@ -145,7 +146,7 @@ export component AnalysisPanel inherits Panel {
                     activate => { root.navigate(-3); }
                 }
                 ExportButton {
-                    compact: root.compact || root.view.can-back; background: Appearance.soft;
+                    compact: root.compact || root.view.can-back;
                     activate => { root.export-report(); }
                 }
                 CloseIcon {
@@ -252,16 +253,19 @@ export component AnalysisPanel inherits Panel {
                 text: root.view.failed ? "查询失败，请重新加载。" : root.view.busy ? "正在核对归属…" :
                     root.view.notice != "" ? root.view.notice : "当前范围暂无用量";
             }
-            if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : list := ScrollView {
-                content-width: self.visible-width;
-                VerticalLayout {
-                    width: list.visible-width;
-                    for row[i] in root.view.rows : BrowserRow {
-                        item: row; cost: root.view.cost; sorted: root.sorted;
-                        compact: root.compact; figure-width: root.figure-width;
-                        activate => { root.navigate(10 + i); }
-                        changed focused => {
-                            if self.focused { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
+            if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : Region {
+                clip: true; vertical-stretch: 1;
+                list := ScrollView {
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        width: list.visible-width;
+                        for row[i] in root.view.rows : BrowserRow {
+                            item: row; cost: root.view.cost; sorted: root.sorted;
+                            compact: root.compact; figure-width: root.figure-width;
+                            activate => { root.navigate(10 + i); }
+                            changed focused => {
+                                if self.focused { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
+                            }
                         }
                     }
                 }

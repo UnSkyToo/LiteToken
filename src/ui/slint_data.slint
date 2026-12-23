@@ -1,4 +1,4 @@
-import { Appearance, Label } from "slint_controls.slint";
+import { Appearance, DesktopStyle, Label, SurfaceColors } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, Sheet, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 
 export struct DataView {
@@ -11,6 +11,7 @@ component DataLine inherits HorizontalLayout {
     in property <string> subtitle;
     in property <string> action;
     in property <bool> enabled;
+    in property <bool> on-region;
     callback invoked();
     spacing: 12px;
     height: 62px;
@@ -23,7 +24,7 @@ component DataLine inherits HorizontalLayout {
         width: 124px; height: 32px; cross-axis-self-alignment: center;
         text: root.action; accessible-label: root.title + " · " + root.action;
         accessible-description: root.subtitle;
-        available: root.enabled;
+        available: root.enabled; on-region: root.on-region;
         activate => { root.invoked(); }
     }
 }
@@ -32,7 +33,8 @@ component FileStatus inherits Rectangle {
     in property <DataView> view;
     in property <bool> exporting;
     property <bool> has-message: root.view.message != "" && root.view.export-notice == root.exporting;
-    height: 54px; border-radius: 9px; background: Appearance.canvas;
+    height: 54px; border-radius: DesktopStyle.corner;
+    background: root.exporting ? SurfaceColors.plate : DesktopStyle.inset;
     Caption {
         x: 12px; width: parent.width - 24px;
         text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
@@ -72,21 +74,21 @@ export component StorageSettings inherits VerticalLayout {
     spacing: 10px;
     SummaryBand {
         height: 68px;
-        SummaryValue { caption: "本地用量库"; value: root.view.size; }
+        SummaryValue { background: DesktopStyle.inset; caption: "本地用量库"; value: root.view.size; }
         ActionButton {
-            text: "打开目录"; width: 110px; height: 32px; cross-axis-self-alignment: center;
+            text: "打开目录"; on-region: true; width: 110px; height: 32px; cross-axis-self-alignment: center;
             activate => { root.run(0); }
         }
     }
     DataLine {
-        title: "备份用量库";
+        on-region: true; title: "备份用量库";
         subtitle: "包含用量历史、归属和同步进度。";
         action: "新建备份"; enabled: !root.view.busy;
         invoked => { root.run(3); }
     }
     Rule { }
     DataLine {
-        title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
+        on-region: true; title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
         subtitle: root.view.pending ? "从托盘退出并重启后生效，生效前可以取消。" : "请仅选择可信的备份文件。";
         action: root.view.pending ? "取消恢复" : "选择备份…";
         enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }
