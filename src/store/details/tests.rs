@@ -19,6 +19,160 @@ const COST: UsageOptions = UsageOptions {
 };
 
 #[test]
+fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
+    use crate::domain::Totals;
+    use crate::store::read::detail_summary_in_timezone;
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    for i in 0..30 {
+        // One hourly group contains both priced usage and usage with a
+        // reported total but missing output. Both have valid cache samples.
+        store.connection.execute(
+            "INSERT INTO usage_events(source,event_key,timestamp,model,input_tokens,output_tokens,
+             cache_read_tokens,total_tokens) VALUES('codex',?,?,'gpt-5.4',?,?,?,?)",
+            params![format!("row-{i}"), 1650+i*10, encode_count(Some(100)),
+                encode_count((i%2==0).then_some(10)),encode_count(Some(40)),encode_count(Some(110))],
+        ).unwrap();
+    }
+    store.connection.execute(
+        "INSERT INTO usage_events(source,event_key,timestamp,model,input_tokens,output_tokens,cache_read_tokens,recorded_cost_units) VALUES
+         ('codex','zero-hit',3600,NULL,?1,?2,?3,NULL),
+         ('codex','missing-read',3650,'',?4,?5,NULL,NULL),
+         ('opencode','free',3700,'unknown',?1,?2,?3,'0'),
+         ('codex','review',86400,'codex-auto-review',?1,?2,?3,NULL)",
+        params![encode_count(Some(400)),encode_count(Some(10)),encode_count(Some(0)),encode_count(Some(500)),encode_count(Some(11))]
+    ).unwrap();
+    let verify = |db: &Connection| {
+        let q = Query::default();
+        let unpriced = UsageOptions {
+            unpriced_only: true,
+            ..COST
+        };
+        let (_, total) = detail_summary_in_timezone(db, &q, unpriced, &Utc, false, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (total.records, total.total, total.estimated_usd),
+            (17, Some(2571), None)
+        );
+        assert_eq!(
+            (
+                total.cache_sample.records,
+                total.cache_sample.read,
+                total.cache_sample.input
+            ),
+            (16, 600, 1900)
+        );
+        assert!(total.incomplete);
+        let (_, hour) = detail_summary_in_timezone(
+            db,
+            &q,
+            UsageOptions {
+                local_hour: Some(0),
+                ..unpriced
+            },
+            &Utc,
+            false,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((hour.records, hour.total), (15, Some(1650)));
+        let first = NaiveDate::from_ymd_opt(1970, 1, 1);
+        for query in [
+            Query::default(),
+            Query {
+                start: first,
+                end: first,
+                ..Default::default()
+            },
+            Query {
+                source: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                ..Default::default()
+            },
+            Query {
+                model: Some(String::new()),
+                ..Default::default()
+            },
+            Query {
+                source: Some("missing".into()),
+                ..Default::default()
+            },
+        ] {
+            for (offset, local_hour) in [
+                (0, None),
+                (0, Some(1)),
+                (19_800, Some(5)),
+                (19_800, Some(6)),
+            ] {
+                let zone = FixedOffset::east_opt(offset).unwrap();
+                for luna in [false, true] {
+                    for sort in [UsageSort::Time, UsageSort::Tokens, UsageSort::Cost] {
+                        for unpriced_only in [false, true] {
+                            let options = UsageOptions {
+                                sort,
+                                local_hour,
+                                unpriced_only,
+                            };
+                            let (version, summary) = detail_summary_in_timezone(
+                                db,
+                                &query,
+                                options,
+                                &zone,
+                                luna,
+                                || false,
+                            )
+                            .unwrap()
+                            .unwrap();
+                            let mut pos = UsagePosition::FirstAt(version);
+                            let mut all = Totals::default();
+                            loop {
+                                let part = page(db, &query, &zone, options, &pos, luna).unwrap();
+                                assert!(!part.stale);
+                                for row in &part.rows {
+                                    crate::reporting::merge_totals(&mut all, &row.totals);
+                                }
+                                if !part.has_next {
+                                    break;
+                                }
+                                pos = UsagePosition::Next(part.rows.last().unwrap().cursor.clone());
+                            }
+                            assert_eq!(summary, all, "{query:?} {options:?} {luna} {offset}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            detail_summary_in_timezone(db, &q, unpriced, &Utc, false, || true)
+                .unwrap()
+                .is_none()
+        );
+    };
+    verify(&store.connection);
+    store.refresh_rollups().unwrap();
+    assert!(
+        store
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM report_overview WHERE priced>0 AND priced<records)",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
+    verify(&store.connection);
+    store
+        .connection
+        .execute(
+            "UPDATE usage_events SET timestamp=3610 WHERE event_key='missing-read'",
+            [],
+        )
+        .unwrap();
+    verify(&store.connection);
+}
+
+#[test]
 fn model_only_probes_seek_across_tools_for_named_empty_and_missing_models() {
     let db = Store::open(Path::new(":memory:")).unwrap().connection;
     db.execute_batch(

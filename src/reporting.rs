@@ -177,6 +177,30 @@ impl ReportBuilder {
     }
 }
 
+impl Report {
+    /// Sum the displayed snapshot within a detail drill-down. A report's
+    /// daily buckets keep the original totals even when chart bars are grouped.
+    pub fn detail_totals(
+        &self,
+        period: Option<(NaiveDate, NaiveDate)>,
+        hour: Option<u32>,
+    ) -> Option<Totals> {
+        if let Some(h) = hour {
+            // Clock buckets are populated only for single-day reports.
+            return self.hourly.get(h as usize).cloned();
+        }
+        let Some((start, end)) = period else {
+            return Some(self.totals.clone());
+        };
+        let mut total = Totals::default();
+        let from = self.daily.partition_point(|row| row.date < start);
+        for row in self.daily[from..].iter().take_while(|row| row.date <= end) {
+            merge_totals(&mut total, &row.totals);
+        }
+        Some(total)
+    }
+}
+
 pub(crate) fn merge_totals(total: &mut Totals, item: &Totals) {
     total.cache_sample.input = total
         .cache_sample

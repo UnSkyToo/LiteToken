@@ -1382,12 +1382,149 @@ fn details() -> UsageDetailsView {
         scope: "2026-12-21".into(),
         has_period: true,
         has_sessions: true,
+        unpriced_count: "3".into(),
         filters: "全部工具 · 全部模型".into(),
         rows: list(rows),
         can_next: true,
         page: "第 1 页".into(),
         ..Default::default()
     }
+}
+
+#[test]
+fn detail_summary_opens_above_the_footer_and_keeps_the_underlying_page() {
+    use crate::domain::CacheSample;
+    use crate::ui::usage_details::summary_view;
+    use slint::Model;
+    let app = app(1000, 600);
+    let w = app.window();
+    let mut data = details();
+    data.has_period = false;
+    data.scope = "2026-12-17  —  2026-12-23".into();
+    let button = Rc::new(Cell::new(false));
+    let opened = button.clone();
+    let weak = app.as_weak();
+    app.on_show_usage_summary(move |open| {
+        opened.set(open);
+        let app = weak.unwrap();
+        let mut d = app.get_usage_details();
+        let totals = if d.unpriced_only {
+            Totals {
+                records: 3,
+                total: Some(18_600),
+                cache_sample: CacheSample {
+                    records: 3,
+                    input: 16_200,
+                    read: 12_000,
+                },
+                ..Default::default()
+            }
+        } else {
+            Totals {
+                records: 18,
+                priced_records: 15,
+                total: Some(120_600),
+                estimated_usd: Some(162_900_000_000),
+                cache_sample: CacheSample {
+                    records: 18,
+                    input: 106_200,
+                    read: 81_000,
+                },
+                ..Default::default()
+            }
+        };
+        d.summary = if open {
+            summary_view(&totals)
+        } else {
+            FilterSummaryView::default()
+        };
+        app.set_usage_details(d);
+    });
+    let picked = Rc::new(Cell::new(false));
+    let pressed = picked.clone();
+    app.on_open_record_fee(move |_| pressed.set(true));
+    app.set_usage_details(data.clone());
+    capture_window(w, "detail-table");
+    press(w, 183., 572.);
+    capture_window(w, "detail-summary");
+    assert!(button.get());
+    let shown = app.get_usage_details();
+    assert_eq!(shown.rows.row_count(), 12);
+    assert_eq!(shown.summary.records, "18");
+    assert_eq!(shown.summary.tokens, "120,600");
+    assert_eq!(shown.summary.cost, "$0.1629");
+    assert_eq!(shown.summary.rate, "76.3%");
+    press(w, 880., 228.);
+    assert!(!button.get() && !picked.get());
+    data.page = "第 2 页".into();
+    data.can_previous = true;
+    data.can_next = false;
+    data.rows = list(
+        data.rows
+            .iter()
+            .take(6)
+            .enumerate()
+            .map(|(i, mut r)| {
+                r.time = format!("14:0{}:12", 5 - i).into();
+                r
+            })
+            .collect(),
+    );
+    app.set_usage_details(data.clone());
+    w.take_snapshot().unwrap();
+    press(w, 183., 572.);
+    capture_window(w, "detail-summary-next");
+    assert_eq!(app.get_usage_details().summary.records, "18");
+    escape(w);
+    assert!(!button.get() && app.get_usage_details().open);
+    assert_eq!(app.get_usage_details().page, "第 2 页");
+    data.page = "第 1 页".into();
+    data.can_previous = false;
+    data.unpriced_only = true;
+    data.rows = list(
+        details()
+            .rows
+            .iter()
+            .chain(data.rows.iter())
+            .filter(|r| r.cost == "未计价")
+            .collect(),
+    );
+    app.set_usage_details(data.clone());
+    w.take_snapshot().unwrap();
+    press(w, 179., 572.);
+    capture_window(w, "detail-unpriced");
+    assert_eq!(app.get_usage_details().summary.cost, "—");
+    assert_eq!(app.get_usage_details().summary.rate, "74.1%");
+    assert!(app.invoke_dismiss_dialog());
+    assert!(!button.get());
+    data.has_period = true;
+    data.scope = "2026-12-21  14:00 – 15:00".into();
+    data.filters = "OpenCode · custom-model".into();
+    app.set_usage_details(data);
+    app.global::<Appearance>().set_dark(true);
+    w.set_size(PhysicalSize::new(680, 520));
+    w.take_snapshot().unwrap();
+    press(w, 181., 492.);
+    capture_window(w, "detail-hour-dark");
+    assert!(button.get());
+    escape(w);
+    assert!(!button.get() && app.get_usage_details().has_period);
+    let mut data = app.get_usage_details();
+    data.summary = FilterSummaryView {
+        open: true,
+        pending: true,
+        ..Default::default()
+    };
+    app.set_usage_details(data.clone());
+    capture_window(w, "detail-loading");
+    data.summary.pending = false;
+    data.summary.failed = true;
+    app.set_usage_details(data);
+    capture_window(w, "detail-error");
+    press(w, 409., 413.);
+    assert!(button.get() && !app.get_usage_details().summary.failed);
+    escape(w);
+    assert!(!button.get());
 }
 
 #[test]
@@ -1449,27 +1586,28 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "details-narrow");
-    press(w, 80., 151.);
+    press(w, 61., 116.);
     assert_eq!(action.get(), 0);
-    press(w, 558., 151.);
+    press(w, 558., 116.);
     assert_eq!(action.get(), 1);
-    press(w, 355., 151.);
+    press(w, 355., 116.);
     assert_eq!(action.get(), 2);
-    press(w, 166., 201.);
+    press(w, 166., 175.);
     assert_eq!(action.get(), 10);
     press(w, 616., 489.);
     assert_eq!(action.get(), 21);
-    press(w, 223., 75.);
+    press(w, 144., 68.);
     assert_eq!(action.get(), 31);
-    press(w, 536., 75.);
+    press(w, 535., 68.);
     assert_eq!(action.get(), 32);
     let mut data = details();
     data.unpriced_only = true;
     data.can_next = false;
     data.rows = Default::default();
+    data.unpriced_count = "0".into();
     app.set_usage_details(data);
     capture_window(w, "details-empty");
-    press(w, 340., 348.);
+    press(w, 340., 326.);
     assert_eq!(action.get(), 33);
     escape(w);
     assert_eq!(action.get(), 30);
@@ -2199,7 +2337,7 @@ fn detail_headers_and_paging_survive_scale_changes() {
         });
         window.set_size(PhysicalSize::new(width, height));
         capture_window(window, name);
-        press(window, 558., 151.);
+        press(window, 558., 116.);
         assert_eq!(sort.replace(-1), 1);
         press(window, 616., 489.);
         assert_eq!(page.replace(0), 1);

@@ -84,6 +84,10 @@ pub enum Update {
         request_id: u64,
         page: Option<UsagePage>,
     },
+    UsageSummary {
+        request_id: u64,
+        totals: Option<Box<crate::domain::Totals>>,
+    },
     Sync(SyncStatus),
     ReportCacheReleased,
     CodexReviewPricingChanged,

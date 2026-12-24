@@ -20,7 +20,7 @@ export { FeeGapRow, FeeView, TokenPart } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 export { SyncFeedback } from "slint_dashboard.slint";
 export { SyncDetailsView } from "slint_sync_details.slint";
-export { RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView } from "slint_usage_details.slint";
+export { FilterSummaryView, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView } from "slint_usage_details.slint";
 
 export struct PlotBar {
     ratio: float, label: string, detail: string, interval: string, amount: string,
@@ -258,6 +258,7 @@ export component Overview inherits OverviewWindow {
     callback clear-usage-period();
     callback sort-usage(int);
     callback filter-unpriced(bool);
+    callback show-usage-summary(bool);
     callback open-record-fee(int);
     callback rank-capacity-changed();
     function reset-inspection() {
@@ -309,6 +310,7 @@ export component Overview inherits OverviewWindow {
         if root.editor-open { root.close-editor(); }
         else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
+        else if root.details-open && root.usage-details.summary.open { root.show-usage-summary(false); }
         else { return false; }
         return true;
     }
@@ -870,6 +872,7 @@ export component Overview inherits OverviewWindow {
         clear-period => { root.clear-usage-period(); }
         select-sort(index) => { root.sort-usage(index); }
         filter-unpriced(enabled) => { root.filter-unpriced(enabled); }
+        show-summary(open) => { root.show-usage-summary(open); }
         open-record(index) => { root.open-record-fee(index); }
     }
 

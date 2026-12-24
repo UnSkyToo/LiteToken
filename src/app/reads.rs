@@ -16,6 +16,7 @@ enum Slot {
     Coverage,
     Analysis,
     UsagePage,
+    UsageSummary,
 }
 
 enum ReadTarget {
@@ -25,6 +26,7 @@ enum ReadTarget {
     Coverage,
     Analysis(crate::domain::ReportVersion, Selection),
     UsagePage(UsageOptions, UsagePosition),
+    UsageSummary(UsageOptions, ReportVersion),
 }
 
 impl ReadTarget {
@@ -36,6 +38,7 @@ impl ReadTarget {
             Self::Coverage => Slot::Coverage,
             Self::Analysis(..) => Slot::Analysis,
             Self::UsagePage(..) => Slot::UsagePage,
+            Self::UsageSummary(..) => Slot::UsageSummary,
         }
     }
 }
@@ -92,6 +95,18 @@ impl ReadRequest {
                     request_id,
                     coverage: Some(coverage),
                 }),
+            ReadTarget::UsageSummary(options, expected) => reader
+                .detail_summary(&self.query, *options, review_luna, should_yield)?
+                .map(|(version, totals)| {
+                    if version == *expected {
+                        Update::UsageSummary {
+                            request_id,
+                            totals: Some(Box::new(totals)),
+                        }
+                    } else {
+                        Update::ReportStale { request_id }
+                    }
+                }),
             ReadTarget::UsagePage(options, position) => reader
                 .usage_page_interruptible(
                     &self.query,
@@ -125,6 +140,10 @@ impl ReadRequest {
             ReadTarget::Coverage => Update::Coverage {
                 request_id,
                 coverage: None,
+            },
+            ReadTarget::UsageSummary(..) => Update::UsageSummary {
+                request_id,
+                totals: None,
             },
             ReadTarget::UsagePage(..) => Update::UsagePage {
                 request_id,
@@ -165,6 +184,13 @@ impl ReadQueue {
 
     fn push(&mut self, request: ReadRequest) {
         let slot = request.target.slot();
+        // Refreshing visible session names does not change the filter.
+        if matches!(
+            request.target,
+            ReadTarget::Report(ReportTarget::Main) | ReadTarget::UsagePage(..)
+        ) {
+            self.cancel(Slot::UsageSummary);
+        }
         if matches!(request.target, ReadTarget::Report(ReportTarget::Main)) {
             self.cancel(Slot::UsagePage);
             self.cancel(Slot::Analysis);
@@ -315,6 +341,24 @@ impl Backend {
         self.request_read(ReadTarget::UsagePage(options, position), request_id, query);
     }
 
+    pub fn request_usage_summary(
+        &self,
+        request_id: u64,
+        query: Query,
+        options: UsageOptions,
+        version: ReportVersion,
+    ) {
+        self.request_read(
+            ReadTarget::UsageSummary(options, version),
+            request_id,
+            query,
+        );
+    }
+
+    pub fn cancel_usage_summary(&self) {
+        self.reports.lock().unwrap().cancel(Slot::UsageSummary);
+    }
+
     pub fn request_coverage(
         &self,
         request_id: u64,
@@ -347,13 +391,16 @@ impl Backend {
         queue.cancel(Slot::Report(target));
         if target == ReportTarget::Main {
             queue.cancel(Slot::UsagePage);
+            queue.cancel(Slot::UsageSummary);
             queue.cancel(Slot::Coverage);
             queue.cancel(Slot::Analysis);
         }
     }
 
     pub fn cancel_usage_page(&self) {
-        self.reports.lock().unwrap().cancel(Slot::UsagePage);
+        let mut queue = self.reports.lock().unwrap();
+        queue.cancel(Slot::UsagePage);
+        queue.cancel(Slot::UsageSummary);
     }
 
     pub fn cancel_coverage(&self) {
@@ -503,6 +550,17 @@ mod tests {
         else {
             panic!("missing overview")
         };
+        let summary = request(
+            3,
+            ReadTarget::UsageSummary(UsageOptions::default(), version),
+        );
+        assert!(matches!(
+            summary.execute(&reader, true, || false).unwrap(),
+            Some(Update::ReportStale { request_id: 3 })
+        ));
+        assert!(
+            matches!(summary.execute(&reader, false, || false).unwrap(), Some(Update::UsageSummary {request_id:3, totals:Some(t)} ) if t.records==0)
+        );
         let page = request(
             2,
             ReadTarget::UsagePage(UsageOptions::default(), UsagePosition::FirstAt(version)),
@@ -632,12 +690,31 @@ mod tests {
     }
 
     #[test]
+    fn navigation_cancels_old_summary_without_stalling_the_new_page() {
+        let mut queue = ReadQueue::default();
+        queue.push(request(
+            1,
+            ReadTarget::UsageSummary(UsageOptions::default(), ReportVersion::default()),
+        ));
+        let job = queue.next().unwrap();
+        queue.push(request(
+            2,
+            ReadTarget::UsagePage(UsageOptions::default(), UsagePosition::First),
+        ));
+        assert!(queue.should_yield());
+        assert!(queue.finish(job, Ok(None)).is_none());
+        assert_eq!(queue.next().unwrap().id, 2);
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
     fn replacements_and_reopened_views_never_revive_old_reads() {
         for make_target in [
             (|| ReadTarget::Report(ReportTarget::Main)) as fn() -> ReadTarget,
             || ReadTarget::Report(ReportTarget::Quick),
             || ReadTarget::Coverage,
             || ReadTarget::UsagePage(UsageOptions::default(), UsagePosition::First),
+            || ReadTarget::UsageSummary(UsageOptions::default(), ReportVersion::default()),
         ] {
             let mut queue = ReadQueue::default();
             queue.push(request(1, make_target()));

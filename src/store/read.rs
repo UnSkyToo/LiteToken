@@ -171,6 +171,23 @@ impl ReportReader {
         )
     }
 
+    pub(crate) fn detail_summary(
+        &self,
+        query: &Query,
+        options: UsageOptions,
+        review_luna: bool,
+        should_yield: impl FnMut() -> bool,
+    ) -> rusqlite::Result<Option<(ReportVersion, Totals)>> {
+        detail_summary_in_timezone(
+            &self.connection,
+            query,
+            options,
+            &Local,
+            review_luna,
+            should_yield,
+        )
+    }
+
     pub(crate) fn release_cache(&self) {
         self.analysis_cache.take();
         self.analysis_spill.take();
@@ -178,6 +195,48 @@ impl ReportReader {
         self.connection.flush_prepared_statement_cache();
         let _ = self.connection.release_memory();
     }
+}
+
+// Unlike pagination, this read does not sort, load labels or collect rows.
+// Its version and all rows come from a single read transaction.
+pub(super) fn detail_summary_in_timezone(
+    connection: &Connection,
+    query: &Query,
+    options: UsageOptions,
+    timezone: &impl TimeZone,
+    review_luna: bool,
+    mut should_yield: impl FnMut() -> bool,
+) -> rusqlite::Result<Option<(ReportVersion, Totals)>> {
+    if should_yield() {
+        return Ok(None);
+    }
+    let snapshot = connection.unchecked_transaction()?;
+    let version = snapshot_version(&snapshot, review_luna)?;
+    let mut total = Totals::default();
+    let usage = rollups::Read::Usage {
+        review_luna,
+        by_hour: options.local_hour.is_some(),
+        unpriced_only: options.unpriced_only,
+    };
+    if !usage.visit(
+        &snapshot,
+        query,
+        timezone,
+        &[],
+        &mut should_yield,
+        |_, timestamp, _, _, part, _| {
+            if options.local_hour.is_none()
+                || detail_time(timezone, timestamp, query, options.local_hour).is_some()
+            {
+                merge_totals(&mut total, part);
+            }
+        },
+    )? || should_yield()
+    {
+        return Ok(None);
+    }
+    snapshot.commit()?;
+    Ok(Some((version, total)))
 }
 
 pub(super) fn coverage_in_timezone(
@@ -390,6 +449,7 @@ fn read_range(
     let usage = rollups::Read::Usage {
         review_luna: codex_review_luna,
         by_hour,
+        unpriced_only: false,
     };
     if !usage.visit(
         connection,

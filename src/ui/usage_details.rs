@@ -1,14 +1,14 @@
 use chrono::{Local, NaiveDate, TimeZone};
 
 use crate::domain::{
-    Query, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label,
+    Query, Totals, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label,
 };
 use crate::pricing::{PriceBasis, PriceError, UNITS_PER_USD, rate_label};
 
 use super::slint_main::{
-    self, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView, list,
+    self, FilterSummaryView, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView, list,
 };
-use super::view::{date_text, format_count, model_name, token_count};
+use super::view::{cache_hit_rate, date_text, format_count, model_name, token_count};
 use super::{Kind, Main, ReportLoad, with_ui};
 
 #[derive(Default)]
@@ -17,6 +17,10 @@ pub(super) struct Details {
     period: Option<(NaiveDate, NaiveDate)>,
     options: UsageOptions,
     page: UsagePage,
+    // Same snapshot as the page, before its optional pricing filter.
+    scope: Option<Box<Totals>>,
+    summary: FilterSummaryView,
+    summary_request: Option<u64>,
     labels_id: Option<u64>,
     receipt: litetoken::app::LabelReceipt,
     number: usize,
@@ -60,6 +64,8 @@ impl Details {
     pub(super) fn cancel(&mut self) {
         // Page cursors are only meaningful for the report that supplied them.
         self.pending = None;
+        self.close_summary();
+        self.scope = None;
         self.labels_id = None;
         self.receipt = Default::default();
         self.restarted |= self.number > 1;
@@ -70,7 +76,10 @@ impl Details {
     }
 
     pub(super) fn invalidate(&mut self, id: u64, busy: bool) -> bool {
-        if !self.open || self.pending.is_none_or(|(pending, _)| pending != id) {
+        if !self.open
+            || (self.pending.is_none_or(|(pending, _)| pending != id)
+                && self.summary_request != Some(id))
+        {
             return false;
         }
         self.cancel();
@@ -85,6 +94,7 @@ impl Details {
     }
 
     fn begin(&mut self, id: u64, number: usize) {
+        self.close_summary();
         // A sort, period or pricing filter can supersede an in-flight page.
         // Do not display the previous rows under the new headings.
         if number == 1 {
@@ -95,6 +105,47 @@ impl Details {
         self.receipt = Default::default();
         self.pending = Some((id, number));
         self.failed = false;
+    }
+
+    fn close_summary(&mut self) {
+        self.summary_request = None;
+        self.summary = FilterSummaryView::default();
+    }
+
+    // Resolve the common case from the existing report. A partially priced
+    // scope cannot supply an unpriced Token sum by subtracting row counts.
+    fn begin_summary(&mut self, id: u64) -> bool {
+        self.close_summary();
+        if let Some(scope) = self.scope.as_deref() {
+            if !self.options.unpriced_only || scope.priced_records == 0 {
+                self.summary = summary_view(scope);
+                return false;
+            }
+            if scope.priced_records == scope.records {
+                self.summary = summary_view(&Totals::default());
+                return false;
+            }
+        }
+        self.summary_request = Some(id);
+        self.summary.open = true;
+        self.summary.pending = true;
+        true
+    }
+
+    pub(super) fn apply_summary(&mut self, id: u64, totals: Option<&Totals>) -> bool {
+        if self.summary_request != Some(id) || !self.open {
+            return false;
+        }
+        self.summary_request = None;
+        self.summary = match totals {
+            Some(totals) => summary_view(totals),
+            None => FilterSummaryView {
+                open: true,
+                failed: true,
+                ..Default::default()
+            },
+        };
+        true
     }
 
     fn query(&self, report: &Query) -> Query {
@@ -316,6 +367,14 @@ fn request(position: UsagePosition, number: usize) {
             let id = ui.next_request;
             let details = &mut ui.main.usage_details;
             details.begin(id, number);
+            if number == 1 {
+                // Also supplies the unpriced count in the filter bar. This
+                // combines in-memory date buckets only, never a database read.
+                details.scope = report
+                    .data
+                    .detail_totals(details.period, details.options.local_hour)
+                    .map(Box::new);
+            }
             ui.backend.request_usage_page(
                 id,
                 details.query(&report.query),
@@ -327,6 +386,67 @@ fn request(position: UsagePosition, number: usize) {
     });
     if open == Some(true) {
         slint_main::refresh_usage_details();
+    }
+}
+
+pub(super) fn show_summary(open: bool) {
+    with_ui(|ui| {
+        let details = &mut ui.main.usage_details;
+        if !open {
+            details.close_summary();
+            ui.backend.cancel_usage_summary();
+            return;
+        }
+        let Some(shown) = &ui.main.report else { return };
+        if !details.open || details.number == 0 || ui.main.surface.load != ReportLoad::Idle {
+            return;
+        }
+        let Some((query, options)) = details.export(&shown.query) else {
+            return;
+        };
+        ui.next_request = ui.next_request.wrapping_add(1);
+        if details.begin_summary(ui.next_request) {
+            ui.backend
+                .request_usage_summary(ui.next_request, query, options, shown.version);
+        }
+    });
+    slint_main::refresh_usage_details();
+}
+
+pub(super) fn summary_view(totals: &Totals) -> FilterSummaryView {
+    let count = format_count(Some(totals.records));
+    let sample = totals.cache_sample;
+    let price_note = if totals.records == 0 {
+        "暂无匹配记录".into()
+    } else if totals.priced_records == 0 {
+        "全部未计价".into()
+    } else {
+        format!(
+            "已计价 {} / {count} 条",
+            format_count(Some(totals.priced_records))
+        )
+    };
+    FilterSummaryView {
+        open: true,
+        cost: totals
+            .estimated_usd
+            .map_or_else(|| "—".to_owned(), exact_cost)
+            .into(),
+        partial: totals.priced_records < totals.records,
+        records: count.into(),
+        tokens: format_count(if totals.records == 0 {
+            Some(0)
+        } else {
+            totals.total
+        })
+        .into(),
+        incomplete: totals.incomplete,
+        rate: cache_hit_rate(sample)
+            .unwrap_or_else(|| "—".to_owned())
+            .into(),
+        price_note: price_note.into(),
+        sample_note: format!("有效缓存样本 {} 条", format_count(Some(sample.records))).into(),
+        ..Default::default()
     }
 }
 
@@ -397,6 +517,16 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
                 .collect(),
         ),
         scope: period_text(dates, details.options.local_hour).into(),
+        summary: if main.surface.load == ReportLoad::Idle {
+            details.summary.clone()
+        } else {
+            Default::default()
+        },
+        unpriced_count: details
+            .scope
+            .as_ref()
+            .map(|t| format_count(Some(t.records.saturating_sub(t.priced_records))).into())
+            .unwrap_or_default(),
         filters: format!(
             "{} · {}",
             source.map_or("全部工具", app_label),
@@ -539,6 +669,123 @@ mod tests {
 
     fn view(main: &Main) -> UsageDetailsView {
         details_view(main, |_| None)
+    }
+
+    #[test]
+    fn summary_uses_all_matching_totals_and_keeps_unknown_distinct_from_zero() {
+        use crate::domain::CacheSample;
+        let mut d = Details::default();
+        d.open_at(None);
+        d.number = 2;
+        d.scope = Some(Box::new(Totals {
+            records: 18,
+            priced_records: 15,
+            estimated_usd: Some(456_600_000_000),
+            total: Some(682_139),
+            cache_sample: CacheSample {
+                input: 400,
+                read: 250,
+                records: 16,
+            },
+            ..Default::default()
+        }));
+        assert!(!d.begin_summary(1));
+        assert_eq!(d.number, 2);
+        assert_eq!(d.summary.records, "18");
+        assert_eq!(d.summary.tokens, "682,139");
+        assert_eq!(d.summary.cost, "$0.4566");
+        assert!(d.summary.partial);
+        assert_eq!(d.summary.price_note, "已计价 15 / 18 条");
+        assert_eq!(d.summary.rate, "62.5%");
+        d.options.unpriced_only = true;
+        assert!(d.begin_summary(2));
+        let unpriced = Totals {
+            records: 3,
+            total: Some(24_334),
+            incomplete: true,
+            ..Default::default()
+        };
+        assert!(d.apply_summary(2, Some(&unpriced)));
+        assert_eq!(d.summary.records, "3");
+        assert_eq!(d.summary.cost, "—");
+        assert_eq!(d.summary.rate, "—");
+        assert!(d.summary.incomplete);
+        d.scope = Some(Box::new(unpriced));
+        assert!(!d.begin_summary(3));
+        assert_eq!(d.summary.price_note, "全部未计价");
+        d.scope = Some(Box::new(Totals {
+            records: 1,
+            priced_records: 1,
+            estimated_usd: Some(0),
+            cache_sample: CacheSample {
+                input: 50,
+                read: 0,
+                records: 1,
+            },
+            ..Default::default()
+        }));
+        assert!(!d.begin_summary(4));
+        assert_eq!(d.summary.records, "0");
+        assert_eq!(d.summary.price_note, "暂无匹配记录");
+        d.options.unpriced_only = false;
+        assert!(!d.begin_summary(5));
+        assert_eq!(d.summary.cost, "$0.00");
+        assert_eq!(d.summary.rate, "0.0%");
+    }
+
+    #[test]
+    fn delayed_summary_never_overwrites_a_closed_or_replaced_filter() {
+        let mut d = Details::default();
+        d.open_at(None);
+        assert!(d.begin_summary(2));
+        d.close_summary();
+        assert!(!d.apply_summary(2, Some(&Totals::default())));
+        assert!(d.begin_summary(3));
+        d.begin(4, 1);
+        assert!(!d.summary.open && !d.apply_summary(3, None));
+        d.apply(4, Some(UsagePage::default()));
+        assert!(d.begin_summary(5));
+        assert!(d.apply_summary(5, None) && d.summary.failed && !d.failed);
+        assert!(d.begin_summary(6));
+        assert!(!d.invalidate(5, true));
+        assert!(d.invalidate(6, true));
+        assert!(!d.summary.open && d.waiting_for_sync);
+        assert!(!d.apply_summary(6, Some(&Totals::default())));
+    }
+
+    #[test]
+    fn day_and_hour_summaries_use_the_report_buckets_before_formatting() {
+        use crate::domain::{CacheSample, Period, Report};
+        let a = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let b = a.succ_opt().unwrap();
+        let c = b.succ_opt().unwrap();
+        let day = |date, input, read| Period {
+            date,
+            totals: Totals {
+                records: 1,
+                total: Some(input),
+                cache_sample: CacheSample {
+                    records: 1,
+                    input: input.into(),
+                    read,
+                },
+                ..Default::default()
+            },
+        };
+        let mut r = Report {
+            daily: vec![day(a, 100, 100), day(b, 300, 90), day(c, 500, 10)],
+            hourly: vec![Totals::default(); 24],
+            ..Default::default()
+        };
+        r.hourly[14] = day(a, 100, 100).totals;
+        let period = r.detail_totals(Some((a, b)), None).unwrap();
+        assert_eq!((period.total, period.records), (Some(400), 2));
+        assert_eq!(summary_view(&period).rate, "47.5%");
+        assert_eq!(
+            r.detail_totals(Some((a, a)), Some(14)).unwrap().total,
+            Some(100)
+        );
+        assert!(r.detail_totals(Some((a, a)), Some(24)).is_none());
     }
 
     #[test]

@@ -13,7 +13,11 @@ use std::collections::BTreeSet;
 #[derive(Clone, Copy)]
 pub(in crate::store) enum Read {
     Coverage,
-    Usage { review_luna: bool, by_hour: bool },
+    Usage {
+        review_luna: bool,
+        by_hour: bool,
+        unpriced_only: bool,
+    },
 }
 
 enum Plan {
@@ -26,7 +30,7 @@ enum Plan {
 }
 
 impl Read {
-    fn plan(db: &Connection, query: &Query) -> rusqlite::Result<Plan> {
+    fn plan(self, db: &Connection, query: &Query) -> rusqlite::Result<Plan> {
         if small_source_model(db, query)? {
             return Ok(Plan::Selected);
         }
@@ -36,10 +40,36 @@ impl Read {
         let (start, end) = timestamp_bounds(query);
         let bounds = [start.div_euclid(3600), end.div_euclid(3600)];
         // During a bulk import prefer one scan to thousands of short reads.
-        let raw = db
+        let mut raw = db
             .prepare_cached("SELECT hour FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 257")?
             .query_map(bounds, |r| r.get(0))?
             .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
+        if raw.len() <= 256
+            && matches!(
+                self,
+                Self::Usage {
+                    unpriced_only: true,
+                    ..
+                }
+            )
+        {
+            // Some hourly groups contain both priced and unpriced records.
+            // Their Token and cache totals cannot be split by subtracting
+            // record counts. Re-read those hours through the dirty-hour path.
+            let mut sql = String::from(
+                "SELECT DISTINCT hour FROM report_overview
+                 WHERE hour BETWEEN ? AND ? AND priced > 0 AND priced < records",
+            );
+            let mut args: Vec<&dyn ToSql> = vec![&bounds[0], &bounds[1]];
+            filter_names(&mut sql, query, &mut args);
+            sql.push_str(" LIMIT 257");
+            for h in db
+                .prepare_cached(&sql)?
+                .query_map(args.as_slice(), |row| row.get::<_, i64>(0))?
+            {
+                raw.insert(h?);
+            }
+        }
         Ok(if raw.len() <= 256 {
             Plan::Hourly { bounds, raw }
         } else {
@@ -61,7 +91,14 @@ impl Read {
             scanned += 1;
             scanned.is_multiple_of(128) && should_yield()
         };
-        let mut plan = Self::plan(db, query)?;
+        let mut plan = self.plan(db, query)?;
+        let unpriced_only = matches!(
+            self,
+            Self::Usage {
+                unpriced_only: true,
+                ..
+            }
+        );
         let review_luna = matches!(
             self,
             Self::Usage {
@@ -125,6 +162,7 @@ impl Read {
                 } else {
                     let model = row.get_ref(2)?.as_str()?;
                     if query.model.as_deref().is_none_or(|name| name == model)
+                        && (!unpriced_only || row.get::<_, i64>(5)? == 0)
                         && let Some((usage, review)) = hour_usage(row, review_luna)?
                     {
                         emit(date, limits(hour).0, source, model, &usage, review);
@@ -160,6 +198,9 @@ impl Read {
                 } else {
                     let model = row.get_ref(2)?.as_str_or_null()?;
                     let (totals, _, price) = event_usage(row, source, model, review_luna)?;
+                    if unpriced_only && price.amount.is_ok() {
+                        continue;
+                    }
                     emit(
                         date,
                         timestamp,
@@ -248,6 +289,7 @@ mod tests {
         let read = Read::Usage {
             review_luna: false,
             by_hour: false,
+            unpriced_only: false,
         };
         let day = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
         let query = Query {
@@ -274,7 +316,7 @@ mod tests {
             model: Some("rare".into()),
             ..query
         };
-        assert!(matches!(Read::plan(db, &rare).unwrap(), Plan::Selected));
+        assert!(matches!(read.plan(db, &rare).unwrap(), Plan::Selected));
         assert_eq!(store.report(&rare).unwrap().totals.records, 7);
     }
 }

@@ -258,6 +258,7 @@ fn hook_controls(window: &Overview) {
     window.on_clear_usage_period(usage_details::clear_period);
     window.on_sort_usage(usage_details::set_sort);
     window.on_filter_unpriced(usage_details::set_unpriced_only);
+    window.on_show_usage_summary(usage_details::show_summary);
     window.on_open_record_fee(usage_details::show_record_fee);
     let weak = window.as_weak();
     window.window().on_close_requested(move || {

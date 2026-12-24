@@ -666,6 +666,14 @@ fn drain_updates() {
                             usage_changed = true;
                         }
                     }
+                    Update::UsageSummary { request_id, totals } => {
+                        if ui.is_open(Kind::Main) {
+                            usage_changed |= ui
+                                .main
+                                .usage_details
+                                .apply_summary(request_id, totals.as_deref());
+                        }
+                    }
                     Update::UsagePage { request_id, page } => {
                         if ui.is_open(Kind::Main) {
                             usage_changed |= ui.main.usage_details.apply(request_id, page);
