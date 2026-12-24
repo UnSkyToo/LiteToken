@@ -1,5 +1,4 @@
 //! On-demand, snapshot-bound session and working directory analysis.
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Local;
@@ -25,6 +24,15 @@ pub enum Dimension {
     #[default]
     Session,
     Directory,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Sort {
+    #[default]
+    Tokens,
+    Cost,
+    /// Last usage event matching the current filters and directory.
+    Recent,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,7 +139,7 @@ pub struct Selection {
     pub dimension: Dimension,
     pub directory: Option<Bucket>,
     pub session: Option<Bucket>,
-    pub cost: bool,
+    pub sort: Sort,
     /// Exclude directory inferences without dropping usage.
     pub confirmed_only: bool,
     pub exclude_agents: bool,
@@ -151,14 +159,6 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn value(&self, cost: bool) -> Reverse<Option<u128>> {
-        Reverse(if cost {
-            self.totals.estimated_usd
-        } else {
-            self.totals.total.map(u128::from)
-        })
-    }
-
     fn new(key: Bucket, source: &str) -> Self {
         Self {
             key,
@@ -343,13 +343,13 @@ impl ReportReader {
             && list.selection == selection.list_key()
         {
             #[cfg(feature = "diagnostics")]
-            crate::diagnostics::cache_hit(if list.sorted == Some(selection.cost) {
+            crate::diagnostics::cache_hit(if list.sorted == Some(selection.sort) {
                 "disk"
             } else {
                 "rerank"
             });
-            if list.sorted != Some(selection.cost)
-                && !spill::rank(&db, selection.cost, &mut should_yield)?
+            if list.sorted != Some(selection.sort)
+                && !spill::rank(&db, selection.sort, &mut should_yield)?
             {
                 return Ok(None);
             }
@@ -360,7 +360,7 @@ impl ReportReader {
             }
             db.commit()?;
             list.changes.0 = writes;
-            list.sorted = Some(selection.cost);
+            list.sorted = Some(selection.sort);
             return Ok(Some(page));
         }
         // DDL is transactional. Keep the previous descriptor alive until
@@ -423,7 +423,7 @@ impl ReportReader {
         if selection.session.is_none() {
             let spilled = groups.overflow.is_some();
             if spilled {
-                if !groups.finish_spill(&db, &mut result, selection.cost, &mut should_yield)? {
+                if !groups.finish_spill(&db, &mut result, selection.sort, &mut should_yield)? {
                     return Ok(None);
                 }
             } else {
@@ -435,7 +435,7 @@ impl ReportReader {
                 changes: (db.total_changes(), changes.1),
                 selection: selection.list_key(),
                 data: result,
-                sorted: spilled.then_some(selection.cost),
+                sorted: spilled.then_some(selection.sort),
             };
             result = if spilled {
                 list.disk_page(&db, selection)?
@@ -484,13 +484,13 @@ pub(super) struct CachedList {
     changes: (u64, i64),
     selection: Selection,
     data: Analysis,
-    sorted: Option<bool>,
+    sorted: Option<Sort>,
 }
 
 impl Selection {
     fn list_key(&self) -> Self {
         Self {
-            cost: false,
+            sort: Sort::default(),
             page: 0,
             ..self.clone()
         }
@@ -500,11 +500,17 @@ impl Selection {
 impl CachedList {
     fn page(&mut self, selection: &Selection) -> Analysis {
         let list = &mut self.data;
-        let cost = selection.cost;
-        if self.sorted != Some(cost) {
-            list.rows
-                .sort_unstable_by(|a, b| (a.value(cost), &a.key).cmp(&(b.value(cost), &b.key)));
-            self.sorted = Some(cost);
+        let sort = selection.sort;
+        if self.sorted != Some(sort) {
+            list.rows.sort_unstable_by(|a, b| {
+                match sort {
+                    Sort::Tokens => b.totals.total.cmp(&a.totals.total),
+                    Sort::Cost => b.totals.estimated_usd.cmp(&a.totals.estimated_usd),
+                    Sort::Recent => b.last.cmp(&a.last),
+                }
+                .then_with(|| a.key.cmp(&b.key))
+            });
+            self.sorted = Some(sort);
         }
         let start = selection
             .page

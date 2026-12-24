@@ -45,7 +45,7 @@ fn single_directory_inference_is_global_reversible_and_uses_the_same_drilldown()
     };
     let dirs = Selection {
         dimension: Dimension::Directory,
-        cost: true,
+        sort: Sort::Cost,
         ..Default::default()
     };
     let initial = load(&reader, &query, &dirs, false);
@@ -263,7 +263,7 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
         &reader,
         &query,
         &Selection {
-            cost: true,
+            sort: Sort::Cost,
             ..directories
         },
         false,
@@ -300,6 +300,72 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
             assert_eq!(details.events[1].cursor.event_key, "a");
         }
     }
+}
+
+#[test]
+fn recent_ranks_only_matching_usage_in_each_directory_and_session() {
+    let reader = reader();
+    reader
+        .connection
+        .execute_batch(
+            "INSERT INTO usage_events(source,event_key,timestamp,model,recorded_cost_units) VALUES
+         ('codex','a',10,'A','100'),('codex','b',20,'A','20'),
+         ('codex','c',30,'A','1'),('codex','d',40,'A',NULL),
+         ('codex','e',50,'B','5'),('codex','f',60,'A','2');
+         INSERT INTO event_attribution VALUES
+         ('codex','a','shared','one'),('codex','b','other','one'),
+         ('codex','c','shared','one'),('codex','d','short','one'),
+         ('codex','e','other','one'),('codex','f','shared','two');",
+        )
+        .unwrap();
+    let query = Query {
+        model: Some("A".into()),
+        ..Default::default()
+    };
+    let recent = Selection {
+        sort: Sort::Recent,
+        ..Default::default()
+    };
+    let order = |selection: &Selection| {
+        load(&reader, &query, selection, false)
+            .rows
+            .into_iter()
+            .map(|row| (row.key, row.last))
+            .collect::<Vec<_>>()
+    };
+    let at = |name: &str, stamp| (Bucket::Known(format!("{name}:codex")), Some(stamp));
+    assert_eq!(
+        order(&recent),
+        [at("shared", 60), at("short", 40), at("other", 20)]
+    );
+    assert_eq!(
+        order(&Selection {
+            dimension: Dimension::Directory,
+            ..recent.clone()
+        }),
+        [at("two", 60), at("one", 40)]
+    );
+    let within = Selection {
+        directory: Some(Bucket::Known("one:codex".into())),
+        ..recent
+    };
+    let by_cost = load(
+        &reader,
+        &query,
+        &Selection {
+            sort: Sort::Cost,
+            ..within.clone()
+        },
+        false,
+    );
+    assert_eq!(by_cost.rows[0].key, Bucket::Known("shared:codex".into()));
+    let latest = load(&reader, &query, &within, false);
+    assert_eq!(latest.matched, by_cost.matched);
+    assert_eq!(latest.matched.records, 4);
+    assert_eq!(
+        order(&within),
+        [at("short", 40), at("shared", 30), at("other", 20)]
+    );
 }
 
 #[test]
@@ -408,7 +474,7 @@ fn review_policy_exact_cost_and_time_ties_across_pages() {
             &reader,
             &query,
             &Selection {
-                cost: true,
+                sort: Sort::Cost,
                 ..Selection::default()
             },
             review,
@@ -463,7 +529,7 @@ fn deep_pages_have_stable_ranks_and_cancelled_scans_discard_partial_totals() {
     let query = Query::default();
     let version = read::snapshot_version(db, false).unwrap();
     let mut selection = Selection {
-        cost: true,
+        sort: Sort::Cost,
         ..Selection::default()
     };
     let mut polls = 0;
@@ -494,6 +560,18 @@ fn deep_pages_have_stable_ranks_and_cancelled_scans_discard_partial_totals() {
         assert_eq!(list.rows.len(), remaining.min(PAGE_SIZE));
         for (index, row) in list.rows.iter().enumerate() {
             assert_eq!(row.totals.estimated_usd, Some((remaining - index) as u128));
+        }
+    }
+    // All groups last reported at the same second. The selector breaks
+    // ties, independent of the previous (opposite) order by cost.
+    selection.sort = Sort::Recent;
+    for page in [0, 1, MAX_PREFIX / PAGE_SIZE] {
+        selection.page = page;
+        let list = load(&reader, &query, &selection, false);
+        assert_eq!(list.rows.len(), PAGE_SIZE);
+        for (index, row) in list.rows.iter().enumerate() {
+            let id = page * PAGE_SIZE + index + 1;
+            assert_eq!(row.key, Bucket::Known(format!("{id:05}:codex")));
         }
     }
 }
@@ -762,12 +840,18 @@ fn hourly_partitions_match_live_sums_ranks_and_first_last_over_all_filters() {
                 ),
                 (Dimension::Session, Some(Bucket::Unknown), false),
             ] {
-                for (cost, page) in [(false, 0), (true, 1), (true, 0)] {
+                for (sort, page) in [
+                    (Sort::Tokens, 0),
+                    (Sort::Cost, 1),
+                    (Sort::Cost, 0),
+                    (Sort::Recent, 0),
+                    (Sort::Recent, 1),
+                ] {
                     let s = Selection {
                         dimension,
                         directory: directory.clone(),
                         confirmed_only,
-                        cost,
+                        sort,
                         page,
                         ..Default::default()
                     };
@@ -1098,7 +1182,7 @@ fn only_the_oversized_owner_hour_is_rescanned_for_session_ranking() {
         ..Default::default()
     };
     let selection = Selection {
-        cost: true,
+        sort: Sort::Cost,
         ..Default::default()
     };
     let scan = Scan {
@@ -1153,7 +1237,7 @@ fn excessive_cardinality_restarts_in_order_and_retains_no_partial_cache() {
     ).unwrap();
     let s = Selection {
         page: MAX_PREFIX / PAGE_SIZE,
-        cost: true,
+        sort: Sort::Cost,
         ..Default::default()
     };
     let page = load(&reader, &Query::default(), &s, false);
@@ -1187,7 +1271,7 @@ fn spilled_pages_reuse_exact_ranks_and_drop_cancelled_or_revised_snapshots() {
     let q = Query::default();
     let version = read::snapshot_version(db, false).unwrap();
     let sel = Selection {
-        cost: true,
+        sort: Sort::Cost,
         ..Default::default()
     };
     let mut polls = 0;
@@ -1243,6 +1327,17 @@ fn spilled_pages_reuse_exact_ranks_and_drop_cancelled_or_revised_snapshots() {
     );
     assert_eq!(split.rows[5].totals.records, 2);
     assert_eq!(split.rows[6].totals.estimated_usd, Some(0));
+    let recent = Selection {
+        sort: Sort::Recent,
+        ..Default::default()
+    };
+    let latest = load(&reader, &q, &recent, false);
+    assert_eq!(latest.matched, top.matched);
+    assert_eq!(latest.rows[0].key, Bucket::Known("12289:codex".into()));
+    assert_eq!(latest.rows[0].last, Some(15000));
+    assert_eq!(latest.rows[1].last, Some(12288));
+    let next = load(&reader, &q, &Selection { page: 1, ..recent }, false);
+    assert_eq!(next.rows[0].last, Some(12282));
     let tokens = load(&reader, &q, &Selection::default(), false);
     assert_eq!(tokens.rows[0].key, Bucket::Known("00002:codex".into()));
     assert_eq!(tokens.matched, top.matched);
@@ -1339,7 +1434,7 @@ fn switch_sort_cancel_then_retry_spill() {
     let q = Query::default();
     let version = read::snapshot_version(db, false).unwrap();
     let by_cost = Selection {
-        cost: true,
+        sort: Sort::Cost,
         ..Selection::default()
     };
     let tokens = Selection::default();

@@ -701,11 +701,13 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
             .map(|(model, title)| AnalysisLine {
                 title: title.into(),
                 description: format!(
-                    "{} · {} 条 · 2026-12-17 至 2026-12-23",
+                    "{} · {} 条 · 首次 2026-12-17 09:16",
                     model.name,
                     format_count(Some(model.totals.records))
                 )
                 .into(),
+                last_date: "2026-12-23".into(),
+                last_time: "17:56:24".into(),
                 tokens: crate::ui::view::analysis_tokens(model.totals.total).into(),
                 cost: usd(model.totals.estimated_usd).into(),
                 evidence: if directory {
@@ -755,6 +757,10 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
         data.analysis = match code {
             3 => sessions.clone(),
             4 => folders.clone(),
+            -6 => AnalysisView {
+                sort: GroupSort::Recent,
+                ..data.analysis
+            },
             _ => panic!("unexpected action {code}"),
         };
         app.set_data(data);
@@ -804,6 +810,9 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
             assert_eq!(app.get_composition_open(), name == "parts");
             if name == "folders" || name == "sessions" {
                 assert_eq!(app.get_data().analysis.directory, name == "folders");
+                let recent = if logical_width < 800. { 423. } else { 684. };
+                press(w, recent, 205.);
+                assert_eq!(app.get_data().analysis.sort, GroupSort::Recent);
             }
         }
     }
@@ -2927,8 +2936,10 @@ fn workspace_directory_filter_keeps_the_inference_checkbox_without_agent_actions
     app.on_analysis_action(move |code| out.set(code));
     app.set_data(data);
     app.window().take_snapshot().unwrap();
-    press(app.window(), 790., 205.);
+    press(app.window(), 695., 205.);
     assert_eq!(action.get(), -1);
+    press(app.window(), 790., 205.);
+    assert_eq!(action.get(), -6);
 }
 
 #[test]
@@ -2990,8 +3001,9 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
                 evidence: evidence.into(),
                 inferred: evidence.starts_with("推断"),
                 enabled: true,
-                description: format!("{tool}  ·  7 条  ·  2026-12-15 11:35 至 2026-12-21 14:30")
-                    .into(),
+                description: format!("{tool}  ·  7 条  ·  首次 2026-12-15 11:35").into(),
+                last_date: "2026-12-21".into(),
+                last_time: "14:30:00".into(),
                 ..Default::default()
             })
             .to_vec(),
@@ -3014,6 +3026,16 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
     assert_eq!(action.get(), -9, "records and cache cards are read-only");
     press(w, 1006., 205.);
     assert_eq!(action.get(), 6);
+    press(w, 805., 205.);
+    assert_eq!(action.get(), -6);
+    data.analysis.sort = GroupSort::Recent;
+    app.set_data(data.clone());
+    w.dispatch_event(WindowEvent::PointerExited);
+    capture_window(w, "directory-recent");
+    press(w, 675., 131.);
+    assert_eq!(action.get(), 5, "Token card can leave recent sorting");
+    press(w, 118., 131.);
+    assert_eq!(action.get(), 6, "cost card can leave recent sorting");
     press(w, 896., 205.);
     assert_eq!(action.get(), 5);
     data.analysis.can_back = true;

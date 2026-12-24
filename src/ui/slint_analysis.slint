@@ -8,13 +8,14 @@ import { Metric, UsageSummary } from "slint_usage_cards.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
 
 export enum AnalysisSection { browser, composition, comparison }
+export enum GroupSort { tokens, cost, recent }
 
 export struct AnalysisLine {
     title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
-    evidence: string, inferred: bool,
+    last-date: string, last-time: string, evidence: string, inferred: bool,
 }
 export struct AnalysisView {
-    open: bool, filtered: bool, busy: bool, saving: bool, failed: bool, refreshing: bool, events: bool, directory: bool, cost: bool,
+    open: bool, filtered: bool, busy: bool, saving: bool, failed: bool, refreshing: bool, events: bool, directory: bool, sort: GroupSort,
     scope: string, parent-title: string, parent-id: string, can-back: bool, can-name: bool, alias: string,
     directory-path: string,
     can-infer: bool, include-inferred: bool, include-agents: bool,
@@ -108,18 +109,21 @@ component AnalysisCard inherits Rectangle {
 
 component BrowserRow inherits PressTarget {
     in property <AnalysisLine> item;
-    in property <bool> cost;
+    in property <GroupSort> sort;
     in property <bool> sorted;
     in property <bool> compact;
     in property <length> figure-width;
+    in property <length> activity-width;
+    in property <length> column-spacing;
     height: root.compact ? 50px : 55px;
     available: root.item.enabled;
     background: root.down ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
         + " · " + root.item.tokens + (root.item.tokens.ends-with("条") ? " · " : " Token · ") + root.item.cost;
-    accessible-description: root.item.evidence + " " + root.item.description;
+    accessible-description: root.item.evidence + " " + root.item.description
+        + (root.sorted ? " · 最近活跃 " + root.item.last-date + " " + root.item.last-time : "");
     HorizontalLayout {
-        padding-left: 10px; padding-right: 10px; spacing: 8px;
+        padding-left: 10px; padding-right: 18px - root.column-spacing; spacing: root.column-spacing;
         VerticalLayout {
             horizontal-stretch: 1; alignment: center; spacing: 2px;
             HorizontalLayout {
@@ -141,8 +145,19 @@ component BrowserRow inherits PressTarget {
             }
             Caption { text: root.item.description; height: 18px; font-size: root.compact ? 11px : 12px; }
         }
+        if root.sorted : VerticalLayout {
+            width: root.activity-width; alignment: center; spacing: 2px;
+            Label {
+                text: root.item.last-time; height: 20px; horizontal-alignment: right;
+                font-family: "Segoe UI"; font-size: 13px; font-weight: root.sort == GroupSort.recent ? 600 : 400;
+                color: root.sort == GroupSort.recent ? Appearance.ink : Appearance.muted;
+            }
+            Caption {
+                text: root.item.last-date; height: 17px; horizontal-alignment: right; font-size: 11px;
+            }
+        }
         for value[i] in [root.item.tokens, root.item.cost] : Label {
-            property <bool> active: root.sorted && (root.cost == (i == 1));
+            property <bool> active: root.sorted && root.sort == (i == 1 ? GroupSort.cost : GroupSort.tokens);
             text: value; width: root.figure-width; horizontal-alignment: right; font-family: "Segoe UI";
             font-size: 13px; font-weight: self.active ? 600 : 400;
             color: self.active ? Appearance.ink : Appearance.muted;
@@ -202,7 +217,10 @@ export component AnalysisPanel inherits Rectangle {
     private property <bool> checking;
     private property <bool> copied;
     private property <bool> compact: self.width < 810px;
-    private property <length> figure-width: root.compact ? 88px : 114px;
+    private property <bool> tight-heading: self.width < 860px;
+    private property <length> figure-width: root.tight-heading && root.sorted ? 86px : root.compact ? 88px : 114px;
+    private property <length> activity-width: root.tight-heading ? 72px : 88px;
+    private property <length> column-spacing: root.tight-heading && root.sorted ? 4px : 8px;
     private property <bool> sorted: !root.view.events && !root.view.reviewing;
     private property <bool> show-evidence;
     changed has-evidence => { if !root.has-evidence { root.show-evidence = false; } }
@@ -351,7 +369,8 @@ export component AnalysisPanel inherits Rectangle {
                     interactive: root.comparing || (root.browsing && root.sorted && !root.blocked
                         && (item.kind == Metric.cost || item.kind == Metric.tokens));
                     selected: root.comparing ? item.kind == root.compare-metric :
-                        root.browsing && root.sorted && item.kind == (root.view.cost ? Metric.cost : Metric.tokens);
+                        root.browsing && root.sorted && ((item.kind == Metric.cost && root.view.sort == GroupSort.cost)
+                            || (item.kind == Metric.tokens && root.view.sort == GroupSort.tokens));
                     activate => {
                         if root.comparing { root.compare-metric = item.kind; }
                         else if !self.selected { root.navigate(item.kind == Metric.cost ? 6 : 5); }
@@ -430,10 +449,11 @@ export component AnalysisPanel inherits Rectangle {
                     }
                     TableHeading {
                         HorizontalLayout {
-                            padding-left: 10px; padding-right: 30px; spacing: root.compact ? 5px : 8px;
+                            padding-left: 10px; padding-right: 30px; spacing: root.column-spacing;
                             Caption {
                                 text: root.view.reviewing ? (root.view.deciding ? "待核对会话" : "候选目录与父会话") :
-                                    root.view.events ? "模型 · 时间倒序" : root.view.directory ? "工作目录" : "会话";
+                                    root.view.events ? "模型 · 时间倒序" : !root.view.directory ? "会话" :
+                                    root.width < 700px ? "目录" : "工作目录";
                                 font-weight: 600; color: Appearance.ink;
                             }
                             if root.has-evidence && !root.editing && !root.checking : Tab {
@@ -443,7 +463,7 @@ export component AnalysisPanel inherits Rectangle {
                                 activate => { root.show-evidence = true; keys.focus(); }
                             }
                             if root.view.can-infer && root.view.review-button != "" : Tab {
-                                text: root.view.review-button; width: root.compact ? 100px : 120px;
+                                text: root.view.review-button; width: root.tight-heading ? 96px : 120px;
                                 emphasis: true; available: !root.blocked;
                                 activate => { root.navigate(-3); }
                             }
@@ -453,15 +473,20 @@ export component AnalysisPanel inherits Rectangle {
                                 available: !root.blocked; toggled => { root.action(-1); }
                             }
                             if root.view.can-infer && root.view.review-button != "" : OptionCheck {
-                                text: "子代理相关推断"; checked: root.view.include-agents;
+                                text: root.width < 700px ? "子代理推断" : "子代理相关推断";
+                                accessible-label: "子代理相关推断"; checked: root.view.include-agents;
                                 available: !root.blocked && root.view.include-inferred; toggled => { root.action(-2); }
                             }
                             if root.sorted : SortHeading {
-                                text: "Token"; selected: !root.view.cost; width: root.figure-width;
+                                text: "最近活跃"; selected: root.view.sort == GroupSort.recent; width: root.activity-width;
+                                available: !root.view.busy; activate => { root.navigate(-6); }
+                            }
+                            if root.sorted : SortHeading {
+                                text: "Token"; selected: root.view.sort == GroupSort.tokens; width: root.figure-width;
                                 available: !root.view.busy; activate => { root.navigate(5); }
                             }
                             if root.sorted : SortHeading {
-                                text: "费用 · USD"; selected: root.view.cost; width: root.figure-width;
+                                text: "费用 · USD"; selected: root.view.sort == GroupSort.cost; width: root.figure-width;
                                 available: !root.view.busy; activate => { root.navigate(6); }
                             }
                             if !root.sorted : Caption { text: root.view.reviewing ? "用量记录" : "Token"; width: root.figure-width; horizontal-alignment: right; }
@@ -486,8 +511,8 @@ export component AnalysisPanel inherits Rectangle {
                             VerticalLayout {
                                 width: list.visible-width;
                                 for row[i] in root.view.rows : BrowserRow {
-                                    item: row; cost: root.view.cost; sorted: root.sorted;
-                                    compact: root.compact; figure-width: root.figure-width;
+                                    item: row; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
+                                    compact: root.compact; figure-width: root.figure-width; column-spacing: root.column-spacing;
                                     activate => { root.navigate(10 + i); }
                                     changed focused => {
                                         if self.focused { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }

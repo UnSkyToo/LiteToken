@@ -2,15 +2,17 @@
 //! so that closing it never changes the selected chart, period, or scroll.
 use super::{
     Metric, Ui,
-    slint_main::{self, AnalysisLine, AnalysisView, list},
+    slint_main::{self, AnalysisLine, AnalysisView, GroupSort, list},
     usage_details,
     view::{analysis_tokens, date_text, model_name},
     with_ui,
 };
 use crate::domain::{ReportVersion, Totals, app_label};
 use crate::pricing::usd;
-use chrono::{Local, TimeZone};
-use litetoken::store::analysis::{Analysis, Bucket, Dimension, Inference, PAGE_SIZE, Selection};
+use chrono::{Local, NaiveDate, TimeZone};
+use litetoken::store::analysis::{
+    Analysis, Bucket, Dimension, Inference, PAGE_SIZE, Selection, Sort,
+};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -222,6 +224,10 @@ pub(super) fn label(value: slint::SharedString) {
     slint_main::refresh();
 }
 
+fn initial_sort(cost: bool) -> Sort {
+    if cost { Sort::Cost } else { Sort::Tokens }
+}
+
 pub(super) fn open_change(by_model: bool, key: slint::SharedString, cost: bool) {
     with_ui(|ui| {
         let filter = if by_model {
@@ -232,7 +238,7 @@ pub(super) fn open_change(by_model: bool, key: slint::SharedString, cost: bool) 
         ui.analysis = Some(State {
             filter: Some(filter),
             selection: Selection {
-                cost,
+                sort: initial_sort(cost),
                 ..Default::default()
             },
             ..Default::default()
@@ -259,7 +265,7 @@ pub(super) fn action(code: i32) {
                     } else {
                         Dimension::Session
                     },
-                    cost: ui.main.metric == Metric::Cost,
+                    sort: initial_sort(ui.main.metric == Metric::Cost),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -343,14 +349,18 @@ pub(super) fn action(code: i32) {
                     } else {
                         Dimension::Directory
                     },
-                    cost: state.selection.cost,
+                    sort: state.selection.sort,
                     confirmed_only: state.selection.confirmed_only,
                     exclude_agents: state.selection.exclude_agents,
                     ..Default::default()
                 };
             }
-            5 | 6 => {
-                state.selection.cost = code == 6;
+            5 | 6 | -6 => {
+                state.selection.sort = match code {
+                    5 => Sort::Tokens,
+                    6 => Sort::Cost,
+                    _ => Sort::Recent,
+                };
                 state.selection.page = 0;
             }
             8 => state.selection.page = state.selection.page.saturating_sub(1),
@@ -397,6 +407,21 @@ fn when(stamp: Option<i64>) -> String {
     stamp
         .and_then(|s| Local.timestamp_opt(s, 0).single())
         .map_or_else(|| "—".into(), |t| t.format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn last_activity(stamp: Option<i64>, today: NaiveDate) -> (String, String) {
+    let Some(time) = stamp.and_then(|s| Local.timestamp_opt(s, 0).single()) else {
+        return (String::new(), "—".into());
+    };
+    let date = time.date_naive();
+    let day = if date == today {
+        "今天".into()
+    } else if Some(date) == today.pred_opt() {
+        "昨天".into()
+    } else {
+        date.to_string()
+    };
+    (day, time.format("%H:%M:%S").to_string())
 }
 
 fn title(key: &Bucket, dimension: Dimension, ui: &Ui, state: &State) -> (String, String) {
@@ -639,6 +664,7 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
                     .into(),
                     inferred: !r.confirmed,
                     enabled: selected.is_none(),
+                    ..Default::default()
                 }
             })
             .collect(),
@@ -708,7 +734,11 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         include_inferred: !choice.confirmed_only,
         include_agents: !choice.confirmed_only && !choice.exclude_agents,
         events,
-        cost: choice.cost,
+        sort: match choice.sort {
+            Sort::Tokens => GroupSort::Tokens,
+            Sort::Cost => GroupSort::Cost,
+            Sort::Recent => GroupSort::Recent,
+        },
         can_back: !state.parents.is_empty(),
         busy: state.pending.is_some() || ui.main.surface.pending() || state.saving_review,
         saving: state.saving_review,
@@ -787,7 +817,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     }
     fill_cards(&mut view, result, in_directory);
     if directory || in_directory {
-        let (first, second) = directory_summary(result, choice.cost);
+        let (first, second) = directory_summary(result, choice.sort == Sort::Cost);
         view.coverage = first.into();
         view.extra_coverage = second.into();
     }
@@ -798,7 +828,6 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
             .enumerate()
             .map(|(index, item)| AnalysisLine {
                 title: model_name(&item.model).into(),
-                short_id: Default::default(),
                 evidence: if in_directory {
                     result
                         .inferred_events
@@ -819,19 +848,21 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                 tokens: analysis_tokens(item.totals.total).into(),
                 cost: amount(&item.totals).into(),
                 enabled: true,
+                ..Default::default()
             })
             .collect()
     } else {
+        let today = super::today();
         result
             .rows
             .iter()
             .map(|item| {
                 let source = item.source.as_deref().map_or("多来源", app_label);
-                let span = if item.first == item.last {
-                    when(item.first)
-                } else {
-                    format!("{} 至 {}", when(item.first), when(item.last))
-                };
+                let (last_date, last_time) = last_activity(item.last, today);
+                let mut description = format!("{source}  ·  {} 条", item.totals.records);
+                if item.first != item.last {
+                    description.push_str(&format!("  ·  首次 {}", when(item.first)));
+                }
                 let (name, short) = title(&item.key, choice.dimension, ui, state);
                 AnalysisLine {
                     title: name.into(),
@@ -843,8 +874,9 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                     )
                     .into(),
                     inferred: item.inferred_records != 0,
-                    description: format!("{source}  ·  {} 条  ·  {span}", item.totals.records)
-                        .into(),
+                    description: description.into(),
+                    last_date: last_date.into(),
+                    last_time: last_time.into(),
                     tokens: analysis_tokens(item.totals.total).into(),
                     cost: amount(&item.totals).into(),
                     enabled: true,
@@ -859,6 +891,25 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_activity_uses_local_days_and_keeps_seconds_across_new_year() {
+        let time = Local.with_ymd_and_hms(2026, 12, 31, 23, 59, 48).unwrap();
+        let stamp = Some(time.timestamp());
+        let day = time.date_naive();
+        let next = day.succ_opt().unwrap();
+        for (today, label) in [
+            (day, "今天"),
+            (next, "昨天"),
+            (next.succ_opt().unwrap(), "2026-12-31"),
+        ] {
+            assert_eq!(
+                last_activity(stamp, today),
+                (label.into(), "23:59:48".into())
+            );
+        }
+        assert_eq!(last_activity(None, day), (String::new(), "—".into()));
+    }
 
     #[test]
     fn workspace_only_filters_can_disable_inference_without_codex_actions() {

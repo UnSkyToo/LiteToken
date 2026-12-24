@@ -130,7 +130,7 @@ fn query_latency() {
             );
             let latest = super::read::snapshot_version(&reader.connection, false).unwrap();
             assert_ne!(latest, version);
-            use super::analysis::{Dimension, Selection};
+            use super::analysis::{Dimension, Selection, Sort};
             for dimension in [Dimension::Session, Dimension::Directory] {
                 // An independent cold connection per dimension. Do not include
                 // a previous list cache or an extra maintenance step.
@@ -156,7 +156,14 @@ fn query_latency() {
                     "records={limit} {dimension:?} groups={} first page(us)={elapsed}",
                     page.group_count
                 );
-                for (cost, index) in [(false, 1), (true, 0), (true, 1), (false, 0)] {
+                for (sort, index) in [
+                    (Sort::Tokens, 1),
+                    (Sort::Cost, 0),
+                    (Sort::Cost, 1),
+                    (Sort::Recent, 0),
+                    (Sort::Recent, 1),
+                    (Sort::Tokens, 0),
+                ] {
                     let begin = Instant::now();
                     let next = reader
                         .analysis(
@@ -164,7 +171,7 @@ fn query_latency() {
                             latest,
                             &Selection {
                                 dimension,
-                                cost,
+                                sort,
                                 page: index,
                                 ..Default::default()
                             },
@@ -176,11 +183,11 @@ fn query_latency() {
                     assert_eq!(next.matched, reference.totals);
                     assert_eq!(next.group_count, page.group_count);
                     assert_eq!(next.rows.len(), super::analysis::PAGE_SIZE);
-                    if !cost && index == 0 {
+                    if sort == Sort::Tokens && index == 0 {
                         assert_eq!(next.rows, page.rows);
                     }
                     eprintln!(
-                        "records={limit} {dimension:?} cost={cost} page={index}(us)={elapsed}"
+                        "records={limit} {dimension:?} sort={sort:?} page={index}(us)={elapsed}"
                     );
                 }
             }

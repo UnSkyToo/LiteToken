@@ -2211,8 +2211,9 @@ mod tests {
                             _ => format!("会话 · 12ab34c{i}").into(),
                         },
                         short_id: if i <= 3 { format!("12ab34c{i}").into() } else { Default::default() },
-                        description: "Claude Code · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35"
-                            .into(),
+                        description: "Claude Code · 10 条 · 首次 2026-12-10 11:35".into(),
+                        last_date: "2026-12-15".into(),
+                        last_time: format!("14:35:0{}", 7 - i).into(),
                         tokens: "10.0万".into(),
                         cost: "$1.00".into(),
                         enabled: true,
@@ -2231,6 +2232,8 @@ mod tests {
         assert_eq!(action.get(), 2);
         window.set_size(PhysicalSize::new(680, 520));
         capture("analysis-narrow");
+        click(422., 205.);
+        assert_eq!(action.get(), -6);
         let long = r"C:\开发工作区\桌面应用\内部工具\统计与计费\带有空格的 Windows 路径\历史数据\导入测试\示例项目\客户端";
         let mut dirs = data.clone();
         dirs.analysis.directory = true;
@@ -2267,7 +2270,9 @@ mod tests {
                     _ => "直接确认",
                 }
                 .into(),
-                description: "Codex CLI · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35".into(),
+                description: "Codex CLI · 10 条 · 首次 2026-12-10 11:35".into(),
+                last_date: "2026-12-15".into(),
+                last_time: "14:35:00".into(),
                 tokens: ["40.0万", "20.0万", "15.0万", "10.0万", "5.0万", "10.0万"][i].into(),
                 cost: ["$4.80", "$2.40", "$1.80", "$1.20", "$0.60", "$1.20"][i].into(),
                 enabled: true,
@@ -2278,6 +2283,9 @@ mod tests {
         dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
         app.set_data(dirs.clone());
         capture("directories");
+        action.set(0);
+        click(422., 205.);
+        assert_eq!(action.get(), -6);
         click(334., 205.);
         assert_eq!(action.get(), -2);
         action.set(0);
@@ -2347,6 +2355,7 @@ mod tests {
         assert_eq!(action.get(), -4);
         click(510., 476.);
         assert_eq!(action.get(), -5);
+        data.analysis.sort = GroupSort::Recent;
         data.analysis.can_back = true;
         data.analysis.can_name = true;
         data.analysis.parent_title = "客户端".into();
@@ -2361,7 +2370,9 @@ mod tests {
         data.analysis.coverage = "直接确认 0  ·  按轮次推断 15.0万 Token".into();
         data.analysis.rows = list(vec![AnalysisLine {
             title: "核对导入结果".into(),
-            description: "Codex CLI · 10 条 · 2026-12-10 11:35 至 2026-12-15 14:35".into(),
+            description: "Codex CLI · 10 条 · 首次 2026-12-10 11:35".into(),
+            last_date: "2026-12-15".into(),
+            last_time: "14:35:00".into(),
             tokens: "15.0万".into(),
             cost: "$1.80".into(),
             evidence: "按轮次推断".into(),
@@ -2372,6 +2383,8 @@ mod tests {
         data.analysis.page = "第 1 / 1 页 · 1 项".into();
         app.set_data(data);
         capture("directory-sessions");
+        click(422., 275.);
+        assert_eq!(action.get(), -6);
         click(614., 232.);
         assert_eq!(COPIED.take(), long);
         click(59., 76.);

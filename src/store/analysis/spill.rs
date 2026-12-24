@@ -1,6 +1,8 @@
 //! Connection-private, disposable ranking for lists larger than the in-memory
 //! budget. Only opaque group selectors and aggregates enter the temp database.
-use super::{Analysis, Bucket, CachedList, Entry, Groups, PAGE_SIZE, Selection, merge_totals};
+use super::{
+    Analysis, Bucket, CachedList, Entry, Groups, PAGE_SIZE, Selection, Sort, merge_totals,
+};
 use rusqlite::{Connection, Result, params};
 
 pub(in crate::store) fn clear(db: &Connection) -> Result<()> {
@@ -60,21 +62,28 @@ impl Groups {
         self,
         db: &Connection,
         result: &mut Analysis,
-        cost: bool,
+        sort: Sort,
         should_yield: &mut impl FnMut() -> bool,
     ) -> Result<bool> {
         append(db, &self.overflow.unwrap())?;
-        db.execute_batch("CREATE TEMP TABLE list_values(kind INTEGER,name TEXT,amount BLOB,tokens BLOB,data BLOB);
+        db.execute_batch("CREATE TEMP TABLE list_values(kind INTEGER,name TEXT,amount BLOB,tokens BLOB,last_at INTEGER,data BLOB);
             CREATE TEMP TABLE list_rank(position INTEGER PRIMARY KEY,id INTEGER NOT NULL)")?;
         {
-            let mut insert = db.prepare("INSERT INTO temp.list_values VALUES(?,?,?,?,?)")?;
+            let mut insert = db.prepare("INSERT INTO temp.list_values VALUES(?,?,?,?,?,?)")?;
             let hot = std::mem::take(&mut result.rows);
             let mut save = |entry: Entry| -> Result<()> {
                 Self::count(&entry, result);
                 let (kind, name) = key(&entry.key);
-                let amount = super::super::rollups::cost_key(entry.value(true).0);
-                let tokens = super::super::rollups::cost_key(entry.value(false).0);
-                insert.execute(params![kind, name, amount, tokens, encode(&entry)?])?;
+                let amount = super::super::rollups::cost_key(entry.totals.estimated_usd);
+                let tokens = super::super::rollups::cost_key(entry.totals.total.map(u128::from));
+                insert.execute(params![
+                    kind,
+                    name,
+                    amount,
+                    tokens,
+                    entry.last,
+                    encode(&entry)?
+                ])?;
                 Ok(())
             };
             for (n, entry) in hot.into_iter().enumerate() {
@@ -115,17 +124,21 @@ impl Groups {
             }
         }
         db.execute_batch("DROP TABLE temp.list_parts;")?;
-        rank(db, cost, should_yield)
+        rank(db, sort, should_yield)
     }
 }
 
 pub(super) fn rank(
     db: &Connection,
-    cost: bool,
+    sort: Sort,
     should_yield: &mut impl FnMut() -> bool,
 ) -> Result<bool> {
     db.execute("DELETE FROM temp.list_rank", [])?;
-    let field = if cost { "amount" } else { "tokens" };
+    let field = match sort {
+        Sort::Tokens => "tokens",
+        Sort::Cost => "amount",
+        Sort::Recent => "last_at",
+    };
     let mut query = db.prepare(&format!(
         "SELECT rowid FROM temp.list_values ORDER BY {field} DESC,kind,name"
     ))?;
