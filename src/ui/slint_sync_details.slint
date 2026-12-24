@@ -11,6 +11,7 @@ export struct SyncDetailsView {
     counts: string,
     checked: string,
     last-success: string,
+    incremental: string, full: string, next-full: string,
     coverage: string,
     date-hint: string,
     paths: string,
@@ -35,6 +36,7 @@ export component SyncDetailsPanel inherits Sheet {
     callback sources();
     callback sync-now();
     title: "同步详情";
+    content-spacing: root.view.next-full != "" ? 7px : 10px;
     subtitle: root.view.scope;
     private property <bool> copied;
     private property <string> paths: root.view.paths;
@@ -42,6 +44,18 @@ export component SyncDetailsPanel inherits Sheet {
     Timer { interval: 1400ms; running: root.copied; triggered => { root.copied = false; } }
     Caption {
         text: root.summary; height: 36px; wrap: word-wrap;
+    }
+    if root.view.next-full != "" : HorizontalLayout {
+        height: 38px; spacing: 8px;
+        for entry in [
+            {label: "上次增量同步", value: root.view.incremental},
+            {label: "上次全量校验", value: root.view.full},
+            {label: "下次自动全量校验", value: root.view.next-full}
+        ] : VerticalLayout {
+            horizontal-stretch: 1;
+            Caption { text: entry.label; height: 17px; }
+            Label { text: entry.value; height: 21px; font-size: 12px; font-weight: 600; }
+        }
     }
     SegmentGroup {
         height: 34px;
@@ -60,7 +74,7 @@ export component SyncDetailsPanel inherits Sheet {
             }
             Caption {
                 text: root.view.counts != "" ? root.view.counts :
-                    root.busy ? "本次检查结束后会显示文件数和异常记录。" : "核对下方路径后，可点「立即同步」开始检查。";
+                    root.busy ? "本次检查结束后会显示文件数和异常记录。" : "核对下方路径后，可点「全量校验」开始检查。";
                 height: 19px;
             }
         }
@@ -97,7 +111,7 @@ export component SyncDetailsPanel inherits Sheet {
         ActionButton { text: "管理数据来源"; width: 116px; activate => { root.sources(); } }
         Rectangle { horizontal-stretch: 1; }
         ActionButton {
-            text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
+            text: !root.busy ? "全量校验" : root.timer-text != "" ? root.timer-text : "同步中…";
             width: 116px; available: !root.busy; primary: true;
             activate => { root.sync-now(); }
         }

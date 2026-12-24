@@ -361,6 +361,7 @@ impl Ui {
             sync_details: None,
             sync: SyncStatus::Searching(SyncRun {
                 mode: SyncMode::Automatic,
+                full: false,
                 started: Instant::now(),
                 previous: None,
             }),

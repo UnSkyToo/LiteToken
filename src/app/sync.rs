@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use super::settings::{SYNC_STATE_NAME, SettingsState, save_json};
+use super::settings::{SYNC_STATE_NAME, SettingsState, SyncReceipt, save_json};
 use super::{DATABASE_NAME, Update, UpdateSender};
 use crate::collect;
 use crate::domain::ReportVersion;
@@ -25,6 +25,7 @@ pub enum SyncMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncRun {
     pub mode: SyncMode,
+    pub full: bool,
     pub started: Instant,
     pub previous: Option<Duration>,
 }
@@ -127,11 +128,12 @@ pub(super) struct SyncWorker {
     directory: PathBuf,
     settings: Arc<Mutex<SettingsState>>,
     store: Option<Store>,
-    lineage: collect::LineageCache,
+    cache: collect::SyncCache,
     updates: UpdateSender,
     pending: Arc<Mutex<Pending>>,
     requests: Receiver<()>,
     last_sync: Option<Instant>,
+    retry_full: Option<Instant>,
 }
 
 impl SyncWorker {
@@ -154,8 +156,9 @@ impl SyncWorker {
                 pending,
                 requests,
                 last_sync: None,
+                retry_full: None,
                 store: None,
-                lineage: Default::default(),
+                cache: Default::default(),
             },
         )
     }
@@ -168,6 +171,10 @@ impl SyncWorker {
         }
         let (generation, status) = {
             let settings = self.settings.lock().unwrap();
+            self.cache
+                .lineage
+                .receipt
+                .clone_from(&settings.sync.codex_recovery);
             let status = if settings.config_error {
                 Some(SyncStatus::ConfigError)
             } else {
@@ -184,14 +191,27 @@ impl SyncWorker {
     pub(super) fn run(&mut self, background_interval: Duration) {
         let mut next_background = Instant::now() + background_interval;
         loop {
-            let config_error = self.settings.lock().unwrap().config_error;
+            let (config_error, until_full) = {
+                let state = self.settings.lock().unwrap();
+                (
+                    state.config_error,
+                    state.sync.history.until_full(Local::now().timestamp()),
+                )
+            };
+            // Window opens reset the regular interval, never the daily deadline.
+            let now = Instant::now();
+            let mut deadline = next_background;
+            if self.last_sync.is_some() || !until_full.is_zero() {
+                let daily = self.retry_full.unwrap_or(now + until_full);
+                deadline = deadline.min(daily);
+            }
             let received = if config_error {
                 self.requests
                     .recv()
                     .map_err(|_| RecvTimeoutError::Disconnected)
             } else {
                 self.requests
-                    .recv_timeout(next_background.saturating_duration_since(Instant::now()))
+                    .recv_timeout(deadline.saturating_duration_since(now))
             };
             if received == Err(RecvTimeoutError::Disconnected) {
                 return;
@@ -222,7 +242,7 @@ impl SyncWorker {
                 };
                 self.updates.publish(Update::DirectoryReviewed(result));
             }
-            let due = !config_error && Instant::now() >= next_background;
+            let due = !config_error && Instant::now() >= deadline;
             if !due && pending.is_none() {
                 // A timeout may have claimed a request before its wakeup.
                 continue;
@@ -250,10 +270,16 @@ impl SyncWorker {
 
     fn sync(&mut self, due: bool, mode: SyncMode) {
         let forced = mode != SyncMode::Automatic;
-        let (paths, generation, config_error, previous) = {
+        let (paths, generation, config_error, previous, full) = {
             let settings = self.settings.lock().unwrap();
+            let history = settings.sync.history;
+            let full = forced
+                || self.retry_full.map_or_else(
+                    || history.until_full(Local::now().timestamp()).is_zero(),
+                    |next| Instant::now() >= next,
+                );
             if !due
-                && !forced
+                && !full
                 && self
                     .last_sync
                     .is_some_and(|previous| previous.elapsed() < AUTO_SYNC_INTERVAL)
@@ -264,11 +290,22 @@ impl SyncWorker {
                 settings.preferences.paths.clone(),
                 settings.paths_generation,
                 settings.config_error,
-                settings.sync.previous_duration(mode),
+                if mode == SyncMode::Automatic {
+                    (if full {
+                        history.full
+                    } else {
+                        history.incremental
+                    })
+                    .map(|receipt| Duration::from_millis(receipt.elapsed_ms))
+                } else {
+                    settings.sync.previous_duration(mode)
+                },
+                full,
             )
         };
         #[cfg(feature = "diagnostics")]
-        let trace = crate::diagnostics::active().then(|| crate::diagnostics::Sync::begin(mode));
+        let trace =
+            crate::diagnostics::active().then(|| crate::diagnostics::Sync::begin(mode, full));
         if config_error {
             #[cfg(feature = "diagnostics")]
             if let Some(trace) = trace {
@@ -280,9 +317,15 @@ impl SyncWorker {
         }
         let run = SyncRun {
             mode,
+            full,
             started: Instant::now(),
             previous,
         };
+        if full {
+            // Retry an incomplete daily check later without turning every
+            // window open (or an expired deadline) into another full scan.
+            self.retry_full = Some(Instant::now() + super::BACKGROUND_SYNC_INTERVAL);
+        }
         self.updates
             .publish_sync(&self.settings, generation, SyncStatus::Searching(run));
         if let Err(status) = self.open_store() {
@@ -299,8 +342,8 @@ impl SyncWorker {
             let result = collect::synchronize_cached(
                 store,
                 &paths,
-                forced,
-                &mut self.lineage,
+                full,
+                &mut self.cache,
                 |step, changes| {
                     self.updates.publish_sync(
                         &self.settings,
@@ -350,6 +393,10 @@ impl SyncWorker {
                     return;
                 }
                 let mut summary = settings.sync.record_sync(Local::now().timestamp(), stats);
+                settings
+                    .sync
+                    .codex_recovery
+                    .clone_from(&self.cache.lineage.receipt);
                 let ended = Instant::now();
                 summary.completion = Some(SyncCompletion {
                     run,
@@ -360,6 +407,18 @@ impl SyncWorker {
                     settings
                         .sync
                         .record_duration(mode, ended.duration_since(run.started));
+                    if summary.skipped == 0 && summary.conflicts == 0 {
+                        let receipt = SyncReceipt {
+                            completed_at: summary.checked_at,
+                            elapsed_ms: ended.duration_since(run.started).as_millis() as u64,
+                        };
+                        if full {
+                            settings.sync.history.full = Some(receipt);
+                            self.retry_full = None;
+                        } else {
+                            settings.sync.history.incremental = Some(receipt);
+                        }
+                    }
                 }
                 (summary, settings.sync.clone())
             };
@@ -386,6 +445,7 @@ impl SyncWorker {
                 trace.end("error", None);
             }
             self.store = None;
+            self.cache = collect::SyncCache::default();
             SyncStatus::Failed
         };
         self.last_sync = Some(Instant::now());

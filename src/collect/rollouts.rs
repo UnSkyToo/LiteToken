@@ -16,6 +16,9 @@ pub(super) struct RolloutPath {
     pub key: String,
     pub path: PathBuf,
     pub kind: RolloutKind,
+    // Only populated after validating the committed cursor on this scan.
+    // Later evidence passes can reuse this observation for cache hits.
+    pub verified: std::cell::OnceCell<String>,
 }
 
 impl RolloutPath {
@@ -24,6 +27,7 @@ impl RolloutPath {
             key: file_key(source, &path),
             path,
             kind,
+            verified: Default::default(),
         }
     }
 }

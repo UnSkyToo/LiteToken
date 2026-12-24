@@ -156,6 +156,29 @@ fn check_status(recent: &SourceSync) -> &'static str {
     }
 }
 
+pub(super) fn receipt(receipt: Option<crate::app::SyncReceipt>) -> String {
+    let Some(r) = receipt else {
+        return "暂无".into();
+    };
+    let Some(at) = Local.timestamp_opt(r.completed_at, 0).single() else {
+        return "暂无".into();
+    };
+    let elapsed = if r.elapsed_ms < 1000 {
+        format!("{} 毫秒", r.elapsed_ms)
+    } else {
+        format!("{:.1} 秒", r.elapsed_ms as f64 / 1000.0)
+    };
+    format!("{} · {elapsed}", at.format("%m-%d %H:%M"))
+}
+
+pub(super) fn next_full(history: crate::app::SyncHistory) -> String {
+    let now = Local::now().timestamp();
+    match history.next_full() {
+        Some(at) if at > now && at <= now + 86400 => display_time(Some(at)),
+        _ => "待校验".into(),
+    }
+}
+
 fn display_time(timestamp: Option<i64>) -> String {
     timestamp
         .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())

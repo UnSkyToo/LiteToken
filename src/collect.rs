@@ -20,7 +20,13 @@ mod rollouts;
 mod staging;
 pub(crate) mod titles;
 use crate::ingestion::cursor::{Verified, rollout_cursor_prefix, valid_rollout_cursor};
-pub(crate) use codex_lineage::LineageCache;
+use codex_lineage::LineageCache;
+
+#[derive(Default)]
+pub(crate) struct SyncCache {
+    pub(crate) lineage: LineageCache,
+    opencode: Option<native::opencode::WalWatch>,
+}
 
 use rollouts::{Fingerprint, PlainGrowth, RolloutCatalog, RolloutFile, RolloutPath};
 
@@ -93,7 +99,7 @@ pub(crate) fn synchronize_with_verification(
         store,
         paths,
         verify_contents,
-        &mut LineageCache::default(),
+        &mut SyncCache::default(),
         progress,
     )
 }
@@ -102,9 +108,12 @@ pub(crate) fn synchronize_cached(
     store: &mut Store,
     paths: &SourcePaths,
     verify_contents: bool,
-    lineage: &mut LineageCache,
+    cache: &mut SyncCache,
     mut progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
+    if verify_contents {
+        *cache = SyncCache::default();
+    }
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
         verify_contents,
         ..SourceStats::default()
@@ -128,9 +137,16 @@ pub(crate) fn synchronize_cached(
         };
         let mut files = Vec::new();
         if !matches!(source, Source::Claude | Source::Codex) {
-            native::sync(source, paths.get(source), store, stats, &mut |s| {
-                notify(reading(s.files, None), s, false);
-            })?;
+            native::sync_cached(
+                source,
+                paths.get(source),
+                store,
+                stats,
+                &mut cache.opencode,
+                &mut |s| {
+                    notify(reading(s.files, None), s, false);
+                },
+            )?;
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::source(started, source, stats);
             prior_changes = prior_changes.saturating_add(stats.changes);
@@ -174,11 +190,9 @@ pub(crate) fn synchronize_cached(
             notify(SyncStep::CodexLinks, stats, true);
             let mut report = |s: &SourceStats| notify(SyncStep::CodexLinks, s, false);
             stats.conflicts = store.codex_replay_conflicts()?;
-            let (registry, index) = codex_lineage::indexes(store, &paths.codex, &files)?;
+            let lineage = &mut cache.lineage;
+            let (registry, index) = codex_lineage::indexes(store, &paths.codex, &files, lineage)?;
             codex_inference::sync(store, registry, &files, stats, &mut report)?;
-            if verify_contents {
-                lineage.clear()
-            }
             codex_lineage::sync(store, index, &files, lineage, || report(stats))?;
         }
         #[cfg(feature = "diagnostics")]
@@ -443,6 +457,7 @@ fn scan_file(
             && change::reusable(prior, now)
             && change::stamp(reader.get_ref()) == stamp
         {
+            let _ = entry.verified.set(now.clone());
             return Ok(());
         }
         let actual = Fingerprint::default().through(&mut reader, cursor.offset)?;
@@ -452,10 +467,11 @@ fn scan_file(
             if cursor.offset == size
                 && let Some(now) = &stamp
                 && change::stamp(reader.get_ref()) == stamp
-                && !saved
-                    .change
-                    .as_ref()
-                    .is_some_and(|s| change::reusable(s, now))
+                && (stats.verify_contents
+                    || !saved
+                        .change
+                        .as_ref()
+                        .is_some_and(|s| change::reusable(s, now)))
             {
                 let parser = Parser::new(source, "", parser_state(source, &cursor));
                 cursor.state = Verified {
@@ -566,6 +582,7 @@ fn scan_file(
                     state: Verified {
                         offset,
                         prefix: Some(reader.digest),
+                        archive: None,
                         change,
                         replay: replay && offset < complete_size,
                     }
@@ -619,19 +636,49 @@ fn scan_archive(
     let path = &entry.path;
     let file_key = entry.key.as_str();
     let file = File::open(path)?;
+    let before = change::stamp(&file);
     let stamp = archive_stamp(&file)?;
     let complete_guard = format!("zstd:complete:{stamp}");
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
-    let cursor = store.cursor(file_key)?.unwrap_or_default();
+    let mut cursor = store.cursor(file_key)?.unwrap_or_default();
     if !valid_rollout_cursor(Source::Codex, &cursor) {
         return Err(ScanError::File);
     }
-    let unchanged = rollout.cursor_matches_handle() && cursor.guard == complete_guard;
     let size = file.metadata()?.len();
+    let saved = Verified::read(&cursor);
+    let previous = saved.as_ref().and_then(|v| v.archive);
+    let trusted = !stats.verify_contents
+        && previous.is_some()
+        && before.as_deref().is_some_and(|mark| {
+            saved
+                .as_ref()
+                .and_then(|v| v.change.as_deref())
+                .is_some_and(|old| change::reusable(old, mark))
+        });
+    let matching = rollout.cursor_matches_handle() && cursor.guard == complete_guard;
+    // Head/tail bytes alone cannot certify a compressed stream. Hash the
+    // entire archive on full checks and when its change marker is uncertain.
+    let digest = match previous {
+        Some(prior) if matching && trusted => prior,
+        _ => Fingerprint::default().through(&mut &file, size)?,
+    };
+    let unchanged = matching && previous == Some(digest);
     let plain = rollout.matching_plain_copy(store, path, catalog, unchanged, |requested| {
         archive_digest(&file, size, requested)
     })?;
     if unchanged && plain.is_none() {
+        if change::stamp(&file) != before || (!trusted && archive_stamp(&file)? != stamp) {
+            return Err(ScanError::File);
+        }
+        if let Some(mark) = before.as_ref() {
+            let _ = entry.verified.set(mark.clone());
+        }
+        if !trusted && let (Some(mut receipt), Some(mark)) = (saved, before.as_deref()) {
+            let parser = Parser::new(Source::Codex, "", parser_state(Source::Codex, &cursor));
+            receipt.change = Some(change::verified(mark));
+            cursor.state = receipt.save(&parser);
+            store.begin_batch()?.commit(file_key, &cursor)?;
+        }
         return Ok(());
     }
 
@@ -656,8 +703,11 @@ fn scan_archive(
         parser,
         0,
         |_, _, _, events, batch_skipped| {
-            changes +=
-                batch.write_codex_file(events, rollout.physical_id().unwrap_or(file_key), false)?;
+            changes += batch.write_codex_file(
+                events,
+                rollout.physical_id().unwrap_or(file_key),
+                previous.is_some() && !unchanged,
+            )?;
             skipped += batch_skipped;
             progress(stats);
             Ok(())
@@ -673,7 +723,10 @@ fn scan_archive(
             &rollout.identity(fingerprint),
         )?;
     }
-    if archive_stamp(&file)? != stamp {
+    if archive_stamp(&file)? != stamp
+        || change::stamp(&file) != before
+        || (before.is_none() && Fingerprint::default().through(&mut &file, size)? != digest)
+    {
         return Err(ScanError::File);
     }
     let cursor = Cursor {
@@ -681,7 +734,8 @@ fn scan_archive(
         state: Verified {
             offset,
             prefix: None,
-            change: None,
+            archive: Some(digest),
+            change: before.as_deref().map(change::verified),
             replay: false,
         }
         .save(&parser),

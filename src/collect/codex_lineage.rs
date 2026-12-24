@@ -9,7 +9,7 @@ use crate::adapters::{
     Parser,
     codex::{
         inference::Registry,
-        lineage::{Header, Index, Segment, Witnesses, ids, uuid},
+        lineage::{CachedSegment, Header, Index, Segment, Witnesses, ids, uuid},
         open_state,
     },
 };
@@ -17,7 +17,41 @@ use crate::domain::{Cursor, Source};
 use crate::ingestion::lineage::Recovery;
 use std::collections::{HashMap, HashSet};
 
-pub(crate) type LineageCache = HashMap<String, Segment>;
+#[derive(Default)]
+pub(crate) struct LineageCache {
+    headers: HashMap<String, (String, Header)>,
+    pub(super) segments: HashMap<String, CachedSegment>,
+    pub(crate) receipt: Option<String>,
+}
+
+// Reuse the already published overlay only after reading both upstream
+// indexes and checking every file again. Missing headers, weak file stamps,
+// an incomplete scan or a different local database force reconstruction.
+fn recovery_key(
+    index: &Index,
+    files: &[RolloutPath],
+    headers: &HashMap<String, Header>,
+    cache: &LineageCache,
+) -> Option<String> {
+    use siphasher::sip128::{Hasher128, SipHasher24};
+    use std::hash::Hash;
+    let mut inputs = Vec::new();
+    for file in files {
+        if let Some((sid, rid)) = ids(&file.path) {
+            let proof = if headers.contains_key(rid) {
+                Some(cache.headers.get(&file.key)?.0.split_once('@')?.1)
+            } else {
+                None
+            };
+            inputs.push((sid, rid, &file.key, proof));
+        }
+    }
+    inputs.sort_unstable();
+    let mut hash = SipHasher24::new();
+    inputs.hash(&mut hash);
+    index.hash_evidence(&mut hash);
+    Some(format!("v1:{:032x}", hash.finish128().as_u128()))
+}
 
 pub(super) enum Evidence {
     Missing,
@@ -31,7 +65,9 @@ pub(super) fn indexes(
     store: &Store,
     configured: &str,
     files: &[RolloutPath],
+    cache: &mut LineageCache,
 ) -> rusqlite::Result<(Option<Registry>, Evidence)> {
+    let old_headers = std::mem::take(&mut cache.headers);
     let Some(home) = codex_home(configured) else {
         return Ok((None, Evidence::Missing));
     };
@@ -60,13 +96,21 @@ pub(super) fn indexes(
     let mut logical = HashSet::new();
     let mut physical = HashSet::new();
     let mut possible = false;
+    let mut budget = 3 * 1024 * 1024usize;
     for file in files {
         if let Some((sid, rid)) = ids(&file.path) {
             logical.insert(sid);
             physical.insert(rid);
             if let Some(cursor) = store.cursor(&file.key)?
-                && let Ok(h) = header(file, &cursor, sid)
+                && let Ok((h, receipt)) = header(file, &cursor, sid, old_headers.get(&file.key))
             {
+                if let Some(receipt) = receipt
+                    && let Some(left) =
+                        budget.checked_sub(h.cache_bytes() + file.key.len() + receipt.len() + 64)
+                {
+                    budget = left;
+                    cache.headers.insert(file.key.clone(), (receipt, h.clone()));
+                }
                 if !possible && (h.inherited() || h.parent().is_some()) {
                     possible = store.codex_scope_exists(sid)?;
                     if !possible && let Some(parent) = h.parent().filter(|p| uuid(p)) {
@@ -96,13 +140,22 @@ pub(super) fn sync(
     cache: &mut LineageCache,
     mut progress: impl FnMut(),
 ) -> rusqlite::Result<()> {
-    let mut previous = std::mem::take(cache);
+    let prior = cache.receipt.take();
     let mut out = Recovery::default();
     let (index, headers) = match evidence {
         Evidence::Missing => return store.replace_recovery(out),
         Evidence::Suspended => return store.suspend_recovery(),
         Evidence::Ready(i, h) => (i, h),
     };
+    let key = recovery_key(&index, files, &headers, cache);
+    let versioned = |input: &str, (db, version): (i64, i64)| format!("{input}:{db}:{version}");
+    if let (Some(old), Some(key)) = (&prior, &key)
+        && change::reusable(old, &versioned(key, store.recovery_version()?))
+    {
+        cache.receipt = prior;
+        return Ok(());
+    }
+    let mut previous = std::mem::take(&mut cache.segments);
     let mut catalog = HashMap::new();
     let mut logical = HashSet::new();
     for file in files {
@@ -159,6 +212,7 @@ pub(super) fn sync(
         }
     }
     let mut seen = HashSet::new();
+    let mut budget = 4 * 1024 * 1024usize;
     while let Some(rid) = pending.pop() {
         if !seen.insert(rid.clone()) {
             continue;
@@ -169,17 +223,26 @@ pub(super) fn sync(
         let Some(cursor) = store.cursor(&file.key)? else {
             continue;
         };
-        let saved = previous.remove(&rid).filter(|part| {
-            let Some(saved) = &part.stamp else {
-                return false;
-            };
-            let Some(mark) = File::open(&file.path).ok().as_ref().and_then(change::stamp) else {
-                return false;
-            };
-            part.signature(&index, &mark, &cursor, &rid)
-                .is_some_and(|s| change::reusable(saved, &s))
+        let saved = previous.remove(&rid).and_then(|part| {
+            let mark = change::stamp(&File::open(&file.path).ok()?)?;
+            let signature = Segment::signature(&index, &mark, &cursor, &rid)?;
+            if !change::reusable(&part.stamp, &signature) {
+                return None;
+            }
+            let restored = part.restore(headers.get(&rid)?)?;
+            Some((restored, Some(part)))
         });
-        if let Some(part) = saved.or_else(|| scan(file, &cursor, &index, &mut progress).ok()) {
+        if let Some((part, packed)) = saved.or_else(|| {
+            let mut part = scan(file, &cursor, &index, &mut progress).ok()?;
+            let packed = part.pack();
+            Some((part, packed))
+        }) {
+            if let Some(packed) = packed
+                && let Some(left) = budget.checked_sub(packed.size() + rid.len() + 32)
+            {
+                budget = left;
+                cache.segments.insert(rid.clone(), packed);
+            }
             if let Some(base) = part.base() {
                 pending.push(base.to_owned())
             }
@@ -192,20 +255,36 @@ pub(super) fn sync(
     })?;
     witnesses.finish(&mut out);
     store.replace_recovery(out)?;
-    // Bound the worker's idle cache. Dropping any part only costs a reread.
-    let mut budget = 4 * 1024 * 1024usize;
-    for (key, mut part) in segments {
-        if part.stamp.is_some()
-            && let Some(remaining) = budget.checked_sub(part.cache_bytes())
-        {
-            budget = remaining;
-            cache.insert(key, part);
-        }
+    if seen.len() == segments.len()
+        && let Some(key) = key
+    {
+        cache.receipt = Some(change::verified(&versioned(
+            &key,
+            store.recovery_version()?,
+        )));
     }
     Ok(())
 }
 
-fn header(entry: &RolloutPath, cursor: &Cursor, id: &str) -> Result<Header, ScanError> {
+fn header(
+    entry: &RolloutPath,
+    cursor: &Cursor,
+    id: &str,
+    previous: Option<&(String, Header)>,
+) -> Result<(Header, Option<String>), ScanError> {
+    let proof = |before: &str| {
+        crate::domain::fingerprint(
+            Source::Codex,
+            "header",
+            &format!("{id}:{}:{}:{before}", cursor.offset, cursor.guard),
+        )
+    };
+    if let Some((receipt, cached)) = previous
+        && let Some(mark) = entry.verified.get()
+        && change::reusable(receipt, &proof(mark))
+    {
+        return Ok((cached.clone(), Some(receipt.clone())));
+    }
     let file = File::open(&entry.path)?;
     let before = stamp(&file)?;
     let mut bytes = Vec::new();
@@ -230,7 +309,10 @@ fn header(entry: &RolloutPath, cursor: &Cursor, id: &str) -> Result<Header, Scan
     if !matches!(first, Some((_, false))) || stamp(&file)? != before {
         return Err(ScanError::File);
     }
-    Header::parse(&bytes, id).ok_or(ScanError::File)
+    let header = Header::parse(&bytes, id).ok_or(ScanError::File)?;
+    let receipt =
+        (change::stamp(&file).as_ref() == Some(&before)).then(|| change::verified(&proof(&before)));
+    Ok((header, receipt))
 }
 
 fn scan(
@@ -289,9 +371,7 @@ fn scan(
         return Err(ScanError::File);
     }
     if change::stamp(&file).as_ref() == Some(&before) {
-        part.stamp = part
-            .signature(index, &before, cursor, rid)
-            .map(|s| change::verified(&s));
+        part.stamp = Segment::signature(index, &before, cursor, rid).map(|s| change::verified(&s));
     }
     Ok(part)
 }

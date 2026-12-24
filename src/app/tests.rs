@@ -247,7 +247,7 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
                 Update::Sync(SyncStatus::Finished(summary)) => {
                     assert_eq!(summary.files, 1);
                     assert_eq!(backend.source_sync(Source::Claude).1.unwrap().files, 1);
-                    return;
+                    return summary.completion.unwrap().run;
                 }
                 Update::SettingsError(error) => panic!("{error:?}"),
                 Update::Sync(SyncStatus::Failed) => panic!("sync failed"),
@@ -256,7 +256,8 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
         }
     };
 
-    wait_for_sync();
+    assert!(wait_for_sync().full);
+    let first = backend.sync_history().full.unwrap();
     let reader = ReportReader::open(&root.join(DATABASE_NAME)).unwrap();
     let totals = || reader.report(&Query::default(), false).unwrap().totals;
     let initial = totals();
@@ -265,7 +266,12 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
     let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
     let line = appended.as_bytes();
     file.write_all(&line[..line.len() - 1]).unwrap();
-    wait_for_sync();
+    assert!(!wait_for_sync().full);
+    assert!(backend.sync_history().incremental.is_some());
+    assert_eq!(
+        backend.sync_history().full.unwrap().completed_at,
+        first.completed_at
+    );
     let partial = totals();
     assert_eq!((partial.records, partial.total), (1, Some(42)));
     file.write_all(b"\n").unwrap();
@@ -1056,6 +1062,108 @@ fn finish_sync(backend: &Backend, step: Option<&Sender<()>>) -> SyncSummary {
             _ => panic!("expected a successful sync"),
         }
     }
+}
+
+#[test]
+fn daily_timer_wakes_before_the_next_regular_scan_without_an_open_window() {
+    let (_dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    fs::write(backend.paths().claude, b"").unwrap();
+    let step = step_worker(&backend, "litetoken-sync");
+    backend.sync(true);
+    let first = finish_sync(&backend, Some(&step));
+    assert!(first.completion.unwrap().run.full);
+    // Pause at the completion notification, then simulate 23:59:59
+    // elapsed on the persisted wall clock before the worker waits again.
+    backend
+        .settings
+        .lock()
+        .unwrap()
+        .sync
+        .history
+        .full
+        .as_mut()
+        .unwrap()
+        .completed_at = chrono::Local::now().timestamp() - 86_399;
+    drop(step);
+    let daily = finish_sync(&backend, None).completion.unwrap();
+    assert_eq!(daily.run.mode, SyncMode::Automatic);
+    assert!(daily.run.full);
+    assert_eq!(daily.changes, 0);
+    assert!(backend.sync_history().next_full().unwrap() >= first.checked_at + 86400);
+}
+
+#[test]
+fn daily_verification_survives_restart_and_checks_the_exact_utc_deadline() {
+    let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let paths = backend.paths();
+    let row = r#"{"type":"assistant","timestamp":"2026-12-09T03:00:00Z","message":{"id":"one","model":"synthetic","usage":{"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+    fs::write(&paths.claude, format!("{row}\n")).unwrap();
+    backend.sync(false);
+    let first = finish_sync(&backend, None);
+    assert!(first.completion.unwrap().run.full);
+    let saved = load_sync_state(dir.path(), &paths).history;
+    let t = first.checked_at;
+    assert_eq!(saved.full.unwrap().completed_at, t);
+    assert_eq!(saved.next_full(), Some(t + 86400));
+    assert_eq!(saved.until_full(t + 86399), Duration::from_secs(1));
+    for now in [t - 1, t + 86400, t + 86401] {
+        assert!(saved.until_full(now).is_zero());
+    }
+    let mut moved = paths.clone();
+    moved.claude.push_str(".other");
+    assert!(load_sync_state(dir.path(), &moved).history.full.is_none());
+
+    // An expired deadline overrides the usual window-open throttle. A bad
+    // source must not move that deadline or cause a tight retry loop.
+    let expired = t - 90000;
+    backend
+        .settings
+        .lock()
+        .unwrap()
+        .sync
+        .history
+        .full
+        .as_mut()
+        .unwrap()
+        .completed_at = expired;
+    fs::write(&paths.claude, format!("{row}\n{{bad}}\n")).unwrap();
+    backend.sync(false);
+    let failed = finish_sync(&backend, None);
+    assert!(failed.completion.unwrap().run.full);
+    assert_eq!(failed.skipped, 1);
+    assert_eq!(
+        load_sync_state(dir.path(), &paths)
+            .history
+            .full
+            .unwrap()
+            .completed_at,
+        expired
+    );
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(80)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    fs::write(&paths.claude, format!("{row}\n{row}\n")).unwrap();
+    backend.sync(true);
+    let manual = finish_sync(&backend, None);
+    assert!(manual.completion.unwrap().run.full);
+    assert_eq!(manual.completion.unwrap().changes, 0);
+    assert_eq!(
+        load_sync_state(dir.path(), &paths).history.next_full(),
+        Some(manual.checked_at + 86400)
+    );
+    drop(backend);
+    let restarted = Backend::open_in(dir.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    // The previous completion is published first at startup.
+    assert!(finish_sync(&restarted, None).completion.is_none());
+    restarted.sync(false);
+    let next = finish_sync(&restarted, None);
+    assert!(!next.completion.unwrap().run.full);
+    assert_eq!(next.completion.unwrap().changes, 0);
+    assert_eq!(
+        restarted.sync_history().next_full(),
+        Some(manual.checked_at + 86400)
+    );
 }
 
 #[test]

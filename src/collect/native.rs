@@ -29,6 +29,7 @@ use crate::store::{Store, UsageBatch};
 #[cfg(test)]
 use tests::incremental::change_stamp;
 
+#[cfg(test)]
 pub(super) fn sync(
     source: Source,
     configured: &str,
@@ -36,9 +37,20 @@ pub(super) fn sync(
     stats: &mut SourceStats,
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
+    sync_cached(source, configured, store, stats, &mut None, progress)
+}
+
+pub(super) fn sync_cached(
+    source: Source,
+    configured: &str,
+    store: &mut Store,
+    stats: &mut SourceStats,
+    watch: &mut Option<opencode::WalWatch>,
+    progress: &mut impl FnMut(&SourceStats),
+) -> rusqlite::Result<()> {
     let configured = configured.trim();
     if source == Source::OpenCode {
-        return opencode::sync(configured, store, stats, progress);
+        return opencode::sync(configured, store, stats, watch, progress);
     }
     let discovered = match source {
         Source::Gemini => gemini::roots(),

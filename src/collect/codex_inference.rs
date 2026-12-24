@@ -82,18 +82,26 @@ fn refresh(
     previous: Option<&str>,
     progress: impl FnMut(),
 ) -> Result<(), ScanError> {
+    let signature = |before: &str| {
+        fingerprint(
+            Source::Codex,
+            "inference",
+            &format!(
+                "{}:{}:{}:{before}",
+                owner.map(Owner::signature).unwrap_or_default(),
+                cursor.offset,
+                cursor.guard
+            ),
+        )
+    };
+    if let (Some(previous), Some(checked)) = (previous, entry.verified.get())
+        && previous == signature(checked)
+    {
+        return Ok(());
+    }
     let file = File::open(&entry.path)?;
     let before = stamp(&file)?;
-    let signature = fingerprint(
-        Source::Codex,
-        "inference",
-        &format!(
-            "{}:{}:{}:{before}",
-            owner.map(Owner::signature).unwrap_or_default(),
-            cursor.offset,
-            cursor.guard
-        ),
-    );
+    let signature = signature(&before);
     if previous == Some(&signature) {
         return Ok(());
     }

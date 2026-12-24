@@ -296,6 +296,137 @@ fn gemini_mixed_envelopes_cannot_revise_usage_or_manufacture_cache_misses() {
 }
 
 #[test]
+fn live_watch_releases_read_snapshots_and_rechecks_commits_and_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("在线 日志.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
+    let message = |n| {
+        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
+            .to_string()
+    };
+    db.execute(
+        "INSERT INTO message VALUES ('1','s',1000,2000,?)",
+        [message(10)],
+    )
+    .unwrap();
+    let mut store = Store::open(&dir.path().join("用量.db")).unwrap();
+    let mut watch = None;
+    let mut read = |watch: &mut Option<opencode::WalWatch>, verify_contents| {
+        let mut stats = SourceStats {
+            verify_contents,
+            ..Default::default()
+        };
+        sync_cached(
+            Source::OpenCode,
+            path.to_str().unwrap(),
+            &mut store,
+            &mut stats,
+            watch,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((stats.skipped, stats.io_errors), (0, 0));
+        (stats.changes, report(&store, Source::OpenCode).totals.total)
+    };
+    assert_eq!(read(&mut watch, true), (1, Some(11)));
+    assert_eq!(read(&mut watch, false), (0, Some(11)));
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    db.execute("UPDATE message SET data=?", [message(20)])
+        .unwrap();
+    assert_eq!(read(&mut watch, false), (0, Some(11)));
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(read(&mut watch, false), (1, Some(21)));
+    assert_eq!(
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute("UPDATE message SET data=?", [message(8)])
+        .unwrap();
+    assert_eq!(read(&mut watch, false), (1, Some(9)));
+    assert_eq!(read(&mut watch, true), (0, Some(9)));
+    drop(watch);
+    drop(db);
+    fs::rename(&path, dir.path().join("迁移.db")).unwrap();
+}
+
+#[test]
+fn dual_layout_boundary_and_uncommitted_wal_match_clean_full_verification() {
+    use super::opencode::metrics::PARSED;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("双表 对账.db");
+    let upstream = Connection::open(&path).unwrap();
+    upstream.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
+    let body = |n| {
+        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
+            .to_string()
+    };
+    upstream
+        .execute(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<258)
+        INSERT INTO message SELECT printf('%04d',i),'s',1000,2000,? FROM ids",
+            [body(10)],
+        )
+        .unwrap();
+    // The two physical rows for one message straddle a 256-row boundary.
+    upstream
+        .execute(
+            "INSERT INTO session_message VALUES('0256','s','assistant',1000,2000,?)",
+            [body(10)],
+        )
+        .unwrap();
+    let source = Source::OpenCode;
+    let mut store = Store::open(&dir.path().join("用量.db")).unwrap();
+    let scan = |store: &mut Store, full| {
+        PARSED.set(0);
+        let mut stats = SourceStats {
+            verify_contents: full,
+            ..Default::default()
+        };
+        sync(
+            source,
+            path.to_str().unwrap(),
+            store,
+            &mut stats,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!((stats.skipped, stats.io_errors), (0, 0));
+        let sum = report(store, source).totals;
+        (PARSED.get(), sum.records, sum.total)
+    };
+    assert_eq!(scan(&mut store, true), (259, 258, Some(2838)));
+    assert_eq!(scan(&mut store, false), (0, 258, Some(2838)));
+    upstream.execute_batch("BEGIN IMMEDIATE").unwrap();
+    upstream
+        .execute(
+            "UPDATE session_message SET data=? WHERE id='0256'",
+            [body(20)],
+        )
+        .unwrap();
+    assert_eq!(scan(&mut store, false), (0, 258, Some(2838)));
+    upstream.execute_batch("COMMIT").unwrap();
+    assert_eq!(scan(&mut store, false), (257, 258, Some(2848)));
+    assert_eq!(scan(&mut store, false), (0, 258, Some(2848)));
+    upstream
+        .execute(
+            "UPDATE message SET data=?,time_updated=3000 WHERE id='0256'",
+            [body(5)],
+        )
+        .unwrap();
+    assert_eq!(scan(&mut store, false), (257, 258, Some(2833)));
+    assert_eq!(scan(&mut store, true), (259, 258, Some(2833)));
+    let mut fresh = Store::open(":memory:".as_ref()).unwrap();
+    scan(&mut fresh, true);
+    assert_eq!(report(&store, source), report(&fresh, source));
+}
+
+#[test]
 fn opencode_titles_skip_decoding_but_an_equal_revision_inside_a_live_wal_does_not() {
     use super::opencode::metrics::PARSED;
     let dir = tempfile::tempdir().unwrap();

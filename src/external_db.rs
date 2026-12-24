@@ -20,6 +20,14 @@ impl Deref for ExternalDb {
     }
 }
 
+impl ExternalDb {
+    /// Never retain an immutable handle, an exclusive sharing guard or
+    /// an isolated copy to observe changes in a live source.
+    pub(crate) fn is_shared(&self) -> bool {
+        self._standalone.is_none() && self._isolated.is_none()
+    }
+}
+
 fn companion(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);

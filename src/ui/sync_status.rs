@@ -127,9 +127,10 @@ pub(super) fn footer(
                 );
             if let Some(done) = summary.completion {
                 let label = match done.run.mode {
-                    SyncMode::Manual => "手动同步",
-                    SyncMode::Automatic => "自动同步",
-                    SyncMode::Settings => "重新检查",
+                    SyncMode::Manual => "手动全量校验",
+                    SyncMode::Automatic if done.run.full => "自动全量校验",
+                    SyncMode::Automatic => "增量同步",
+                    SyncMode::Settings => "全量校验",
                 };
                 let time = elapsed_text(done.ended.saturating_duration_since(done.run.started));
                 let _ = write!(text, " · {label}用时 {time} · 更新 {} 条", done.changes);
@@ -253,7 +254,11 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
                 } else if summary.files == 0 {
                     "暂无日志"
                 } else {
-                    "同步完成"
+                    if done.run.full {
+                        "全量校验完成"
+                    } else {
+                        "增量同步完成"
+                    }
                 }
                 .into();
             view.detail =
@@ -266,11 +271,16 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
     view.show = run.mode != SyncMode::Automatic || elapsed >= AUTO_DELAY;
     let time = elapsed_text(elapsed);
     view.button = if elapsed < AUTO_DELAY {
-        "同步中…".into()
+        if run.full {
+            "全量校验中…".into()
+        } else {
+            "增量同步中…".into()
+        }
     } else if elapsed.as_secs() >= 3600 {
         format!("已用 {time}").into()
     } else {
-        format!("同步中 {time}").into()
+        let kind = if run.full { "全量" } else { "增量" };
+        format!("{kind} {time}").into()
     };
     if let Some(previous) = run.previous {
         let mode = if run.mode == SyncMode::Manual {
@@ -278,7 +288,12 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
         } else {
             "自动"
         };
-        view.hint = format!("上次{mode}同步用时 {}", elapsed_text(previous)).into();
+        let kind = if run.full {
+            "全量校验"
+        } else {
+            "增量同步"
+        };
+        view.hint = format!("上次{mode}{kind}用时 {}", elapsed_text(previous)).into();
     }
     let mut description = view.title.to_string();
     if !view.detail.is_empty() {
@@ -352,6 +367,7 @@ mod tests {
         });
         let scan = SyncStatus::Searching(SyncRun {
             mode: SyncMode::Automatic,
+            full: false,
             started: Instant::now(),
             previous: None,
         });
@@ -389,6 +405,7 @@ mod tests {
         let started = Instant::now();
         let run = SyncRun {
             mode: SyncMode::Manual,
+            full: true,
             started,
             previous: Some(Duration::from_secs(7)),
         };
@@ -405,8 +422,8 @@ mod tests {
             },
         };
         let (view, delay) = feedback(&active(4, Some(4)), started + Duration::from_millis(4850));
-        assert_eq!(view.button, "同步中 4 秒");
-        assert_eq!(view.hint, "上次手动同步用时 7 秒");
+        assert_eq!(view.button, "全量 4 秒");
+        assert_eq!(view.hint, "上次手动全量校验用时 7 秒");
         assert_eq!(view.detail, "已更新 15 条");
         assert_eq!(delay, Some(Duration::from_millis(150)));
         assert!(view.has_total);
@@ -417,11 +434,12 @@ mod tests {
             feedback(&active(1, None), started + Duration::from_secs(78))
                 .0
                 .button,
-            "同步中 1:18"
+            "全量 1:18"
         );
         assert_eq!(elapsed_text(Duration::from_secs(3711)), "1:01:51");
         let auto = SyncStatus::Searching(SyncRun {
             mode: SyncMode::Automatic,
+            full: false,
             ..run
         });
         assert!(!feedback(&auto, started + Duration::from_millis(999)).0.show);
@@ -438,6 +456,7 @@ mod tests {
                 completion: Some(SyncCompletion {
                     run: SyncRun {
                         mode,
+                        full: mode != SyncMode::Automatic,
                         started,
                         previous: None,
                     },
@@ -467,7 +486,7 @@ mod tests {
         assert_eq!(delay, Some(RECEIPT));
         assert!(
             footer(&finished, None, &Surface::default(), None)
-                .contains("手动同步用时 不足 1 秒 · 更新 2 条")
+                .contains("手动全量校验用时 不足 1 秒 · 更新 2 条")
         );
         let (view, delay) = feedback(&finished, now + RECEIPT);
         assert!(!view.show && delay.is_none());

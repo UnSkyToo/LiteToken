@@ -74,6 +74,7 @@ enum Event {
     },
     SyncEnd {
         sync: u64,
+        full: bool,
         elapsed_us: u64,
         outcome: &'static str,
         changes: Option<usize>,

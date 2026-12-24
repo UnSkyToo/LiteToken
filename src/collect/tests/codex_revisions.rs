@@ -29,6 +29,42 @@ fn scan(db: &Path, dir: &Path) -> (Totals, u64) {
 }
 
 #[test]
+fn archived_middle_correction_with_unchanged_edges_and_mtime_is_counted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("验收.db");
+    let log = dir.path().join("跨日 归档.jsonl.zst");
+    let filler = (0..3500)
+        .map(|n| format!("{:x}", hash_bytes(n.to_string().as_bytes())))
+        .collect::<String>();
+    let padding = json!({"type":"response_item","payload":{"text":filler}});
+    let start = archive(format!("{}\n{padding}\n", header("archive")).as_bytes());
+    let end = archive(format!("{padding}\n").as_bytes());
+    assert!(start.len() > 1024 && end.len() > 1024);
+    let middle = |n| archive(format!("{}\n", snapshot("archive", "same", n)).as_bytes());
+    let old = middle(99);
+    let n = (10..99).find(|n| middle(*n).len() == old.len()).unwrap();
+    let write_archive =
+        |v: Vec<u8>| fs::write(&log, [start.as_slice(), &v, &end].concat()).unwrap();
+    write_archive(old);
+    let mtime = fs::metadata(&log).unwrap().modified().unwrap();
+    assert_eq!(scan(&db, &log).0.total, Some(99));
+    let guard = || archive_stamp(&File::open(&log).unwrap()).unwrap();
+    let original = guard();
+    write_archive(middle(n));
+    File::options()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(guard(), original);
+    let changed = scan(&db, &log).0;
+    assert_eq!((changed.records, changed.total), (1, Some(n)));
+    assert_eq!(scan(&db, &log).0, changed);
+    assert_eq!(scan(&dir.path().join("fresh.db"), &log).0, changed);
+}
+
+#[test]
 fn interrupted_replay_still_corrects_the_remaining_responses_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("usage.db");

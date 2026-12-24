@@ -49,6 +49,14 @@ pub(super) const DIRECTORIES: &str = "
     AND (session_key IS NULL OR session_key=recovered_session)";
 
 impl Store {
+    pub(crate) fn recovery_version(&self) -> rusqlite::Result<(i64, i64)> {
+        self.connection.query_row(
+            "SELECT database_id,generation FROM report_version WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
     pub(crate) fn codex_scope_exists(&self, id: &str) -> rusqlite::Result<bool> {
         let mut exists=self.connection.prepare_cached(
             "SELECT 1 FROM usage_events WHERE source='codex' AND event_key>?1 AND event_key<?2 LIMIT 1")?;

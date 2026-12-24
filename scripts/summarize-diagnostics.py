@@ -58,6 +58,9 @@ def summarize(folder):
                         outcome = label(row["outcome"], "ok partial no_sources error config_error store_error superseded")
                         counts[f"sync.{outcome}"] += 1
                         observe("sync.ms", row["elapsed_us"], 1000)
+                        if type(row.get("full")) is bool:
+                            kind = "full" if row["full"] else "incremental"
+                            observe(f"sync.{kind}.ms", row["elapsed_us"], 1000)
                     elif event == "source":
                         tool = label(row["source"], "codex claude opencode agy gemini")
                         observe(f"{tool}.ms", row["elapsed_us"], 1000)

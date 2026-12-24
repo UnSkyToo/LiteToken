@@ -78,7 +78,38 @@ pub(super) struct SyncState {
     configured_paths: SourcePaths,
     last_manual_ms: Option<u64>,
     last_automatic_ms: Option<u64>,
+    pub(super) history: SyncHistory,
+    pub(super) codex_recovery: Option<String>,
     pub(super) source_sync: BTreeMap<String, SourceSync>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct SyncReceipt {
+    pub completed_at: i64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct SyncHistory {
+    pub incremental: Option<SyncReceipt>,
+    pub full: Option<SyncReceipt>,
+}
+
+impl SyncHistory {
+    pub fn next_full(&self) -> Option<i64> {
+        self.full?.completed_at.checked_add(24 * 60 * 60)
+    }
+
+    // UTC seconds survive restarts, sleep and local calendar changes.
+    // A future receipt after a clock adjustment must not suppress checks.
+    pub(super) fn until_full(&self, now: i64) -> Duration {
+        match (self.full, self.next_full()) {
+            (Some(last), Some(next)) if last.completed_at <= now && now < next => {
+                Duration::from_secs((next - now) as u64)
+            }
+            _ => Duration::ZERO,
+        }
+    }
 }
 
 impl SyncState {
@@ -133,6 +164,8 @@ impl SyncState {
                 self.source_sync.remove(source.id());
                 self.last_manual_ms = None;
                 self.last_automatic_ms = None;
+                self.history = SyncHistory::default();
+                self.codex_recovery = None;
             }
         }
         self.configured_paths = paths.clone();
@@ -203,6 +236,9 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
         configured_paths: SourcePaths,
         last_manual_ms: Option<u64>,
         last_automatic_ms: Option<u64>,
+        #[serde(default)]
+        history: SyncHistory,
+        codex_recovery: Option<String>,
         source_sync: BTreeMap<String, serde_json::Value>,
     }
     let Some(saved) = fs::read(directory.join(SYNC_STATE_NAME))
@@ -218,6 +254,8 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
         configured_paths: saved.configured_paths,
         last_manual_ms: saved.last_manual_ms,
         last_automatic_ms: saved.last_automatic_ms,
+        history: saved.history,
+        codex_recovery: saved.codex_recovery,
         source_sync: Source::ALL
             .into_iter()
             .filter_map(|source| {

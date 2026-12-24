@@ -8,6 +8,7 @@ export component Sheet inherits Panel {
     in property <string> title;
     in property <string> subtitle;
     in property <bool> take-focus: true;
+    in property <length> content-spacing: 10px;
     callback close(bool);
     background: DesktopStyle.stage;
     border-radius: 14px;
@@ -26,7 +27,7 @@ export component Sheet inherits Panel {
         TouchArea { }
         VerticalLayout {
             padding: 20px;
-            spacing: 10px;
+            spacing: root.content-spacing;
             HorizontalLayout {
                 height: 32px; spacing: 12px;
                 Label { text: root.title; font-size: DesktopStyle.title; font-weight: 600; }

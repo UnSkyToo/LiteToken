@@ -2597,6 +2597,7 @@ fn sync_timer_preserves_filters_chart_footer_and_the_details_button() {
     let started = Instant::now();
     let run = SyncRun {
         mode: SyncMode::Automatic,
+        full: false,
         started,
         previous: Some(Duration::from_secs(77)),
     };
@@ -2713,6 +2714,15 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
     assert_eq!(app.get_settings_page(), SettingsPage::Sources);
     escape(w);
     assert!(!app.get_editor_open() && app.get_sync_details_view().open);
+    app.set_sync_details_view(SyncDetailsView {
+        incremental: "12-21 14:32 · 423 毫秒".into(),
+        full: "12-21 08:15 · 12.7 秒".into(),
+        next_full: "2026-12-22 08:15:03".into(),
+        ..app.get_sync_details_view()
+    });
+    capture_window(w, "sync-history");
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "sync-history-narrow");
 }
 
 #[test]

@@ -144,7 +144,7 @@ export component SyncButton inherits Rectangle {
     action := SyncAction {
         x: 0px; y: 0px; width: 118px;
         text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
-        accessible-description: root.busy ? root.description : "";
+        accessible-description: root.busy ? root.description : "立即同步并全量校验所有数据来源";
         available: !root.busy;
         activate => { root.sync-now(); }
     }

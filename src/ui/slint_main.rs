@@ -422,6 +422,7 @@ pub(super) fn refresh_sync_details() {
             .as_ref()
             .and_then(|details| {
                 let text = sync_details::view(ui, details.tool_index)?;
+                let history = ui.backend.sync_history();
                 Some(SyncDetailsView {
                     open: true,
                     tool_index: details.tool_index as i32,
@@ -431,6 +432,9 @@ pub(super) fn refresh_sync_details() {
                     counts: text.counts.into(),
                     checked: text.checked.into(),
                     last_success: text.last_success.into(),
+                    incremental: sync_details::receipt(history.incremental).into(),
+                    full: sync_details::receipt(history.full).into(),
+                    next_full: sync_details::next_full(history).into(),
                     coverage: text.coverage.into(),
                     date_hint: text.date_hint.into(),
                     paths: text.paths.into(),
@@ -1934,6 +1938,7 @@ mod tests {
             let started = std::time::Instant::now();
             let run = SyncRun {
                 mode: SyncMode::Manual,
+                full: true,
                 started,
                 previous: Some(Duration::from_secs(10)),
             };
@@ -1960,6 +1965,7 @@ mod tests {
                         24,
                         SyncRun {
                             mode: SyncMode::Automatic,
+                            full: false,
                             ..run
                         },
                     ),

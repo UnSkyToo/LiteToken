@@ -49,6 +49,7 @@ pub(crate) fn ids(path: &Path) -> Option<(&str, &str)> {
     .then_some((thread, rollout))
 }
 
+#[derive(Hash)]
 struct Thread {
     path: String,
     directory: String,
@@ -94,6 +95,18 @@ fn bounds(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bounds> {
 }
 
 impl Index {
+    // The projection digests include the unique, complete turns. Sort the
+    // map entries so the proof survives a process restart.
+    pub fn hash_evidence(&self, hash: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.threads.iter().collect::<BTreeMap<_, _>>().hash(hash);
+        self.parents.iter().collect::<BTreeMap<_, _>>().hash(hash);
+        self.projections
+            .iter()
+            .collect::<BTreeMap<_, _>>()
+            .hash(hash);
+    }
+
     pub fn read(
         home: &Path,
         state: &rusqlite::Connection,
@@ -292,13 +305,13 @@ impl Index {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Base {
     thread_id: String,
     end_ordinal_exclusive: u64,
     end_byte_offset: u64,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Meta {
     id: String,
     thread_id: Option<String>,
@@ -312,6 +325,7 @@ struct Meta {
     source: Option<serde_json::Value>,
     timestamp: String,
 }
+#[derive(Clone)]
 pub(crate) struct Header {
     meta: Meta,
     directory: String,
@@ -370,6 +384,27 @@ impl Header {
     }
     pub fn parent(&self) -> Option<&str> {
         self.meta.parent_thread_id.as_deref()
+    }
+
+    pub fn cache_bytes(&self) -> usize {
+        let m = &self.meta;
+        size_of::<Self>()
+            + self.directory.len()
+            + m.id.len()
+            + m.timestamp.len()
+            + m.history_mode.len()
+            + self.base().map_or(0, str::len)
+            + [
+                &m.thread_id,
+                &m.session_id,
+                &m.parent_thread_id,
+                &m.forked_from_id,
+                &self.spawned_by,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>()
     }
 }
 
@@ -438,6 +473,7 @@ struct Window {
     context: bool,
     hints: Vec<Hint>,
 }
+#[derive(serde::Serialize, Deserialize)]
 struct Closed {
     end: u64,
     hints: Vec<Hint>,
@@ -454,6 +490,33 @@ pub(crate) struct Segment {
     mismatched: bool,
     invalid: bool,
 }
+
+// Keep only parsed positions and usage evidence between scans. The source
+// line, unfinished turn and parser state never enter this memory cache.
+pub(crate) struct CachedSegment {
+    pub stamp: String,
+    rows: Vec<u8>,
+    decoded_len: usize,
+    mismatched: bool,
+}
+
+impl CachedSegment {
+    pub fn size(&self) -> usize {
+        size_of::<Self>() + self.rows.capacity() + self.stamp.len()
+    }
+
+    pub fn restore(&self, header: &Header) -> Option<Segment> {
+        let bytes = zstd::bulk::decompress(&self.rows, self.decoded_len).ok()?;
+        let (ends, closed) = serde_json::from_slice(&bytes).ok()?;
+        Some(Segment {
+            ends,
+            closed,
+            mismatched: self.mismatched,
+            ..Segment::new(header.clone())
+        })
+    }
+}
+
 impl Segment {
     pub fn new(header: Header) -> Self {
         Self {
@@ -475,7 +538,6 @@ impl Segment {
     // This signature gates reuse of parsed rows only. The retained ranges,
     // registration, spawn edges and conflicting paths are checked every time.
     pub fn signature(
-        &self,
         index: &Index,
         file: &str,
         cursor: &crate::domain::Cursor,
@@ -494,7 +556,8 @@ impl Segment {
         Some(format!("{:032x}", hash.finish128().as_u128()))
     }
 
-    pub fn cache_bytes(&mut self) -> usize {
+    pub fn pack(&mut self) -> Option<CachedSegment> {
+        let stamp = self.stamp.take()?;
         self.window = None;
         let mut size = self.ends.capacity() * size_of::<u64>()
             + self.closed.capacity() * size_of::<Closed>()
@@ -511,7 +574,18 @@ impl Segment {
                         .map_or(0, |r| r.thread.len() + r.id.as_ref().map_or(0, String::len));
             }
         }
-        size
+        if size > 8 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&(&self.ends, &self.closed)).ok()?;
+        let mut rows = zstd::bulk::compress(&bytes, 1).ok()?;
+        rows.shrink_to_fit();
+        Some(CachedSegment {
+            stamp,
+            rows,
+            decoded_len: bytes.len(),
+            mismatched: self.mismatched,
+        })
     }
 
     pub fn observe(

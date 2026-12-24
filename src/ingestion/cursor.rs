@@ -21,6 +21,9 @@ impl Fingerprint {
 pub(crate) struct Verified {
     pub offset: u64,
     pub prefix: Option<Fingerprint>,
+    /// Digest of the compressed input whose frames were fully decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<Fingerprint>,
     pub change: Option<String>,
     // A rewrite can take several commits. A resumed suffix still has to
     // reconcile each response with its original physical slot.
@@ -41,7 +44,11 @@ impl Verified {
         (saved.offset == cursor.offset
             && saved.prefix.map_or_else(
                 || !saved.replay && cursor.guard.starts_with("zstd:complete:"),
-                |p| !cursor.guard.starts_with("zstd:") && p.length() == cursor.offset,
+                |p| {
+                    saved.archive.is_none()
+                        && !cursor.guard.starts_with("zstd:")
+                        && p.length() == cursor.offset
+                },
             ))
         .then_some(saved)
     }

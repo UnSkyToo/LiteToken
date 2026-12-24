@@ -1,11 +1,14 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
+
+use siphasher::sip128::{Hasher128, SipHasher24};
+use std::hash::{Hash, Hasher};
 
 use super::{
     BATCH_BYTES, BATCH_EVENTS, Batch, Format, ScanError, SourceStats, archive_stamp,
@@ -90,9 +93,12 @@ pub(super) fn sync(
     configured: &str,
     store: &mut Store,
     stats: &mut SourceStats,
+    watch: &mut Option<WalWatch>,
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
     let roots = roots(configured);
+    let mut active = watch.take();
+    let mut seen_db = false;
     stats.record_roots(&roots);
     for root in roots {
         let Some(info) = metadata(&root, stats) else {
@@ -110,7 +116,8 @@ pub(super) fn sync(
                     progress,
                 )?;
             } else {
-                import_database(&root, store, stats, progress)?;
+                import_database(&root, store, stats, &mut active, progress)?;
+                seen_db = true;
             }
         } else if info.is_dir() {
             let Ok(databases) = databases(&root, stats) else {
@@ -135,11 +142,15 @@ pub(super) fn sync(
                 visit_directory(&messages, stats, &mut discover)?;
             }
             for path in databases {
-                import_database(&path, store, stats, progress)?;
+                import_database(&path, store, stats, &mut active, progress)?;
+                seen_db = true;
             }
         }
     }
     stats.conflicts = store.opencode_conflicts()?;
+    if seen_db && stats.io_errors == 0 && stats.skipped == 0 {
+        *watch = active;
+    }
     Ok(())
 }
 
@@ -147,10 +158,39 @@ fn import_database(
     path: &Path,
     store: &mut Store,
     stats: &mut SourceStats,
+    watch: &mut Option<WalWatch>,
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
     stats.files += 1;
-    complete_file_result(scan_database(path, store, stats, progress), stats)
+    complete_file_result(scan_database(path, store, stats, watch, progress), stats)
+}
+
+// data_version is comparable only on the same connection. Keep at most
+// one read-only connection to an already live WAL, with no open transaction.
+// The version catches commits of previously uncommitted WAL pages. File
+// stamps separately invalidate replacements and non-SQLite writes.
+pub(in crate::collect) struct WalWatch {
+    db: crate::external_db::ExternalDb,
+    key: String,
+    identity: String,
+    version: i64,
+}
+
+fn wal_identity(path: &Path) -> Option<String> {
+    let sidecar = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        File::open(name).ok()
+    };
+    let shm = super::file_id(&sidecar("-shm")?)?;
+    let wal = super::change_stamp(&sidecar("-wal")?)?;
+    let base = super::change_stamp(&File::open(path).ok()?)?;
+    Some(format!("{shm}:{wal}:{base}"))
+}
+
+fn version(db: &Connection) -> Option<i64> {
+    db.query_row("PRAGMA main.data_version", [], |r| r.get(0))
+        .ok()
 }
 
 fn database_stamp(path: &Path) -> std::io::Result<String> {
@@ -320,6 +360,53 @@ fn non_usage_message(reader: impl Read, length: u64) -> bool {
         && value.cost.is_none()
 }
 
+// Only a completely parsed, non-billable user message can authorize reuse.
+// A WAL snapshot can change without changing the source timestamps, so
+// always check the actual bytes, including the middle of very large rows.
+fn verified_non_usage(
+    mut blob: rusqlite::blob::Blob<'_>,
+    proof: &mut super::MessageProof,
+    prior: Option<&super::MessageProof>,
+) -> bool {
+    let length = blob.len() as u64;
+    if length > MAX_INSPECTION_BYTES {
+        return false;
+    }
+    let digest = if proof.blocks.len() < super::MAX_BLOCKS {
+        let mut hash = SipHasher24::new();
+        hash.write(b"opencode-non-usage");
+        let mut buf = [0; super::super::READ_BUFFER];
+        loop {
+            match blob.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hash.write(&buf[..n]),
+                Err(_) => return false,
+            }
+        }
+        let digest = format!("{:032x}", hash.finish128().as_u128());
+        if prior.and_then(|p| p.blocks.get(proof.blocks.len())) == Some(&digest) {
+            proof.blocks.push(digest);
+            return true;
+        }
+        if blob.rewind().is_err() {
+            return false;
+        }
+        Some(digest)
+    } else {
+        None
+    };
+    if !non_usage_message(
+        BufReader::with_capacity(super::super::READ_BUFFER, blob),
+        length,
+    ) {
+        return false;
+    }
+    if let Some(digest) = digest {
+        proof.blocks.push(digest);
+    }
+    true
+}
+
 // A database stamp includes changes to titles and unrelated tables. Check
 // ordered blocks from the same read snapshot, including *all* bytes used by
 // the parser. time_updated is not a reliable revision or high-water mark.
@@ -395,15 +482,28 @@ fn scan_database(
     path: &Path,
     store: &mut Store,
     stats: &mut SourceStats,
+    watch: &mut Option<WalWatch>,
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
     let stamp = database_stamp(path)?;
     let key = file_key(Source::OpenCode, path);
     let saved = store.cursor(&key)?;
+    let identity = wal_identity(path);
+    if let Some(old) = watch.take()
+        && !stats.verify_contents
+        && old.key == key
+        && saved.as_ref().is_some_and(|s| s.guard == stamp)
+        && identity.as_ref() == Some(&old.identity)
+        && version(&old.db) == Some(old.version)
+        && wal_identity(path) == identity
+    {
+        *watch = Some(old);
+        return Ok(());
+    }
     let before = marker(path);
     let prior = saved
         .as_ref()
-        .filter(|cursor| cursor.guard.starts_with("sqlite:"))
+        .filter(|cursor| !stats.verify_contents && cursor.guard.starts_with("sqlite:"))
         .and_then(super::MessageProof::read);
     if !stats.verify_contents
         && saved.as_ref().is_some_and(|c| c.guard == stamp)
@@ -422,13 +522,9 @@ fn scan_database(
         table(&connection, "message").map_err(source_error)?,
         table(&connection, "session_message").map_err(source_error)?,
     );
-    // Dual layouts must be merged by logical message before comparing
-    // revisions. Keep their original full stream and all unknown schemas.
-    let selective = match layouts {
-        (true, false) => stable_order(&connection, "message"),
-        (false, true) => stable_order(&connection, "session_message"),
-        _ => false,
-    };
+    let snapshot = identity.as_ref().and_then(|_| version(&connection));
+    let selective = (!layouts.0 || stable_order(&connection, "message"))
+        && (!layouts.1 || stable_order(&connection, "session_message"));
     let query = match layouts {
         (true, true) => {
             format!(
@@ -454,35 +550,48 @@ fn scan_database(
     let mut proof = super::MessageProof::default();
     let skipped_before = stats.skipped;
     {
-        use siphasher::sip128::{Hasher128, SipHasher24};
-        use std::hash::Hash;
         let mut statement = connection.prepare(&query).map_err(source_error)?;
         let mut rows = statement
             .query([MAX_MESSAGE_BYTES as i64])
             .map_err(source_error)?;
-        let mut block = Vec::with_capacity(256);
+        let mut block: Vec<Input> = Vec::with_capacity(257);
+        let mut carry = None;
         loop {
             let mut bytes = 0;
-            while block.len() < 256 && bytes < BATCH_BYTES as usize {
-                let Some(row) = rows.next().map_err(source_error)? else {
+            loop {
+                let full = block.len() >= 256 || bytes >= BATCH_BYTES as usize;
+                if full && !(selective && layouts == (true, true)) {
                     break;
-                };
-                let Ok(item) = Input::read(row) else {
-                    if let Ok(rowid) = row.get::<_, i64>(7)
-                        && let Ok(blob) =
-                            connection.blob_open("main", "message", "data", rowid, true)
-                    {
-                        let length = blob.len() as u64;
-                        if non_usage_message(
-                            BufReader::with_capacity(super::super::READ_BUFFER, blob),
-                            length,
-                        ) {
+                }
+                let item = if let Some(next) = carry.take() {
+                    next
+                } else {
+                    let Some(row) = rows.next().map_err(source_error)? else {
+                        break;
+                    };
+                    let Ok(item) = Input::read(row) else {
+                        if let Ok(rowid) = row.get::<_, i64>(7)
+                            && let Ok(blob) =
+                                connection.blob_open("main", "message", "data", rowid, true)
+                            && verified_non_usage(blob, &mut proof, prior.as_ref())
+                        {
                             continue;
                         }
-                    }
-                    stats.skipped += 1;
-                    continue;
+                        stats.skipped += 1;
+                        continue;
+                    };
+                    item
                 };
+                // Never split a V1/V2 pair between a skipped block and
+                // one being replayed. Both layouts have unique text IDs.
+                if full
+                    && !block
+                        .last()
+                        .is_some_and(|prev| prev.id == item.id && prev.session == item.session)
+                {
+                    carry = Some(item);
+                    break;
+                }
                 bytes += item.id.len()
                     + item.session.len()
                     + item.data.len()
@@ -492,8 +601,10 @@ fn scan_database(
             if block.is_empty() {
                 break;
             }
-            if selective && proof.blocks.len() < super::MAX_BLOCKS {
+            let tracked = selective && proof.blocks.len() < super::MAX_BLOCKS;
+            if tracked {
                 let mut hash = SipHasher24::new();
+                layouts.hash(&mut hash);
                 block.hash(&mut hash);
                 let digest = format!("{:032x}", hash.finish128().as_u128());
                 let unchanged = prior
@@ -511,7 +622,7 @@ fn scan_database(
                 #[cfg(test)]
                 metrics::PARSED.set(metrics::PARSED.get() + 1);
                 let Ok(parsed) = item.parse() else {
-                    if let Some(key) = proof.blocks.last_mut() {
+                    if tracked && let Some(key) = proof.blocks.last_mut() {
                         key.clear();
                     }
                     stats.skipped += 1;
@@ -544,7 +655,6 @@ fn scan_database(
         }
     }
     connection.execute_batch("COMMIT").map_err(source_error)?;
-    drop(connection);
     if let Some(ready) = pending {
         events.push(ready);
     }
@@ -561,12 +671,29 @@ fn scan_database(
     } else {
         None
     };
-    if cursor.is_some() && events.is_empty() && saved == cursor {
-        return Ok(());
-    }
-    if cursor.is_some() || !events.is_empty() {
-        stats.changes += flush(store, &cursor.unwrap_or_default(), &events)?;
+    if !events.is_empty() || (cursor.is_some() && saved != cursor) {
+        stats.changes += flush(
+            store,
+            cursor.as_ref().unwrap_or(&Cursor::default()),
+            &events,
+        )?;
         progress(stats);
+    }
+    if cursor.is_some()
+        && stats.skipped == skipped_before
+        && connection.is_shared()
+        && connection.is_autocommit()
+        && let (Some(identity), Some(snapshot)) = (identity, snapshot)
+        && version(&connection) == Some(snapshot)
+        && wal_identity(path).as_ref() == Some(&identity)
+    {
+        let _ = connection.release_memory();
+        *watch = Some(WalWatch {
+            db: connection,
+            key,
+            identity,
+            version: snapshot,
+        });
     }
     Ok(())
 }

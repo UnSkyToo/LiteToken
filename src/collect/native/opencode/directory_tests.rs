@@ -22,7 +22,14 @@ fn message(cwd: &str) -> Value {
 
 fn scan(path: &Path, store: &mut Store) -> SourceStats {
     let mut stats = SourceStats::default();
-    sync(path.to_str().unwrap(), store, &mut stats, &mut |_| {}).unwrap();
+    sync(
+        path.to_str().unwrap(),
+        store,
+        &mut stats,
+        &mut None,
+        &mut |_| {},
+    )
+    .unwrap();
     assert_eq!(stats.io_errors, 0);
     stats
 }

@@ -11,7 +11,7 @@ fn stamp() -> i64 {
         .timestamp()
 }
 
-fn cached(f: &mut Fixture, cache: &mut LineageCache) {
+fn cached(f: &mut Fixture, cache: &mut SyncCache) {
     let stats = synchronize_cached(&mut f.store, &f.paths, false, cache, |_, _| {}).unwrap();
     assert_eq!(stats[1].io_errors, 0);
 }
@@ -111,7 +111,7 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
     f.sync();
     assert_eq!(f.load(directories()).inferred.records, 0);
     writeln!(fs::OpenOptions::new().append(true).open(&p).unwrap()).unwrap();
-    let mut cache = LineageCache::default();
+    let mut cache = SyncCache::default();
     cached(&mut f, &mut cache);
     let full = f.load(directories());
     assert_eq!((full.matched.records, full.matched.total), (2, Some(12)));
@@ -156,9 +156,18 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
     cached(&mut f, &mut cache);
     assert_eq!(old, version());
     assert_eq!(f.load(directories()).inferred, full.matched);
+    // Restart with only the opaque receipt. A changed history index below
+    // must invalidate it even if none of the rollout files changed.
+    let mut restarted = SyncCache::default();
+    restarted.lineage.receipt.clone_from(&cache.lineage.receipt);
+    cached(&mut f, &mut restarted);
+    assert_eq!(f.load(directories()).inferred, full.matched);
+    if cache.lineage.receipt.is_some() {
+        assert!(restarted.lineage.segments.is_empty());
+    }
     db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset+1")
         .unwrap();
-    cached(&mut f, &mut cache);
+    cached(&mut f, &mut restarted);
     assert_eq!(f.load(directories()).inferred.records, 0);
     db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset-1")
         .unwrap();
@@ -194,7 +203,7 @@ fn changing_an_index_or_losing_a_source_invalidates_warm_hints() {
     let path = register(&f, S, R);
     fs::write(&path, lines(&rows)).unwrap();
     project(&db, R, &rows, Some(1));
-    let mut cache = LineageCache::default();
+    let mut cache = SyncCache::default();
     cached(&mut f, &mut cache);
     let full = f.load(directories());
     assert_eq!(full.identified.total, Some(5));
@@ -525,7 +534,7 @@ fn unrelated_history_does_not_materialize_projections_or_gaps() {
         if discovered {
             fs::write(register(&f, S, S), lines(&[header(S, 0)])).unwrap();
         }
-        let mut cache = LineageCache::default();
+        let mut cache = SyncCache::default();
         cached(&mut f, &mut cache);
         let timer = std::time::Instant::now();
         cached(&mut f, &mut cache);
@@ -533,6 +542,6 @@ fn unrelated_history_does_not_materialize_projections_or_gaps() {
             "codex gaps=250000 unrelated_turns=200000 discovered={discovered} unchanged(us)={}",
             timer.elapsed().as_micros()
         );
-        assert!(cache.is_empty());
+        assert!(cache.lineage.segments.is_empty());
     }
 }

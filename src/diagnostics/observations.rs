@@ -17,10 +17,11 @@ static RUN: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Sync {
     id: u64,
     start: Instant,
+    full: bool,
 }
 
 impl Sync {
-    pub(crate) fn begin(mode: SyncMode) -> Self {
+    pub(crate) fn begin(mode: SyncMode, full: bool) -> Self {
         REBUILT.set(None);
         let id = RUN.fetch_add(1, Relaxed) + 1;
         let mode = match mode {
@@ -31,6 +32,7 @@ impl Sync {
         send(Event::SyncStart { sync: id, mode });
         Self {
             id,
+            full,
             start: Instant::now(),
         }
     }
@@ -47,6 +49,7 @@ impl Sync {
     pub(crate) fn end(self, outcome: &'static str, changes: Option<usize>) {
         send(Event::SyncEnd {
             sync: self.id,
+            full: self.full,
             elapsed_us: micros(self.start),
             outcome,
             changes,

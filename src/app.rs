@@ -24,7 +24,7 @@ use sync::{SyncRequests, SyncWorker};
 pub use crate::collect::SyncStep;
 pub use crate::collect::titles::{LabelReceipt, Labels};
 pub use data::DataJob;
-pub use settings::{SourceSync, Theme};
+pub use settings::{SourceSync, SyncHistory, SyncReceipt, Theme};
 pub use sync::{SyncCompletion, SyncMode, SyncRun, SyncStatus, SyncSummary};
 
 const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -240,6 +240,10 @@ impl Backend {
             settings.preferences.paths.get(source).to_owned(),
             settings.sync.source_sync.get(source.id()).cloned(),
         )
+    }
+
+    pub fn sync_history(&self) -> SyncHistory {
+        self.settings.lock().unwrap().sync.history
     }
 
     pub fn set_paths(&self, paths: SourcePaths) {

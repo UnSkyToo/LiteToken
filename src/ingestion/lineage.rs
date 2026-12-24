@@ -14,7 +14,7 @@ impl Gaps {
             .is_none_or(|d| d == dir)
     }
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Hint {
     pub event: UsageEvent,
     pub session: String,
