@@ -1,15 +1,17 @@
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 
+export component AppIcon inherits Image {
+    width: 24px;
+    height: self.width;
+    source: self.width <= 20phx ? @image-url("LiteToken-20.png")
+        : self.width <= 24phx ? @image-url("LiteToken-24.png")
+        : @image-url("LiteToken-96.png");
+    colorize: Appearance.high-contrast ? Appearance.ink : transparent;
+}
+
 export component Wordmark inherits Rectangle {
     width: 114px;
-    for step[i] in [0.46, 0.72, 1.0] : Rectangle {
-        x: i * 8px;
-        y: parent.height / 2 + 10px - self.height;
-        width: 6px;
-        height: 21px * step;
-        border-radius: 2px;
-        background: Appearance.high-contrast ? Appearance.ink : Appearance.bar.with-alpha(step);
-    }
+    AppIcon { x: 0px; y: (parent.height - self.height) / 2; }
     Label {
         x: 31px; width: parent.width - self.x;
         text: "LiteToken"; font-family: "Segoe UI"; font-size: 18px; font-weight: 600;

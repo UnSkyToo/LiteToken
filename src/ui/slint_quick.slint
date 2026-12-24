@@ -1,4 +1,4 @@
-import { PressTarget, SyncGlyph, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { AppIcon, PressTarget, SyncGlyph, ToolAction, ToolButton } from "slint_dashboard.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 
@@ -243,12 +243,9 @@ export component QuickPanel inherits Window {
 
     header := Rectangle {
         x: 0px; y: 0px; height: root.tight ? 38px : 48px;
-        for alpha[i] in [0.5, 0.78, 1.0] : Rectangle {
-            x: root.inset + 3px + i * 6.5px;
-            y: parent.height / 2 + 8px - self.height;
-            width: 4.7px; height: 8px + i * 4.5px;
-            border-radius: 1.7px;
-            background: Appearance.high-contrast ? Appearance.ink : Appearance.bar.with-alpha(alpha);
+        AppIcon {
+            x: root.inset + 2px; y: (parent.height - self.height) / 2;
+            width: 20px;
         }
         Label {
             x: root.inset + 29px; width: 86px;

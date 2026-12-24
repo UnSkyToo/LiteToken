@@ -2473,16 +2473,27 @@ mod tests {
             for appearance in [overview.global::<Appearance>(), tray.global::<Appearance>()] {
                 appearance.set_dark(dark);
                 appearance.set_palette_index(theme.index());
+                assert_eq!(
+                    appearance.get_bar(),
+                    Color::from_rgb_u8(bar.0, bar.1, bar.2)
+                );
             }
-            for window in [overview.window(), tray.window()] {
+            // Sample the selected overview bar and the unselected tray bar directly.
+            // The neutral theme uses a separate shade for unselected bars.
+            let tray_bar = match (theme, dark) {
+                (Theme::NeutralBlue, false) => (91, 146, 237),
+                (Theme::NeutralBlue, true) => (135, 176, 252),
+                _ => bar,
+            };
+            for (window, x, y, expected) in [
+                (overview.window(), 682, 350, bar),
+                (tray.window(), 197, 356, tray_bar),
+            ] {
                 let pixels = window.take_snapshot().unwrap();
-                for (r, g, b) in [canvas, bar] {
-                    assert!(
-                        pixels
-                            .as_slice()
-                            .iter()
-                            .any(|pixel| (pixel.r, pixel.g, pixel.b, pixel.a) == (r, g, b, 255))
-                    );
+                for (index, (r, g, b)) in [(0, canvas), (y * pixels.width() as usize + x, expected)]
+                {
+                    let pixel = pixels.as_slice()[index];
+                    assert_eq!((pixel.r, pixel.g, pixel.b, pixel.a), (r, g, b, 255));
                 }
             }
         }

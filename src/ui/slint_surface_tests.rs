@@ -1614,6 +1614,68 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
 }
 
 #[test]
+fn about_tray_and_startup_use_the_app_icon_across_themes() {
+    let main = app(950, 610);
+    main.set_settings_page(SettingsPage::About);
+    main.invoke_open_editor(true);
+    let tray = QuickPanel::new().unwrap();
+    tray.window().set_size(PhysicalSize::new(344, 460));
+    let startup = StartupError::new().unwrap();
+    startup.window().set_size(PhysicalSize::new(460, 226));
+
+    // Sample the opaque middle of each bar in the frame extracted from LiteToken.ico.
+    let icon = slint::Image::load_from_data(
+        include_bytes!(concat!(env!("OUT_DIR"), "/LiteToken-24.png")),
+        Some("png"),
+    )
+    .unwrap()
+    .to_rgba8()
+    .unwrap();
+    let colors = [4, 12, 19].map(|x| icon.as_slice()[18 * 24 + x]);
+    // Probe the three bars in each header, away from rounded edges and chart colors.
+    for (window, appearance, xs, y) in [
+        (
+            main.window(),
+            main.global::<Appearance>(),
+            [236, 244, 251],
+            154,
+        ),
+        (tray.window(), tray.global::<Appearance>(), [19, 26, 32], 29),
+        (
+            startup.window(),
+            startup.global::<Appearance>(),
+            [24, 32, 39],
+            40,
+        ),
+    ] {
+        let size = window.size();
+        let sample = || {
+            let frame = window.take_snapshot().unwrap();
+            let px = |v: u32| (v as f32 * window.scale_factor()) as usize;
+            xs.map(|x| frame.as_slice()[px(y) * frame.width() as usize + px(x)])
+        };
+        for (dark, palette, scale_factor) in [(false, 0, 1.), (true, 1, 1.5), (false, 2, 2.)] {
+            window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+            window.set_size(PhysicalSize::new(
+                (size.width as f32 * scale_factor) as u32,
+                (size.height as f32 * scale_factor) as u32,
+            ));
+            appearance.set_dark(dark);
+            appearance.set_palette_index(palette);
+            assert_eq!(sample(), colors, "{size:?} at {scale_factor}x");
+        }
+        appearance.set_system_palette(SystemPalette {
+            ink: Color::from_rgb_u8(255, 255, 0),
+            ..Default::default()
+        });
+        appearance.set_high_contrast(true);
+        for p in sample() {
+            assert_eq!((p.r, p.g, p.b), (255, 255, 0));
+        }
+    }
+}
+
+#[test]
 fn record_and_about_close_without_losing_details() {
     let app = app(950, 610);
     let w = app.window();
