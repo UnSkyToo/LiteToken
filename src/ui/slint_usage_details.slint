@@ -322,12 +322,12 @@ export component UsageDetailsPanel inherits Rectangle {
                     ActionButton { text: "重新加载明细"; width: 118px; activate => { root.retry(); } }
                 }
                 HorizontalLayout {
-                    visible: !root.data.failed || root.loading;
+                    // Keep the footer slot, but show the page and its actions together.
+                    visible: root.loading ? root.data.rows.length > 0 : !root.data.failed;
                     spacing: 10px;
                     Caption {
                         width: 146px;
-                        text: root.loading && root.data.rows.length == 0 ? "" :
-                            root.data.page + "  ·  本页 " + root.data.rows.length + " 条";
+                        text: root.data.page + "  ·  本页 " + root.data.rows.length + " 条";
                     }
                     summary-link := PressTarget {
                         width: 92px; available: !root.loading && !root.data.failed;
@@ -346,7 +346,7 @@ export component UsageDetailsPanel inherits Rectangle {
                     }
                     Pager {
                         horizontal-stretch: 1; context: "明细";
-                        notice: root.loading ? (root.data.rows.length > 0 ? "正在更新…" : "") : root.data.notice;
+                        notice: root.loading ? "正在更新…" : root.data.notice;
                         can-previous: root.data.can-previous; can-next: root.data.can-next; busy: root.loading;
                         step(direction) => { root.page-step(direction); }
                     }

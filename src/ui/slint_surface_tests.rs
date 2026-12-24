@@ -1441,6 +1441,54 @@ fn refresh_messages_stay_out_of_the_table_and_only_appear_once() {
 }
 
 #[test]
+fn detail_footer_waits_for_a_result_but_keeps_a_completed_empty_summary() {
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let mut report = ui.get_data();
+    report.busy = true;
+    ui.set_data(report.clone());
+    let opened = Rc::new(Cell::new(false));
+    let out = opened.clone();
+    ui.on_show_usage_summary(move |open| out.set(open));
+    let mut page = details();
+    page.rows = Default::default();
+    page.can_next = false;
+    page.pending = true;
+    page.notice = "用量正在变化，同步完成后会刷新首页。".into();
+    ui.set_usage_details(page.clone());
+    let footer_visible = || {
+        let frame = w.take_snapshot().unwrap();
+        let pixels = frame.as_slice();
+        let start = ((frame.height() - 44) * frame.width()) as usize;
+        pixels[start..].iter().any(|p| *p != pixels[start])
+    };
+    capture_window(w, "detail-waiting-for-sync");
+    assert!(!footer_visible());
+    press(w, 210., 572.);
+    assert!(!opened.get());
+
+    page.pending = false;
+    page.notice = "".into();
+    report.pending = true;
+    ui.set_data(report.clone());
+    ui.set_usage_details(page);
+    assert!(!footer_visible());
+    report.pending = false;
+    ui.set_data(report);
+    assert!(footer_visible());
+    press(w, 210., 572.);
+    assert!(opened.replace(false));
+
+    // Paging can keep the previous rows on screen while the next page loads.
+    let mut next = details();
+    next.pending = true;
+    ui.set_usage_details(next);
+    assert!(footer_visible());
+    press(w, 210., 572.);
+    assert!(!opened.get());
+}
+
+#[test]
 fn detail_notices_counts_and_page_numbers_keep_action_targets_in_place() {
     let ui = app(1000, 600);
     let w = ui.window();
