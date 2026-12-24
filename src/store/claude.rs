@@ -82,9 +82,19 @@ impl Observation {
                 copy.attribution = Attribution::default();
                 copy.timestamp = i64::MAX;
                 copy.model = None;
-                // Individual zero components can complete a fragment, but
-                // a placeholder total must not mask the live input + output.
-                copy.usage.total = None;
+                // A full zero placeholder in another log cannot prove a
+                // missing read or complete the live copy's token counts.
+                // Keep isolated zero fragments and the original observation
+                // on disk so a later append in that file can complete it.
+                let raw = copy.usage;
+                if [raw.input, raw.output, raw.cache_read, raw.cache_write]
+                    .into_iter()
+                    .all(|n| n == Some(0))
+                {
+                    copy.usage = Tokens::default();
+                } else {
+                    copy.usage.total = None;
+                }
             }
         }
         self.merge(other);

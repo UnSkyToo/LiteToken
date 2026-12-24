@@ -668,6 +668,24 @@ fn fill_cards(view: &mut AnalysisView, result: &Analysis, in_directory: bool) {
     }
 }
 
+fn inference_controls(view: &mut AnalysisView, source: Option<&str>, pending: Option<i64>) {
+    if !view.directory || view.reviewing {
+        return;
+    }
+    // Workspace links also honor "confirmed only". Manual confirmation
+    // and the two agent rules apply exclusively to Codex.
+    let codex = source.is_none_or(|s| s == "codex");
+    view.can_infer = codex || matches!(source, Some("gemini" | "agy"));
+    // Retain the disabled controls while the count loads. Otherwise the
+    // inference checkboxes change position as each new page arrives.
+    if codex {
+        view.review_button = match pending {
+            Some(count) if count > 0 => format!("人工确认 ({count})").into(),
+            _ => "人工确认".into(),
+        };
+    }
+}
+
 pub(super) fn view(ui: &Ui) -> AnalysisView {
     let Some(state) = ui.analysis.as_ref() else {
         return AnalysisView::default();
@@ -681,14 +699,10 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         .report
         .as_ref()
         .map(|shown| state.query(&shown.query));
-    let codex = scope
-        .as_ref()
-        .is_some_and(|q| q.source.as_deref().is_none_or(|s| s == "codex"));
     let mut view = AnalysisView {
         open: true,
         filtered: state.filter.is_some(),
         directory,
-        can_infer: directory && codex && !choice.review,
         reviewing: choice.review,
         deciding: state.selected_review.is_some(),
         include_inferred: !choice.confirmed_only,
@@ -707,6 +721,11 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         view.parent_title = "人工确认工作目录".into()
     }
     if let Some(q) = scope {
+        inference_controls(
+            &mut view,
+            q.source.as_deref(),
+            state.result.as_ref().map(|r| r.pending_reviews),
+        );
         view.scope = format!(
             "{}  ·  {}  ·  {}",
             date_text((q.start, q.end)),
@@ -766,11 +785,6 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     if choice.review {
         return review_view(view, state, result);
     }
-    view.review_button = if result.pending_reviews > 0 {
-        format!("人工确认 ({})", result.pending_reviews).into()
-    } else {
-        "人工确认".into()
-    };
     fill_cards(&mut view, result, in_directory);
     if directory || in_directory {
         let (first, second) = directory_summary(result, choice.cost);
@@ -845,6 +859,37 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_only_filters_can_disable_inference_without_codex_actions() {
+        for (source, can_infer, codex) in [
+            (None, true, true),
+            (Some("codex"), true, true),
+            (Some("gemini"), true, false),
+            (Some("agy"), true, false),
+            (Some("opencode"), false, false),
+            (Some("claude"), false, false),
+        ] {
+            for (directory, reviewing) in [(true, false), (false, false), (true, true)] {
+                let mut view = AnalysisView {
+                    directory,
+                    reviewing,
+                    ..Default::default()
+                };
+                inference_controls(&mut view, source, None);
+                assert_eq!(
+                    !view.review_button.is_empty(),
+                    directory && !reviewing && codex
+                );
+                inference_controls(&mut view, source, Some(2));
+                assert_eq!(view.can_infer, directory && !reviewing && can_infer);
+                assert_eq!(
+                    !view.review_button.is_empty(),
+                    directory && !reviewing && codex
+                );
+            }
+        }
+    }
 
     #[test]
     fn retrying_the_same_snapshot_clears_transient_feedback() {

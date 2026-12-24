@@ -9,6 +9,7 @@ param(
     [ValidateRange(0, 600)][int]$SettleSeconds = 32,
     [ValidateRange(1, 3600)][int]$SyncTimeoutSeconds = 300,
     [switch]$ExerciseDesktop,
+    [switch]$IncludeSamples,
     [ValidateSet('1', '1.5', '2')][string]$TestScale
 )
 
@@ -136,27 +137,42 @@ public static class LiteTokenProbe {
 '@
 }
 
-function Wait-ProbeState([string]$Description, [scriptblock]$Ready, [int]$Timeout = 15) {
+function Wait-ProbeState([string]$Description, [scriptblock]$Ready, [int]$Timeout = 15, [int]$PollMs = 50) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         if ($child.HasExited) { throw "LiteToken exited while waiting for $Description." }
         if (& $Ready) { return }
-        Start-Sleep -Milliseconds 50
+        Start-Sleep -Milliseconds $PollMs
     } while ($clock.Elapsed.TotalSeconds -lt $Timeout)
     throw "Timed out waiting for $Description (PID $($child.Id))."
 }
 
-function Measure-IdleUsage {
+function Measure-IdleUsage([string]$Phase, [int]$Count = $Seconds) {
     $child.Refresh()
     $startCpu = $child.TotalProcessorTime
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $maxBytes = 0L
     $maxPrivate = 0L
-    for ($i = 0; $i -lt $Seconds; $i++) {
+    $lastCpu = $startCpu
+    $lastTime = 0.0
+    for ($i = 0; $i -lt $Count; $i++) {
         if ($child.WaitForExit(1000)) { throw 'LiteToken exited while sampling.' }
         $child.Refresh()
         $maxBytes = [Math]::Max($maxBytes, $child.WorkingSet64)
         $maxPrivate = [Math]::Max($maxPrivate, $child.PrivateMemorySize64)
+        if ($IncludeSamples) {
+            $now = $clock.Elapsed.TotalSeconds
+            $cpu = $child.TotalProcessorTime
+            $samples.Add([pscustomobject]@{
+                Phase = $Phase
+                SecondsSinceStart = [Math]::Round($timer.Elapsed.TotalSeconds, 3)
+                WorkingSetMiB = [Math]::Round($child.WorkingSet64 / 1MB, 3)
+                PrivateCommitMiB = [Math]::Round($child.PrivateMemorySize64 / 1MB, 3)
+                SingleCoreCpuPercent = [Math]::Round(100 * ($cpu - $lastCpu).TotalSeconds / ($now - $lastTime), 4)
+            })
+            $lastTime = $now
+            $lastCpu = $cpu
+        }
     }
     $cpu = ($child.TotalProcessorTime - $startCpu).TotalSeconds
     [pscustomobject]@{
@@ -167,6 +183,13 @@ function Measure-IdleUsage {
     }
 }
 
+function Wait-TraySettle([int]$Count) {
+    if ($Count -le 0) { return }
+    if ($IncludeSamples) { $null = Measure-IdleUsage 'AfterClose' $Count }
+    else { Start-Sleep -Seconds $Count }
+}
+
+$samples = [Collections.Generic.List[object]]::new()
 $state = Join-Path $LocalData 'LiteToken\sync-state.json'
 $previous = [IO.File]::GetLastWriteTimeUtc($state)
 $start = [Diagnostics.ProcessStartInfo]::new($Exe)
@@ -200,7 +223,7 @@ try {
     Start-Sleep -Seconds ([Math]::Min(5, $SettleSeconds))
     [LiteTokenProbe]::MoveOffscreen($child, $main)
     $dpi = [LiteTokenProbe]::GetDpiForWindow($main)
-    $overview = Measure-IdleUsage
+    $overview = Measure-IdleUsage 'Main'
 
     $desktop = $null
     if ($ExerciseDesktop) {
@@ -223,8 +246,10 @@ try {
     }
 
     # src/ui/win32.rs: WM_TRAY + WM_CONTEXTMENU, WM_CLOSE_QUICK, WM_CLOSE_OVERVIEW.
+    $popup = [Diagnostics.Stopwatch]::StartNew()
     [LiteTokenProbe]::Post($child, 0x8001, 0, 0x007B)
-    Wait-ProbeState 'tray popup' { [LiteTokenProbe]::Find($child, 'Quick') -ne 0 }
+    Wait-ProbeState 'tray popup' { [LiteTokenProbe]::Find($child, 'Quick') -ne 0 } -PollMs 5
+    $popup.Stop()
     $quick = [LiteTokenProbe]::Find($child, 'Quick')
     [LiteTokenProbe]::MoveOffscreen($child, $quick)
     Start-Sleep -Milliseconds 500
@@ -235,12 +260,12 @@ try {
     # Show both sides of the idle transition. Trimming resident pages does
     # not imply the same reduction in private committed memory.
     $firstDelay = [Math]::Min(2, $SettleSeconds)
-    Start-Sleep -Seconds $firstDelay
+    Wait-TraySettle $firstDelay
     $child.Refresh()
     $afterClose = [Math]::Round($child.WorkingSet64 / 1MB, 3)
     $afterClosePrivate = [Math]::Round($child.PrivateMemorySize64 / 1MB, 3)
-    Start-Sleep -Seconds ($SettleSeconds - $firstDelay)
-    $tray = Measure-IdleUsage
+    Wait-TraySettle ($SettleSeconds - $firstDelay)
+    $tray = Measure-IdleUsage 'Tray'
 
     # Measure visibility, not completion of the asynchronous report query.
     $resume = [Diagnostics.Stopwatch]::StartNew()
@@ -266,12 +291,14 @@ try {
         ImportPeakMiB = [Math]::Round($importPeak / 1MB, 3)
         ProcessPeakMiB = [Math]::Round($child.PeakWorkingSet64 / 1MB, 3)
         Main = $overview
+        PopupVisibleMs = [Math]::Round($popup.Elapsed.TotalMilliseconds, 2)
         AfterCloseWorkingSetMiB = $afterClose
         AfterClosePrivateCommitMiB = $afterClosePrivate
         Tray = $tray
         ReopenVisibleMs = [Math]::Round($resumeMs, 2)
         ReopenedWorkingSetMiB = [Math]::Round($child.WorkingSet64 / 1MB, 3)
     }
+    if ($IncludeSamples) { $result | Add-Member -NotePropertyName Samples -NotePropertyValue $samples.ToArray() }
 } finally {
     try {
         if (!$child.HasExited) {

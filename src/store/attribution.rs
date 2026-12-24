@@ -252,6 +252,48 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_claude_copy_does_not_fill_in_an_unreported_cache_read() {
+        let source = Source::Claude;
+        for zero_first in [false, true] {
+            let mut store = Store::open(":memory:".as_ref()).unwrap();
+            let mut live = claude("partial", "s1", A, 10);
+            live["message"]["model"] = json!("claude-sonnet-4-6");
+            live["message"]["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cache_read_input_tokens");
+            let empty = claude("partial", "s2", B, 0);
+            let mut entries = [("one", live), ("two", empty)];
+            if zero_first {
+                entries.reverse();
+            }
+            for (origin, row) in entries {
+                save(&mut store, source, origin, &[row]);
+            }
+            let raw = store.report(&Default::default()).unwrap().totals;
+            assert_eq!(
+                (raw.records, raw.input, raw.total, raw.cache_read),
+                (1, None, None, None)
+            );
+            assert_eq!((raw.cache_sample.records, raw.priced_records), (0, 0));
+            store.refresh_rollups().unwrap();
+            assert_eq!(store.report(&Default::default()).unwrap().totals, raw);
+            let mut fragment = claude("partial", "s1", A, 0);
+            fragment["message"]["usage"] = json!({"cache_read_input_tokens":0});
+            save(&mut store, source, "one", &[fragment]);
+            let complete = store.report(&Default::default()).unwrap().totals;
+            assert_eq!(
+                (
+                    complete.total,
+                    complete.cache_sample.records,
+                    complete.estimated_usd
+                ),
+                (Some(10), 1, Some(30_000_000))
+            );
+        }
+    }
+
+    #[test]
     fn empty_claude_copy_cannot_move_or_reprice_a_live_response() {
         for zero_first in [false, true] {
             let mut store = Store::open(":memory:".as_ref()).unwrap();
@@ -761,7 +803,9 @@ mod tests {
             None
         );
         let mut wrong_thread = turn("T");
-        wrong_thread["payload"]["thread_id"] = json!("other");
+        // The thread ID belongs in the checkpoint. Keep it distinct from
+        // the private directory fragment checked by parse().
+        wrong_thread["payload"]["thread_id"] = json!("sibling");
         assert_eq!(
             directory_for(&[meta(), wrong_thread, tagged_response()]),
             None

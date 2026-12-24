@@ -232,6 +232,95 @@ fn codex_keeps_last_request_and_subtracts_cumulative_after_resume() {
 }
 
 #[test]
+fn codex_foreign_turn_preserves_the_parent_context_and_pending_response() {
+    let mut parser = Parser::new(Source::Codex, "log", None);
+    parse(
+        &mut parser,
+        0,
+        json!({"type":"session_meta","payload":{"id":"parent","model":"gpt-5"}}),
+    );
+    parse(
+        &mut parser,
+        1,
+        json!({"type":"turn_context","payload":{"turn_id":"a","cwd":"/one"}}),
+    );
+    let usage = counters(10, 2, 0, None);
+    parse(
+        &mut parser,
+        2,
+        json!({
+            "type":"token_usage_record","timestamp":"2026-12-21T12:00:00Z",
+            "payload":{"turn_id":"a","response_id":"r","usage":usage}
+        }),
+    )
+    .unwrap();
+    parse(
+        &mut parser,
+        3,
+        json!({"type":"turn_context","payload":{
+            "thread_id":"child","turn_id":"b","cwd":"/two","model":"gpt-5-mini"
+        }}),
+    );
+    let mut parser = Parser::new(Source::Codex, "log", Some(&parser.checkpoint()));
+    let copy = snapshot("2026-12-21T12:00:01Z", usage.clone(), usage);
+    assert!(parse(&mut parser, 4, copy).is_none());
+    for (thread, turn, cwd, model) in [
+        ("parent", "a", "/one", "gpt-5"),
+        ("child", "b", "/two", "gpt-5-mini"),
+    ] {
+        let row = json!({
+            "type":"token_usage_record","timestamp":"2026-12-21T12:00:02Z",
+            "payload":{"thread_id":thread,"turn_id":turn,"response_id":"next","usage":counters(1, 2, 0, None)}
+        });
+        let Some(IngestRecord::Usage(item)) = parser
+            .parse_ingest_line(5, row.to_string().as_bytes())
+            .unwrap()
+        else {
+            panic!("missing response")
+        };
+        assert_eq!(item.event.model.as_deref(), Some(model));
+        assert_eq!(
+            item.attribution.directory,
+            Some(crate::domain::fingerprint(Source::Codex, "directory", cwd))
+        );
+    }
+}
+
+#[test]
+fn codex_declared_fork_does_not_charge_parent_totals_or_inherit_its_model() {
+    let mut parser = Parser::new(Source::Codex, "child-file", None);
+    parse(
+        &mut parser,
+        0,
+        json!({"type":"session_meta","payload":{
+            "id":"child","model":"gpt-5-mini","forked_from_id":"parent","forked_from_ordinal_exclusive":20
+        }}),
+    );
+    parse(
+        &mut parser,
+        1,
+        json!({"type":"turn_context","ordinal":10,"payload":{"model":"gpt-5"}}),
+    );
+    let mut base = snapshot(
+        "2026-12-02T03:00:00Z",
+        counters(1000, 20, 0, None),
+        Value::Null,
+    );
+    base["ordinal"] = json!(21);
+    assert!(parse(&mut parser, 2, base).is_none());
+    let mut parser = Parser::new(Source::Codex, "child-file", Some(&parser.checkpoint()));
+    let mut next = snapshot(
+        "2026-12-02T03:00:01Z",
+        counters(1010, 22, 0, None),
+        Value::Null,
+    );
+    next["ordinal"] = json!(22);
+    let own = parse(&mut parser, 3, next).unwrap();
+    assert_eq!(own.tokens.total, Some(12));
+    assert_eq!(own.model.as_deref(), Some("gpt-5-mini"));
+}
+
+#[test]
 fn codex_foreign_response_does_not_borrow_model_or_hide_local_snapshot() {
     let mut parser = Parser::new(Source::Codex, "log", None);
     parse(
@@ -511,6 +600,48 @@ fn codex_distinguishes_new_exact_usage_from_rate_limit_repeats() {
     let mut parser = Parser::new(Source::Codex, "rollout", Some(&parser.checkpoint()));
     first["timestamp"] = "2026-01-02T00:00:02Z".into();
     assert!(parse(&mut parser, 300, first).is_none());
+}
+
+#[test]
+fn fork_response_id_does_not_turn_inherited_counters_into_a_single_request() {
+    for with_last in [false, true] {
+        let mut parser = Parser::new(Source::Codex, "child-log", None);
+        parse(
+            &mut parser,
+            0,
+            json!({"type":"session_meta","payload":{
+                "id":"child","forked_from_id":"parent","forked_from_ordinal_exclusive":12
+            }}),
+        );
+        let mut first = snapshot(
+            "2026-01-02T00:00:01Z",
+            counters(900, 110, 40, None),
+            if with_last {
+                counters(6, 4, 1, None)
+            } else {
+                Value::Null
+            },
+        );
+        first["ordinal"] = json!(13);
+        first["payload"]["response_id"] = json!("child-response");
+        let counted = parse(&mut parser, 100, first);
+        assert_eq!(
+            counted.and_then(|event| event.tokens.total),
+            with_last.then_some(10)
+        );
+        let mut restored = Parser::new(Source::Codex, "child-log", Some(&parser.checkpoint()));
+        let mut next = snapshot(
+            "2026-01-02T00:00:02Z",
+            counters(909, 113, 41, None),
+            Value::Null,
+        );
+        next["ordinal"] = json!(14);
+        next["payload"]["response_id"] = json!("next");
+        assert_eq!(
+            parse(&mut restored, 200, next).unwrap().tokens.total,
+            Some(12)
+        );
+    }
 }
 
 #[test]

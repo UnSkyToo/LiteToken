@@ -99,10 +99,21 @@ impl Bucket {
     }
 
     pub(crate) fn from_key(key: Option<&str>, source: &str) -> Self {
+        Self::with_buffer(key, source, &mut String::new())
+    }
+
+    fn with_buffer(key: Option<&str>, source: &str, buffer: &mut String) -> Self {
         match key {
             None => Self::Unknown,
             Some("") => Self::Conflict,
-            Some(value) => Self::Known(format!("{value}:{source}")),
+            Some(value) => {
+                buffer.clear();
+                buffer.reserve(value.len() + 1 + source.len());
+                buffer.push_str(value);
+                buffer.push(':');
+                buffer.push_str(source);
+                Self::Known(std::mem::take(buffer))
+            }
         }
     }
 
@@ -523,6 +534,7 @@ struct Groups {
     indices: HashMap<Bucket, usize>,
     bytes: usize,
     last: usize,
+    lookup: String,
 }
 
 impl Groups {
@@ -545,8 +557,13 @@ impl Groups {
             .get(self.last)
             .is_some_and(|row| row.key.matches(key, source))
         {
-            let key = Bucket::from_key(key, source);
+            // Interleaved sessions rarely hit the last-row shortcut. Reuse
+            // the lookup string on a hit, without retaining extra groups.
+            let key = Bucket::with_buffer(key, source, &mut self.lookup);
             if let Some(index) = self.indices.get(&key) {
+                if let Bucket::Known(buffer) = key {
+                    self.lookup = buffer;
+                }
                 self.last = *index;
             } else {
                 let bytes = source.len()

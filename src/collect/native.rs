@@ -570,6 +570,7 @@ fn revision_for_file(file: &File) -> io::Result<i64> {
 #[derive(Serialize, Deserialize)]
 enum Edit {
     Revise(UsageEvent, i64, Option<String>),
+    KeepModel(String),
     Backfill(String, String),
     Session(usize, String),
 }
@@ -580,7 +581,13 @@ struct Chunk {
     edits: Vec<Edit>,
 }
 impl Chunk {
-    fn publish(self, tx: &UsageBatch<'_>, key: &str, gemini: bool) -> rusqlite::Result<usize> {
+    fn publish(
+        self,
+        tx: &UsageBatch<'_>,
+        key: &str,
+        gemini: bool,
+        models: &mut bool,
+    ) -> rusqlite::Result<usize> {
         if gemini {
             tx.stage_gemini(&self.events)?;
             return Ok(0);
@@ -589,7 +596,16 @@ impl Chunk {
         for edit in self.edits {
             match edit {
                 Edit::Revise(event, revision, prior) => {
-                    changes += tx.revise_step_model(key, &event, revision, prior.as_deref())?
+                    if !*models {
+                        tx.begin_step_models()?;
+                        *models = true;
+                    }
+                    tx.stage_step_model(key, &event, revision, prior.as_deref())?;
+                }
+                Edit::KeepModel(event) => {
+                    if *models {
+                        tx.keep_step_model(&event)?;
+                    }
                 }
                 Edit::Backfill(event, session) => tx.backfill_step_session(&event, &session)?,
                 Edit::Session(index, id) => tx.record_step_session(
@@ -601,6 +617,11 @@ impl Chunk {
             }
         }
         if !self.events.is_empty() {
+            // All model corrections concern the verified prefix. Publish
+            // them before the first new response in the appended suffix.
+            if std::mem::take(models) {
+                changes += tx.publish_step_models()?;
+            }
             changes += tx.write_from(&self.events, Some(key))?;
         }
         Ok(changes)
@@ -656,6 +677,7 @@ impl<'a> Batch<'a> {
                     + e.model.as_ref().map_or(0, String::len)
                     + prior.as_ref().map_or(0, String::len)
             }
+            Edit::KeepModel(key) => key.len(),
             Edit::Backfill(k, s) => k.len() + s.len(),
             _ => unreachable!(),
         };
@@ -683,12 +705,16 @@ impl<'a> Batch<'a> {
             tx.bind_gemini_location(alias, file)?;
         }
         let mut changes = 0;
+        let mut models = false;
         let mut publish = |chunk: Chunk| {
-            changes += chunk.publish(&tx, &self.key, self.observe_gemini.is_some())?;
+            changes += chunk.publish(&tx, &self.key, self.observe_gemini.is_some(), &mut models)?;
             Ok(())
         };
         self.staged.replay(&mut publish)?;
         publish(self.chunk)?;
+        if models {
+            changes += tx.publish_step_models()?;
+        }
         if let Some((file, alias)) = &self.observe_gemini {
             self.gemini
                 .resolve(path, &tx, file, alias, self.gemini_append)?;

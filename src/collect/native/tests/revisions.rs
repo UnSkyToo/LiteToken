@@ -2,6 +2,108 @@ use super::*;
 use std::fs;
 
 #[test]
+fn antigravity_late_switch_cannot_override_a_final_explicit_model_on_a_repeated_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("usage.db");
+    let source = Source::Antigravity;
+    let path = dir.path().join("追加 切换.jsonl");
+    let step = |index| {
+        json!({
+            "type":"PLANNER_RESPONSE","status":"DONE","step_index":index,"session_id":"s",
+            "created_at":"2026-12-02T03:00:00Z","input_tokens":10,"output_tokens":1
+        })
+    };
+    let switch = |model: &str| {
+        json!({"type":"USER_INPUT","session_id":"s","step_index":1,
+        "content":format!("</USER_REQUEST><USER_SETTINGS_CHANGE>changed setting `Model Selection` from old to {model}</USER_SETTINGS_CHANGE>")})
+    };
+    let mut explicit = step(2);
+    explicit["model"] = json!("gpt-5");
+    let duplicates = format!("{}\n", step(2)).repeat(BATCH_EVENTS);
+    let prefix = format!("{}\n{duplicates}{}\n{explicit}\n", switch("gpt-5"), step(3));
+    write_at(&path, &prefix, 1);
+    collect(source, &path, &mut Store::open(&db).unwrap());
+    write_at(&path, &format!("{prefix}{}\n", switch("gpt-5-mini")), 2);
+    let mut store = Store::open(&db).unwrap();
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TRIGGER stop_models BEFORE UPDATE ON sync_cursors
+        BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        sync(
+            source,
+            path.to_str().unwrap(),
+            &mut store,
+            &mut SourceStats::default(),
+            &mut |_| {}
+        )
+        .is_err()
+    );
+    assert_eq!(report(&store, source).models.len(), 1);
+    connection
+        .execute_batch("DROP TRIGGER stop_models")
+        .unwrap();
+    let stats = collect(source, &path, &mut store);
+    let mut fresh = Store::open(":memory:".as_ref()).unwrap();
+    collect(source, &path, &mut fresh);
+    let expected = report(&fresh, source);
+    assert_eq!(
+        (expected.models.len(), expected.totals.total),
+        (2, Some(22))
+    );
+    assert_eq!(expected.totals.estimated_usd, Some(27_000_000));
+    assert_eq!(report(&store, source), expected);
+    assert_eq!(stats.changes, 1);
+    assert_eq!(collect(source, &path, &mut store).changes, 0);
+}
+
+#[test]
+fn opencode_invalid_completed_usage_does_not_get_a_clean_block_or_file_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("异常 记录.db");
+    let json = dir.path().join("异常 消息.json");
+    let source = Source::OpenCode;
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);").unwrap();
+    let message = |input| {
+        json!({"role":"assistant","time":{"created":1000,"completed":2000},
+        "tokens":{"input":input,"output":2}})
+        .to_string()
+    };
+    for (id, input) in [("bad", u64::MAX), ("good", 10)] {
+        db.execute(
+            "INSERT INTO message VALUES(?1,'s',1000,2000,?2)",
+            params![id, message(input)],
+        )
+        .unwrap();
+    }
+    fs::write(&json, message(u64::MAX)).unwrap();
+    let mut store = Store::open(":memory:".as_ref()).unwrap();
+    for _ in 0..2 {
+        for file in [&path, &json] {
+            let stats = collect(source, file, &mut store);
+            assert_eq!((stats.skipped, stats.io_errors), (1, 0));
+        }
+        let saved = store.cursor(&file_key(source, &path)).unwrap().unwrap();
+        let proof = MessageProof::read(&saved).unwrap();
+        assert!(proof.change.is_none() && proof.blocks == [""]);
+        assert!(store.cursor(&file_key(source, &json)).unwrap().is_none());
+        assert_eq!(report(&store, source).totals.total, Some(12));
+    }
+    db.execute("UPDATE message SET data=?1 WHERE id='bad'", [message(20)])
+        .unwrap();
+    fs::write(&json, message(30)).unwrap();
+    for file in [&path, &json] {
+        let stats = collect(source, file, &mut store);
+        assert_eq!((stats.skipped, stats.changes), (0, 1));
+    }
+    assert_eq!(report(&store, source).totals.total, Some(66));
+}
+
+#[test]
 fn opencode_disagreeing_replicas_ignore_title_changes_and_offline_order() {
     let dir = tempfile::tempdir().unwrap();
     let replicas = dir.path().join("副本 数据库");

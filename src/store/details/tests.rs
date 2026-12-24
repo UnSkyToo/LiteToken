@@ -643,6 +643,97 @@ fn indexed_token_scan_yields_while_skipping_priced_rows_or_absent_models() {
 }
 
 #[test]
+fn sparse_unpriced_pages_keep_ties_nulls_and_both_cursors_after_a_long_gap() {
+    let store = Store::open(Path::new(":memory:")).unwrap();
+    let db = &store.connection;
+    // Twelve unpriced rows on the high side, then a long priced gap,
+    // followed by known zeros and unknown totals. The extra row needed
+    // to decide whether there is another page is beyond the probe.
+    db.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?1)
+         INSERT INTO usage_events(source,event_key,timestamp,total_tokens,recorded_cost_units)
+         SELECT 'opencode', printf('paid-%d',i), 2, ?2, '1' FROM ids",
+        params![UNPRICED_PROBE as i64 + 10, encode_count(Some(50))],
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    for i in 0..31 {
+        let key = format!("unknown-{i:02}");
+        let total = match i {
+            0..12 => Some(100),
+            12..23 => Some(0),
+            _ => None,
+        };
+        db.execute(
+            "INSERT INTO usage_events(source,event_key,timestamp,total_tokens) VALUES('opencode',?1,1,?2)",
+            params![key, encode_count(total)],
+        ).unwrap();
+        expected.push((total.map(u128::from), key));
+    }
+    let query = Query::default();
+    for sort in [UsageSort::Tokens, UsageSort::Time, UsageSort::Cost] {
+        let mut expected = expected.clone();
+        if sort != UsageSort::Tokens {
+            // All unpriced costs tie, so cost and time both fall back to the event key.
+            for (value, _) in &mut expected {
+                *value = None;
+            }
+        }
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        let options = UsageOptions {
+            unpriced_only: true,
+            sort,
+            ..TOKENS
+        };
+        let read = |pos| page(db, &query, &Utc, options, &pos, false).unwrap();
+        let mut current = read(UsagePosition::First);
+        for (n, chunk) in expected.chunks(PAGE_SIZE).enumerate() {
+            assert!(
+                current
+                    .rows
+                    .iter()
+                    .map(|r| (r.cursor.value, r.cursor.event_key.clone()))
+                    .eq(chunk.iter().cloned())
+            );
+            assert_eq!(current.has_previous, n != 0);
+            assert_eq!(current.has_next, n < 2);
+            if current.has_next {
+                let next = read(UsagePosition::Next(
+                    current.rows.last().unwrap().cursor.clone(),
+                ));
+                let back = read(UsagePosition::Previous(next.rows[0].cursor.clone()));
+                assert!(
+                    current
+                        .rows
+                        .iter()
+                        .map(|r| &r.cursor)
+                        .eq(back.rows.iter().map(|r| &r.cursor))
+                );
+                assert_eq!(current.has_previous, back.has_previous);
+                current = next;
+            }
+        }
+        let mut checkpoints = 0;
+        assert!(
+            page_interruptible(
+                db,
+                &query,
+                &Utc,
+                options,
+                &UsagePosition::First,
+                false,
+                || {
+                    checkpoints += 1;
+                    checkpoints > UNPRICED_PROBE / 128 + 3
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[test]
 fn sparse_filters_use_small_indexes_and_preserve_ranked_pagination() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let db = &store.connection;

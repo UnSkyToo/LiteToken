@@ -229,6 +229,13 @@ export component Overview inherits OverviewWindow {
     property <bool> sync-opened-with-keyboard;
     property <RecordFeeView> record-fee;
     out property <bool> record-fee-open: false;
+    // Progress and label refreshes keep the rows. A new snapshot clears
+    // them before reloading, invalidating the old event's fee breakdown.
+    private property <bool> fee-source-ready: root.details-open ? root.usage-details.rows.length > 0
+        : root.data.analysis.events && root.data.analysis.rows.length > 0;
+    changed fee-source-ready => {
+        if root.record-fee-open && !root.fee-source-ready { root.close-record-fee(); }
+    }
     property <bool> edit-settings: false;
     property <bool> details-open: root.usage-details.open;
     property <length> overview-position;
@@ -344,7 +351,10 @@ export component Overview inherits OverviewWindow {
         root.record-fee-open = true;
     }
 
-    public function close-record-fee() { root.record-fee-open = false; }
+    public function close-record-fee() {
+        root.record-fee-open = false;
+        root.record-fee = { model: "", context: "", session: "", total: "", note: "", parts: [] };
+    }
 
     // Treat a native close request like the dialog's own close control.
     public function dismiss-dialog() -> bool {

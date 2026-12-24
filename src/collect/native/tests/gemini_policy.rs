@@ -24,6 +24,56 @@ fn data(ext: &str, rows: &[serde_json::Value]) -> String {
 }
 
 #[test]
+fn equal_gemini_copies_can_supply_the_model_and_explicit_cache_miss_separately() {
+    let root = tempfile::tempdir().unwrap();
+    let named = root.path().join("模型 记录.jsonl");
+    let anonymous = root.path().join("无模型 记录.jsonl");
+    let newer = root.path().join("修订 记录.jsonl");
+    write_at(&newer, &data("jsonl", &[message(200, Some(A))]), 2);
+    for named_read in [true, false] {
+        let mut left = message(100, Some(A));
+        let mut right = message(100, None);
+        let measured = if named_read { &mut left } else { &mut right };
+        measured["tokens"]["cached"] = json!(0);
+        write_at(&named, &data("jsonl", &[left]), 1);
+        write_at(&anonymous, &data("jsonl", &[right]), 1);
+        for order in [[&named, &anonymous], [&anonymous, &named]] {
+            let mut store = Store::open(":memory:".as_ref()).unwrap();
+            for path in order {
+                assert_eq!(collect(SOURCE, path, &mut store).conflicts, 0);
+            }
+            let totals = report(&store, SOURCE).totals;
+            assert_eq!(
+                (totals.records, totals.total, totals.estimated_usd),
+                (1, Some(110), Some(14_000_000))
+            );
+            assert_eq!(
+                (
+                    totals.cache_sample.records,
+                    totals.cache_sample.input,
+                    totals.cache_read
+                ),
+                (1, 100, Some(0))
+            );
+            store.refresh_rollups().unwrap();
+            assert_eq!(store.report(&Query::default()).unwrap().totals, totals);
+            // A different revision needs its own observation, even if
+            // the older copies agree on the explicit zero.
+            assert_eq!(collect(SOURCE, &newer, &mut store).conflicts, 0);
+            let revised = report(&store, SOURCE).totals;
+            assert_eq!(
+                (
+                    revised.total,
+                    revised.cache_sample.records,
+                    revised.cache_read
+                ),
+                (Some(210), 0, None)
+            );
+        }
+    }
+}
+
+#[test]
 fn equal_stamps_and_model_recovery_commute_across_files_and_restarts() {
     for (left, right) in [("jsonl", "jsonl"), ("json", "json"), ("json", "jsonl")] {
         for (stamp, model) in [(1, Some(B)), (2, None)] {

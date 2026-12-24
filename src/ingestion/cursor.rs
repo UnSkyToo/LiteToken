@@ -22,6 +22,10 @@ pub(crate) struct Verified {
     pub offset: u64,
     pub prefix: Option<Fingerprint>,
     pub change: Option<String>,
+    // A rewrite can take several commits. A resumed suffix still has to
+    // reconcile each response with its original physical slot.
+    #[serde(default)]
+    pub replay: bool,
 }
 
 impl Verified {
@@ -36,7 +40,7 @@ impl Verified {
         let saved = serde_json::from_str::<Checkpoint>(json).ok()?.verified;
         (saved.offset == cursor.offset
             && saved.prefix.map_or_else(
-                || cursor.guard.starts_with("zstd:complete:"),
+                || !saved.replay && cursor.guard.starts_with("zstd:complete:"),
                 |p| !cursor.guard.starts_with("zstd:") && p.length() == cursor.offset,
             ))
         .then_some(saved)

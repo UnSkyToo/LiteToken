@@ -87,6 +87,7 @@ impl Observation {
 pub(crate) struct Decision {
     winner: Option<Observation>,
     model: Option<(i64, i64, u64, String)>,
+    reported_zero: bool,
     usage_conflict: bool,
     model_conflict: bool,
 }
@@ -114,6 +115,10 @@ impl Decision {
             match candidate.event.revision.cmp(&winner.event.revision) {
                 std::cmp::Ordering::Less => return,
                 std::cmp::Ordering::Equal => {
+                    // Model presence affects the digest, but identical
+                    // counts can still corroborate an explicit cache miss.
+                    self.reported_zero |= winner.event.tokens.cache_read == Some(0)
+                        || candidate.event.tokens.cache_read == Some(0);
                     self.usage_conflict |= winner.event.timestamp != candidate.event.timestamp
                         || revision_tokens(winner.event.tokens)
                             != revision_tokens(candidate.event.tokens);
@@ -126,7 +131,10 @@ impl Decision {
                         return;
                     }
                 }
-                std::cmp::Ordering::Greater => self.usage_conflict = false,
+                std::cmp::Ordering::Greater => {
+                    self.usage_conflict = false;
+                    self.reported_zero = false;
+                }
             }
         }
         self.winner = Some(candidate);
@@ -134,6 +142,9 @@ impl Decision {
 
     pub fn finish(self) -> Option<(UsageEvent, bool)> {
         let mut event = self.winner?.event;
+        if !self.usage_conflict && self.reported_zero {
+            event.tokens.cache_read = Some(0);
+        }
         event.model = self.model.map(|(_, _, _, name)| name);
         Some((event, self.usage_conflict || self.model_conflict))
     }

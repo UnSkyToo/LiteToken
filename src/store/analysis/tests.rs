@@ -1080,6 +1080,62 @@ fn only_unresolved_hint_hours_need_events_and_review_switches_are_reversible() {
 }
 
 #[test]
+fn only_the_oversized_owner_hour_is_rescanned_for_session_ranking() {
+    let mut writer = Store::open(Path::new(":memory:")).unwrap();
+    writer.connection.execute_batch(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<2500)
+         INSERT INTO usage_events(source,event_key,timestamp,model,recorded_cost_units)
+         SELECT 'claude',i,1,'synthetic','5' FROM ids;
+         INSERT INTO event_attribution SELECT source,event_key,event_key,NULL FROM usage_events;
+         INSERT INTO usage_events(source,event_key,timestamp,model,recorded_cost_units)
+         VALUES('claude','before',-1,'synthetic','3'),('claude','after',3600,'synthetic','7');
+         INSERT INTO event_attribution VALUES ('claude','before','1234',NULL), ('claude','after','1234',NULL);"
+    ).unwrap();
+    writer.refresh_rollups().unwrap();
+    let reader = ReportReader::from_connection(writer.connection);
+    let query = Query {
+        source: Some("claude".into()),
+        ..Default::default()
+    };
+    let selection = Selection {
+        cost: true,
+        ..Default::default()
+    };
+    let scan = Scan {
+        query: &query,
+        version: read::snapshot_version(&reader.connection, false).unwrap(),
+        selection: &selection,
+        infer: false,
+        workspace: false,
+    };
+    assert!(matches!(
+        scan.hourly(&reader.connection, &mut Analysis::default(), &mut Groups::default(), &mut || false).unwrap(),
+        hourly::Outcome::Complete(hours) if hours == BTreeSet::from([0])
+    ));
+    let list = load(&reader, &query, &selection, false);
+    assert_eq!(
+        (
+            list.group_count,
+            list.matched.records,
+            list.matched.estimated_usd
+        ),
+        (2500, 2502, Some(12510))
+    );
+    assert_eq!(
+        (
+            list.rows[0].totals.records,
+            list.rows[0].totals.estimated_usd
+        ),
+        (3, Some(15))
+    );
+    reader
+        .connection
+        .execute_batch("DELETE FROM report_policy")
+        .unwrap();
+    same_list(&list, &load(&reader, &query, &selection, false));
+}
+
+#[test]
 fn excessive_cardinality_restarts_in_order_and_retains_no_partial_cache() {
     let reader = reader();
     let count = (MAX_GROUPS + 9) as i64;

@@ -1967,6 +1967,57 @@ fn about_tray_and_startup_use_the_app_icon_across_themes() {
 }
 
 #[test]
+fn single_fee_closes_when_its_detail_or_session_page_is_invalidated() {
+    let app = app(950, 610);
+    let w = app.window();
+    for details_open in [true, false] {
+        let mut data = app.get_data();
+        data.busy = false;
+        if details_open {
+            app.set_usage_details(details());
+        } else {
+            app.set_usage_details(UsageDetailsView::default());
+            data.analysis = AnalysisView {
+                open: true,
+                events: true,
+                rows: list(vec![AnalysisLine::default()]),
+                ..Default::default()
+            };
+        }
+        app.set_data(data.clone());
+        w.take_snapshot().unwrap();
+        app.invoke_show_record_fee(RecordFeeView {
+            total: "$1.23".into(),
+            ..Default::default()
+        });
+        data.busy = true;
+        app.set_data(data.clone());
+        w.take_snapshot().unwrap();
+        assert!(
+            app.get_record_fee_open(),
+            "progress alone keeps the same snapshot"
+        );
+        if details_open {
+            app.set_usage_details(UsageDetailsView {
+                open: true,
+                pending: true,
+                ..Default::default()
+            });
+        } else {
+            data.analysis.busy = true;
+            data.analysis.rows = list(Vec::new());
+            app.set_data(data);
+        }
+        w.take_snapshot().unwrap();
+        assert!(
+            !app.get_record_fee_open(),
+            "an obsolete price must not cover a replacement page"
+        );
+        app.invoke_close_record_fee();
+    }
+}
+
+#[test]
 fn record_and_about_close_without_losing_details() {
     let app = app(950, 610);
     let w = app.window();
@@ -2857,6 +2908,27 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     assert!(app.invoke_dismiss_dialog());
     assert!(!app.get_editor_open());
     assert!(!app.invoke_dismiss_dialog());
+}
+
+#[test]
+fn workspace_directory_filter_keeps_the_inference_checkbox_without_agent_actions() {
+    let app = app(1120, 664);
+    let mut data = app.get_data();
+    data.analysis = AnalysisView {
+        open: true,
+        directory: true,
+        can_infer: true,
+        include_inferred: true,
+        scope: "近 7 天 · Gemini CLI · 全部模型".into(),
+        ..Default::default()
+    };
+    let action = Rc::new(Cell::new(0));
+    let out = action.clone();
+    app.on_analysis_action(move |code| out.set(code));
+    app.set_data(data);
+    app.window().take_snapshot().unwrap();
+    press(app.window(), 790., 205.);
+    assert_eq!(action.get(), -1);
 }
 
 #[test]

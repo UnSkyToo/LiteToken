@@ -201,17 +201,20 @@ impl Parser {
             _ => return Ok(None),
         }
         let state = &mut self.state.codex;
-        if matches!(kind, "session_meta" | "turn_context") {
+        let payload = decode(row.payload).and_then(|payload| payload.ok_or(ParseError::Record));
+        if kind == "session_meta" || (kind == "turn_context" && payload.is_err()) {
             state.directory = None;
         }
         if kind == "session_meta" {
             state.missing_thread = true;
         }
-        let payload: LogPayload = decode(row.payload)?.ok_or(ParseError::Record)?;
+        let payload: LogPayload = payload?;
         let mut temporary = CodexState::default();
         let foreign = text(&payload.thread_id).filter(|&thread| {
             state.thread.as_deref() != Some(thread)
-                && (kind == "event_msg" || (kind == "token_usage_record" && state.thread.is_some()))
+                && (kind == "event_msg"
+                    || (matches!(kind, "token_usage_record" | "turn_context")
+                        && state.thread.is_some()))
         });
         let state = if let Some(thread) = foreign {
             let child = if state.foreign.len() < FOREIGN_THREAD_LIMIT
@@ -291,8 +294,9 @@ impl Parser {
                         || matches!(
                             (payload.forked_from_ordinal_exclusive, history_end), (Some(a), Some(b)) if a != b
                         ));
-                state.needs_baseline =
-                    state.cumulative.is_none() && history_end.is_some_and(|end| end > 0);
+                state.needs_baseline = state.cumulative.is_none()
+                    && (history_end.is_some_and(|end| end > 0)
+                        || state.inherited_before.is_some_and(|end| end > 0));
                 state.update_model(text(&payload.model));
                 let fork = state.fork();
                 let directory = thread.and_then(|thread| {
@@ -305,6 +309,9 @@ impl Parser {
                     .then_some(IngestRecord::CodexContext { fork, directory }))
             }
             "turn_context" => {
+                // Only reset the addressed thread. Its parent may still be
+                // waiting for a matching token_count in the same turn.
+                state.directory = None;
                 let mut directory = None;
                 if let Some(thread) = state.thread.as_deref()
                     && !state.missing_thread
@@ -324,7 +331,9 @@ impl Parser {
                     state.directory = Some(TurnDirectory { key, turn });
                 }
                 state.modern = None;
-                if text(&payload.thread_id).is_none_or(|id| state.thread.as_deref() == Some(id)) {
+                if !state.is_inherited(row)
+                    && text(&payload.thread_id).is_none_or(|id| state.thread.as_deref() == Some(id))
+                {
                     state.update_model(text(&payload.model));
                 }
                 Ok(directory.map(|context| IngestRecord::CodexContext {
@@ -338,13 +347,15 @@ impl Parser {
             "event_msg" => match text(&payload.kind) {
                 Some("thread_settings_applied") => {
                     let settings: Option<ModelSettings> = decode(payload.thread_settings)?;
-                    state
-                        .update_model(settings.as_ref().and_then(|settings| text(&settings.model)));
+                    if !state.is_inherited(row) {
+                        state.update_model(
+                            settings.as_ref().and_then(|settings| text(&settings.model)),
+                        );
+                    }
                     Ok(None)
                 }
                 Some("token_count") => {
-                    let event =
-                        state.snapshot(&self.namespace, row, &payload, foreign.is_some())?;
+                    let event = state.snapshot(&self.namespace, row, &payload)?;
                     Ok(event.map(|event| {
                         let mut ingest = IngestEvent::from(event);
                         ingest.offset = offset;
@@ -488,7 +499,9 @@ impl CodexState {
                     .or_else(|| text(&row.model))
                     .map(str::to_owned)
                     .or_else(|| {
-                        if self.thread.as_deref().is_some_and(|id| id != thread) {
+                        if self.thread.as_deref().is_some_and(|id| id != thread)
+                            || (self.is_inherited(row) && text(&payload.thread_id).is_none())
+                        {
                             None
                         } else {
                             self.model.clone()
@@ -518,7 +531,6 @@ impl CodexState {
         namespace: &str,
         row: &LogLine,
         payload: &LogPayload,
-        foreign: bool,
     ) -> Result<Option<UsageEvent>, ParseError> {
         let Some(info): Option<SnapshotInfo> = decode(payload.info)? else {
             // Rate-limit-only events may carry null info.
@@ -543,7 +555,7 @@ impl CodexState {
                 .values_mut()
                 .find(|child| child.modern.as_ref().and_then(|r| r.id.as_deref()) == Some(id))
         {
-            return child.snapshot(namespace, row, payload, true);
+            return child.snapshot(namespace, row, payload);
         }
         let event_id = text(&payload.event_id).or_else(|| text(&row.id));
         let mut repeated = false;
@@ -587,9 +599,9 @@ impl CodexState {
             return Ok(None);
         }
         let response = self.modern.take();
-        if inherited
-            || (establishing_baseline && last.is_none() && (foreign || response_id.is_none()))
-        {
+        // A response ID identifies the request, but cannot tell us which
+        // part of the first cumulative counter belongs to the child.
+        if inherited || (establishing_baseline && last.is_none()) {
             return Ok(None);
         }
         let time = event_time(&row.timestamp, &payload.timestamp)?;

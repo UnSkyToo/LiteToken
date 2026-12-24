@@ -189,9 +189,14 @@ impl Scan<'_> {
             if raw.contains(&hour) {
                 continue;
             }
-            // A missing owner row includes deliberately unmaterialized
-            // hours. Check before filters: the RAW sentinel has no tool.
+            // An oversized hour has just this sentinel, with no tool or
+            // owner. Reuse the other hours as for a dirty-hour correction.
+            // Global Codex inference already required complete_owners above.
             if row.get::<_, Option<bool>>(24)? != Some(true) {
+                if row.get::<_, i64>(3)? == rollups::RAW && raw.len() < MAX_RANGES {
+                    raw.insert(hour);
+                    continue;
+                }
                 return Ok(Outcome::Events);
             }
             let source = row.get_ref(1)?.as_str()?;

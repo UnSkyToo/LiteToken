@@ -17,7 +17,7 @@ pub(super) use scan::{Read, whole_day};
 #[cfg(test)]
 mod tests;
 
-const RAW: i64 = -1;
+pub(super) const RAW: i64 = -1;
 const REFERENCE: i64 = 0;
 const RECORDED: i64 = 1;
 const REVIEW_FREE: i64 = 2;

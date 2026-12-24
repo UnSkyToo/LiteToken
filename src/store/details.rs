@@ -20,6 +20,9 @@ mod benchmarks;
 mod tests;
 
 pub(super) const PAGE_SIZE: usize = 12;
+// Without usable price bounds, walking an index can do a random table
+// lookup for every rejected row. Keep seeking while matches are frequent.
+const UNPRICED_PROBE: usize = 8192;
 
 #[cfg(test)]
 pub(super) fn page(
@@ -107,7 +110,8 @@ fn read_page(
     }
     let mut rows = Vec::<UsageDetail>::with_capacity(PAGE_SIZE + 1);
     let mut pricing = PagePricing::new(codex_review_luna);
-    let mut scanned = 0;
+    let mut scanned = 0usize;
+    let mut last_match = 0;
     let mut hours = if (options.sort == UsageSort::Cost || options.unpriced_only)
         && !matches!(scans, [Scan::SmallSourceModel] | [Scan::SmallTimeRange])
     {
@@ -162,8 +166,15 @@ fn read_page(
         let mut candidates = statement.query(args.as_slice())?;
         while let Some(row) = candidates.next()? {
             scanned += 1;
-            if scanned % 128 == 0 && should_yield() {
+            if scanned.is_multiple_of(128) && should_yield() {
                 return Ok(None);
+            }
+            if options.unpriced_only && !scan.ranked() && scanned - last_match > UNPRICED_PROBE {
+                // Restart the bounded top-k on this transaction. ranked_index
+                // applies the original keyset cursor, including NULLs and ties.
+                rows.clear();
+                scans = [Scan::Ranked].iter();
+                continue 'page;
             }
             if projected && row.get::<_, Option<bool>>(11)? != Some(true) {
                 continue;
@@ -236,6 +247,7 @@ fn read_page(
             };
             rows.truncate(PAGE_SIZE);
             rows.insert(insert_at, record);
+            last_match = scanned;
             if !scan.ranked() && rows.len() > PAGE_SIZE {
                 break 'page;
             }

@@ -235,6 +235,10 @@ pub(super) fn transcript(
             let prior = context.at(id, step);
             if explicit.is_none() && prior != event.model {
                 batch.edit(Edit::Revise(event.clone(), *old_revision, prior))?;
+            } else if explicit.is_some() && prior == event.model && models.at(id, step) != prior {
+                // An earlier copy of this step may have inferred exactly
+                // the model that the final response explicitly confirmed.
+                batch.edit(Edit::KeepModel(event.key.clone()))?;
             }
             if row.session_id.is_empty()
                 && let Some(conversation) = session.conversation

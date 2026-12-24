@@ -29,6 +29,63 @@ fn scan(db: &Path, dir: &Path) -> (Totals, u64) {
 }
 
 #[test]
+fn interrupted_replay_still_corrects_the_remaining_responses_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("usage.db");
+    let log = dir.path().join("改写 重试.jsonl");
+    let paths = SourcePaths {
+        codex: log.display().to_string(),
+        ..absent_sources(dir.path())
+    };
+    let prefix = |input| {
+        let mut rows = format!("{}\n", header("root"));
+        for n in 0..BATCH_EVENTS {
+            rows.push_str(&format!("{}\n", snapshot("root", &n.to_string(), input)));
+        }
+        rows
+    };
+    let old = format!("{}{}\n", prefix(90), snapshot("root", "tail", 80));
+    fs::write(&log, old).unwrap();
+    assert_eq!(scan(&db, &log).0.total, Some(BATCH_EVENTS as u64 * 90 + 80));
+    let prefix = prefix(10);
+    fs::write(&log, format!("{prefix}{}\n", snapshot("root", "tail", 20))).unwrap();
+
+    let mut store = Store::open(&db).unwrap();
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER interrupt_tail BEFORE UPDATE ON sync_cursors
+         WHEN NEW.byte_offset > {} BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END;",
+            prefix.len()
+        ))
+        .unwrap();
+    assert!(synchronize(&mut store, &paths, |_, _| {}).is_err());
+    let cursor = store
+        .cursor(&file_key(Source::Codex, &log))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursor.offset, prefix.len() as u64);
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(BATCH_EVENTS as u64 * 10 + 80)
+    );
+    drop(store);
+    connection
+        .execute_batch("DROP TRIGGER interrupt_tail")
+        .unwrap();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&log).unwrap(),
+        "{}",
+        snapshot("root", "new", 3)
+    )
+    .unwrap();
+    let totals = scan(&db, &log).0;
+    assert_eq!(totals.total, Some(BATCH_EVENTS as u64 * 10 + 20 + 3));
+    assert_eq!(totals, scan(&dir.path().join("clean.db"), &log).0);
+    assert_eq!(totals, scan(&db, &log).0);
+}
+
+#[test]
 fn interleaved_threads_keep_their_models_and_count_replayed_snapshots_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("usage.db");

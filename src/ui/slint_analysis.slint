@@ -444,17 +444,17 @@ export component AnalysisPanel inherits Rectangle {
                             }
                             if root.view.can-infer && root.view.review-button != "" : Tab {
                                 text: root.view.review-button; width: root.compact ? 100px : 120px;
-                                emphasis: true; available: !root.view.busy;
+                                emphasis: true; available: !root.blocked;
                                 activate => { root.navigate(-3); }
                             }
                             Rectangle { horizontal-stretch: 1; }
                             if root.view.can-infer : OptionCheck {
                                 text: "含推断"; checked: root.view.include-inferred;
-                                available: !root.view.busy; toggled => { root.action(-1); }
+                                available: !root.blocked; toggled => { root.action(-1); }
                             }
-                            if root.view.can-infer : OptionCheck {
+                            if root.view.can-infer && root.view.review-button != "" : OptionCheck {
                                 text: "子代理相关推断"; checked: root.view.include-agents;
-                                available: !root.view.busy && root.view.include-inferred; toggled => { root.action(-2); }
+                                available: !root.blocked && root.view.include-inferred; toggled => { root.action(-2); }
                             }
                             if root.sorted : SortHeading {
                                 text: "Token"; selected: !root.view.cost; width: root.figure-width;

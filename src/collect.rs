@@ -389,6 +389,7 @@ fn scan_file(
         return Err(ScanError::File);
     }
     let prior_offset = cursor.offset;
+    let mut continuing_replay = false;
     let mut checked_prefix = None;
     let mut reuse_stable_scope = false;
     if source == Source::Claude {
@@ -429,6 +430,7 @@ fn scan_file(
     } else if cursor.offset != 0 {
         let saved = Verified::read(&cursor).ok_or(ScanError::File)?;
         let prefix = saved.prefix.ok_or(ScanError::File)?;
+        continuing_replay = saved.replay;
         if !stats.verify_contents
             && cursor.offset == size
             && let (Some(now), Some(prior)) = (&stamp, &saved.change)
@@ -525,7 +527,7 @@ fn scan_file(
         .scan(store, parser, fingerprint, stats, progress);
     }
     let mut saved_offset = cursor.offset;
-    let replay = prior_offset != 0 && cursor.offset == 0;
+    let replay = continuing_replay || (prior_offset != 0 && cursor.offset == 0);
     let origin = rollout.physical_id().unwrap_or(file_key);
     let mut reader = rollouts::DigestReader {
         inner: &mut reader,
@@ -559,6 +561,7 @@ fn scan_file(
                         offset,
                         prefix: Some(reader.digest),
                         change,
+                        replay: replay && offset < complete_size,
                     }
                     .save(parser),
                     guard: guard(reader.inner, offset, created)?,
@@ -673,6 +676,7 @@ fn scan_archive(
             offset,
             prefix: None,
             change: None,
+            replay: false,
         }
         .save(&parser),
         guard: complete_guard,

@@ -12,6 +12,7 @@ use super::{
     complete_file_result, disjoint_tokens, file_key, home, import, metadata, nonempty_env,
     usable_model, visit_directory,
 };
+use crate::adapters::ParseError;
 use crate::domain::{Cursor, Source, Tokens, UsageEvent, fingerprint};
 use crate::ingestion::{Attribution, IngestEvent, scoped_key};
 use crate::store::Store;
@@ -343,6 +344,31 @@ impl Input {
             data: row.get(5)?,
         })
     }
+
+    fn parse(&self) -> Result<Option<(IngestEvent, u8)>, ParseError> {
+        let value: Message<'_> = serde_json::from_str(&self.data).map_err(|_| ParseError::Json)?;
+        let Some(event) = value.event(
+            self.kind.as_deref(),
+            &self.session,
+            &self.id,
+            self.created,
+            self.updated,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut record = IngestEvent::from(event);
+        let layout = if self.kind.is_none() {
+            record.attribution =
+                value.v1_attribution(self.data.as_bytes(), &self.session, &self.id);
+            1
+        } else {
+            record.attribution = Attribution::session(Source::OpenCode, &self.session);
+            2
+        };
+        Ok(Some((record, layout)))
+    }
 }
 
 fn stable_order(db: &Connection, table: &str) -> bool {
@@ -481,35 +507,17 @@ fn scan_database(
                     continue;
                 }
             }
-            for Input {
-                id,
-                session,
-                created,
-                updated,
-                kind,
-                data,
-            } in block.drain(..)
-            {
+            for item in block.drain(..) {
                 #[cfg(test)]
                 metrics::PARSED.set(metrics::PARSED.get() + 1);
-                let data = data.as_str();
-                let Ok(value) = serde_json::from_str::<Message<'_>>(data) else {
+                let Ok(parsed) = item.parse() else {
                     if let Some(key) = proof.blocks.last_mut() {
                         key.clear();
                     }
                     stats.skipped += 1;
                     continue;
                 };
-                if let Some(event) =
-                    value.event(kind.as_deref(), &session, &id, created, updated, true)
-                {
-                    let mut record = IngestEvent::from(event);
-                    record.attribution = if kind.is_none() {
-                        value.v1_attribution(data.as_bytes(), &session, &id)
-                    } else {
-                        Attribution::session(Source::OpenCode, &session)
-                    };
-                    let layout = if kind.is_some() { 2 } else { 1 };
+                if let Some((record, layout)) = parsed {
                     if let Some((prior, prior_layout)) = &mut pending
                         && prior.event.key == record.event.key
                     {
@@ -659,7 +667,7 @@ impl Message<'_> {
         created: i64,
         updated: i64,
         from_db: bool,
-    ) -> Option<UsageEvent> {
+    ) -> Result<Option<UsageEvent>, ParseError> {
         let value = self.message.as_deref().unwrap_or(self);
         let complete = match kind {
             Some("compaction") => matches!(value.status.as_str(), "completed" | "failed"),
@@ -667,16 +675,24 @@ impl Message<'_> {
             None => value.role == "assistant" && value.time.completed.is_some(),
             _ => false,
         };
-        if !complete || session.is_empty() || id.is_empty() {
-            return None;
+        if !complete {
+            return Ok(None);
+        }
+        if session.trim().is_empty() || id.trim().is_empty() {
+            return Err(ParseError::Record);
         }
         let usage = value.tokens.as_ref();
         let tokens = if let Some(usage) = usage {
             let output = match usage.output {
-                Some(output) => Some(output.checked_add(usage.reasoning)?),
+                Some(output) => Some(
+                    output
+                        .checked_add(usage.reasoning)
+                        .ok_or(ParseError::Tokens)?,
+                ),
                 None => None,
             };
-            disjoint_tokens(usage.input, output, usage.cache.read, usage.cache.write)?
+            disjoint_tokens(usage.input, output, usage.cache.read, usage.cache.write)
+                .ok_or(ParseError::Tokens)?
         } else {
             Tokens::default()
         };
@@ -686,7 +702,7 @@ impl Message<'_> {
             .filter(|time| *time > 0)
             .unwrap_or(created);
         if millis <= 0 || chrono::DateTime::from_timestamp_millis(millis).is_none() {
-            return None;
+            return Err(ParseError::Timestamp);
         }
         let revision = if from_db {
             updated
@@ -749,9 +765,9 @@ impl Message<'_> {
                 && usage.cache.write == 0
         }) && !recorded_cost.is_some_and(|amount| amount > 0)
         {
-            return None;
+            return Ok(None);
         }
-        Some(UsageEvent {
+        Ok(Some(UsageEvent {
             source: Source::OpenCode,
             key: scoped_key("message", session, id),
             timestamp: millis / 1_000,
@@ -759,7 +775,7 @@ impl Message<'_> {
             tokens,
             recorded_cost,
             revision: Some(revision),
-        })
+        }))
     }
 }
 
@@ -822,7 +838,11 @@ pub(super) fn json_message(
         .as_deref()
         .or_else(|| path.parent()?.file_name()?.to_str())
         .unwrap_or("");
-    if let Some(event) = message.event(None, session, id, 0, 0, false) {
+    let Ok(event) = message.event(None, session, id, 0, 0, false) else {
+        batch.skip();
+        return Ok(false);
+    };
+    if let Some(event) = event {
         let mut record = IngestEvent::from(event);
         // Keep filename fallbacks for the existing usage key only. Moving
         // an anonymous file must not give it a different session or cwd.
@@ -887,6 +907,7 @@ mod tests {
             let message: Message<'_> = serde_json::from_str(&body).unwrap();
             message
                 .event(None, "test-session", "test-message", 1000, 2000, true)
+                .unwrap()
                 .unwrap()
                 .recorded_cost
         };
