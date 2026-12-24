@@ -21,7 +21,7 @@ use windows_sys::Win32::Foundation::HWND;
 use crate::app::{
     Backend, ReportTarget as Kind, SettingsError, SyncMode, SyncRun, SyncStatus, Theme, Update,
 };
-use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion, SourcePaths};
+use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion};
 
 use icon::AppIcons;
 use slint_main::Metric;
@@ -301,11 +301,11 @@ impl Quick {
     }
 }
 
-struct PendingSettings {
-    request_id: u64,
-    paths: SourcePaths,
-    theme: Theme,
-    review_luna: bool,
+#[derive(PartialEq, Eq)]
+enum SettingsWrite {
+    Idle,
+    Saving(u64),
+    Failed(u64),
 }
 
 struct Ui {
@@ -314,7 +314,7 @@ struct Ui {
     show_restore_once: bool,
     backend: Backend,
     preview_theme: Option<Theme>,
-    pending_settings: Option<PendingSettings>,
+    settings_write: SettingsWrite,
     owner: HWND,
     icons: AppIcons,
     taskbar_created: u32,
@@ -346,7 +346,7 @@ impl Ui {
             show_restore_once: backend.restore_status().is_some(),
             backend,
             preview_theme: None,
-            pending_settings: None,
+            settings_write: SettingsWrite::Idle,
             owner: std::ptr::null_mut(),
             icons,
             taskbar_created,
@@ -377,13 +377,7 @@ impl Ui {
     }
 
     fn appearance_theme(&self) -> Theme {
-        self.preview_theme
-            .or_else(|| {
-                self.pending_settings
-                    .as_ref()
-                    .map(|settings| settings.theme)
-            })
-            .unwrap_or_else(|| self.backend.theme())
+        self.preview_theme.unwrap_or_else(|| self.backend.theme())
     }
 
     fn is_open(&self, kind: Kind) -> bool {
@@ -575,6 +569,7 @@ fn refresh_labels(ui: &mut Ui, keep: bool) {
 
 fn drain_updates() {
     let mut sync_changed = false;
+    let mut settings_saved = None;
     let Some((surfaces, request_report, background, details_changed, usage_reload, usage_changed)) =
         with_ui(|ui| {
             let mut refresh = false;
@@ -750,16 +745,16 @@ fn drain_updates() {
                         refresh = true;
                     }
                     Update::SettingsFinished { request_id, saved } => {
-                        if ui
-                            .pending_settings
-                            .as_ref()
-                            .is_some_and(|settings| settings.request_id == request_id)
-                        {
-                            ui.pending_settings = None;
+                        if ui.settings_write == SettingsWrite::Saving(request_id) {
+                            settings_saved = Some(saved);
                             if saved {
+                                ui.settings_write = SettingsWrite::Idle;
+                                ui.settings_error = None;
                                 refresh_labels(ui, false);
+                            } else {
+                                // The editor stays open and owns the retry message.
+                                ui.settings_write = SettingsWrite::Failed(request_id);
                             }
-                            ui.settings_error = (!saved).then_some(SettingsError::Save);
                             main_changed = true;
                             quick_changed = true;
                         }
@@ -792,6 +787,12 @@ fn drain_updates() {
     else {
         return;
     };
+    // Closing the popup ends the theme preview, which borrows Ui again.
+    if let Some(saved) = settings_saved
+        && let Some(window) = slint_main::main_window()
+    {
+        window.invoke_finish_settings_save(saved);
+    }
     for (kind, changed) in surfaces {
         if request_report {
             request_view(kind, background);

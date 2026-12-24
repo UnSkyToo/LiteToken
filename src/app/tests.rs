@@ -1325,6 +1325,43 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
 }
 
 #[test]
+fn discarding_a_rejected_desktop_draft_only_acknowledges_that_save() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let blocker = tempfile::Builder::new()
+        .prefix("settings.json.tmp")
+        .rand_bytes(0)
+        .tempdir_in(directory.path())
+        .unwrap();
+    let settings = directory.path().join(PREFERENCES_NAME);
+    let initial = fs::read(&settings).unwrap();
+    let fail_save = |id| {
+        backend.save_desktop_settings(backend.paths(), Theme::WarmIndigo, true, id);
+        assert!(matches!(
+            receive(&backend),
+            Update::SettingsFinished {request_id,saved:false} if request_id == id
+        ));
+    };
+    fail_save(41);
+    fail_save(42);
+    backend.discard_failed_draft(41);
+    assert!(backend.flush_preferences().is_err());
+    backend.discard_failed_draft(42);
+    backend.flush_preferences().unwrap();
+    fail_save(43);
+    backend.set_codex_review_luna(true);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsError(SettingsError::Pricing)
+    ));
+    backend.discard_failed_draft(43);
+    assert!(backend.flush_preferences().is_err());
+    assert_eq!(fs::read(&settings).unwrap(), initial);
+    assert_eq!(backend.theme(), Theme::NeutralBlue);
+    assert!(!backend.codex_review_luna());
+    blocker.close().unwrap();
+}
+
+#[test]
 fn failed_preference_writes_keep_the_previous_snapshot_until_retried() {
     let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
     let blocker = tempfile::Builder::new()

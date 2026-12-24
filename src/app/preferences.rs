@@ -16,6 +16,7 @@ enum Request {
     Label(String, String),
     Settings(SourcePaths, Option<(u64, Theme)>, Option<bool>),
     CodexReviewPricing(bool),
+    DiscardFailedDraft(u64),
     Flush(Sender<bool>),
 }
 
@@ -70,6 +71,10 @@ impl PreferenceWriter {
         {
             self.updates.settings_finished(selection, false);
         }
+    }
+
+    pub(super) fn discard_failed_draft(&self, request_id: u64) {
+        let _ = self.requests.send(Request::DiscardFailedDraft(request_id));
     }
 
     pub(super) fn set_pricing(&self, enabled: bool) {
@@ -128,6 +133,7 @@ impl Worker {
         // A successful write to one category cannot acknowledge a failed
         // change to the other. Retrying that change clears its own error.
         let mut settings_saved = true;
+        let mut failed_draft = None;
         let mut pricing_saved = true;
         let mut label_failures = std::collections::BTreeSet::new();
         for request in requests {
@@ -151,6 +157,10 @@ impl Worker {
                 Request::Settings(paths, selection, pricing) => {
                     let result = self.apply_settings(paths, selection, pricing);
                     settings_saved = result.is_ok();
+                    failed_draft = match (settings_saved, selection, pricing) {
+                        (false, Some((id, _)), Some(_)) => Some(id),
+                        _ => None,
+                    };
                     self.updates.settings_finished(selection, settings_saved);
                     if let Ok((resync, repriced)) = result {
                         if pricing.is_some() {
@@ -162,6 +172,14 @@ impl Worker {
                         if resync {
                             self.sync.request(super::SyncMode::Settings);
                         }
+                    }
+                }
+                Request::DiscardFailedDraft(id) => {
+                    // Only the rejected draft being abandoned is resolved.
+                    // A newer request, label error or pricing failure still counts.
+                    if failed_draft == Some(id) {
+                        settings_saved = true;
+                        failed_draft = None;
                     }
                 }
                 Request::CodexReviewPricing(enabled) => {

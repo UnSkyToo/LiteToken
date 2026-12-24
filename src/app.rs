@@ -274,6 +274,11 @@ impl Backend {
         self.preferences.set_pricing(enabled);
     }
 
+    /// Stop reporting an explicitly discarded draft at shutdown. No disk writes.
+    pub fn discard_failed_draft(&self, request_id: u64) {
+        self.preferences.discard_failed_draft(request_id);
+    }
+
     /// Confirm earlier preference writes without waiting for a running import.
     pub fn flush_preferences(&self) -> Result<(), String> {
         self.preferences.flush()

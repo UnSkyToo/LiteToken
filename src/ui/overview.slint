@@ -11,7 +11,7 @@ import { DataView } from "slint_data.slint";
 export { DataView }
 import { AnalysisPanel, AnalysisLine, AnalysisSection, AnalysisView } from "slint_analysis.slint";
 export { AnalysisLine, AnalysisView }
-import { DateCalendar, DateEditor, SettingsEditor, SettingsPage, SourceInputs } from "slint_dialogs.slint";
+import { DateCalendar, DateEditor, SettingsDraft, SettingsEditor, SettingsPage, SourceInputs } from "slint_dialogs.slint";
 import { FeeView } from "slint_fees.slint";
 import { SyncDetailsPanel, SyncDetailsView } from "slint_sync_details.slint";
 import { RecordFeePanel, RecordFeeView, UsageDetailsPanel, UsageDetailsView } from "slint_usage_details.slint";
@@ -33,7 +33,7 @@ export struct RankingRow { key: string, title: string, note: string, primary: st
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
     sources: [string], models: [string], summary: UsageSummary,
-    pending: bool, busy: bool, status: string, settings-failed: bool,
+    pending: bool, busy: bool, status: string, settings-failed: bool, config-error: bool,
     metric: Metric, calendar: bool, group: int, unit: string,
     has-hours: bool, hourly: bool, today-note: string, peak-label: string,
     bars: [PlotBar], initial-index: int, axis-labels: [string], check-label: string, check-minute: int,
@@ -168,6 +168,15 @@ export component Overview inherits OverviewWindow {
     in property <int> settings-theme;
     in property <bool> settings-review-luna;
     in-out property <SettingsPage> settings-page;
+    out property <bool> settings-dirty: root.editor-open && root.edit-settings && SettingsDraft.dirty;
+    out property <bool> confirming-settings;
+    out property <bool> saving-settings;
+    out property <bool> save-failed;
+    changed settings-dirty => {
+        // Restoring every original value also clears a rejected draft's notice.
+        if !root.settings-dirty { root.save-failed = false; }
+    }
+    private property <bool> repair-settings: root.data.config-error && root.settings-page == SettingsPage.sources;
     out property <bool> storage-open: root.editor-open && root.edit-settings && root.settings-page == SettingsPage.storage;
     out property <bool> export-open: root.editor-open && root.edit-settings && root.settings-page == SettingsPage.reports;
     changed export-open => { if root.export-open { root.load-data(); } }
@@ -286,15 +295,46 @@ export component Overview inherits OverviewWindow {
     changed rank-capacity => { root.rank-capacity-changed(); }
 
     public function open-editor(settings: bool) {
+        if root.editor-open { return; }
         root.edit-settings = settings;
+        if settings {
+            SettingsDraft.begin(root.source-inputs, root.settings-theme, root.settings-review-luna);
+            root.confirming-settings = false;
+            root.saving-settings = false;
+            root.save-failed = false;
+        }
         editor.show();
     }
 
-    public function close-editor() {
+    function finish-editor() {
         editor.close();
-        if root.edit-settings {
-            root.end-theme-preview();
+        root.confirming-settings = false;
+        root.save-failed = false;
+        if root.edit-settings { root.end-theme-preview(); }
+    }
+
+    // Back, Escape and the native close request all enter the same guard.
+    public function close-editor() {
+        if root.saving-settings { return; }
+        if root.settings-dirty {
+            root.confirming-settings = !root.confirming-settings;
+        } else {
+            root.finish-editor();
         }
+    }
+
+    function submit-settings() {
+        if root.saving-settings || (!root.settings-dirty && !root.repair-settings) { return; }
+        root.saving-settings = true;
+        root.confirming-settings = false;
+        root.save-failed = false;
+        root.save-settings(SettingsDraft.paths, SettingsDraft.theme, SettingsDraft.review);
+    }
+
+    public function finish-settings-save(saved: bool) {
+        if !root.saving-settings || !root.editor-open || !root.edit-settings { return; }
+        root.saving-settings = false;
+        if saved { root.finish-editor(); } else { root.save-failed = true; }
     }
 
     public function show-record-fee(data: RecordFeeView) {
@@ -969,21 +1009,23 @@ export component Overview inherits OverviewWindow {
             TouchArea { clicked => { root.close-editor(); } }
             if root.editor-open && root.edit-settings : SettingsEditor {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;
-            initial-paths: root.source-inputs;
-            initial-theme: root.settings-theme;
-            initial-review: root.settings-review-luna;
-            review-enabled: root.data.fees.review-enabled;
-            review-note: root.data.fees.error;
-            version: root.app-version;
-            file-data: root.file-data;
-            page <=> root.settings-page;
-            return-to: root.sync-details-view.open ? "同步详情" : root.details-open ? "明细"
-                : root.composition-open ? "构成" : root.comparison-open ? "对比" : root.analysis-open ? "分析" : "概览";
-            from-analysis: root.data.analysis.open && !root.composition-open && !root.comparison-open;
-            data-action(index) => { root.data-action(index); }
-            close => { root.close-editor(); }
-            preview-theme(index) => { root.preview-theme(index); }
-            apply(paths, theme, review) => { root.save-settings(paths, theme, review); root.close-editor(); }
+                review-enabled: root.data.fees.review-enabled;
+                review-note: root.data.fees.error;
+                version: root.app-version;
+                file-data: root.file-data;
+                page <=> root.settings-page;
+                return-to: root.sync-details-view.open ? "同步详情" : root.details-open ? "明细"
+                    : root.composition-open ? "构成" : root.comparison-open ? "对比" : root.analysis-open ? "分析" : "概览";
+                from-analysis: root.data.analysis.open && !root.composition-open && !root.comparison-open;
+                repair: root.repair-settings;
+                confirming: root.confirming-settings;
+                saving: root.saving-settings;
+                save-failed: root.save-failed;
+                data-action(index) => { root.data-action(index); }
+                back => { root.close-editor(); }
+                discard => { root.finish-editor(); }
+                preview-theme(index) => { root.preview-theme(index); }
+                save => { root.submit-settings(); }
             }
             if root.editor-open && !root.edit-settings : DateEditor {
                 width: min(parent.width - 32px, 530px);

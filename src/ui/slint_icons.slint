@@ -5,6 +5,10 @@ component ActionGlyph inherits Path {
     stroke-width: 1.5px;
 }
 
+export component BackGlyph inherits ActionGlyph {
+    commands: "M17 10 H3 M10 3 L3 10 L10 17";
+}
+
 export component PowerGlyph inherits ActionGlyph {
     commands: "M10 2.2 V9.8 M5.2 4.9 A7.2 7.2 0 1 0 14.8 4.9";
 }

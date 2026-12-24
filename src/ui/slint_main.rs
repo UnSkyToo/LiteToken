@@ -566,6 +566,7 @@ fn snapshot(
     );
     let mut state = OverviewData {
         settings_failed: ui.settings_error.is_some(),
+        config_error: matches!(ui.sync, SyncStatus::ConfigError),
         analysis: super::analysis::view(ui),
         comparison: super::comparison::view(ui),
         period: match main.range {
@@ -2555,7 +2556,11 @@ mod tests {
         );
         assert!(!saved.get());
 
-        click(914., 36.);
+        capture_window(window, "settings-edited");
+        click(74., 36.);
+        assert!(overview.get_confirming_settings() && overview.get_editor_open());
+        capture_window(window, "settings-discard");
+        click(509., 342.);
         assert!(!overview.get_editor_open());
         assert_eq!(
             overview.global::<Appearance>().get_canvas(),

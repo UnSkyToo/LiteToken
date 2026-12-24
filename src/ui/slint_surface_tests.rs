@@ -1786,6 +1786,9 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
         capture_window(w, name);
         press(w, 213., 201.);
         escape(w);
+        assert!(app.get_editor_open() && app.get_confirming_settings());
+        w.take_snapshot().unwrap();
+        press(w, 373., 298.); // Discard, returning to the original composition.
         assert!(!saved.get() && app.get_composition_open() && !app.get_editor_open());
         w.take_snapshot().unwrap();
         escape(w);
@@ -1853,10 +1856,189 @@ fn settings_sections_keep_drafts_and_backup_actions_separate() {
     press(w, 845., 172.);
     assert_eq!(storage.replace(-1), 1);
     assert!(saved.take().is_none());
-    press(w, 867., 576.);
+    press(w, 870., 36.);
+    assert!(app.get_saving_settings() && app.get_editor_open());
+    app.invoke_finish_settings_save(true);
     let (_, theme, review) = saved.take().unwrap();
     assert_eq!(theme, 1);
     assert!(review);
+    assert!(!app.get_editor_open());
+}
+
+fn settings_key(w: &slint::Window, text: impl Into<SharedString>) {
+    let text = text.into();
+    w.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    w.dispatch_event(WindowEvent::KeyReleased { text });
+    w.take_snapshot().unwrap();
+}
+
+#[test]
+fn settings_back_and_native_close_protect_drafts_until_save_succeeds() {
+    let app = app(950, 610);
+    let w = app.window();
+    app.set_usage_details(details());
+    app.set_source_inputs(SourceInputs {
+        claude: r"C:\合成 数据\Claude".into(),
+        ..Default::default()
+    });
+    let mut data = app.get_data();
+    data.fees.review_enabled = true;
+    app.set_data(data);
+    let submits = Rc::new(Cell::new(0));
+    let out = submits.clone();
+    app.on_save_settings(move |paths, theme, review| {
+        assert_eq!(theme, 1);
+        assert!(paths.claude.is_empty() && review);
+        out.set(out.get() + 1);
+    });
+    app.invoke_settings(SettingsPage::Appearance);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_settings_dirty());
+    press(w, 545., 184.);
+    assert!(app.get_settings_dirty());
+    press(w, 299., 184.);
+    assert!(!app.get_settings_dirty());
+    press(w, 545., 184.);
+    press(w, 87., 127.);
+    w.take_snapshot().unwrap();
+    press(w, 880., 166.);
+    press(w, 85., 170.);
+    w.take_snapshot().unwrap();
+    press(w, 240., 209.);
+    press(w, 87., 303.);
+    capture_window(w, "settings-three-changes");
+    assert!(app.invoke_dismiss_dialog());
+    capture_window(w, "settings-unsaved");
+    assert!(app.get_confirming_settings() && app.get_settings_dirty());
+    // The dialog consumes clicks that would otherwise change the visible section.
+    press(w, 87., 127.);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_confirming_settings());
+    assert_eq!(app.get_settings_page(), SettingsPage::About);
+    press(w, 80., 36.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_confirming_settings());
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_editor_open() && !app.get_confirming_settings());
+    assert!(app.get_settings_dirty());
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_confirming_settings());
+    assert!(app.invoke_dismiss_dialog());
+    w.take_snapshot().unwrap();
+    assert!(!app.get_confirming_settings() && app.get_settings_dirty());
+    press(w, 74., 36.);
+    w.take_snapshot().unwrap();
+    press(w, 400., 342.);
+    capture_window(w, "settings-saving");
+    assert_eq!(submits.get(), 1);
+    assert!(app.get_editor_open() && app.get_saving_settings());
+    press(w, 870., 36.);
+    press(w, 82., 125.);
+    assert_eq!(app.get_settings_page(), SettingsPage::About);
+    assert!(app.invoke_dismiss_dialog());
+    assert!(app.get_editor_open() && !app.get_confirming_settings());
+    assert_eq!(submits.get(), 1);
+    app.invoke_finish_settings_save(false);
+    capture_window(w, "settings-save-failed");
+    assert!(app.get_editor_open() && app.get_save_failed() && app.get_settings_dirty());
+    assert!(!app.get_saving_settings());
+    press(w, 870., 36.);
+    assert_eq!(submits.get(), 2);
+    app.invoke_finish_settings_save(true);
+    assert!(!app.get_editor_open() && app.get_usage_details().open);
+    assert!(!app.get_save_failed() && !app.get_settings_dirty());
+}
+
+#[test]
+fn restoring_original_values_after_a_rejected_save_clears_the_notice() {
+    let app = app(950, 610);
+    let w = app.window();
+    app.invoke_settings(SettingsPage::Appearance);
+    w.take_snapshot().unwrap();
+    press(w, 545., 184.);
+    w.take_snapshot().unwrap();
+    press(w, 870., 36.);
+    assert!(app.get_saving_settings());
+    app.invoke_finish_settings_save(false);
+    w.take_snapshot().unwrap();
+    assert!(app.get_save_failed());
+    press(w, 299., 184.);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_settings_dirty() && !app.get_save_failed());
+    press(w, 78., 36.);
+    assert!(!app.get_editor_open());
+}
+
+#[test]
+fn unsaved_confirmation_keeps_focus_and_defaults_to_continue() {
+    let app = app(680, 520);
+    let w = app.window();
+    let count = Rc::new(Cell::new(0));
+    let out = count.clone();
+    app.on_save_settings(move |_, _, _| out.set(out.get() + 1));
+    app.global::<Appearance>().set_dark(true);
+    app.invoke_settings(SettingsPage::Appearance);
+    w.take_snapshot().unwrap();
+    press(w, 412., 194.);
+    capture_window(w, "settings-edited-narrow");
+    assert!(app.get_settings_dirty());
+    for tabs in [-6_i32, 0, 6] {
+        escape(w);
+        w.take_snapshot().unwrap();
+        assert!(app.get_confirming_settings());
+        for _ in 0..tabs.abs() {
+            settings_key(w, if tabs > 0 { Key::Tab } else { Key::Backtab });
+        }
+        capture_window(w, "settings-confirm-narrow");
+        settings_key(w, Key::Return);
+        assert!(
+            !app.get_confirming_settings() && app.get_editor_open() && app.get_settings_dirty()
+        );
+        assert_eq!(count.get(), 0);
+    }
+    escape(w);
+    w.take_snapshot().unwrap();
+    settings_key(w, Key::Backtab);
+    settings_key(w, Key::Return);
+    assert!(!app.get_editor_open());
+    assert_eq!(count.get(), 0);
+}
+
+#[test]
+fn settings_paths_submit_by_keyboard_and_recover_an_unreadable_configuration() {
+    let app = app(950, 610);
+    let w = app.window();
+    let submit = Rc::new(Cell::new(None));
+    let out = submit.clone();
+    app.on_save_settings(move |p, _, _| out.set(Some(p)));
+    app.invoke_settings(SettingsPage::Sources);
+    w.take_snapshot().unwrap();
+    press(w, 875., 36.);
+    assert!(!app.get_settings_dirty() && !app.get_saving_settings());
+    assert!(submit.take().is_none());
+    press(w, 453., 166.);
+    settings_key(w, r"C:\合成 路径");
+    assert!(app.get_settings_dirty());
+    press(w, 85., 302.);
+    w.take_snapshot().unwrap();
+    press(w, 85., 127.);
+    capture_window(w, "settings-edited-path");
+    press(w, 452., 166.);
+    settings_key(w, Key::Return);
+    assert_eq!(submit.take().unwrap().claude, r"C:\合成 路径");
+    app.invoke_finish_settings_save(true);
+    let mut data = app.get_data();
+    data.config_error = true;
+    app.set_data(data);
+    app.invoke_settings(SettingsPage::Sources);
+    capture_window(w, "settings-repair");
+    assert!(!app.get_settings_dirty());
+    press(w, 876., 36.);
+    assert!(app.get_saving_settings());
+    assert!(submit.take().unwrap().claude.is_empty());
+    app.invoke_finish_settings_save(true);
     assert!(!app.get_editor_open());
 }
 
@@ -1913,7 +2095,9 @@ fn settings_clear_only_the_selected_source_and_keep_palette() {
     press(w, 99., 83.);
     w.take_snapshot().unwrap();
     press(w, 550., 199.);
-    press(w, 876., 571.);
+    press(w, 876., 36.);
+    assert!(app.get_saving_settings() && app.get_editor_open());
+    app.invoke_finish_settings_save(true);
     let (saved, theme, review) = result.take().unwrap();
     assert!(!review);
     assert_eq!(theme, 1);
@@ -1924,7 +2108,9 @@ fn settings_clear_only_the_selected_source_and_keep_palette() {
     app.invoke_open_editor(true);
     w.take_snapshot().unwrap();
     press(w, 280., 388.);
-    press(w, 876., 571.);
+    press(w, 876., 36.);
+    assert!(app.get_saving_settings() && app.get_editor_open());
+    app.invoke_finish_settings_save(true);
     let (reset, _, _) = result.take().unwrap();
     assert!(reset.claude.is_empty() && reset.codex.is_empty());
     app.invoke_open_editor(true);

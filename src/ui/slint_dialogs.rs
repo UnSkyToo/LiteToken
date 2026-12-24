@@ -11,7 +11,7 @@ use super::slint_main::{
     DateCalendar, DateChoice, Overview, SettingsPage, SourceInputs, list, main_window,
     native_handle, refresh_palette,
 };
-use super::{Action, Kind, PendingSettings, Range, handle_action, today, with_ui};
+use super::{Action, Kind, Range, SettingsWrite, handle_action, today, with_ui};
 
 pub(super) fn hook_controls(window: &Overview) {
     window.on_preview_theme(|index| {
@@ -19,35 +19,35 @@ pub(super) fn hook_controls(window: &Overview) {
         refresh_palette();
     });
     window.on_end_theme_preview(|| {
-        if with_ui(|ui| ui.preview_theme.take().is_some()) == Some(true) {
+        if with_ui(|ui| {
+            if let SettingsWrite::Failed(id) = ui.settings_write {
+                ui.backend.discard_failed_draft(id);
+                ui.settings_write = SettingsWrite::Idle;
+            }
+            ui.preview_theme.take().is_some()
+        }) == Some(true)
+        {
             refresh_palette();
         }
     });
     window.on_save_settings(|paths, index, review_luna| {
         with_ui(|ui| {
             ui.next_request = ui.next_request.wrapping_add(1);
-            let settings = PendingSettings {
-                request_id: ui.next_request,
-                paths: SourcePaths {
-                    claude: paths.claude.to_string(),
-                    codex: paths.codex.to_string(),
-                    opencode: paths.opencode.to_string(),
-                    gemini: paths.gemini.to_string(),
-                    antigravity: paths.antigravity.to_string(),
-                },
-                theme: Theme::from_index(index),
-                review_luna,
+            let paths = SourcePaths {
+                claude: paths.claude.to_string(),
+                codex: paths.codex.to_string(),
+                opencode: paths.opencode.to_string(),
+                gemini: paths.gemini.to_string(),
+                antigravity: paths.antigravity.to_string(),
             };
+            ui.settings_write = SettingsWrite::Saving(ui.next_request);
             ui.backend.save_desktop_settings(
-                settings.paths.clone(),
-                settings.theme,
-                settings.review_luna,
-                settings.request_id,
+                paths,
+                Theme::from_index(index),
+                review_luna,
+                ui.next_request,
             );
-            ui.pending_settings = Some(settings);
-            ui.preview_theme = None;
         });
-        refresh_palette();
     });
     let weak = window.as_weak();
     window.on_apply_date_range(move |start, end| {
@@ -124,15 +124,9 @@ pub(super) fn show_settings(page: SettingsPage) {
         return;
     };
     let Some((paths, theme, review_luna)) = with_ui(|ui| {
-        let (paths, theme, review_luna) = ui.pending_settings.as_ref().map_or_else(
-            || {
-                let (paths, theme) = ui.backend.settings();
-                (paths, theme, ui.backend.codex_review_luna())
-            },
-            |pending| (pending.paths.clone(), pending.theme, pending.review_luna),
-        );
+        let (paths, theme) = ui.backend.settings();
         ui.preview_theme = Some(theme);
-        (paths, theme, review_luna)
+        (paths, theme, ui.backend.codex_review_luna())
     }) else {
         return;
     };
