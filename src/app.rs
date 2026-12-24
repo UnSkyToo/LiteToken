@@ -321,6 +321,17 @@ impl Backend {
 
 impl UpdateSender {
     fn publish(&self, update: Update) {
+        #[cfg(feature = "diagnostics")]
+        match &update {
+            Update::SettingsFinished { saved: false, .. } | Update::SettingsError(_) => {
+                crate::diagnostics::fault("settings_save")
+            }
+            Update::LabelSaved(false) => crate::diagnostics::fault("label_save"),
+            Update::DirectoryReviewed(Err(_)) => crate::diagnostics::fault("directory_review"),
+            Update::DataFinished(Err(_)) => crate::diagnostics::fault("file_operation"),
+            Update::Sync(SyncStatus::IncompatibleDatabase) => crate::diagnostics::fault("schema"),
+            _ => {}
+        }
         if self.updates.send(update).is_ok() {
             self.wake();
         }

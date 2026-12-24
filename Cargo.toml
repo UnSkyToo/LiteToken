@@ -1,12 +1,16 @@
 [package]
 name = "litetoken"
-version = "0.9.16"
+version = "0.9.17"
 edition = "2024"
 autobins = false
 
 [[bin]]
 name = "LiteToken"
 path = "src/main.rs"
+
+[features]
+default = []
+diagnostics = ["windows-sys/Win32_System_Diagnostics_ProcessSnapshotting"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

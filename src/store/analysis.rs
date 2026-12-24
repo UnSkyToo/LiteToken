@@ -328,6 +328,8 @@ impl ReportReader {
             && &list.query == query
             && list.selection == selection.list_key()
         {
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::cache_hit("memory");
             let page = list.page(selection);
             db.commit()?;
             return Ok((!should_yield()).then_some(page));
@@ -340,6 +342,12 @@ impl ReportReader {
             && &list.query == query
             && list.selection == selection.list_key()
         {
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::cache_hit(if list.sorted == Some(selection.cost) {
+                "disk"
+            } else {
+                "rerank"
+            });
             if list.sorted != Some(selection.cost)
                 && !spill::rank(&db, selection.cost, &mut should_yield)?
             {

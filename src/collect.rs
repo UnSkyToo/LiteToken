@@ -118,6 +118,8 @@ pub(crate) fn synchronize_cached(
         };
         progress(reading(0, None), prior_changes);
         let mut last_progress = Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let started = last_progress;
         let mut notify = |step, stats: &SourceStats, immediate: bool| {
             if immediate || last_progress.elapsed() >= Duration::from_millis(350) {
                 last_progress = Instant::now();
@@ -129,6 +131,8 @@ pub(crate) fn synchronize_cached(
             native::sync(source, paths.get(source), store, stats, &mut |s| {
                 notify(reading(s.files, None), s, false);
             })?;
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::source(started, source, stats);
             prior_changes = prior_changes.saturating_add(stats.changes);
             continue;
         }
@@ -177,6 +181,8 @@ pub(crate) fn synchronize_cached(
             }
             codex_lineage::sync(store, index, &files, lineage, || report(stats))?;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::source(started, source, stats);
         prior_changes = prior_changes.saturating_add(stats.changes);
     }
     Ok(result)

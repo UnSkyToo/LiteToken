@@ -47,9 +47,42 @@ struct ReadRequest {
     target: ReadTarget,
     id: u64,
     query: Query,
+    #[cfg(feature = "diagnostics")]
+    queued: std::time::Instant,
 }
 
 impl ReadRequest {
+    fn new(target: ReadTarget, id: u64, query: Query) -> Self {
+        Self {
+            target,
+            id,
+            query,
+            #[cfg(feature = "diagnostics")]
+            queued: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn measure(&self) -> crate::diagnostics::Read {
+        use crate::store::analysis::Dimension;
+        let (kind, options) = match &self.target {
+            ReadTarget::Report(ReportTarget::Main) => ("overview", None),
+            ReadTarget::Report(ReportTarget::Quick) => ("tray", None),
+            ReadTarget::Refresh => ("refresh", None),
+            ReadTarget::Labels(..) => ("labels", None),
+            ReadTarget::Coverage => ("coverage", None),
+            ReadTarget::Analysis(_, s) if s.review => ("review", None),
+            ReadTarget::Analysis(_, s) if s.session.is_some() => ("session_events", None),
+            ReadTarget::Analysis(_, s) if s.dimension == Dimension::Directory => {
+                ("directories", None)
+            }
+            ReadTarget::Analysis(..) => ("sessions", None),
+            ReadTarget::UsagePage(o, _) => ("details", Some(*o)),
+            ReadTarget::UsageSummary(o, _) => ("summary", Some(*o)),
+        };
+        crate::diagnostics::Read::begin(self.id, kind, &self.query, options, self.queued)
+    }
+
     fn execute(
         &self,
         reader: &ReportReader,
@@ -179,7 +212,14 @@ impl ReadQueue {
             self.interrupt_active();
             self.active = None;
         }
-        self.pending.retain(|request| request.target.slot() != slot);
+        self.pending.retain(|request| {
+            let keep = request.target.slot() != slot;
+            #[cfg(feature = "diagnostics")]
+            if !keep && crate::diagnostics::active() {
+                request.measure().finish(None, true, false);
+            }
+            keep
+        });
     }
 
     fn push(&mut self, request: ReadRequest) {
@@ -254,6 +294,8 @@ impl ReadQueue {
                 if let Some((version, keys)) = visible {
                     self.pending.push_back(ReadRequest {
                         target: ReadTarget::Labels(request.target.slot(), version, keys),
+                        #[cfg(feature = "diagnostics")]
+                        queued: std::time::Instant::now(),
                         ..request
                     });
                 }
@@ -268,6 +310,11 @@ impl ReadQueue {
             Ok(None) | Err(_) => {
                 // The tray interrupted this read. It may already have closed,
                 // but the active request still needs a fresh snapshot.
+                #[cfg(feature = "diagnostics")]
+                let request = ReadRequest {
+                    queued: std::time::Instant::now(),
+                    ..request
+                };
                 self.pending.push_back(request);
                 None
             }
@@ -377,11 +424,10 @@ impl Backend {
     }
 
     fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
-        self.reports.lock().unwrap().push(ReadRequest {
-            target,
-            id: request_id,
-            query,
-        });
+        self.reports
+            .lock()
+            .unwrap()
+            .push(ReadRequest::new(target, request_id, query));
         // A queued wakeup is enough for all pending reads.
         let _ = self.report_ready.try_send(());
     }
@@ -443,6 +489,8 @@ pub(super) fn run_reports(
             }
             continue;
         };
+        #[cfg(feature = "diagnostics")]
+        let measurement = crate::diagnostics::active().then(|| request.measure());
         let result = (|| {
             if reader.is_none() {
                 let opened = ReportReader::open(database)?;
@@ -508,7 +556,19 @@ pub(super) fn run_reports(
             reports.lock().unwrap().interrupt = None;
             reader = None;
         }
-        let update = reports.lock().unwrap().finish(request, result);
+        #[cfg(feature = "diagnostics")]
+        let failed = result.as_ref().is_err_and(|e| {
+            e.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted)
+        });
+        let mut queue = reports.lock().unwrap();
+        #[cfg(feature = "diagnostics")]
+        let cancelled = queue.active.is_none();
+        let update = queue.finish(request, result);
+        drop(queue);
+        #[cfg(feature = "diagnostics")]
+        if let Some(measurement) = measurement {
+            measurement.finish(update.as_ref(), cancelled, failed);
+        }
         if let Some(update) = update {
             updates.publish(update);
         }
@@ -532,11 +592,7 @@ mod tests {
     };
 
     fn request(id: u64, target: ReadTarget) -> ReadRequest {
-        ReadRequest {
-            id,
-            target,
-            query: Query::default(),
-        }
+        ReadRequest::new(target, id, Query::default())
     }
 
     #[test]
@@ -759,22 +815,17 @@ mod tests {
             .unwrap();
 
         let mut queue = ReadQueue::default();
-        queue.push(ReadRequest {
-            target: ReadTarget::UsagePage(
+        queue.push(request(
+            1,
+            ReadTarget::UsagePage(
                 UsageOptions {
                     sort: UsageSort::Tokens,
                     ..UsageOptions::default()
                 },
                 UsagePosition::First,
             ),
-            id: 1,
-            query: Query::default(),
-        });
-        queue.push(ReadRequest {
-            target: ReadTarget::Report(ReportTarget::Quick),
-            id: 2,
-            query: Query::default(),
-        });
+        ));
+        queue.push(request(2, ReadTarget::Report(ReportTarget::Quick)));
 
         let queue = Mutex::new(queue);
         let settings = Mutex::new(SettingsState {

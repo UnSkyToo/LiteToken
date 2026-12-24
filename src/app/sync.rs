@@ -267,7 +267,13 @@ impl SyncWorker {
                 settings.sync.previous_duration(mode),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        let trace = crate::diagnostics::active().then(|| crate::diagnostics::Sync::begin(mode));
         if config_error {
+            #[cfg(feature = "diagnostics")]
+            if let Some(trace) = trace {
+                trace.end("config_error", None);
+            }
             self.updates
                 .publish_sync(&self.settings, generation, SyncStatus::ConfigError);
             return;
@@ -280,6 +286,10 @@ impl SyncWorker {
         self.updates
             .publish_sync(&self.settings, generation, SyncStatus::Searching(run));
         if let Err(status) = self.open_store() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(trace) = trace {
+                trace.end("store_error", None);
+            }
             self.last_sync = Some(Instant::now());
             self.updates
                 .publish_sync(&self.settings, generation, status);
@@ -314,7 +324,14 @@ impl SyncWorker {
                         changes,
                     },
                 );
-                store.refresh_rollups()?;
+                #[cfg(feature = "diagnostics")]
+                let start = Instant::now();
+                let maintenance = store.refresh_rollups();
+                #[cfg(feature = "diagnostics")]
+                if let Some(trace) = &trace {
+                    trace.maintenance(start, maintenance.as_ref().ok().copied());
+                }
+                maintenance?;
                 Ok((stats, changes))
             });
             store.release_cache();
@@ -326,6 +343,10 @@ impl SyncWorker {
                 // A path change has already queued a replacement scan. Its
                 // diagnostics must not inherit results from the old paths.
                 if settings.paths_generation != generation {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(trace) = trace {
+                        trace.end("superseded", Some(changes));
+                    }
                     return;
                 }
                 let mut summary = settings.sync.record_sync(Local::now().timestamp(), stats);
@@ -342,9 +363,28 @@ impl SyncWorker {
                 }
                 (summary, settings.sync.clone())
             };
-            let _ = save_json(&self.directory, SYNC_STATE_NAME, &state);
+            let _saved = save_json(&self.directory, SYNC_STATE_NAME, &state);
+            #[cfg(feature = "diagnostics")]
+            if let Some(trace) = trace {
+                if _saved.is_err() {
+                    crate::diagnostics::fault("sync_state_save");
+                }
+                let outcome =
+                    if summary.skipped != 0 || summary.io_errors != 0 || summary.conflicts != 0 {
+                        "partial"
+                    } else if !summary.found {
+                        "no_sources"
+                    } else {
+                        "ok"
+                    };
+                trace.end(outcome, Some(changes));
+            }
             SyncStatus::Finished(summary)
         } else {
+            #[cfg(feature = "diagnostics")]
+            if let Some(trace) = trace {
+                trace.end("error", None);
+            }
             self.store = None;
             SyncStatus::Failed
         };

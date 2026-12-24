@@ -105,6 +105,8 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> Result<(), String> {
     if !attach_window(&popup, rect) {
         wait_for_window(popup.as_weak(), rect, 20);
     }
+    #[cfg(feature = "diagnostics")]
+    litetoken::diagnostics::window(Kind::Quick, true);
     request(Kind::Quick);
     with_ui(|ui| ui.backend.sync(false));
     Ok(())
@@ -135,6 +137,10 @@ fn hook_controls(popup: &QuickPanel) {
 
     let mut focused = false;
     popup.window().on_winit_window_event(move |window, event| {
+        #[cfg(feature = "diagnostics")]
+        if matches!(event, WindowEvent::RedrawRequested) {
+            super::measurements::redraw(Kind::Quick);
+        }
         let Some(hwnd) = native_handle(window).filter(|&hwnd| {
             with_ui(|ui| ui.quick.surface.hwnd == hwnd && ui.quick_panel.is_some()).unwrap_or(false)
         }) else {
@@ -222,6 +228,8 @@ pub(super) fn close() {
     })
     .flatten();
     if let Some(popup) = popup {
+        #[cfg(feature = "diagnostics")]
+        super::measurements::close(Kind::Quick);
         let _ = popup.hide();
     }
 }

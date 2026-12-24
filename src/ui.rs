@@ -2,6 +2,8 @@ mod analysis;
 mod comparison;
 mod data;
 mod icon;
+#[cfg(feature = "diagnostics")]
+mod measurements;
 mod slint_dialogs;
 mod slint_main;
 mod slint_quick;
@@ -465,6 +467,8 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
     })
     .ok_or_else(|| "无法初始化 LiteToken 主窗口。".to_owned())?;
     if !open {
+        #[cfg(feature = "diagnostics")]
+        measurements::opening(Kind::Main);
         if let Err(error) = slint_main::show() {
             with_ui(|ui| ui.schedule_report_cache_release());
             return Err(error);
@@ -482,6 +486,8 @@ fn show_quick(owner: HWND) {
         return;
     }
     with_ui(|ui| ui.report_cache_timer.stop());
+    #[cfg(feature = "diagnostics")]
+    measurements::opening(Kind::Quick);
     if let Err(error) = slint_quick::show(owner, tray_anchor(owner)) {
         with_ui(|ui| ui.schedule_report_cache_release());
         eprintln!("{error}");
@@ -519,6 +525,8 @@ fn request_view(kind: Kind, background: bool) {
                     && ui.main.report.is_some()
                 {
                     ui.main.refreshing = Some(id);
+                    #[cfg(feature = "diagnostics")]
+                    measurements::query(kind, id);
                     ui.backend.refresh_main(id, query.clone());
                     if ui.sync_details.is_some() {
                         sync_details::request(ui, (query.start, query.end));
@@ -539,6 +547,8 @@ fn request_view(kind: Kind, background: bool) {
         };
         ui.surface(kind).load = ReportLoad::Pending(id);
         let dates = (query.start, query.end);
+        #[cfg(feature = "diagnostics")]
+        measurements::query(kind, id);
         ui.backend.request_report(kind, id, query);
         if kind == Kind::Main && ui.sync_details.is_some() {
             sync_details::request(ui, dates);
@@ -593,6 +603,8 @@ fn drain_updates() {
                             && (soft || ui.main.surface.load == ReportLoad::Pending(request_id))
                         {
                             ui.main.refreshing = None;
+                            #[cfg(feature = "diagnostics")]
+                            measurements::ready(Kind::Main, request_id);
                             let keep = soft && ui.main.retains_page(&query, version);
                             ui.main.apply_report(query, report, version);
                             if keep {
@@ -608,6 +620,8 @@ fn drain_updates() {
                             && ui.quick.surface.load == ReportLoad::Pending(request_id)
                         {
                             ui.quick.surface.load = ReportLoad::Idle;
+                            #[cfg(feature = "diagnostics")]
+                            measurements::ready(Kind::Quick, request_id);
                             ui.quick.report = Some(DisplayedReport {
                                 version,
                                 query,
@@ -739,7 +753,11 @@ fn drain_updates() {
                         ui.data.notice = Some(result);
                         main_changed = true;
                     }
-                    Update::ReportCacheReleased => released = true,
+                    Update::ReportCacheReleased => {
+                        #[cfg(feature = "diagnostics")]
+                        litetoken::diagnostics::cache_released();
+                        released = true;
+                    }
                     Update::CodexReviewPricingChanged => {
                         ui.settings_error = None;
                         refresh = true;
@@ -772,6 +790,9 @@ fn drain_updates() {
                 if ui.sync.busy() {
                     ui.schedule_report_cache_release();
                 } else {
+                    #[cfg(feature = "diagnostics")]
+                    litetoken::diagnostics::trim(win32::release_idle_pages);
+                    #[cfg(not(feature = "diagnostics"))]
                     win32::release_idle_pages();
                 }
             }

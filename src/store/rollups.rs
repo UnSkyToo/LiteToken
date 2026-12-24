@@ -92,6 +92,8 @@ impl Store {
                 rebuild(&tx, hour)?;
             }
             tx.commit()?;
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::maintained(&hours);
             refreshed += hours.len();
         }
     }

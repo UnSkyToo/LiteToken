@@ -81,6 +81,9 @@ pub fn run() -> Result<(), String> {
         }
 
         let backend = Backend::open()?;
+        // Only the process holding the desktop mutex can start a trial.
+        #[cfg(feature = "diagnostics")]
+        let _diagnostics = litetoken::diagnostics::start(backend.data_directory());
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         slint_main::configure()?;
         let instance = GetModuleHandleW(null());

@@ -282,6 +282,8 @@ pub(super) fn show() -> Result<(), String> {
     let (data, sources, models) = with_ui(|ui| snapshot(ui, window.get_rank_capacity()))
         .ok_or_else(|| "无法加载 LiteToken 主窗口。".to_owned())?;
     hook_controls(&window);
+    #[cfg(feature = "diagnostics")]
+    super::measurements::hook(&window);
     apply_appearance(window.global::<Appearance>());
     window.set_app_version(env!("CARGO_PKG_VERSION").into());
     window.set_data(data);
@@ -291,6 +293,8 @@ pub(super) fn show() -> Result<(), String> {
     window
         .show()
         .map_err(|error| format!("无法显示 LiteToken 主窗口（{error}）"))?;
+    #[cfg(feature = "diagnostics")]
+    litetoken::diagnostics::window(Kind::Main, true);
     with_ui(|ui| {
         ui.dashboard = Some(Dashboard {
             window: window.clone_strong(),
@@ -380,6 +384,8 @@ pub(super) fn close() {
     })
     .flatten();
     if let Some((previous, ended_preview)) = previous {
+        #[cfg(feature = "diagnostics")]
+        super::measurements::close(Kind::Main);
         let _ = previous.window.hide();
         if ended_preview {
             refresh_palette();
