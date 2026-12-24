@@ -125,6 +125,7 @@ component DetailLine inherits HorizontalLayout {
 component FilterSummary inherits Panel {
     in property <FilterSummaryView> summary;
     in property <string> scope;
+    private property <bool> ready: !root.summary.pending && !root.summary.failed;
     callback dismiss(bool);
     callback retry();
     background: Appearance.panel;
@@ -143,18 +144,9 @@ component FilterSummary inherits Panel {
         }
         Caption { text: root.scope; wrap: char-wrap; height: min(60px, self.preferred-height); }
         Rule {}
-        if root.summary.pending || root.summary.failed : HorizontalLayout {
-            height: 54px;
-            Caption {
-                text: root.summary.failed ? "汇总读取失败" : "正在统计全部匹配记录…";
-                horizontal-stretch: 1; color: root.summary.failed ? Appearance.warning : Appearance.muted;
-            }
-            if root.summary.failed : ActionButton {
-                text: "重试"; width: 64px; height: 30px; cross-axis-self-alignment: center;
-                activate => { root.retry(); }
-            }
-        }
-        if !root.summary.pending && !root.summary.failed : VerticalLayout {
+        // The popover is bottom anchored. Keep the close target in place
+        // through loading, retry, and a result with an incomplete-count note.
+        VerticalLayout {
             spacing: 3px;
             for entry in [
                 {title: root.summary.partial ? "已计价小计 · USD" : "预估费用 · USD", amount: root.summary.cost},
@@ -165,22 +157,36 @@ component FilterSummary inherits Panel {
                 height: 28px; spacing: 8px;
                 Caption { text: entry.title; font-size: 13px; }
                 Label {
-                    text: entry.amount; horizontal-stretch: 1; horizontal-alignment: right;
+                    text: root.ready ? entry.amount : "—"; horizontal-stretch: 1; horizontal-alignment: right;
                     font-family: "Segoe UI"; font-size: 14px; font-weight: 600;
                 }
             }
             Rule { }
-            HorizontalLayout {
-                height: 26px; spacing: 10px;
+            if !root.ready : HorizontalLayout {
+                height: 47px;
                 Caption {
-                    text: root.summary.price-note; horizontal-stretch: 1;
-                    color: root.summary.partial ? Appearance.warning : Appearance.muted;
+                    text: root.summary.failed ? "汇总读取失败" : "正在统计全部匹配记录…";
+                    horizontal-stretch: 1; color: root.summary.failed ? Appearance.warning : Appearance.muted;
                 }
-                Caption { text: root.summary.sample-note; horizontal-alignment: right; }
+                if root.summary.failed : ActionButton {
+                    text: "重试"; width: 64px; height: 32px; cross-axis-self-alignment: center;
+                    activate => { root.retry(); }
+                }
             }
-            if root.summary.incomplete : Caption {
-                text: "部分记录计数不完整，Token 仅合计已知数量。";
-                height: 18px; color: Appearance.warning;
+            if root.ready : VerticalLayout {
+                height: 47px; spacing: 3px; alignment: center;
+                HorizontalLayout {
+                    height: 26px; spacing: 10px;
+                    Caption {
+                        text: root.summary.price-note; horizontal-stretch: 1;
+                        color: root.summary.partial ? Appearance.warning : Appearance.muted;
+                    }
+                    Caption { text: root.summary.sample-note; horizontal-alignment: right; }
+                }
+                if root.summary.incomplete : Caption {
+                    text: "部分记录计数不完整，Token 仅合计已知数量。";
+                    height: 18px; color: Appearance.warning;
+                }
             }
         }
     }
@@ -248,8 +254,8 @@ export component UsageDetailsPanel inherits Rectangle {
                     activate => { root.clear-period(); }
                 }
                 Caption { text: root.data.filters; horizontal-stretch: 1; }
-                if root.loading && root.data.rows.length > 0 : Caption { text: "正在更新…"; }
                 OptionCheck {
+                    width: 158px;
                     text: "只看未计价" + (root.data.unpriced-count == "" ? "" : " (" + root.data.unpriced-count + ")");
                     checked: root.data.unpriced-only;
                     available: !root.report-pending;
@@ -260,7 +266,6 @@ export component UsageDetailsPanel inherits Rectangle {
                     activate => { root.export-report(); }
                 }
             }
-            if root.data.notice != "" : Caption { text: root.data.notice; color: Appearance.accent; height: 18px; }
             TableHeading {
                 height: rows.visible-width < 836px ? 44px : 34px;
                 DetailLine {
@@ -299,7 +304,8 @@ export component UsageDetailsPanel inherits Rectangle {
                         Label {
                             horizontal-alignment: center; height: 24px; font-size: 14px;
                             color: root.data.failed ? Appearance.warning : Appearance.muted;
-                            text: root.loading ? "正在读取用量明细…" : root.data.failed ? "无法读取用量明细" :
+                            text: root.loading ? (root.data.notice != "" ? root.data.notice : "正在读取用量明细…") :
+                                root.data.failed ? "无法读取用量明细" :
                                 root.data.unpriced-only ? "此范围内没有未计价的逐条记录" : "此范围内暂无逐条用量";
                         }
                         if root.data.unpriced-only && !root.loading && !root.data.failed : HorizontalLayout {
@@ -309,37 +315,41 @@ export component UsageDetailsPanel inherits Rectangle {
                     }
                 }
             }
-            if root.data.failed && !root.loading : HorizontalLayout {
+            Rectangle {
                 height: 32px;
-                Caption { color: Appearance.warning; horizontal-stretch: 1; text: "明细更新失败，请重试。"; }
-                ActionButton { text: "重新加载明细"; width: 118px; activate => { root.retry(); } }
-            }
-            HorizontalLayout {
-                visible: !root.data.failed || root.loading;
-                height: 32px; spacing: 10px;
-                Caption {
-                    text: root.loading && root.data.rows.length == 0 ? "正在读取…" :
-                        root.data.page + "   ·   本页 " + root.data.rows.length + " 条";
+                if root.data.failed && !root.loading : HorizontalLayout {
+                    Caption { color: Appearance.warning; horizontal-stretch: 1; text: root.data.rows.length > 0 ? "明细更新失败，请重试。" : ""; }
+                    ActionButton { text: "重新加载明细"; width: 118px; activate => { root.retry(); } }
                 }
-                summary-link := PressTarget {
-                    width: 92px; available: !root.loading && !root.data.failed;
-                    accessible-label: "筛选汇总"; accessible-description: "查看全部匹配记录的合计";
-                    accessible-expandable: true; accessible-expanded: root.summary-open;
-                    activate => { root.show-summary(!root.summary-open); }
-                    Label {
-                        x: 10px; text: "筛选汇总"; font-size: 12px; font-weight: 500;
-                        color: summary-link.available ? Appearance.accent : Appearance.muted;
+                HorizontalLayout {
+                    visible: !root.data.failed || root.loading;
+                    spacing: 10px;
+                    Caption {
+                        width: 146px;
+                        text: root.loading && root.data.rows.length == 0 ? "" :
+                            root.data.page + "  ·  本页 " + root.data.rows.length + " 条";
                     }
-                    ChevronGlyph {
-                        x: 67px; y: 13px;
-                        up: !root.summary-open;
-                        stroke: summary-link.available ? Appearance.accent : Appearance.muted;
+                    summary-link := PressTarget {
+                        width: 92px; available: !root.loading && !root.data.failed;
+                        accessible-label: "筛选汇总"; accessible-description: "查看全部匹配记录的合计";
+                        accessible-expandable: true; accessible-expanded: root.summary-open;
+                        activate => { root.show-summary(!root.summary-open); }
+                        Label {
+                            x: 10px; text: "筛选汇总"; font-size: 12px; font-weight: 500;
+                            color: summary-link.available ? Appearance.accent : Appearance.muted;
+                        }
+                        ChevronGlyph {
+                            x: 67px; y: 13px;
+                            up: !root.summary-open;
+                            stroke: summary-link.available ? Appearance.accent : Appearance.muted;
+                        }
                     }
-                }
-                Pager {
-                    horizontal-stretch: 1; context: "明细";
-                    can-previous: root.data.can-previous; can-next: root.data.can-next; busy: root.loading;
-                    step(direction) => { root.page-step(direction); }
+                    Pager {
+                        horizontal-stretch: 1; context: "明细";
+                        notice: root.loading ? (root.data.rows.length > 0 ? "正在更新…" : "") : root.data.notice;
+                        can-previous: root.data.can-previous; can-next: root.data.can-next; busy: root.loading;
+                        step(direction) => { root.page-step(direction); }
+                    }
                 }
             }
         }

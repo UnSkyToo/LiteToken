@@ -117,8 +117,14 @@ export component SortHeading inherits PressTarget {
     }
 }
 
+export component Caption inherits Label {
+    font-size: 12px;
+    color: Appearance.muted;
+}
+
 export component Pager inherits HorizontalLayout {
     in property <string> text;
+    in property <string> notice;
     in property <string> context;
     in property <bool> can-previous;
     in property <bool> can-next;
@@ -126,7 +132,16 @@ export component Pager inherits HorizontalLayout {
     callback step(int);
     height: 32px;
     spacing: 8px;
-    Label { text: root.text; horizontal-stretch: 1; color: Appearance.muted; font-size: 12px; }
+    if root.text != "" : Caption { text: root.text; }
+    Rectangle {
+        horizontal-stretch: 1;
+        Caption {
+            x: 0px; width: parent.width;
+            text: root.notice; color: Appearance.accent;
+            font-size: parent.width < 220px ? 11px : 12px;
+            wrap: word-wrap;
+        }
+    }
     if root.can-previous || root.can-next : ActionButton {
         text: "‹  上一页"; width: 86px; accessible-label: root.context + "上一页";
         available: root.can-previous && !root.busy;
@@ -178,9 +193,4 @@ export component TableHeading inherits Region {
 export component Rule inherits Rectangle {
     background: DesktopStyle.line;
     height: 1px;
-}
-
-export component Caption inherits Label {
-    font-size: 12px;
-    color: Appearance.muted;
 }

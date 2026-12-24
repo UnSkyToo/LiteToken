@@ -1392,6 +1392,99 @@ fn details() -> UsageDetailsView {
 }
 
 #[test]
+fn refresh_messages_stay_out_of_the_table_and_only_appear_once() {
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let mut data = ui.get_data();
+    data.analysis.open = true;
+    ui.set_data(data.clone());
+    let empty = w.take_snapshot().unwrap();
+    data.analysis.notice = "用量已更新，正在刷新…".into();
+    ui.set_data(data.clone());
+    let refreshing = w.take_snapshot().unwrap();
+    capture_window(w, "analysis-refresh");
+    let body = 1000 * 232..1000 * 500;
+    let bottom = 1000 * 500;
+    assert!(empty.as_slice()[body.clone()] != refreshing.as_slice()[body]);
+    assert!(empty.as_slice()[bottom..] == refreshing.as_slice()[bottom..]);
+
+    data.analysis.rows = list(vec![AnalysisLine {
+        title: "测试会话".into(),
+        ..Default::default()
+    }]);
+    data.analysis.page = "第 1 / 3 页  ·  30 项".into();
+    data.analysis.share_note = "46.61亿 / 46.61亿".into();
+    data.analysis.can_next = true;
+    data.analysis.notice = "".into();
+    ui.set_data(data.clone());
+    let before = w.take_snapshot().unwrap();
+    data.analysis.notice = "范围、用量或计价已更新，返回首页。".into();
+    ui.set_data(data);
+    let after = w.take_snapshot().unwrap();
+    let footer = 1000 * 556;
+    assert!(before.as_slice()[..footer] == after.as_slice()[..footer]);
+    assert!(before.as_slice()[footer..] != after.as_slice()[footer..]);
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "analysis-notice-narrow");
+    let mut data = ui.get_data();
+    data.analysis.reviewing = true;
+    data.analysis.deciding = true;
+    data.analysis.notice = "".into();
+    ui.set_data(data.clone());
+    let deciding = w.take_snapshot().unwrap();
+    data.analysis.notice = "保存失败，请稍后重试。".into();
+    ui.set_data(data);
+    let failed = w.take_snapshot().unwrap();
+    let banner = 680 * 448..680 * 475;
+    assert!(deciding.as_slice()[banner.clone()] != failed.as_slice()[banner]);
+    assert!(deciding.as_slice()[680 * 476..] == failed.as_slice()[680 * 476..]);
+}
+
+#[test]
+fn detail_notices_counts_and_page_numbers_keep_action_targets_in_place() {
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let selected = Rc::new(Cell::new(-1));
+    let out = selected.clone();
+    ui.on_open_record_fee(move |i| out.set(i));
+    let out = selected.clone();
+    ui.on_filter_unpriced(move |_| out.set(20));
+    let out = selected.clone();
+    ui.on_show_usage_summary(move |_| out.set(21));
+    for (width, height) in [(1000, 600), (680, 520)] {
+        w.set_size(PhysicalSize::new(width, height));
+        let mut d = details();
+        ui.set_usage_details(d.clone());
+        let table = w.take_snapshot().unwrap();
+        d.notice = "用量或计价已更新，明细已返回首页。".into();
+        ui.set_usage_details(d.clone());
+        let shown = w.take_snapshot().unwrap();
+        let end = ((height - 44) * width) as usize;
+        assert!(table.as_slice()[..end] == shown.as_slice()[..end]);
+        assert!(table.as_slice()[end..] != shown.as_slice()[end..]);
+        let checkbox = if width == 680 { 475. } else { 755. };
+        for (page, qty) in [(1, "9"), (2, "10"), (1000, "1,234,567")] {
+            if page > 1 {
+                d.notice = "".into();
+            }
+            d.unpriced_count = qty.into();
+            d.page = format!("第 {page} 页").into();
+            ui.set_usage_details(d.clone());
+            w.take_snapshot().unwrap();
+            if page == 1 {
+                capture_window(w, &format!("detail-notice-{width}"));
+            }
+            press(w, 60., 154.);
+            assert_eq!(selected.replace(-1), 0);
+            press(w, checkbox, 68.);
+            assert_eq!(selected.replace(-1), 20);
+            press(w, 251., height as f32 - 28.);
+            assert_eq!(selected.replace(-1), 21);
+        }
+    }
+}
+
+#[test]
 fn detail_summary_opens_above_the_footer_and_keeps_the_underlying_page() {
     use crate::domain::CacheSample;
     use crate::ui::usage_details::summary_view;
@@ -1517,12 +1610,16 @@ fn detail_summary_opens_above_the_footer_and_keeps_the_underlying_page() {
     };
     app.set_usage_details(data.clone());
     capture_window(w, "detail-loading");
+    let loading = w.take_snapshot().unwrap();
     data.summary.pending = false;
     data.summary.failed = true;
     app.set_usage_details(data);
     capture_window(w, "detail-error");
     press(w, 409., 413.);
     assert!(button.get() && !app.get_usage_details().summary.failed);
+    let ready = w.take_snapshot().unwrap();
+    // The scope, title and close button remain anchored above the four rows.
+    assert!(loading.as_slice()[..680 * 270] == ready.as_slice()[..680 * 270]);
     escape(w);
     assert!(!button.get());
 }
@@ -2147,6 +2244,96 @@ fn dates_can_be_chosen_and_edited_without_stale_errors() {
 }
 
 #[test]
+fn sync_icons_keep_their_anchor_across_hover_status_and_elapsed_time() {
+    let ui = app(1000, 600);
+    let tray = QuickPanel::new().unwrap();
+    let w = tray.window();
+    w.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    // The first dark stroke inside each action belongs to its sync glyph.
+    let icon = |window: &slint::Window, start: usize, end: usize, scale: f32| {
+        let frame = window.take_snapshot().unwrap();
+        let px = |v: usize| (v as f32 * scale) as usize;
+        (px(start)..px(end))
+            .find(|&x| {
+                (px(14)..px(34)).any(|y| {
+                    let p = frame.as_slice()[y * frame.width() as usize + x];
+                    p.r < 150 && p.g < 165
+                })
+            })
+            .expect("visible sync icon")
+    };
+    for (width, scale) in [(344, 1.), (250, 1.), (344, 1.5), (344, 2.)] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        w.set_size(PhysicalSize::new(
+            (width as f32 * scale) as u32,
+            (460. * scale) as u32,
+        ));
+        let position = || icon(w, 114, width - 50, scale);
+        let anchor = position();
+        for (activity, busy) in [
+            ("14:39 已检查", false),
+            ("部分记录已跳过", false),
+            ("正在同步…", true),
+            ("数据库格式不兼容\n报表读取失败", false),
+        ] {
+            tray.set_data(QuickData {
+                activity: activity.into(),
+                busy,
+                ..Default::default()
+            });
+            assert_eq!(position(), anchor, "{activity} at {width} × {scale}");
+            w.dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(width as f32 - 75., 24.),
+            });
+            assert_eq!(position(), anchor, "hover over {activity}");
+            w.dispatch_event(WindowEvent::PointerExited);
+            assert_eq!(position(), anchor, "leave {activity}");
+        }
+        if scale == 1. {
+            capture_window(w, &format!("tray-long-status-{width}"));
+        }
+    }
+    // Keyboard traversal reaches settings first, then the same sync target.
+    let activated = Rc::new(Cell::new(false));
+    let out = activated.clone();
+    tray.on_sync_now(move || out.set(true));
+    let anchor = icon(w, 176, 290, 2.);
+    for key in [Key::Tab, Key::Tab, Key::Return] {
+        w.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        assert_eq!(icon(w, 176, 290, 2.), anchor);
+    }
+    assert!(activated.get());
+    let main = ui.window();
+    let mut data = ui.get_data();
+    for width in [680, 1000] {
+        main.set_size(PhysicalSize::new(width, 600));
+        let position = || icon(main, width as usize - 310, width as usize - 200, 1.);
+        let anchor = position();
+        for text in [
+            "同步中…",
+            "同步中 9 秒",
+            "同步中 10 秒",
+            "同步中 59:59",
+            "已用 1:00:00",
+            "",
+        ] {
+            data.busy = !text.is_empty();
+            data.settings_failed = text.is_empty();
+            ui.set_data(data.clone());
+            ui.set_sync_feedback(SyncFeedback {
+                button: text.into(),
+                ..Default::default()
+            });
+            assert_eq!(position(), anchor, "{text} at {width}");
+        }
+        capture_window(main, &format!("settings-warning-{width}"));
+    }
+}
+
+#[test]
 fn sync_timer_preserves_filters_chart_footer_and_the_details_button() {
     use crate::app::{SyncMode, SyncRun, SyncStep};
     use std::time::Instant;
@@ -2245,6 +2432,23 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
     let out = tool.clone();
     app.on_select_sync_tool(move |index| out.set(index));
     capture_window(w, "sync");
+    let checked = app.get_sync_details_view();
+    let data = app.get_data();
+    app.set_data(OverviewData {
+        status: "".into(),
+        ..data.clone()
+    });
+    app.set_sync_details_view(SyncDetailsView {
+        counts: "".into(),
+        status: "尚无同步检查结果".into(),
+        ..checked.clone()
+    });
+    w.take_snapshot().unwrap();
+    press(w, 740., 384.);
+    assert_eq!(COPIED.take(), path);
+    app.set_data(data);
+    app.set_sync_details_view(checked);
+    w.take_snapshot().unwrap();
     press(w, 740., 384.);
     assert_eq!(COPIED.take(), path);
     press(w, 212., 179.);

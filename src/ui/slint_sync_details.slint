@@ -40,7 +40,7 @@ export component SyncDetailsPanel inherits Sheet {
     private property <string> paths: root.view.paths;
     changed paths => { root.copied = false; }
     Timer { interval: 1400ms; running: root.copied; triggered => { root.copied = false; } }
-    if root.summary != "" : Caption {
+    Caption {
         text: root.summary; height: 36px; wrap: word-wrap;
     }
     SegmentGroup {
@@ -51,14 +51,14 @@ export component SyncDetailsPanel inherits Sheet {
         }
     }
     Region {
-        height: root.view.counts == "" ? 42px : 66px;
+        height: 66px;
         VerticalLayout {
             padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
             Label {
                 text: root.view.status; font-size: DesktopStyle.heading; font-weight: 600; height: 23px;
                 color: root.view.warning ? Appearance.warning : Appearance.ink;
             }
-            if root.view.counts != "" : Caption { text: root.view.counts; height: 19px; }
+            Caption { text: root.view.counts; height: 19px; }
         }
     }
     VerticalLayout {
@@ -94,7 +94,7 @@ export component SyncDetailsPanel inherits Sheet {
         Rectangle { horizontal-stretch: 1; }
         ActionButton {
             text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
-            width: root.busy ? 116px : 96px; available: !root.busy; primary: true;
+            width: 116px; available: !root.busy; primary: true;
             activate => { root.sync-now(); }
         }
     }

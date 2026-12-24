@@ -167,6 +167,8 @@ export component AnalysisPanel inherits Rectangle {
         && !root.view.can-back && !root.from-comparison && !root.report-pending && root.fees.available;
     private property <UsageSummary> summary: root.browsing && !root.same-report ? root.view.summary : root.report-summary;
     private property <bool> blocked: root.browsing && (root.view.busy || root.view.failed);
+    // Empty lists already show the notice in the center.
+    private property <string> list-notice: root.blocked || root.view.rows.length == 0 ? "" : root.view.notice;
     private property <string> period-label: root.comparing && root.comparison.periods != ""
         ? root.comparison.periods + (root.compact || root.comparison.scope == "" ? "" : "  ·  " + root.comparison.scope)
         : root.scope;
@@ -475,22 +477,23 @@ export component AnalysisPanel inherits Rectangle {
                             }
                         }
                     }
-                    if root.view.notice != "" || root.view.reviewing : Caption {
-                        text: root.view.notice != "" ? root.view.notice :
+                    if root.view.reviewing : Caption {
+                        text: root.list-notice != "" ? root.list-notice :
                             "仅改变工作目录分组。证据变化时会撤回，关闭「含推断」可只看直接确认。";
-                        height: 18px; color: root.view.notice != "" ? Appearance.accent : Appearance.muted;
+                        height: 18px; color: root.list-notice != "" ? Appearance.accent : Appearance.muted;
                     }
                     if !root.view.deciding && !root.view.failed : HorizontalLayout {
                         height: 32px; spacing: 12px;
                         Pager {
                             horizontal-stretch: 1;
                             text: root.view.page; context: "归属";
+                            notice: root.view.reviewing ? "" : root.list-notice;
                             can-previous: root.view.can-previous; can-next: root.view.can-next; busy: root.view.busy;
                             step(direction) => { root.navigate(direction < 0 ? 8 : 9); }
                         }
-                        if root.view.share-note != "" && !root.blocked : Caption {
-                            text: "Token 归属  " + root.view.share-note;
-                            max-width: root.width * 0.45; horizontal-alignment: right;
+                        if root.view.share-note != "" : Caption {
+                            text: root.blocked ? "" : "Token 归属  " + root.view.share-note;
+                            width: min(250px, root.width * 0.34); horizontal-alignment: right;
                         }
                     }
                     if root.view.deciding || root.view.failed : HorizontalLayout {

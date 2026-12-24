@@ -1,5 +1,5 @@
-import { AppIcon, PressTarget, ToolAction, ToolButton } from "slint_dashboard.slint";
-import { OpenWindowGlyph, PowerGlyph, SyncGlyph } from "slint_icons.slint";
+import { AppIcon, PressTarget, SyncAction, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { OpenWindowGlyph, PowerGlyph } from "slint_icons.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 
@@ -251,28 +251,17 @@ export component QuickPanel inherits Window {
             accessible-label: "设置";
             activate => { root.settings(); }
         }
-        // Do not shrink the hit area when the status changes to the action on hover.
-        status-width := Label { visible: false; text: root.data.activity; font-size: 12px; }
-        sync := PressTarget {
+        SyncAction {
             x: settings.x - self.width;
             y: (parent.height - self.height) / 2;
-            width: min(settings.x - root.inset - 98px, max(84px, status-width.preferred-width + 36px)); height: 32px;
+            width: min(132px, settings.x - root.inset - 98px);
+            tray: true;
+            text: (self.available && (self.hovered || self.focused)) || root.data.activity == "" ?
+                "立即同步" : root.data.activity;
             available: !root.data.busy;
             accessible-label: root.data.busy ? "正在同步" : "立即同步";
             accessible-description: root.data.activity;
             activate => { root.sync-now(); }
-            SyncGlyph {
-                x: parent.width - min(activity.preferred-width, activity.width) - 30px;
-                y: 8px;
-                stroke: activity.color;
-            }
-            activity := Label {
-                x: 28px; width: parent.width - self.x - 8px;
-                text: (sync.available && (sync.hovered || sync.focused)) || root.data.activity == "" ?
-                    "立即同步" : root.data.activity;
-                color: sync.hovered || sync.focused ? Appearance.accent : Appearance.muted;
-                horizontal-alignment: right; font-size: 12px;
-            }
         }
     }
     dates := TraySwitch {

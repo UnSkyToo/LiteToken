@@ -440,8 +440,9 @@ export component Overview inherits OverviewWindow {
                 }
                 ToolButton {
                     action: ToolAction.settings;
-                    text: root.data.settings-failed ? "设置未保存" : "设置";
-                    width: root.data.settings-failed ? 108px : root.narrow ? 60px : 68px;
+                    text: "设置"; width: root.narrow ? 60px : 68px;
+                    warning: root.data.settings-failed ? "未保存" : "";
+                    accessible-label: root.data.settings-failed ? "设置未保存" : "设置";
                     activate => { root.settings(SettingsPage.appearance); }
                 }
             }

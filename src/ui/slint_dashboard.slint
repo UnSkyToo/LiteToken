@@ -70,28 +70,33 @@ export component Tab inherits PressTarget {
     }
 }
 
-export enum ToolAction { sync, download, settings }
+export enum ToolAction { download, settings }
 
 export component ToolButton inherits PressTarget {
     in property <ToolAction> action;
     in property <string> text;
-    private property <color> ink: root.hovered || root.focused || (root.action == ToolAction.sync && !root.available) ? Appearance.accent : Appearance.muted;
+    in property <string> warning;
+    private property <color> ink: root.hovered || root.focused ? Appearance.accent : Appearance.muted;
     accessible-label: root.text;
     height: 32px;
     HorizontalLayout {
         height: parent.height;
         alignment: center;
         spacing: 6px;
-        if root.action == ToolAction.sync : SyncGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink;
-        }
         if root.action == ToolAction.download : DownloadGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
         if root.action == ToolAction.settings : SettingsGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.text != "" : Label { text: root.text; color: root.ink; font-size: 13px; height: 32px; }
+        if root.text != "" : Label {
+            text: root.text; color: root.ink; font-size: 13px;
+            height: root.warning == "" ? 32px : 17px; cross-axis-self-alignment: start;
+            if root.warning != "" : Label {
+                x: -5px; width: parent.width + 10px; y: parent.height; height: 15px;
+                text: root.warning; horizontal-alignment: center; color: Appearance.warning; font-size: 11px;
+            }
+        }
     }
 }
 
@@ -110,6 +115,23 @@ export struct SyncFeedback {
     show: bool, has-total: bool, progress: float,
 }
 
+// Hover, keyboard focus and elapsed time only change the caption and ink.
+// Both windows reserve the icon and text origins independently of the caption.
+export component SyncAction inherits PressTarget {
+    in property <string> text;
+    in property <bool> tray;
+    accessible-label: root.text;
+    height: 32px;
+    SyncGlyph { x: 6px; y: 8px; stroke: caption.color; }
+    caption := Label {
+        x: 28px; width: parent.width - self.x - (root.tray ? 2px : 6px);
+        // Even at the minimum tray width, each status fits on its own line.
+        text: root.text; font-size: root.tray ? min(12px, self.width / 8) : 13px;
+        wrap: root.tray ? word-wrap : no-wrap;
+        color: root.hovered || root.focused || (!root.tray && !root.available) ? Appearance.accent : Appearance.muted;
+    }
+}
+
 export component SyncButton inherits Rectangle {
     in property <string> timer-text;
     in property <string> description;
@@ -117,21 +139,19 @@ export component SyncButton inherits Rectangle {
     callback sync-now();
     callback details(bool);
     public function regain-focus() { keys.focus(); }
-    width: 190px; height: 32px;
-    ToolButton {
-        // Let long times grow to the left without moving the details target.
-        width: root.busy ? 114px : 92px; x: 92px - self.width; y: 0px;
-        action: ToolAction.sync;
+    width: 216px; height: 32px;
+    action := SyncAction {
+        x: 0px; y: 0px; width: 118px;
         text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
         accessible-description: root.busy ? root.description : "";
         available: !root.busy;
         activate => { root.sync-now(); }
     }
     Rectangle {
-        x: 96px; y: 9px; width: 1px; height: 14px; background: SurfaceColors.grid;
+        x: action.width + 4px; y: 9px; width: 1px; height: 14px; background: SurfaceColors.grid;
     }
     Rectangle {
-        x: 101px; width: parent.width - self.x;
+        x: action.width + 9px; width: parent.width - self.x;
         border-radius: 8px;
         border-width: keys.has-focus ? 1px : 0px;
         border-color: Appearance.accent;

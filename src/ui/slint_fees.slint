@@ -80,6 +80,9 @@ component CostComposition inherits Region {
         HorizontalLayout {
             height: 21px; spacing: 6px;
             Label { text: "费用来源"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
+            if root.pending : Caption {
+                text: root.data.review-updating ? "正在更新估算…" : "正在更新报表…";
+            }
             Caption { text: root.data.priced-note; horizontal-alignment: right; }
         }
         Rectangle {
@@ -96,9 +99,6 @@ component CostComposition inherits Region {
                 width: scroll.visible-width; padding-right: 8px; spacing: 6px;
                 if root.data.error != "" : Caption {
                     text: root.data.error; color: Appearance.warning; wrap: word-wrap; height: self.preferred-height;
-                }
-                if root.pending : Caption {
-                    text: root.data.review-updating ? "正在更新估算…" : "正在更新报表…"; height: 18px;
                 }
                 FeeLine { title: "日志金额"; value: root.data.recorded; }
                 FeeLine { title: "公开 API 单价估算"; value: root.data.reference; }

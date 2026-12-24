@@ -216,7 +216,7 @@ export component SettingsEditor inherits Rectangle {
     callback data-action(int);
     private property <length> nav-width: root.width < 780px ? 134px : 166px;
     private property <bool> dirty: SettingsDraft.dirty;
-    private property <string> status: root.saving ? "正在保存…"
+    private property <string> status: root.saving ? ""
         : root.save-failed && (root.dirty || root.repair) ? "保存失败，修改已保留，请重试"
         : root.dirty && root.page == SettingsPage.reports ? "有未保存的修改 · 导出使用已保存的设置"
         : root.dirty && root.page == SettingsPage.storage ? "有未保存的修改 · 备份与恢复单独执行"

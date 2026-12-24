@@ -240,7 +240,7 @@ pub(super) fn activity(
             ),
         ("", read) => read.into(),
         (status, "") => status.into(),
-        _ => format!("{status} · {read}"),
+        _ => format!("{status}\n{read}"),
     }
 }
 
@@ -355,11 +355,11 @@ mod tests {
         let failed = SyncStatus::Failed;
         assert!(!failed.busy());
         assert!(footer(&failed, None, &surface, None).contains("同步失败"));
-        assert_eq!(activity(&failed, None, &surface), "同步失败 · 正在读取…");
+        assert_eq!(activity(&failed, None, &surface), "同步失败\n正在读取…");
         surface.load = crate::ui::ReportLoad::Failed;
         let text = footer(&failed, None, &surface, None);
         assert!(text.contains("同步失败") && text.contains("无法读取本地用量数据库"));
-        assert_eq!(activity(&failed, None, &surface), "同步失败 · 报表读取失败");
+        assert_eq!(activity(&failed, None, &surface), "同步失败\n报表读取失败");
     }
 
     #[test]
