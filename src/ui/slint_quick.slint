@@ -1,4 +1,5 @@
-import { AppIcon, PressTarget, SyncGlyph, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { AppIcon, PressTarget, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { OpenWindowGlyph, PowerGlyph, SyncGlyph } from "slint_icons.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 
@@ -46,27 +47,19 @@ component TraySwitch inherits Rectangle {
     }
 }
 
-component TrayIcon inherits Path {
-    width: 17px; height: 17px;
-    viewbox-width: 20; viewbox-height: 20;
-    stroke-width: 1.5px;
-}
-
 component TrayCommand inherits PressTarget {
     in property <string> text;
     in property <bool> exit;
     accessible-label: root.text;
     HorizontalLayout {
         alignment: center; spacing: 7px;
-        if root.exit : TrayIcon {
+        if root.exit : PowerGlyph {
             cross-axis-self-alignment: center;
             stroke: root.hovered ? Appearance.accent : Appearance.muted;
-            commands: "M10 2.2 V9.8 M5.2 4.9 A7.2 7.2 0 1 0 14.8 4.9";
         }
-        if !root.exit : TrayIcon {
+        if !root.exit : OpenWindowGlyph {
             cross-axis-self-alignment: center;
             stroke: root.hovered ? Appearance.accent : Appearance.muted;
-            commands: "M8.5 4 H4.5 A1.5 1.5 0 0 0 3 5.5 V15.5 A1.5 1.5 0 0 0 4.5 17 H14.5 A1.5 1.5 0 0 0 16 15.5 V11.5 M11.5 3 H17 V8.5 M17 3 L8.5 11.5";
         }
         Label {
             text: root.text; font-size: 13px;

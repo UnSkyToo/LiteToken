@@ -1,5 +1,6 @@
 import { Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
+import { CheckboxGlyph } from "slint_icons.slint";
 
 // Keep Escape and the close control consistent. The parent handles
 // outside clicks and returns keyboard focus to the original control.
@@ -92,13 +93,9 @@ export component OptionCheck inherits PressTarget {
         border-width: root.checked ? 0px : 1px;
         border-color: root.hovered ? Appearance.accent : Appearance.muted;
         background: root.checked ? Appearance.bar : Appearance.panel;
-        if root.checked : Path {
-            x: 2px; y: 2px; width: 12px; height: 12px;
-            viewbox-width: 12; viewbox-height: 12;
-            stroke-width: 1.6px; stroke: Appearance.high-contrast ? Appearance.selected-ink : Appearance.panel;
-            MoveTo { x: 1; y: 6; }
-            LineTo { x: 5; y: 10; }
-            LineTo { x: 11; y: 2; }
+        if root.checked : CheckboxGlyph {
+            x: 2px; y: 2px;
+            stroke: Appearance.high-contrast ? Appearance.selected-ink : Appearance.panel;
         }
     }
     caption := Label { x: 27px; width: parent.width - self.x; font-size: 12px; text: root.text; }

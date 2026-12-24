@@ -1,5 +1,6 @@
 import { PressTarget } from "slint_dashboard.slint";
 import { Appearance, Label, DesktopStyle, SurfaceColors } from "slint_controls.slint";
+import { CardCheckGlyph } from "slint_icons.slint";
 
 export enum Metric { tokens, records, cost, cache }
 
@@ -75,12 +76,10 @@ component UsageCard inherits Rectangle {
         Label { text: "?"; font-family: "Segoe UI"; font-size: 10px; horizontal-alignment: center;
             color: root.hovering ? Appearance.accent : Appearance.muted; }
     }
-    if root.active : Path {
+    if root.active : CardCheckGlyph {
         x: parent.width - root.pad - self.width;
         y: caption.y + (caption.height - self.height) / 2;
-        width: 14px; height: 14px; viewbox-width: 14; viewbox-height: 14;
-        commands: "M1.5 7 L5.4 10.6 L12.5 3.3";
-        stroke: Appearance.accent; stroke-width: 1.8px;
+        stroke: Appearance.accent;
     }
     measure := Label {
         visible: false; text: root.amount;

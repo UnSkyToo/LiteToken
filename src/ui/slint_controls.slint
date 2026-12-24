@@ -1,4 +1,5 @@
 import { Palette } from "std-widgets.slint";
+import { CloseGlyph } from "slint_icons.slint";
 
 export struct SystemPalette { canvas: color, ink: color, selection: color, selected-ink: color }
 
@@ -174,19 +175,10 @@ export component CloseIcon inherits Rectangle {
     accessible-label: "关闭";
     accessible-action-default => { root.pressed(true); }
 
-    Path {
+    CloseGlyph {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 16px;
-        height: 16px;
-        viewbox-width: 16;
-        viewbox-height: 16;
         stroke: pointer.has-hover ? Appearance.ink : Appearance.muted;
-        stroke-width: 1.6px;
-        MoveTo { x: 4; y: 4; }
-        LineTo { x: 12; y: 12; }
-        MoveTo { x: 12; y: 4; }
-        LineTo { x: 4; y: 12; }
     }
     keys := FocusScope {
         key-pressed(event) => {

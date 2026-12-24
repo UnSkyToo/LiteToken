@@ -1,6 +1,7 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget, Tab } from "slint_dashboard.slint";
+import { CardCheckGlyph, ChevronGlyph } from "slint_icons.slint";
 import { CompositionPanel, FeeView } from "slint_fees.slint";
 import { ComparisonPanel, ChangeMetric, ChangeView } from "slint_comparison.slint";
 import { Metric, UsageSummary } from "slint_usage_cards.slint";
@@ -68,10 +69,9 @@ component AnalysisCard inherits Rectangle {
         text: root.caption; font-size: 12px; font-weight: root.selected ? 600 : 400;
         color: root.selected ? Appearance.accent : Appearance.muted;
     }
-    if root.selected : Path {
-        x: root.width - root.pad - 14px; y: root.compact ? 6px : 9px; width: 14px; height: 14px;
-        viewbox-width: 14; viewbox-height: 14;
-        commands: "M1.5 7 L5.4 10.6 L12.5 3.3"; stroke: Appearance.accent; stroke-width: 1.8px;
+    if root.selected : CardCheckGlyph {
+        x: root.width - root.pad - self.width; y: root.compact ? 6px : 9px;
+        stroke: Appearance.accent;
     }
     measure := Label { visible: false; text: root.now; font-family: "Segoe UI"; font-size: 22px; font-weight: 600; }
     Label {
@@ -275,10 +275,9 @@ export component AnalysisPanel inherits Rectangle {
                         text: root.period-label;
                         font-size: root.compact ? 11px : 12px;
                         color: parent.hovered ? Appearance.accent : Appearance.muted;
-                        Path {
+                        ChevronGlyph {
                             x: parent.width + 6px; y: 13px;
-                            width: 10px; height: 6px; viewbox-width: 10; viewbox-height: 6;
-                            commands: "M1 1 L5 5 L9 1"; stroke: parent.color; stroke-width: 1.4px;
+                            stroke: parent.color;
                         }
                     }
                 }

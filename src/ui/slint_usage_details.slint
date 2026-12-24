@@ -1,6 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, DesktopStyle, Label, Panel, Region, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget } from "slint_dashboard.slint";
+import { ChevronGlyph } from "slint_icons.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, TableHeading } from "slint_surfaces.slint";
 
 export struct UsageDetailView {
@@ -329,11 +330,10 @@ export component UsageDetailsPanel inherits Rectangle {
                         x: 10px; text: "筛选汇总"; font-size: 12px; font-weight: 500;
                         color: summary-link.available ? Appearance.accent : Appearance.muted;
                     }
-                    Path {
-                        x: 67px; y: 13px; width: 10px; height: 6px;
-                        viewbox-width: 10; viewbox-height: 6; stroke-width: 1.4px;
+                    ChevronGlyph {
+                        x: 67px; y: 13px;
+                        up: !root.summary-open;
                         stroke: summary-link.available ? Appearance.accent : Appearance.muted;
-                        commands: root.summary-open ? "M1 1 L5 5 L9 1" : "M1 5 L5 1 L9 5";
                     }
                 }
                 Pager {

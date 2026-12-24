@@ -1,4 +1,5 @@
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
+import { DownloadGlyph, DropdownGlyph, SettingsGlyph, SyncGlyph } from "slint_icons.slint";
 
 export component AppIcon inherits Image {
     width: 24px;
@@ -71,20 +72,6 @@ export component Tab inherits PressTarget {
 
 export enum ToolAction { sync, download, settings }
 
-component ToolGlyph inherits Path {
-    width: 16px; height: 16px;
-    viewbox-width: 20; viewbox-height: 20;
-    stroke-width: 1.5px;
-}
-
-export component SyncGlyph inherits ToolGlyph {
-    commands: "M16.75 8 A7 7 0 0 0 5 5 L3 7.1 M3 2.5 V7.1 H7.6 M3.25 12 A7 7 0 0 0 15 15 L17 12.9 M17 17.5 V12.9 H12.4";
-}
-
-export component DownloadGlyph inherits ToolGlyph {
-    commands: "M10 2 V12 M5.5 8 L10 12.5 L14.5 8 M2.5 12.5 V15 A2 2 0 0 0 4.5 17 H15.5 A2 2 0 0 0 17.5 15 V12.5";
-}
-
 export component ToolButton inherits PressTarget {
     in property <ToolAction> action;
     in property <string> text;
@@ -101,9 +88,8 @@ export component ToolButton inherits PressTarget {
         if root.action == ToolAction.download : DownloadGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.action == ToolAction.settings : ToolGlyph {
+        if root.action == ToolAction.settings : SettingsGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
-            commands: "M8 2 L12 2 L12.7 4 L14 4.8 L16.1 4.5 L18 7.8 L16.6 9.2 L16.6 10.8 L18 12.2 L16.1 15.5 L14 15.2 L12.7 16 L12 18 L8 18 L7.3 16 L6 15.2 L3.9 15.5 L2 12.2 L3.4 10.8 L3.4 9.2 L2 7.8 L3.9 4.5 L6 4.8 L7.3 4 Z M13 10 A3 3 0 1 1 7 10 A3 3 0 1 1 13 10 Z";
         }
         if root.text != "" : Label { text: root.text; color: root.ink; font-size: 13px; height: 32px; }
     }
@@ -157,11 +143,9 @@ export component SyncButton inherits Rectangle {
             text: "同步详情"; font-size: 13px;
             color: hit.has-hover ? Appearance.accent : Appearance.muted;
         }
-        Path {
+        DropdownGlyph {
             x: parent.width - 18px; y: (parent.height - self.height) / 2;
-            width: 11px; height: 7px; viewbox-width: 11; viewbox-height: 7;
-            stroke: hit.has-hover ? Appearance.accent : Appearance.muted; stroke-width: 1.4px;
-            commands: "M1 1 L5.5 5.5 L10 1";
+            stroke: hit.has-hover ? Appearance.accent : Appearance.muted;
         }
         keys := FocusScope {
             key-pressed(event) => {
