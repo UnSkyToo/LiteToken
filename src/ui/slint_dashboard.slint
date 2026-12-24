@@ -53,6 +53,7 @@ export component Tab inherits PressTarget {
     accessible-label: root.text;
     accessible-checkable: root.primary;
     accessible-checked: root.selected;
+    opacity: root.available || Appearance.high-contrast ? 1 : 0.58;
     border-radius: 7px;
     background: root.primary && root.selected ? SurfaceColors.thumb
         : root.down && !Appearance.high-contrast ? Appearance.selection

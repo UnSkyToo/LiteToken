@@ -5,7 +5,7 @@ import { CardCheckGlyph } from "slint_icons.slint";
 export enum Metric { tokens, records, cost, cache }
 
 export struct UsageSummary {
-    total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool,
+    total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool, incomplete: bool,
     input: string, output: string, cache-read: string, cache-write: string, cache-rate: string, cache-records: string,
 }
 
@@ -25,8 +25,10 @@ component UsageCard inherits Rectangle {
     in property <bool> show-selection;
     in property <string> explanation;
     private property <bool> hovering;
+    private property <bool> focused;
     private property <bool> ready;
-    out property <bool> showing-help: self.ready && self.hovering;
+    out property <bool> showing-help: (self.ready && self.hovering) ||
+        (!root.tray && root.focused && root.explanation != "");
     changed hovering => { root.ready = false; }
     Timer {
         interval: 450ms;
@@ -54,6 +56,7 @@ component UsageCard inherits Rectangle {
         accessible-label: root.caption + " · " + root.amount + root.unit;
         accessible-description: root.note + " " + root.second-note + " " + root.explanation + " · 切换趋势指标";
         changed hovered => { root.hovering = self.hovered; }
+        changed focused => { root.focused = self.focused; }
         accessible-checkable: true; accessible-checked: root.selected;
         border-radius: root.border-radius;
         background: root.active
@@ -66,7 +69,7 @@ component UsageCard inherits Rectangle {
         x: root.pad; y: number.y - root.line;
         width: self.preferred-width; height: root.line;
         text: root.caption; font-size: root.tight ? 11px : 12px;
-        color: root.active ? Appearance.accent : Appearance.muted;
+        color: root.active || root.hovering || root.focused ? Appearance.accent : Appearance.muted;
         font-weight: root.active ? 600 : 400;
     }
     if !root.tray && root.explanation != "" : Rectangle {
@@ -81,15 +84,19 @@ component UsageCard inherits Rectangle {
         y: caption.y + (caption.height - self.height) / 2;
         stroke: Appearance.accent;
     }
+    if !root.tray && !root.active && (root.hovering || root.focused) && root.available-width > 148px : Label {
+        x: parent.width - root.pad - self.width; y: caption.y; height: root.line; width: 36px;
+        text: "切换"; font-size: 11px; horizontal-alignment: right; color: Appearance.accent;
+    }
     measure := Label {
-        visible: false; text: root.amount;
+        visible: false; text: number.text;
         font-family: "Segoe UI"; font-weight: 600; font-size: root.tray ? 20px : 26px;
     }
     number := Label {
         x: root.pad; y: (parent.height - self.height - (root.stacked ? root.line : 0px)) / 2;
         height: root.tray ? (root.tight ? 21px : 26px) : root.value-size + 8px;
         width: root.available-width - suffix.preferred-width - (root.unit != "" ? 3px : 0px);
-        text: root.amount; font-weight: 600;
+        text: root.amount == "" ? "—" : root.amount; font-weight: 600;
         font-family: "Segoe UI";
         font-size: min(root.value-size, max(12px,
             floor(measure.font-size / 1px * self.width / max(measure.preferred-width, 1px)) * 1px));
@@ -140,6 +147,7 @@ export component UsageCards inherits Rectangle {
     private property <length> top-height: root.tray ? (root.tight ? 60px : 70px) : (root.height - root.gap) / 2;
     private property <length> second-y: root.top-height + (root.tray && root.tight ? 5px : root.gap);
     private property <bool> wrap-notes: tokens.needs-wrap || cache.needs-wrap;
+    private property <bool> populated: root.data.records != "" && root.data.records != "—" && root.data.records != "0";
     callback select-metric(Metric);
     out property <string> help: cost-card.showing-help ? cost-card.explanation : cache.showing-help ? cache.explanation : "";
     out property <bool> help-left: cost-card.showing-help;
@@ -149,8 +157,11 @@ export component UsageCards inherits Rectangle {
         explanation: root.tray ? "" : "优先使用日志金额，其余按参考单价估算。未计价记录不计入金额，可在「分析 → 构成」核对。";
         x: 0px; y: 0px; width: root.card-width; height: root.top-height;
         tray: root.tray; show-selection: root.hide-trend;
-        caption: "预估费用 · USD"; selected: root.metric == Metric.cost;
-        amount: root.data.spent; note: root.data.price-note; warning: root.data.unpriced;
+        caption: root.data.unpriced && root.data.spent != "—" ? "已计价 · USD" : "预估费用 · USD";
+        selected: root.metric == Metric.cost;
+        amount: root.data.unpriced && root.data.spent == "—" ? "未计价" : root.data.spent;
+        note: root.data.unpriced && root.data.spent == "—" ? "共 " + root.data.records + " 条记录" : root.data.price-note;
+        warning: root.data.unpriced;
         activate => { root.select-metric(Metric.cost); }
     }
     UsageCard {
@@ -158,7 +169,8 @@ export component UsageCards inherits Rectangle {
         tray: root.tray; show-selection: root.hide-trend;
         caption: "总记录数"; selected: root.metric == Metric.records;
         amount: root.data.records;
-        note: !root.tray && root.data.cache-records == root.data.records && root.data.cache-records != "—" && root.data.cache-records != "0"
+        note: !root.populated || root.data.cache-records == "" ? "" :
+            !root.tray && root.data.cache-records == root.data.records
             ? "全部为有效缓存样本" : "缓存样本 " + root.data.cache-records + " 条";
         activate => { root.select-metric(Metric.records); }
     }
@@ -166,11 +178,11 @@ export component UsageCards inherits Rectangle {
         x: 0px; y: root.second-y;
         width: root.card-width; height: root.height - self.y;
         tray: root.tray; show-selection: root.hide-trend;
-        caption: "总 Token"; selected: root.metric == Metric.tokens;
+        caption: root.data.incomplete ? "已知 Token" : "总 Token"; selected: root.metric == Metric.tokens;
         amount: root.data.total; unit: root.data.total-unit;
-        note: "新增输入 " + root.data.input;
-        short-note: root.tray || self.width < 168px ? "输入 " + root.data.input : self.note;
-        second-note: "输出 " + root.data.output;
+        note: !root.populated ? "" : "新增输入 " + root.data.input;
+        short-note: root.populated && (root.tray || self.width < 168px) ? "输入 " + root.data.input : self.note;
+        second-note: root.populated ? "输出 " + root.data.output : "";
         stacked: root.wrap-notes;
         activate => { root.select-metric(Metric.tokens); }
     }
@@ -182,7 +194,9 @@ export component UsageCards inherits Rectangle {
         selected: !root.tray && root.metric == Metric.cache;
         explanation: root.tray ? "" : "有效样本的缓存读取量 ÷ 同批总输入量，按 Token 计算。缺失的读取量不计入，明确上报的零值计入。";
         activate => { root.select-metric(Metric.cache); }
-        note: "创建 " + root.data.cache-write; second-note: "命中 " + root.data.cache-read;
+        property <bool> no-counts: root.data.cache-read == "—" && root.data.cache-write == "—";
+        note: !root.populated ? "" : self.no-counts ? "暂无有效缓存样本" : "创建 " + root.data.cache-write;
+        second-note: root.populated && !self.no-counts ? "命中 " + root.data.cache-read : "";
         stacked: root.wrap-notes;
     }
 }

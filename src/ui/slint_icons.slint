@@ -57,6 +57,22 @@ export component InfoGlyph inherits SectionGlyph {
     commands: "M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 Z M10 6 V7.5 M8.5 10 H10 V14 H12 M8.5 14 H10";
 }
 
+export component EmptyChartGlyph inherits SectionGlyph {
+    commands: "M2 17 H18 M4 14 V10 M10 14 V4 M16 14 V7";
+}
+
+export component WarningGlyph inherits SectionGlyph {
+    commands: "M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 Z M10 5.5 V11 M10 13 V14.5";
+}
+
+export component SortGlyph inherits Path {
+    width: 11px; height: 12px;
+    viewbox-width: 12; viewbox-height: 14;
+    stroke-width: 1.45px;
+    in property <bool> descending;
+    commands: root.descending ? "M6 1 V12 M2 8 L6 12 L10 8" : "M3 5 L6 2 L9 5 M3 9 L6 12 L9 9";
+}
+
 export component CloseGlyph inherits Path {
     width: 16px; height: 16px;
     viewbox-width: 16; viewbox-height: 16;

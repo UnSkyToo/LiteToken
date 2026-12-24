@@ -30,6 +30,7 @@ component PathField inherits HorizontalLayout {
     }
     ActionButton {
         width: 58px; text: root.value == "" ? "自动" : "清空"; quiet: true;
+        accessible-description: root.value == "" ? "当前自动查找" : "清空路径，保存后恢复自动查找";
         accessible-label: root.caption + " 恢复自动查找";
         available: root.value != "";
         activate => { root.value = ""; input.focus(); }
@@ -217,7 +218,7 @@ export component SettingsEditor inherits Rectangle {
     private property <length> nav-width: root.width < 780px ? 134px : 166px;
     private property <bool> dirty: SettingsDraft.dirty;
     private property <string> status: root.saving ? ""
-        : root.save-failed && (root.dirty || root.repair) ? "保存失败，修改已保留，请重试"
+        : root.save-failed && (root.dirty || root.repair) ? "保存失败，修改仍在本页"
         : root.dirty && root.page == SettingsPage.reports ? "有未保存的修改 · 导出使用已保存的设置"
         : root.dirty && root.page == SettingsPage.storage ? "有未保存的修改 · 备份与恢复单独执行"
         : root.dirty ? "有未保存的修改" : root.repair ? "配置读取失败，请核对后重新保存" : "仅在本机保存";
@@ -262,7 +263,8 @@ export component SettingsEditor inherits Rectangle {
                     color: root.repair || (root.save-failed && root.dirty) ? Appearance.warning : root.dirty ? Appearance.accent : Appearance.muted;
                 }
                 if root.dirty || root.repair || root.saving : ActionButton {
-                    text: root.saving ? "正在保存…" : root.repair && !root.dirty ? "重新保存设置" : "保存并返回";
+                    text: root.saving ? "正在保存…" : root.save-failed ? "重试保存" :
+                        root.repair && !root.dirty ? "重新保存设置" : "保存并返回";
                     primary: true; width: 110px; available: !root.saving;
                     activate => { root.save(); }
                 }
@@ -308,7 +310,7 @@ export component SettingsEditor inherits Rectangle {
                         }
                         if root.page == SettingsPage.sources : VerticalLayout {
                             alignment: start; spacing: 9px;
-                            Caption { text: "路径留空时自动查找。修改路径并保存后会重新检查用量。"; height: 23px; }
+                            Caption { text: "留空会自动查找。保存路径后重新检查，保留已导入的记录。"; height: 23px; }
                             PathField { caption: "Claude Code"; value <=> SettingsDraft.claude-path; submit => { root.save(); } }
                             PathField { caption: "Codex CLI"; value <=> SettingsDraft.codex-path; submit => { root.save(); } }
                             PathField { caption: "OpenCode"; kind: "数据库或目录"; value <=> SettingsDraft.opencode-path; submit => { root.save(); } }
@@ -318,6 +320,9 @@ export component SettingsEditor inherits Rectangle {
                                 height: 32px; alignment: start;
                                 ActionButton {
                                     text: "全部恢复自动查找"; width: 138px; on-region: true;
+                                    available: SettingsDraft.claude-path != "" || SettingsDraft.codex-path != "" ||
+                                        SettingsDraft.opencode-path != "" || SettingsDraft.gemini-path != "" ||
+                                        SettingsDraft.antigravity-path != "";
                                     activate => {
                                         SettingsDraft.claude-path = ""; SettingsDraft.codex-path = ""; SettingsDraft.opencode-path = "";
                                         SettingsDraft.gemini-path = ""; SettingsDraft.antigravity-path = "";

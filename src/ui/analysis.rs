@@ -24,9 +24,19 @@ pub(super) struct State {
     dates: Option<super::DateBounds>,
     result: Option<Box<Analysis>>,
     message: String,
-    error: bool,
+    load: ListLoad,
     selected_review: Option<usize>,
     saving_review: bool,
+}
+
+// A transient load state ends when the next request starts, even when
+// retrying the same snapshot. Keep it separate from saved-name notices.
+#[derive(Default, PartialEq)]
+enum ListLoad {
+    #[default]
+    Ready,
+    Refreshing,
+    Failed,
 }
 
 enum ChangeFilter {
@@ -36,6 +46,7 @@ enum ChangeFilter {
 
 impl State {
     fn set_snapshot(&mut self, version: ReportVersion, dates: super::DateBounds) {
+        self.load = ListLoad::Ready;
         if self.version.is_some_and(|old| old != version)
             || self.dates.is_some_and(|old| old != dates)
         {
@@ -83,11 +94,12 @@ impl State {
         self.pending = None;
         match result {
             None => {
-                self.error = true;
-                self.message = "无法读取归属数据，请重试。".into();
+                self.load = ListLoad::Failed;
+                self.message.clear();
             }
             Some(data) if data.stale => {
-                self.message = "用量已更新，正在刷新…".into();
+                self.load = ListLoad::Refreshing;
+                self.message.clear();
                 return true;
             }
             Some(data) => {
@@ -167,7 +179,6 @@ pub(super) fn reload(ui: &mut Ui) {
     state.result = None;
     state.labels_id = None;
     state.receipt = Default::default();
-    state.error = false;
     state.pending = Some(ui.next_request);
     ui.backend.request_analysis(
         ui.next_request,
@@ -687,7 +698,8 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         can_back: !state.parents.is_empty(),
         busy: state.pending.is_some() || ui.main.surface.pending() || state.saving_review,
         saving: state.saving_review,
-        failed: state.error || ui.main.surface.failed(),
+        failed: state.load == ListLoad::Failed || ui.main.surface.failed(),
+        refreshing: state.load == ListLoad::Refreshing,
         notice: state.message.as_str().into(),
         ..Default::default()
     };
@@ -833,6 +845,36 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retrying_the_same_snapshot_clears_transient_feedback() {
+        let mut state = State::default();
+        let version = ReportVersion::default();
+        let dates = (None, None);
+        state.set_snapshot(version, dates);
+        state.pending = Some(1);
+        assert!(!state.apply(1, None));
+        assert!(state.load == ListLoad::Failed);
+        state.set_snapshot(version, dates);
+        assert!(state.load == ListLoad::Ready && state.message.is_empty());
+        state.pending = Some(2);
+        assert!(state.apply(
+            2,
+            Some(Box::new(Analysis {
+                stale: true,
+                ..Default::default()
+            }))
+        ));
+        assert!(state.load == ListLoad::Refreshing);
+        state.set_snapshot(version, dates);
+        state.pending = Some(3);
+        assert!(!state.apply(2, None));
+        assert!(!state.apply(3, Some(Box::default())));
+        assert!(state.load == ListLoad::Ready && state.message.is_empty());
+        state.saved(true);
+        state.set_snapshot(version, dates);
+        assert!(state.message.contains("已保存"));
+    }
 
     #[test]
     fn scoped_cards_use_the_matched_totals_not_one_page_or_the_entire_report() {

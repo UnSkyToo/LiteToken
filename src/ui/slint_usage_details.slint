@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, DesktopStyle, Label, Panel, Region, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget } from "slint_dashboard.slint";
 import { ChevronGlyph } from "slint_icons.slint";
-import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, TableHeading } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
 
 export struct UsageDetailView {
     date: string, time: string, tool: string, model: string, session: string, total: string, input: string, output: string,
@@ -24,7 +24,8 @@ export struct UsageDetailsView {
 component NumberCell inherits Label {
     in property <bool> heading;
     in property <bool> strong;
-    font-size: root.heading ? 12px : 13px;
+    font-family: root.heading ? "Microsoft YaHei UI" : "Segoe UI";
+    font-size: root.heading ? 12px : root.text.character-count > 12 ? 11px : 13px;
     horizontal-alignment: right;
     color: root.heading ? Appearance.muted : Appearance.ink;
     font-weight: root.strong ? 600 : 400;
@@ -65,8 +66,8 @@ component DetailLine inherits HorizontalLayout {
     }
     if !root.heading : VerticalLayout {
         width: 80px; alignment: center;
-        Label { height: 18px; text: root.record.time; font-size: 13px; }
-        Caption { height: 17px; text: root.record.date; font-size: 11px; }
+        Label { height: 18px; text: root.record.time; font-family: "Segoe UI"; font-size: 13px; }
+        Caption { height: 17px; text: root.record.date; font-family: "Segoe UI"; font-size: 11px; }
     }
     if !root.combined : Label {
         width: 100px; font-size: root.heading ? 12px : 13px;
@@ -287,7 +288,7 @@ export component UsageDetailsPanel inherits Rectangle {
                             background: self.down ? Appearance.selection : self.hovered ? SurfaceColors.hover : transparent;
                             accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
                             accessible-description: item.date + " · " + item.tool + (item.session == "" ? "" : " · " + item.session)
-                                + " · " + item.total + " Token · " + item.cost;
+                                + " · " + item.total + " Token · " + item.cost + " " + item.cost-source;
                             activate => { root.open-record(index); }
                             changed focused => {
                                 if self.focused {
@@ -298,19 +299,19 @@ export component UsageDetailsPanel inherits Rectangle {
                             Rule { x: 10px; width: parent.width - 20px; y: parent.height - self.height; }
                         }
                     }
-                    if root.data.rows.length == 0 : VerticalLayout {
+                    if root.data.rows.length == 0 : StatusPane {
                         width: rows.visible-width; height: rows.visible-height;
-                        alignment: center; spacing: 12px;
-                        Label {
-                            horizontal-alignment: center; height: 24px; font-size: 14px;
-                            color: root.data.failed ? Appearance.warning : Appearance.muted;
-                            text: root.loading ? (root.data.notice != "" ? root.data.notice : "正在读取用量明细…") :
-                                root.data.failed ? "无法读取用量明细" :
-                                root.data.unpriced-only ? "此范围内没有未计价的逐条记录" : "此范围内暂无逐条用量";
-                        }
-                        if root.data.unpriced-only && !root.loading && !root.data.failed : HorizontalLayout {
-                            alignment: center; height: 32px;
-                            ActionButton { text: "显示全部计价状态"; width: 134px; activate => { root.filter-unpriced(false); } }
+                        on-region: true; working: root.loading; warning: !root.loading && root.data.failed;
+                        title: root.loading ? (root.data.notice != "" ? root.data.notice : "正在读取用量明细…") :
+                            root.data.failed ? "无法读取用量明细" :
+                            root.data.unpriced-only ? "此范围内没有未计价记录" : "当前范围暂无明细";
+                        detail: root.loading ? "" : root.data.failed ? "请在下方重新加载明细。" :
+                            root.data.unpriced-only || root.data.has-period ? "" : "可在概览中调整日期、工具或模型。";
+                        action: root.loading || root.data.failed ? "" : root.data.unpriced-only ?
+                            "显示全部计价状态" : root.data.has-period ? "清除时段" : "";
+                        activate => {
+                            if root.data.unpriced-only { root.filter-unpriced(false); }
+                            else if root.data.has-period { root.clear-period(); }
                         }
                     }
                 }
@@ -318,7 +319,7 @@ export component UsageDetailsPanel inherits Rectangle {
             Rectangle {
                 height: 32px;
                 if root.data.failed && !root.loading : HorizontalLayout {
-                    Caption { color: Appearance.warning; horizontal-stretch: 1; text: root.data.rows.length > 0 ? "明细更新失败，请重试。" : ""; }
+                    Caption { color: Appearance.warning; horizontal-stretch: 1; text: root.data.rows.length > 0 ? "更新失败，当前显示上次结果。" : ""; }
                     ActionButton { text: "重新加载明细"; width: 118px; activate => { root.retry(); } }
                 }
                 HorizontalLayout {

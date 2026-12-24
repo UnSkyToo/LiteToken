@@ -317,6 +317,7 @@ fn metric_view(
     } else if metric == Metric::Cost
         && (a.priced_records < a.records || b.priced_records < b.records)
     {
+        result.pricing_issue = true;
         "部分记录未计价，仅列已计价小计"
     } else if metric == Metric::Cache && (now.is_none() || old.is_none()) {
         "本期或上期没有有效缓存样本"
@@ -664,11 +665,10 @@ mod tests {
                 .as_str(),
             "持平"
         );
-        assert!(
-            metric_view(&pair, Metric::Cost, "", &total)
-                .reason
-                .contains("未计价")
-        );
+        let partial = metric_view(&pair, Metric::Cost, "", &total);
+        assert!(partial.pricing_issue && partial.reason.contains("未计价"));
+        let busy = metric_view(&pair, Metric::Cost, "正在同步，完成后再比较", &total);
+        assert!(busy.unpriced && !busy.pricing_issue);
         assert!(
             !metric_view(&pair, Metric::Tokens, "来源有异常", &total)
                 .reason

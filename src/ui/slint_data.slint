@@ -1,9 +1,11 @@
 import { Appearance, DesktopStyle, Label } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, SummaryBand, SummaryValue } from "slint_surfaces.slint";
+import { CardCheckGlyph, InfoGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
 export struct DataView {
     size: string, summary: string, details: string, message: string,
     busy: bool, pending: bool, error: bool, export-notice: bool,
+    report-failed: bool, details-failed: bool,
 }
 
 component DataLine inherits HorizontalLayout {
@@ -31,16 +33,21 @@ component DataLine inherits HorizontalLayout {
 component FileStatus inherits Rectangle {
     in property <DataView> view;
     in property <bool> exporting;
-    property <bool> has-message: root.view.message != "" && root.view.export-notice == root.exporting;
+    property <bool> has-message: !root.view.busy && root.view.message != "" && root.view.export-notice == root.exporting;
+    private property <bool> warning: root.has-message && root.view.error;
     height: 54px; border-radius: DesktopStyle.corner;
     background: DesktopStyle.inset;
+    if root.view.busy : SyncGlyph { x: 13px; y: 19px; stroke: Appearance.accent; }
+    if root.warning : WarningGlyph { x: 13px; y: 18px; stroke: Appearance.warning; }
+    if root.has-message && !root.warning : CardCheckGlyph { x: 14px; y: 20px; stroke: Appearance.accent; }
+    if !root.view.busy && !root.has-message : InfoGlyph { x: 13px; y: 18px; stroke: Appearance.muted; }
     Caption {
-        x: 12px; width: parent.width - 24px;
+        x: 39px; width: parent.width - self.x - 12px;
         text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
             root.has-message ? root.view.message :
             root.exporting ? "导出全部匹配记录。请使用新文件名。" : "恢复前会保留当前库副本。设置、来源路径和原始日志不变。";
         wrap: char-wrap;
-        color: root.has-message && root.view.error ? Appearance.warning :
+        color: root.warning ? Appearance.warning :
             root.view.busy || root.has-message ? Appearance.accent : Appearance.muted;
     }
 }
@@ -57,14 +64,17 @@ export component ExportSettings inherits VerticalLayout {
     }
     DataLine {
         title: "每日汇总";
-        subtitle: root.view.summary == "" ? "请等待概览加载完成" : root.view.summary;
+        subtitle: root.view.report-failed ? "概览读取失败，请返回概览重新加载。" :
+            root.view.summary == "" ? "正在读取概览，完成后可导出。" : root.view.summary;
         action: "导出汇总 CSV"; enabled: !root.view.busy && root.view.summary != "";
         invoked => { root.run(1); }
     }
     Rule { }
     DataLine {
         title: "匹配明细 · 按时间倒序";
-        subtitle: root.view.details == "" ? "请等待明细加载完成" : root.view.details;
+        subtitle: root.view.report-failed ? "概览读取失败，请返回概览重新加载。" :
+            root.view.details-failed ? "明细读取失败，请返回明细重新加载。" :
+            root.view.details == "" ? "正在读取明细，完成后可导出。" : root.view.details;
         action: "导出明细 CSV"; enabled: !root.view.busy && root.view.details != "";
         invoked => { root.run(2); }
     }

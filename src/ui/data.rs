@@ -133,6 +133,8 @@ pub(super) fn view(ui: &Ui) -> DataView {
         size: format!("{:.2} MiB", ui.backend.database_bytes() as f64 / 1048576.0).into(),
         pending: ui.backend.restore_pending(),
         busy: ui.data.active,
+        report_failed: ui.main.surface.failed(),
+        details_failed: ui.main.usage_details.export_failed(),
         export_notice: ui.data.export,
         summary: summary
             .as_ref()

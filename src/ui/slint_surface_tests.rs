@@ -33,6 +33,7 @@ fn app(width: u32, height: u32) -> Overview {
             records: "28".into(),
             price_note: "3 条未计价".into(),
             unpriced: true,
+            incomplete: false,
             input: "36.2万".into(),
             output: "18.8万".into(),
             cache_read: "63.6万".into(),
@@ -43,6 +44,144 @@ fn app(width: u32, height: u32) -> Overview {
         ..Default::default()
     });
     app
+}
+
+#[test]
+fn overview_empty_states_offer_only_the_relevant_action() {
+    use crate::app::SyncSummary;
+    use crate::ui::ReportLoad;
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let action = Rc::new(Cell::new(0));
+    let out = action.clone();
+    ui.on_select_source(move |index| out.set(10 + index));
+    let out = action.clone();
+    ui.on_select_range(move |index| out.set(20 + index));
+    let out = action.clone();
+    ui.on_retry_report(move || out.set(30));
+    let out = action.clone();
+    ui.on_sync_details(move || out.set(40));
+    let empty = crate::domain::Report::default();
+    let mut data = ui.get_data();
+    data.summary = usage_summary(Some(&empty.totals));
+    data.plot_empty = "这个范围内暂无用量".into();
+    let healthy = SyncStatus::Finished(SyncSummary {
+        found: true,
+        files: 2,
+        ..Default::default()
+    });
+    for (name, expected) in [
+        ("reading", 0),
+        ("filtered", 10),
+        ("dates", 23),
+        ("failed", 30),
+        ("sync-failed", 40),
+        ("sources", 0),
+    ] {
+        let mut surface = Surface::default();
+        let sync = match name {
+            "reading" => {
+                surface.load = ReportLoad::Pending(1);
+                &healthy
+            }
+            "failed" => {
+                surface.load = ReportLoad::Failed;
+                &healthy
+            }
+            "sources" => &SyncStatus::Finished(SyncSummary::default()),
+            "sync-failed" => &SyncStatus::Failed,
+            _ => &healthy,
+        };
+        data.pending = surface.pending();
+        data.hint =
+            sync_status::empty_report(&surface, Some(&empty), sync, name == "filtered", false);
+        ui.set_data(data.clone());
+        capture_window(w, &format!("empty-{name}"));
+        press(w, 682., 382.);
+        assert_eq!(action.replace(0), expected, "{name}");
+        assert_eq!(ui.get_editor_open(), name == "sources");
+    }
+    assert_eq!(ui.get_settings_page(), SettingsPage::Sources);
+    escape(w);
+    assert!(!ui.get_editor_open());
+    ui.global::<Appearance>().set_dark(true);
+    w.set_size(PhysicalSize::new(680, 520));
+    capture_window(w, "empty-sources-dark");
+    for scale_factor in [1., 1.5, 2.] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        w.set_size(PhysicalSize::new(
+            (680. * scale_factor) as u32,
+            (520. * scale_factor) as u32,
+        ));
+        w.take_snapshot().unwrap();
+        press(w, 340., 469.);
+        assert!(
+            ui.get_editor_open(),
+            "source action at scale {scale_factor}"
+        );
+        assert_eq!(ui.get_settings_page(), SettingsPage::Sources);
+        escape(w);
+    }
+}
+
+#[test]
+fn unavailable_metrics_preserve_usage_and_zero_values() {
+    use crate::domain::CacheSample;
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let mut data = ui.get_data();
+    let mut totals = Totals {
+        records: 1,
+        total: Some(1220),
+        fresh_input: Some(1200),
+        output: Some(20),
+        ..Default::default()
+    };
+    data.summary = usage_summary(Some(&totals));
+    data.metric = Metric::Cost;
+    data.plot_empty = "这个范围内暂无可计价记录".into();
+    ui.set_data(data.clone());
+    assert!(data.summary.unpriced);
+    assert_eq!(data.summary.spent, "—");
+    capture_window(w, "empty-unpriced");
+    press(w, 682., 382.);
+    assert!(ui.get_composition_open());
+    escape(w);
+    data.metric = Metric::Cache;
+    data.plot_empty = "这个范围内暂无有效缓存样本".into();
+    ui.set_data(data.clone());
+    assert_eq!(data.summary.cache_rate, "—");
+    capture_window(w, "empty-cache");
+    let chosen = Rc::new(Cell::new(None));
+    let out = chosen.clone();
+    ui.on_select_metric(move |metric| out.set(Some(metric)));
+    press(w, 682., 382.);
+    assert_eq!(chosen.take(), Some(Metric::Records));
+    totals.priced_records = 1;
+    totals.estimated_usd = Some(0);
+    totals.cache_sample = CacheSample {
+        records: 1,
+        input: 1200,
+        read: 0,
+    };
+    totals.cache_read = Some(0);
+    data.summary = usage_summary(Some(&totals));
+    assert!(!data.summary.unpriced);
+    assert_eq!(data.summary.spent, "$0.00");
+    assert_eq!(data.summary.cache_rate, "0.0%");
+    assert_eq!(data.summary.total, "1,220");
+    data.stale = true;
+    data.plot_empty = "".into();
+    ui.set_data(data);
+    let retry = Rc::new(Cell::new(false));
+    let out = retry.clone();
+    ui.on_retry_report(move || out.set(true));
+    w.take_snapshot().unwrap();
+    press(w, 620., 24.);
+    assert!(retry.get());
+    let shown = ui.get_data();
+    assert_eq!(shown.summary.cache_rate, "0.0%");
+    assert_eq!(shown.summary.spent, "$0.00");
 }
 
 #[test]
@@ -931,6 +1070,7 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     data.comparison.current = "2026-12-15 00:00  –  2026-12-21 14:32".into();
     data.comparison.cost = ChangeMetric {
         unpriced: true,
+        pricing_issue: true,
         summary: "暂无法比较".into(),
         value: "$12.80".into(),
         baseline: "$10.00".into(),
@@ -944,6 +1084,10 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     press(w, 600., 308.);
     assert!(app.get_comparison_open());
     capture_window(w, "comparison-unpriced");
+    press(w, 340., 365.);
+    assert!(app.get_editor_open() && app.get_settings_page() == SettingsPage::Pricing);
+    escape(w);
+    assert!(app.get_comparison_open());
     escape(w);
     w.take_snapshot().unwrap();
     assert!(!app.get_comparison_open());
@@ -1013,6 +1157,7 @@ fn large_summary() -> UsageSummary {
         spent: "$15,482.16".into(),
         price_note: "2,489 条未计价".into(),
         unpriced: true,
+        incomplete: false,
         input: "7.5亿".into(),
         output: "6430.0万".into(),
         cache_read: "235.9亿".into(),
@@ -1399,7 +1544,7 @@ fn refresh_messages_stay_out_of_the_table_and_only_appear_once() {
     data.analysis.open = true;
     ui.set_data(data.clone());
     let empty = w.take_snapshot().unwrap();
-    data.analysis.notice = "用量已更新，正在刷新…".into();
+    data.analysis.refreshing = true;
     ui.set_data(data.clone());
     let refreshing = w.take_snapshot().unwrap();
     capture_window(w, "analysis-refresh");
@@ -1408,6 +1553,7 @@ fn refresh_messages_stay_out_of_the_table_and_only_appear_once() {
     assert!(empty.as_slice()[body.clone()] != refreshing.as_slice()[body]);
     assert!(empty.as_slice()[bottom..] == refreshing.as_slice()[bottom..]);
 
+    data.analysis.refreshing = false;
     data.analysis.rows = list(vec![AnalysisLine {
         title: "测试会话".into(),
         ..Default::default()
@@ -2858,6 +3004,43 @@ fn startup_error_remains_dismissible_without_a_dashboard() {
     capture_window(window, "startup-error");
     escape(window);
     assert!(dismissed.get());
+}
+
+#[test]
+fn tray_empty_hints_preserve_period_and_main_window_actions() {
+    use crate::app::SyncSummary;
+    set_platform(Box::new(OffscreenPlatform)).unwrap();
+    let tray = QuickPanel::new().unwrap();
+    let w = tray.window();
+    let actions = Rc::new(Cell::new(-1));
+    let out = actions.clone();
+    tray.on_select_range(move |index| out.set(index));
+    let out = actions.clone();
+    tray.on_open_main(move || out.set(4));
+    let empty = crate::domain::Report::default();
+    let surface = Surface::default();
+    let status = SyncStatus::Finished(SyncSummary::default());
+    tray.set_data(QuickData {
+        hint: sync_status::empty_report(&surface, Some(&empty), &status, false, false),
+        activity: sync_status::activity(&status, None, &surface).into(),
+        summary: usage_summary(Some(&empty.totals)),
+        empty: "这个范围内暂无用量".into(),
+        ..Default::default()
+    });
+    for (width, height, scale) in [(344, 460, 1.), (250, 350, 1.), (250, 350, 2.)] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        w.set_size(PhysicalSize::new(
+            (width as f32 * scale) as u32,
+            (height as f32 * scale) as u32,
+        ));
+        capture_window(w, &format!("tray-empty-{width}-{scale}"));
+        press(w, width as f32 - 42., 60.);
+        assert_eq!(actions.replace(-1), 3);
+        press(w, 55., height as f32 - 22.);
+        assert_eq!(actions.replace(-1), 4);
+    }
 }
 
 #[test]

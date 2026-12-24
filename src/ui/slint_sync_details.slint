@@ -58,7 +58,11 @@ export component SyncDetailsPanel inherits Sheet {
                 text: root.view.status; font-size: DesktopStyle.heading; font-weight: 600; height: 23px;
                 color: root.view.warning ? Appearance.warning : Appearance.ink;
             }
-            Caption { text: root.view.counts; height: 19px; }
+            Caption {
+                text: root.view.counts != "" ? root.view.counts :
+                    root.busy ? "本次检查结束后会显示文件数和异常记录。" : "核对下方路径后，可点「立即同步」开始检查。";
+                height: 19px;
+            }
         }
     }
     VerticalLayout {

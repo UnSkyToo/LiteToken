@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Metric } from "slint_usage_cards.slint";
 import { Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
-import { Caption, Rule, TableHeading } from "slint_surfaces.slint";
+import { Caption, Rule, StatusPane, TableHeading } from "slint_surfaces.slint";
 import { PressTarget, SyncFeedback, Tab } from "slint_dashboard.slint";
 
 export struct ChangeItem {
@@ -10,7 +10,7 @@ export struct ChangeItem {
 }
 
 export struct ChangeMetric {
-    unpriced: bool, summary: string, value: string, baseline: string, reason: string, coverage: string,
+    unpriced: bool, pricing-issue: bool, summary: string, value: string, baseline: string, reason: string, coverage: string,
     card-value: string, card-baseline: string, relative: string, net: string,
     models: [ChangeItem], sources: [ChangeItem],
 }
@@ -110,6 +110,7 @@ export component ComparisonPanel inherits VerticalLayout {
     callback browse(bool, string, bool);
     callback sync-details();
     callback period-details();
+    callback pricing();
     private property <bool> compact: self.width < 810px;
     private property <bool> rate: root.selected == Metric.cache;
     private property <ChangeMetric> metric: root.rate ? root.view.cache : root.selected == Metric.cost ? root.view.cost
@@ -183,11 +184,11 @@ export component ComparisonPanel inherits VerticalLayout {
                                 width: root.bar-width; cross-axis-self-alignment: center;
                                 magnitude: row.magnitude; increase: row.increase;
                             }
-                            if !line.expanded : Label { text: row.previous; width: root.column-width; horizontal-alignment: right; font-size: 12px; }
-                            if !line.expanded : Label { text: row.current; width: root.column-width; horizontal-alignment: right; font-size: 12px; }
+                            if !line.expanded : Label { text: row.previous; width: root.column-width; horizontal-alignment: right; font-family: "Segoe UI"; font-size: 12px; }
+                            if !line.expanded : Label { text: row.current; width: root.column-width; horizontal-alignment: right; font-family: "Segoe UI"; font-size: 12px; }
                             if !line.expanded : Label {
                                 text: row.change; width: root.column-width; horizontal-alignment: right;
-                                color: row.increase ? Appearance.accent : Appearance.ink; font-size: 13px; font-weight: 600;
+                                color: row.increase ? Appearance.accent : Appearance.ink; font-family: "Segoe UI"; font-size: 13px; font-weight: 600;
                             }
                             Label { text: line.expanded ? "−" : "+"; width: 20px; color: Appearance.accent; horizontal-alignment: center; }
                         }
@@ -212,11 +213,15 @@ export component ComparisonPanel inherits VerticalLayout {
     }
     if !root.comparable || root.rows.length == 0 : Region {
         vertical-stretch: 1;
-        Label {
-            x: 16px; width: parent.width - 32px;
-            text: root.pending ? "正在更新报表…" : root.metric.reason != "" ? root.metric.reason
-                : !root.comparable ? "当前范围暂无对比数据" : root.rate ? "没有两期均有样本且命中率发生变化的分组" : "各项用量均与上期相同";
-            color: Appearance.muted; wrap: word-wrap; horizontal-alignment: center;
+        StatusPane {
+            on-region: true; working: root.pending;
+            warning: !root.pending && (root.view.sync-issue || root.metric.pricing-issue);
+            title: root.pending ? "正在更新报表…" : !root.comparable ? "暂时无法比较" :
+                root.rate ? "暂无可展示的命中率变化" : "各项用量与上期相同";
+            detail: root.pending ? "" : root.metric.reason != "" ? root.metric.reason :
+                !root.comparable ? "当前范围暂无对比数据。" : root.rate ? "只列出两期均有有效样本且命中率有变化的分组。" : "";
+            action: !self.warning ? "" : root.view.sync-issue ? "查看同步详情" : "查看计价规则";
+            activate => { if root.view.sync-issue { root.sync-details(); } else { root.pricing(); } }
         }
     }
     if root.comparable || (root.view.current != "" && root.metric.value != "") : Region {

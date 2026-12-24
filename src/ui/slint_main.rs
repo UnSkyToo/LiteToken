@@ -148,6 +148,7 @@ fn hook_controls(window: &Overview) {
     slint_dialogs::hook_controls(window);
     window.on_settings(slint_dialogs::show_settings);
     window.on_sync_now(|| dispatch(Action::Sync));
+    window.on_retry_report(|| super::request(Kind::Main));
     window.on_sync_details(|| dispatch(Action::SyncDetails));
     window.on_close_sync_details(|| {
         with_ui(|ui| {
@@ -592,7 +593,15 @@ fn snapshot(
                 .collect(),
         ),
         status: sync_status::footer(&ui.sync, ui.settings_error, &main.surface, report).into(),
+        hint: sync_status::empty_report(
+            &main.surface,
+            report,
+            &ui.sync,
+            source_index != 0 || model_index != 0,
+            main.range == Range::All,
+        ),
         busy: ui.sync.busy(),
+        stale: main.surface.failed() && report.is_some_and(|r| r.totals.records > 0),
         pending: main.surface.pending(),
         summary: usage_summary(report.map(|report| &report.totals)),
         metric: main.metric,
@@ -1136,6 +1145,7 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 let value = main.metric.value(&row.totals).unwrap_or(0);
                 RankingRow {
                     key: row.name.as_str().into(),
+                    selected: main.rank == Rank::Models && main.model.as_ref() == Some(&row.name),
                     title: title.into(),
                     note: note.into(),
                     primary: primary.into(),

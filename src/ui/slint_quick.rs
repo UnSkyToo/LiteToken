@@ -245,6 +245,13 @@ fn set_data(popup: &QuickPanel, data: QuickData) {
 fn snapshot(ui: &Ui) -> QuickData {
     QuickData {
         activity: sync_status::activity(&ui.sync, ui.settings_error, &ui.quick.surface).into(),
+        hint: sync_status::empty_report(
+            &ui.quick.surface,
+            ui.quick.displayed_report(),
+            &ui.sync,
+            false,
+            ui.quick.range == Range::All,
+        ),
         busy: ui.sync.busy(),
         ..report_view(&ui.quick)
     }

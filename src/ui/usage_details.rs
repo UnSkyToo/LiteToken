@@ -31,6 +31,10 @@ pub(super) struct Details {
 }
 
 impl Details {
+    pub(super) fn export_failed(&self) -> bool {
+        self.open && self.failed
+    }
+
     pub(super) fn export(&self, report: &Query) -> Option<(Query, UsageOptions)> {
         if self.open && (self.pending.is_some() || self.waiting_for_sync || self.failed) {
             return None;

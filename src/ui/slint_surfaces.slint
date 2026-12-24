@@ -1,6 +1,6 @@
 import { Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
-import { CheckboxGlyph } from "slint_icons.slint";
+import { CheckboxGlyph, EmptyChartGlyph, SortGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
 // Keep Escape and the close control consistent. The parent handles
 // outside clicks and returns keyboard focus to the original control.
@@ -105,21 +105,78 @@ export component SortHeading inherits PressTarget {
     in property <string> text;
     in property <bool> selected;
     in property <bool> align-left;
-    background: self.hovered ? DesktopStyle.inset : transparent;
+    background: root.available && (self.hovered || self.focused) ? DesktopStyle.inset : transparent;
     accessible-label: root.text + (root.selected ? "，当前按降序排列" : "，点击按降序排列");
-    Label {
-        x: 0px; width: parent.width;
-        text: root.text + (root.selected ? " ↓" : "");
-        color: root.selected ? Appearance.ink : root.hovered ? Appearance.accent : Appearance.muted;
+    caption := Label {
+        x: root.align-left ? 0px : parent.width - self.width;
+        width: min(self.preferred-width, parent.width - 16px);
+        text: root.text;
+        color: root.available && (root.hovered || root.focused) ? Appearance.accent :
+            root.selected ? Appearance.ink : Appearance.muted;
         font-weight: root.selected ? 600 : 500;
         font-size: 12px;
         horizontal-alignment: root.align-left ? left : right;
+    }
+    if root.selected || root.available : SortGlyph {
+        x: root.align-left ? caption.width + 4px : caption.x - 15px;
+        y: (parent.height - self.height) / 2;
+        descending: root.selected;
+        stroke: root.selected || root.hovered || root.focused || Appearance.high-contrast ?
+            caption.color : Appearance.muted.with-alpha(0.64);
     }
 }
 
 export component Caption inherits Label {
     font-size: 12px;
     color: Appearance.muted;
+}
+
+export enum ReportAction { none, sources, sync-details, retry, all-dates, clear-filters }
+export struct ReportHint {
+    title: string, detail: string, action: ReportAction, warning: bool, working: bool,
+}
+
+// Use the existing content area. No extra rows above the table or chart,
+// and no animation or timer while a window is waiting for a report.
+export component StatusPane inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> action;
+    in property <bool> warning;
+    in property <bool> working;
+    in property <bool> on-region;
+    callback activate();
+    private property <color> ink: root.warning ? Appearance.warning : root.working ? Appearance.accent : Appearance.muted;
+    private property <bool> decoration: root.height >= (root.action == "" ? 116px : 154px);
+    private property <length> hint-height: root.detail == "" || root.height < (root.action == "" ? 60px : 96px) ?
+        0px : min(38px, hint.preferred-height);
+    private property <length> extra: root.hint-height > 0px ? 5px + root.hint-height : 0px;
+    private property <length> title-y: max(root.decoration ? 44px : 0px,
+        (root.height - 22px - root.extra - (root.action != "" ? 42px : 0px) + (root.decoration ? 20px : 0px)) / 2);
+    if root.decoration : Rectangle {
+        width: 34px; height: 34px; border-radius: 11px;
+        x: (parent.width - self.width) / 2; y: root.title-y - 44px;
+        background: Appearance.high-contrast ? Appearance.canvas : root.ink.with-alpha(0.09);
+        if root.warning : WarningGlyph { x: 7px; y: 7px; width: 20px; height: 20px; stroke: root.ink; }
+        if !root.warning && root.working : SyncGlyph { x: 7px; y: 7px; width: 20px; height: 20px; stroke: root.ink; }
+        if !root.warning && !root.working : EmptyChartGlyph { x: 7px; y: 7px; width: 20px; height: 20px; stroke: root.ink; }
+    }
+    Label {
+        x: 8px; width: parent.width - 16px; y: root.title-y; height: 22px;
+        text: root.title; horizontal-alignment: center; font-size: 14px; font-weight: 600;
+        color: root.warning ? Appearance.warning : Appearance.ink;
+    }
+    hint := Caption {
+        x: 12px; width: parent.width - 24px; y: root.title-y + 27px; height: root.hint-height;
+        visible: self.height > 0px;
+        text: root.detail; horizontal-alignment: center; wrap: word-wrap;
+    }
+    if root.action != "" : ActionButton {
+        height: 30px; width: min(parent.width - 16px, max(96px, self.preferred-width));
+        x: (parent.width - self.width) / 2; y: root.title-y + 34px + root.extra;
+        text: root.action; on-region: root.on-region;
+        activate => { root.activate(); }
+    }
 }
 
 export component Pager inherits HorizontalLayout {

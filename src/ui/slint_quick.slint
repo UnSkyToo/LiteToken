@@ -2,13 +2,14 @@ import { AppIcon, PressTarget, SyncAction, ToolAction, ToolButton } from "slint_
 import { OpenWindowGlyph, PowerGlyph } from "slint_icons.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
+import { ReportAction, ReportHint, Caption } from "slint_surfaces.slint";
 
 export struct QuickBar {
     ratio: float, date: string, value: string, present: bool,
 }
 
 export struct QuickData {
-    period: int, metric: Metric, activity: string, busy: bool,
+    period: int, metric: Metric, activity: string, busy: bool, hint: ReportHint,
     summary: UsageSummary,
     empty: string, peak: string, middle: string, zero: string,
     hourly: bool, labels: [string], bars: [QuickBar],
@@ -104,10 +105,26 @@ component TrayTrend inherits Rectangle {
         selected: root.metric == Metric.tokens ? 0 : root.metric == Metric.records ? 1 : 2;
         choose(i) => { root.select-metric([Metric.tokens, Metric.records, Metric.cost][i]); }
     }
-    if root.data.empty != "" : Label {
+    if root.data.empty != "" : VerticalLayout {
         x: 8px; y: 36px; width: parent.width - 16px; height: parent.height - 43px;
-        text: root.data.empty; color: Appearance.muted; font-size: 12px;
-        horizontal-alignment: center;
+        alignment: center; spacing: 3px;
+        Label {
+            height: 18px; font-size: 12px; font-weight: 600; horizontal-alignment: center;
+            // The header already names the sync or source issue. Keep the
+            // chart focused on the selected range and how to recover.
+            text: root.data.hint.warning ? "暂时无法显示趋势" :
+                root.data.hint.action == ReportAction.sources ? "当前范围暂无用量" :
+                root.data.hint.title != "" ? root.data.hint.title : root.data.empty;
+            color: root.data.hint.warning ? Appearance.warning : Appearance.ink;
+        }
+        if root.height >= 98px && !root.data.hint.working : Caption {
+            height: 17px; font-size: 11px; horizontal-alignment: center;
+            text: root.data.hint.action == ReportAction.sources ? "点右上角的设置，核对日志路径" :
+                root.data.hint.action == ReportAction.retry ? "在主窗口重新加载报表" :
+                root.data.hint.action == ReportAction.all-dates ? "切换到「全部」查看历史记录" :
+                root.data.hint.title == "" && root.metric == Metric.cost ? "在主窗口查看费用构成" :
+                "在主窗口查看同步详情";
+        }
     }
     if root.data.empty == "" && root.n > 0 : plot := Rectangle {
         x: 10px; y: root.tight ? 43px : 51px;

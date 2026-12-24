@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 
 use super::{
-    Report, SettingsError, Surface, SyncStatus, slint_main::SyncFeedback, view::date_text,
+    Report, SettingsError, Surface, SyncStatus,
+    slint_main::{ReportAction, ReportHint, SyncFeedback},
+    view::date_text,
 };
 use crate::app::{SyncMode, SyncStep};
 
@@ -12,6 +14,92 @@ pub(super) fn settings_message(error: SettingsError) -> &'static str {
     match error {
         SettingsError::Save => "无法保存设置。",
         SettingsError::Pricing => "无法保存自动审查估算选项。",
+    }
+}
+
+// A sync describes the available sources, not the contents of the local
+// database. Never replace a non-empty report with a sync diagnostic.
+pub(super) fn empty_report(
+    surface: &Surface,
+    report: Option<&Report>,
+    sync: &SyncStatus,
+    filtered: bool,
+    all_dates: bool,
+) -> ReportHint {
+    use ReportAction as Action;
+    if report.is_some_and(|r| r.totals.records > 0) {
+        return ReportHint::default();
+    }
+    let info = |title: &str, detail: &str, action| ReportHint {
+        title: title.into(),
+        detail: detail.into(),
+        action,
+        ..Default::default()
+    };
+    let warning = |title: &str, detail: &str, action| ReportHint {
+        warning: true,
+        ..info(title, detail, action)
+    };
+    let working = |title: &str, detail: &str| ReportHint {
+        working: true,
+        ..info(title, detail, Action::None)
+    };
+    match sync {
+        SyncStatus::IncompatibleDatabase => warning(
+            "用量库格式不兼容",
+            "请使用匹配的 LiteToken 版本，原数据库已保留。",
+            Action::SyncDetails,
+        ),
+        SyncStatus::ConfigError => warning(
+            "无法读取设置",
+            "请核对数据来源并重新保存设置。",
+            Action::Sources,
+        ),
+        _ if surface.failed() => warning(
+            "无法读取本地用量",
+            "请重试。若问题持续，可在同步详情中检查状态。",
+            Action::Retry,
+        ),
+        _ if surface.pending() => working("正在读取用量…", ""),
+        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => {
+            working("正在检查本地记录", "同步完成后会自动刷新。")
+        }
+        SyncStatus::Failed => warning(
+            "同步未完成",
+            "已入库的记录会保留，请检查来源后重试。",
+            Action::SyncDetails,
+        ),
+        _ if report.is_none() => working("正在读取用量…", ""),
+        SyncStatus::Finished(s) if s.io_errors > 0 || s.skipped > 0 || s.conflicts > 0 => warning(
+            "当前范围暂无记录",
+            "最近检查发现异常，可查看受影响的工具和路径。",
+            Action::SyncDetails,
+        ),
+        _ if filtered => info(
+            "没有匹配的用量",
+            "可保留当前日期，查看全部工具和模型。",
+            Action::ClearFilters,
+        ),
+        SyncStatus::Finished(s) if !s.found => info(
+            "未找到用量数据源",
+            "检查工具的日志目录，或在设置中指定路径。",
+            Action::Sources,
+        ),
+        SyncStatus::Finished(s) if s.files == 0 => info(
+            "尚未发现用量日志",
+            "使用工具产生记录后再同步，或核对数据来源。",
+            Action::Sources,
+        ),
+        _ if !all_dates => info(
+            "这段时间没有用量",
+            "试试其他日期，或查看全部历史记录。",
+            Action::AllDates,
+        ),
+        _ => info(
+            "暂无用量记录",
+            "可在同步详情中核对最近的检查结果和日志路径。",
+            Action::SyncDetails,
+        ),
     }
 }
 
@@ -249,6 +337,52 @@ mod tests {
     use super::*;
     use crate::app::{SyncCompletion, SyncRun, SyncSummary};
     use crate::domain::Source;
+
+    #[test]
+    fn empty_state_uses_the_report_before_diagnosing_the_source() {
+        use crate::ui::ReportLoad;
+
+        let mut surface = Surface::default();
+        let mut report = Report::default();
+        let missing = SyncStatus::Finished(SyncSummary::default());
+        let healthy = SyncStatus::Finished(SyncSummary {
+            found: true,
+            files: 1,
+            ..Default::default()
+        });
+        let scan = SyncStatus::Searching(SyncRun {
+            mode: SyncMode::Automatic,
+            started: Instant::now(),
+            previous: None,
+        });
+        assert!(empty_report(&surface, None, &healthy, false, false).working);
+        assert!(empty_report(&surface, Some(&report), &scan, false, false).working);
+        for (status, filtered, all, expected) in [
+            (&missing, false, false, ReportAction::Sources),
+            (&healthy, false, false, ReportAction::AllDates),
+            (&healthy, false, true, ReportAction::SyncDetails),
+            (&healthy, true, false, ReportAction::ClearFilters),
+            (&SyncStatus::ConfigError, false, true, ReportAction::Sources),
+            (&SyncStatus::Failed, false, true, ReportAction::SyncDetails),
+        ] {
+            let hint = empty_report(&surface, Some(&report), status, filtered, all);
+            assert_eq!(hint.action, expected);
+            assert!(!hint.working && !hint.title.is_empty());
+        }
+        surface.load = ReportLoad::Failed;
+        let failure = empty_report(&surface, None, &healthy, false, false);
+        assert!(failure.warning && failure.action == ReportAction::Retry);
+        report.totals.records = 1;
+        report.totals.total = Some(0);
+        report.totals.estimated_usd = Some(0);
+        for status in [&missing, &scan, &SyncStatus::Failed] {
+            assert!(
+                empty_report(&surface, Some(&report), status, false, false)
+                    .title
+                    .is_empty()
+            );
+        }
+    }
 
     #[test]
     fn only_completed_files_fill_the_track_and_elapsed_uses_worker_time() {

@@ -64,6 +64,7 @@ pub(super) fn usage_summary(totals: Option<&Totals>) -> UsageSummary {
         spent: usd(totals.and_then(|total| total.estimated_usd)).into(),
         price_note: price_note(totals).into(),
         unpriced: totals.is_some_and(|t| t.records > t.priced_records),
+        incomplete: totals.is_some_and(|t| t.incomplete),
         input: token_count(totals.and_then(|total| total.fresh_input)).into(),
         output: token_count(totals.and_then(|total| total.output)).into(),
         cache_read: token_count(totals.and_then(|total| total.cache_read)).into(),

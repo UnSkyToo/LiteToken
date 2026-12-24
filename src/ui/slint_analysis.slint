@@ -1,11 +1,11 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import { Appearance, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget, Tab } from "slint_dashboard.slint";
-import { CardCheckGlyph, ChevronGlyph } from "slint_icons.slint";
+import { CardCheckGlyph, ChevronGlyph, SortGlyph } from "slint_icons.slint";
 import { CompositionPanel, FeeView } from "slint_fees.slint";
 import { ComparisonPanel, ChangeMetric, ChangeView } from "slint_comparison.slint";
 import { Metric, UsageSummary } from "slint_usage_cards.slint";
-import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, TableHeading } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
 
 export enum AnalysisSection { browser, composition, comparison }
 
@@ -14,7 +14,7 @@ export struct AnalysisLine {
     evidence: string, inferred: bool,
 }
 export struct AnalysisView {
-    open: bool, filtered: bool, busy: bool, saving: bool, failed: bool, events: bool, directory: bool, cost: bool,
+    open: bool, filtered: bool, busy: bool, saving: bool, failed: bool, refreshing: bool, events: bool, directory: bool, cost: bool,
     scope: string, parent-title: string, parent-id: string, can-back: bool, can-name: bool, alias: string,
     directory-path: string,
     can-infer: bool, include-inferred: bool, include-agents: bool,
@@ -42,7 +42,7 @@ component AnalysisCard inherits Rectangle {
     private property <string> old: root.comparison.card-baseline != "" ? root.comparison.card-baseline
         : root.comparison.baseline != "" ? root.comparison.baseline : "—";
     private property <string> difference: !root.comparing ? "" : root.pending ? "更新中" : root.comparison.reason != "" ?
-        (root.comparison.unpriced ? "未计全" : "暂无对比") : root.comparison.relative;
+        (root.comparison.pricing-issue ? "未计全" : "暂无对比") : root.comparison.relative;
     private property <string> description: !root.comparing ? root.caption + "，" + root.now + "，" + root.note : root.caption + "，本期 " + root.comparison.value + "，上期 " + root.comparison.baseline + "，" + root.difference;
     border-radius: DesktopStyle.corner;
     border-width: root.selected && Appearance.high-contrast ? 2px :
@@ -52,12 +52,23 @@ component AnalysisCard inherits Rectangle {
     background: root.selected && !Appearance.high-contrast ? Appearance.selection : SurfaceColors.plate;
     if root.interactive : PressTarget {
         accessible-label: root.description;
-        accessible-description: root.comparing ? root.comparison.reason : "按此指标降序排列";
+        accessible-description: root.comparing ? "切换对比指标 " + root.comparison.reason : "按此指标降序排列";
         accessible-checkable: true;
         accessible-checked: root.selected;
         border-radius: DesktopStyle.corner;
         border-width: self.focused ? 2px : 0px;
-        background: self.hovered && !root.selected ? SurfaceColors.hover : transparent;
+        background: self.down && !Appearance.high-contrast ? Appearance.selection :
+            (self.hovered || self.focused) && !root.selected ? SurfaceColors.hover : transparent;
+        if !root.selected && !root.comparing : SortGlyph {
+            x: parent.width - root.pad - self.width;
+            y: root.compact ? 7px : 10px;
+            stroke: parent.hovered || parent.focused ? Appearance.accent : Appearance.muted;
+        }
+        if !root.selected && root.comparing && (self.hovered || self.focused) : Caption {
+            x: parent.width - root.pad - self.width; y: root.compact ? 4px : 7px;
+            width: 28px; height: 18px; text: "切换"; font-size: 11px;
+            horizontal-alignment: right; color: Appearance.accent;
+        }
         activate => { root.activate(); }
     }
     if !root.interactive : Rectangle {
@@ -132,7 +143,7 @@ component BrowserRow inherits PressTarget {
         }
         for value[i] in [root.item.tokens, root.item.cost] : Label {
             property <bool> active: root.sorted && (root.cost == (i == 1));
-            text: value; width: root.figure-width; horizontal-alignment: right;
+            text: value; width: root.figure-width; horizontal-alignment: right; font-family: "Segoe UI";
             font-size: 13px; font-weight: self.active ? 600 : 400;
             color: self.active ? Appearance.ink : Appearance.muted;
         }
@@ -163,10 +174,10 @@ export component AnalysisPanel inherits Rectangle {
     private property <bool> comparing: !root.browsing && root.section == AnalysisSection.comparison;
     // While a top-level list loads its groups, its totals already exist in
     // this report. A drill-down cannot use that broader snapshot.
-    private property <bool> same-report: root.browsing && root.view.busy && !root.view.failed
+    private property <bool> same-report: root.browsing && root.view.busy && !root.view.failed && !root.view.refreshing
         && !root.view.can-back && !root.from-comparison && !root.report-pending && root.fees.available;
     private property <UsageSummary> summary: root.browsing && !root.same-report ? root.view.summary : root.report-summary;
-    private property <bool> blocked: root.browsing && (root.view.busy || root.view.failed);
+    private property <bool> blocked: root.browsing && (root.view.busy || root.view.failed || root.view.refreshing);
     // Empty lists already show the notice in the center.
     private property <string> list-notice: root.blocked || root.view.rows.length == 0 ? "" : root.view.notice;
     private property <string> period-label: root.comparing && root.comparison.periods != ""
@@ -181,6 +192,7 @@ export component AnalysisPanel inherits Rectangle {
     }
     in property <bool> report-pending;
     callback pricing();
+    callback retry-report();
     callback view-unpriced();
     callback action(int);
     callback export-report();
@@ -315,7 +327,7 @@ export component AnalysisPanel inherits Rectangle {
                       note: root.browsing ? root.view.group-note :
                           !root.fees.available || root.summary.records == "0" ? "" :
                           root.fees.has-unpriced-details ? "未计价 " + root.fees.unpriced + " 条" : "全部记录已计价" },
-                    { kind: Metric.tokens, caption: "总 Token", comparison: root.comparison.tokens,
+                    { kind: Metric.tokens, caption: !root.comparing && root.summary.incomplete ? "已知 Token" : "总 Token", comparison: root.comparison.tokens,
                       value: root.browsing && root.view.token-value != "" ? root.view.token-value :
                           (!root.browsing || root.same-report) && root.fees.token-value != "" ? root.fees.token-value : root.summary.total + root.summary.total-unit,
                       note: root.browsing && root.view.share-note != "" ? "归属覆盖 " + root.view.share :
@@ -326,10 +338,11 @@ export component AnalysisPanel inherits Rectangle {
                       note: root.summary.cache-records == "" ? "" : "有效样本 " + root.summary.cache-records + " 条" }
                 ] : AnalysisCard {
                     width: (root.width - DesktopStyle.gutter * 3) / 4;
-                    caption: item.kind == Metric.cost && (root.comparing ? item.comparison.unpriced : root.summary.unpriced)
+                    caption: item.kind == Metric.cost && (root.comparing ? item.comparison.unpriced :
+                        root.summary.unpriced && root.summary.spent != "—")
                         ? "已计价 · USD" : item.caption;
                     value: root.blocked && !root.same-report ? "" : item.value;
-                    note: root.blocked ? (root.view.failed ? "查询失败" : "正在核对…") : item.note;
+                    note: root.blocked ? "" : item.note;
                     warning: !root.comparing && !root.blocked && root.summary.unpriced &&
                         (root.browsing ? item.kind == Metric.cost : item.kind == Metric.records);
                     comparing: root.comparing;
@@ -349,6 +362,7 @@ export component AnalysisPanel inherits Rectangle {
                 vertical-stretch: 1;
                 data: root.fees; pending: root.report-pending;
                 pricing => { root.pricing(); }
+                retry => { root.retry-report(); }
                 view-unpriced => { root.view-unpriced(); }
             }
             if root.section != AnalysisSection.composition : Rectangle {
@@ -363,6 +377,7 @@ export component AnalysisPanel inherits Rectangle {
                     by-model <=> root.compare-model;
                     browse(model, key, cost) => { root.browse-change(model, key, cost); }
                     sync-details => { root.sync-details(); }
+                    pricing => { root.pricing(); }
                 }
                 if root.browsing : VerticalLayout {
                     spacing: DesktopStyle.gutter;
@@ -453,12 +468,16 @@ export component AnalysisPanel inherits Rectangle {
                             if !root.sorted : Caption { text: root.view.reviewing ? "线索" : "费用 · USD"; width: root.figure-width; horizontal-alignment: right; }
                         }
                     }
-                    if root.view.busy || root.view.failed || root.view.rows.length == 0 : Label {
-                        horizontal-alignment: center; font-size: 13px;
-                        color: root.view.failed ? Appearance.warning : Appearance.muted;
+                    if root.blocked || root.view.rows.length == 0 : StatusPane {
                         vertical-stretch: 1;
-                        text: root.view.failed ? "查询失败，请重新加载。" : root.view.busy ? "正在核对归属…" :
-                            root.view.notice != "" ? root.view.notice : "当前范围暂无用量";
+                        warning: root.view.failed; working: root.view.busy || root.view.refreshing;
+                        title: root.view.failed ? "无法读取分析结果" : root.view.saving ? "正在保存目录归属…" :
+                            root.view.refreshing ? "用量已更新，正在刷新…" :
+                            root.view.busy ? "正在核对归属…" : root.view.notice != "" ? root.view.notice :
+                            root.view.events ? "该会话暂无用量记录" : root.view.directory ? "暂无目录用量" : "暂无会话用量";
+                        detail: root.view.failed ? "请在下方重新加载，当前范围和排序会保留。" :
+                            root.blocked || root.view.notice != "" ? "" :
+                            root.view.can-back || root.from-comparison ? "返回上一级查看其他分组。" : "可在概览中调整日期、工具或模型。";
                     }
                     if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : Region {
                         clip: true; vertical-stretch: 1;
