@@ -21,7 +21,10 @@ use crate::ingestion::{Attribution, IngestEvent, scoped_key};
 use crate::store::Store;
 
 mod directories;
+mod prefetch;
+mod wal;
 pub(in crate::collect) use directories::directory_paths;
+pub(in crate::collect) use prefetch::{Prefetch, prefetch};
 #[cfg(test)]
 mod directory_tests;
 
@@ -162,7 +165,31 @@ fn import_database(
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
     stats.files += 1;
-    complete_file_result(scan_database(path, store, stats, watch, progress), stats)
+    let key = file_key(Source::OpenCode, path);
+    let saved = store.cursor(&key)?;
+    let result = scan_database(
+        path,
+        saved.as_ref(),
+        stats,
+        watch,
+        progress,
+        |cursor, events| write_batch(store, &key, cursor, events).map_err(ScanError::Database),
+    );
+    complete_file_result(result, stats)
+}
+
+type Messages = Vec<(IngestEvent, u8)>;
+
+fn write_batch(
+    store: &mut Store,
+    key: &str,
+    cursor: &Cursor,
+    events: &[(IngestEvent, u8)],
+) -> rusqlite::Result<usize> {
+    let batch = store.begin_batch()?;
+    let changes = batch.write_opencode(key, events)?;
+    batch.commit(key, cursor)?;
+    Ok(changes)
 }
 
 // data_version is comparable only on the same connection. Keep at most
@@ -172,20 +199,34 @@ fn import_database(
 pub(in crate::collect) struct WalWatch {
     db: crate::external_db::ExternalDb,
     key: String,
-    identity: String,
+    guard: String,
+    identity: wal::Identity,
+    kv: Option<wal::KvProof>,
     version: i64,
 }
 
-fn wal_identity(path: &Path) -> Option<String> {
-    let sidecar = |suffix: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        File::open(name).ok()
-    };
-    let shm = super::file_id(&sidecar("-shm")?)?;
-    let wal = super::change_stamp(&sidecar("-wal")?)?;
-    let base = super::change_stamp(&File::open(path).ok()?)?;
-    Some(format!("{shm}:{wal}:{base}"))
+impl WalWatch {
+    fn reusable(&mut self, path: &Path, stamp: &str, identity: &wal::Identity) -> bool {
+        let Some(current) = version(&self.db) else {
+            return false;
+        };
+        if current == self.version {
+            return self.guard == stamp && *identity == self.identity;
+        }
+        // Verify only small, uninterrupted runs of commits confined to
+        // existing kv leaf pages. Any ambiguity takes the message path.
+        if !self.identity.same_files(identity)
+            || self
+                .kv
+                .as_mut()
+                .and_then(|kv| kv.advance(&self.db, path, current))
+                .is_none()
+        {
+            return false;
+        }
+        self.version = current;
+        true
+    }
 }
 
 fn version(db: &Connection) -> Option<i64> {
@@ -475,34 +516,46 @@ fn marker(path: &Path) -> Option<String> {
 #[cfg(test)]
 pub(super) mod metrics {
     use std::cell::Cell;
-    thread_local! {pub(crate) static PARSED:Cell<usize>=const{Cell::new(0)};}
+    thread_local! {
+        pub(crate) static PARSED:Cell<usize>=const{Cell::new(0)};
+        pub(crate) static STREAMS:Cell<usize>=const{Cell::new(0)};
+    }
 }
 
 fn scan_database(
     path: &Path,
-    store: &mut Store,
+    saved: Option<&Cursor>,
     stats: &mut SourceStats,
     watch: &mut Option<WalWatch>,
     progress: &mut impl FnMut(&SourceStats),
+    mut flush: impl FnMut(&Cursor, &mut Messages) -> Result<usize, ScanError>,
 ) -> Result<(), ScanError> {
     let stamp = database_stamp(path)?;
     let key = file_key(Source::OpenCode, path);
-    let saved = store.cursor(&key)?;
-    let identity = wal_identity(path);
-    if let Some(old) = watch.take()
+    let identity = wal::identity(path);
+    if let Some(mut old) = watch.take()
         && !stats.verify_contents
         && old.key == key
-        && saved.as_ref().is_some_and(|s| s.guard == stamp)
-        && identity.as_ref() == Some(&old.identity)
-        && version(&old.db) == Some(old.version)
-        && wal_identity(path) == identity
+        && let Some(saved) = saved
+        && saved.guard == old.guard
+        && let Some(id) = identity.as_ref()
+        && old.reusable(path, &stamp, id)
+        && wal::identity(path) == identity
     {
+        if stamp != saved.guard {
+            let cursor = Cursor {
+                guard: stamp.clone(),
+                ..saved.clone()
+            };
+            stats.changes += flush(&cursor, &mut Vec::new())?;
+        }
+        old.guard = stamp;
+        old.identity = identity.unwrap();
         *watch = Some(old);
         return Ok(());
     }
     let before = marker(path);
     let prior = saved
-        .as_ref()
         .filter(|cursor| !stats.verify_contents && cursor.guard.starts_with("sqlite:"))
         .and_then(super::MessageProof::read);
     if !stats.verify_contents
@@ -517,6 +570,9 @@ fn scan_database(
         return Ok(());
     }
     let source_error = |_| ScanError::File;
+    #[cfg(test)]
+    metrics::STREAMS.set(metrics::STREAMS.get() + 1);
+    let boundary = identity.as_ref().and_then(|_| wal::Boundary::read(path));
     let connection = open_database(path, None).map_err(source_error)?;
     let layouts = (
         table(&connection, "message").map_err(source_error)?,
@@ -539,12 +595,6 @@ fn scan_database(
     // The source database already supplies a consistent read transaction.
     // Keep committing independent chunks during a long-running live import.
     let mut events = Vec::with_capacity(BATCH_EVENTS);
-    let flush = |store: &mut Store, cursor: &Cursor, events: &[(IngestEvent, u8)]| {
-        let batch = store.begin_batch()?;
-        let changes = batch.write_opencode(&key, events)?;
-        batch.commit(&key, cursor)?;
-        Ok::<_, rusqlite::Error>(changes)
-    };
     let mut pending: Option<(IngestEvent, u8)> = None;
     let mut buffered_bytes = 0;
     let mut proof = super::MessageProof::default();
@@ -644,7 +694,7 @@ fn scan_database(
                             + ready.0.event.model.as_ref().map_or(0, String::len);
                         events.push(ready);
                         if events.len() >= BATCH_EVENTS || buffered_bytes >= BATCH_BYTES as usize {
-                            stats.changes += flush(store, &Cursor::default(), &events)?;
+                            stats.changes += flush(&Cursor::default(), &mut events)?;
                             events.clear();
                             buffered_bytes = 0;
                             progress(stats);
@@ -654,6 +704,7 @@ fn scan_database(
             }
         }
     }
+    let kv = wal::KvProof::capture(&connection, path, boundary);
     connection.execute_batch("COMMIT").map_err(source_error)?;
     if let Some(ready) = pending {
         events.push(ready);
@@ -671,27 +722,25 @@ fn scan_database(
     } else {
         None
     };
-    if !events.is_empty() || (cursor.is_some() && saved != cursor) {
-        stats.changes += flush(
-            store,
-            cursor.as_ref().unwrap_or(&Cursor::default()),
-            &events,
-        )?;
+    if !events.is_empty() || (cursor.is_some() && saved != cursor.as_ref()) {
+        stats.changes += flush(cursor.as_ref().unwrap_or(&Cursor::default()), &mut events)?;
         progress(stats);
     }
-    if cursor.is_some()
+    if let Some(cursor) = cursor
         && stats.skipped == skipped_before
         && connection.is_shared()
         && connection.is_autocommit()
         && let (Some(identity), Some(snapshot)) = (identity, snapshot)
         && version(&connection) == Some(snapshot)
-        && wal_identity(path).as_ref() == Some(&identity)
+        && wal::identity(path).as_ref() == Some(&identity)
     {
         let _ = connection.release_memory();
         *watch = Some(WalWatch {
             db: connection,
             key,
             identity,
+            guard: cursor.guard,
+            kv,
             version: snapshot,
         });
     }

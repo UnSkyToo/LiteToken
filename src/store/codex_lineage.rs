@@ -148,7 +148,52 @@ impl Store {
         Ok(gaps)
     }
 
-    pub(crate) fn matches_gap(&self, hint: &Hint) -> rusqlite::Result<bool> {
+    // Most hints do not belong to a gap. Load only the unresolved rows,
+    // once per pass, and compare the same session key and complete event as
+    // the SQL fallback. Keep large histories on the bounded lookup path.
+    pub(crate) fn gap_matcher(
+        &self,
+    ) -> rusqlite::Result<impl Fn(&Hint) -> rusqlite::Result<bool> + '_> {
+        use std::collections::HashMap;
+        const MAX_ROWS: usize = 8192;
+        const MAX_BYTES: usize = 3 * 1024 * 1024;
+        let mut entries = HashMap::new();
+        let mut budget = MAX_BYTES;
+        let mut rows = self.connection.prepare(
+            "SELECT u.event_key,u.timestamp,u.model,u.input_tokens,u.output_tokens,u.total_tokens,
+                    u.cache_read_tokens,u.cache_write_tokens,u.cache_write_extended_tokens,k.sid
+             FROM temp.lineage_keys k CROSS JOIN usage_events u
+             WHERE u.source='codex' AND u.event_key=k.k LIMIT ?1",
+        )?;
+        let mut cursor = rows.query([MAX_ROWS as i64 + 1])?;
+        let mut complete = true;
+        while let Some(row) = cursor.next()? {
+            let event = read_rollout_event(Source::Codex, row)?;
+            let sid: String = row.get(9)?;
+            let cost = size_of_val(&event)
+                + 96
+                + 2 * event.key.len()
+                + event.model.as_ref().map_or(0, String::len)
+                + sid.len();
+            if entries.len() >= MAX_ROWS
+                || cost > budget
+                || entries.insert(event.key.clone(), (sid, event)).is_some()
+            {
+                complete = false;
+                break;
+            }
+            budget -= cost;
+        }
+        let index = complete.then_some(entries);
+        Ok(move |hint: &Hint| match &index {
+            Some(index) => Ok(index
+                .get(&hint.event.key)
+                .is_some_and(|(sid, e)| sid == &hint.session && e == &hint.event)),
+            None => self.matches_gap(hint),
+        })
+    }
+
+    fn matches_gap(&self, hint: &Hint) -> rusqlite::Result<bool> {
         let event = self
             .connection
             .prepare_cached(

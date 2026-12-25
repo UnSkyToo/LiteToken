@@ -54,6 +54,10 @@ enum Event {
         sync: u64,
         mode: &'static str,
     },
+    UsageReady {
+        sync: u64,
+        elapsed_us: u64,
+    },
     Source {
         sync: u64,
         source: &'static str,
@@ -106,6 +110,7 @@ pub enum UiActivity {
     Settings,
     MainResults,
     TrayResults,
+    TrayFresh,
 }
 
 #[derive(Serialize)]

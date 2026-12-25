@@ -32,14 +32,11 @@ pub(crate) struct Verified {
 }
 
 impl Verified {
-    pub(crate) fn read(cursor: &Cursor) -> Option<Self> {
+    fn read(cursor: &Cursor, json: &str) -> Option<Self> {
         #[derive(Deserialize)]
         struct Checkpoint {
             verified: Verified,
         }
-        let json = cursor
-            .state
-            .strip_prefix(rollout_cursor_prefix(Source::Codex))?;
         let saved = serde_json::from_str::<Checkpoint>(json).ok()?.verified;
         (saved.offset == cursor.offset
             && saved.prefix.map_or_else(
@@ -163,15 +160,26 @@ pub(crate) struct ModelContext {
     pub(crate) layout_checked: bool,
 }
 
-pub(crate) fn valid_rollout_cursor(source: Source, cursor: &Cursor) -> bool {
+/// Return the checked Codex proof to the scanner so it need not decode
+/// the checkpoint a second time. A new file or Claude has no Codex proof.
+pub(crate) fn checked_rollout_cursor(
+    source: Source,
+    cursor: &Cursor,
+) -> Result<Option<Verified>, ()> {
     if cursor == &Cursor::default() {
-        return true;
+        return Ok(None);
     }
-    let Some(json) = cursor.state.strip_prefix(rollout_cursor_prefix(source)) else {
-        return false;
-    };
-    Parser::valid_checkpoint(source, json)
-        && (source != Source::Codex || Verified::read(cursor).is_some())
+    let json = cursor
+        .state
+        .strip_prefix(rollout_cursor_prefix(source))
+        .ok_or(())?;
+    if !Parser::valid_checkpoint(source, json) {
+        return Err(());
+    }
+    match source {
+        Source::Codex => Verified::read(cursor, json).map(Some).ok_or(()),
+        _ => Ok(None),
+    }
 }
 
 /// Only the adapter owning the cursor can validate its serialized state.
@@ -187,7 +195,7 @@ pub(crate) fn valid_cursor(key: &str, cursor: &Cursor) -> bool {
         return true;
     }
     match source {
-        Source::Codex | Source::Claude => valid_rollout_cursor(source, cursor),
+        Source::Codex | Source::Claude => checked_rollout_cursor(source, cursor).is_ok(),
         _ => valid_native(source, cursor),
     }
 }

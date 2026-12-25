@@ -11,6 +11,8 @@ use std::{cell::Cell, time::Instant};
 #[derive(Default, Clone, Copy)]
 struct View {
     opening: Option<Instant>,
+    tray_opened: Option<Instant>,
+    usage_ready: Option<Instant>,
     query: Option<(u64, Instant)>,
     result: Option<(u64, Instant)>,
 }
@@ -29,10 +31,24 @@ fn slot(kind: Kind) -> &'static std::thread::LocalKey<Cell<View>> {
 
 pub(super) fn opening(kind: Kind) {
     if diagnostics::active() {
+        let now = Instant::now();
         slot(kind).set(View {
-            opening: Some(Instant::now()),
+            opening: Some(now),
+            tray_opened: (kind == Kind::Quick).then_some(now),
             ..Default::default()
         });
+    }
+}
+
+pub(super) fn tray_usage_ready(run: crate::app::SyncRun) {
+    let mut view = TRAY.get();
+    if view.tray_opened.is_some_and(|start| run.started >= start) {
+        if run.full {
+            view.tray_opened = None;
+        } else {
+            view.usage_ready = Some(Instant::now());
+        }
+        TRAY.set(view);
     }
 }
 
@@ -86,6 +102,13 @@ pub(super) fn redraw(kind: Kind) {
             start,
             Some(id),
         );
+        // Count only the first redraw for a query issued after the new
+        // usage was committed, never the initial cached value.
+        if view.usage_ready.is_some_and(|at| start >= at)
+            && let Some(opened) = view.tray_opened.take()
+        {
+            diagnostics::ui(UiActivity::TrayFresh, opened, Some(id));
+        }
     }
     slot(kind).set(view);
 }

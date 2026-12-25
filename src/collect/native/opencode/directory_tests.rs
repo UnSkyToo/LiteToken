@@ -34,6 +34,54 @@ fn scan(path: &Path, store: &mut Store) -> SourceStats {
     stats
 }
 
+#[test]
+fn kv_proof_requires_a_complete_verified_suffix_and_unchanged_page_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activity.db");
+    let upstream = Connection::open(&path).unwrap();
+    upstream
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE kv(k TEXT PRIMARY KEY,v INTEGER);
+        INSERT INTO kv VALUES ('heartbeat',0);
+        CREATE TABLE message(id TEXT PRIMARY KEY, data TEXT);",
+        )
+        .unwrap();
+    let reader = crate::external_db::open(&path).unwrap();
+    let mut proof = wal::KvProof::capture(&reader, &path, wal::Boundary::read(&path)).unwrap();
+    upstream
+        .execute_batch("UPDATE kv SET v=1; UPDATE kv SET v=2")
+        .unwrap();
+    let current = version(&reader).unwrap();
+    let copy = dir.path().join("copy.db");
+    let mut header = [0u8; 96];
+    File::open(dir.path().join("activity.db-shm"))
+        .unwrap()
+        .read_exact(&mut header)
+        .unwrap();
+    let mut frames = fs::read(dir.path().join("activity.db-wal")).unwrap();
+    let wal = dir.path().join("copy.db-wal");
+    let shm = dir.path().join("copy.db-shm");
+    fs::write(&shm, header).unwrap();
+    fs::write(&wal, &frames[..frames.len() - 1]).unwrap();
+    assert!(proof.advance(&reader, &copy, current).is_none());
+    *frames.last_mut().unwrap() ^= 1;
+    fs::write(&wal, &frames).unwrap();
+    assert!(proof.advance(&reader, &copy, current).is_none());
+    header[48] ^= 1;
+    fs::write(shm, header).unwrap();
+    assert!(wal::Boundary::read(&copy).is_none());
+    assert!(proof.advance(&reader, &path, current).is_some());
+    upstream
+        .execute_batch("INSERT INTO message VALUES('new','{}'); UPDATE kv SET v=3;")
+        .unwrap();
+    assert!(
+        proof
+            .advance(&reader, &path, version(&reader).unwrap())
+            .is_none()
+    );
+}
+
 fn observed(reader: &Connection, id: &str) -> Attribution {
     reader
         .query_row(

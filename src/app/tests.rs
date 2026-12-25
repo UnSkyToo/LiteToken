@@ -1251,6 +1251,98 @@ fn sync_feedback_counts_committed_changes_and_keeps_manual_and_auto_times_separa
 }
 
 #[test]
+fn tray_reopens_inside_throttle_and_reads_all_committed_usage_before_links() {
+    use chrono::TimeZone;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing").display().to_string();
+    let log = dir.path().join("合成 对话.jsonl");
+    let upstream = dir.path().join("合成 消息.db");
+    let paths = SourcePaths {
+        claude: missing.clone(),
+        codex: log.display().to_string(),
+        opencode: upstream.display().to_string(),
+        gemini: missing.clone(),
+        antigravity: missing,
+    };
+    save_preferences(
+        dir.path(),
+        &Preferences {
+            paths,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let at = chrono::Local
+        .with_ymd_and_hms(2026, 12, 9, 12, 0, 0)
+        .unwrap();
+    let ts = at.timestamp_millis();
+    let db = rusqlite::Connection::open(&upstream).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT)").unwrap();
+    let message = |input, cost| {
+        serde_json::json!({"role":"assistant","time":{"created":ts,"completed":ts},"tokens":{"input":input,"output":1},"cost":cost}).to_string()
+    };
+    db.execute(
+        "INSERT INTO message VALUES('id','s',?1,?1,?2)",
+        rusqlite::params![ts, message(10, 0.01)],
+    )
+    .unwrap();
+    fs::write(&log, "").unwrap();
+    let backend = Backend::open_in(dir.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    backend.sync(true);
+    assert_eq!(finish_sync(&backend, None).completion.unwrap().changes, 1);
+
+    // Both sources change after that scan. The same response appears twice.
+    let row = serde_json::json!({"type":"token_usage_record","timestamp":at.to_rfc3339(),"payload":{"thread_id":"t","response_id":"r","model":"gpt-5.4","usage":{"input_tokens":100,"output_tokens":10,"cached_input_tokens":0}}});
+    fs::write(&log, format!("{row}\n{row}\n")).unwrap();
+    db.execute(
+        "UPDATE message SET data=?1, time_updated=time_updated+1",
+        [message(20, 0.02)],
+    )
+    .unwrap();
+    let step = step_worker(&backend, "litetoken-sync");
+    backend.refresh_tray();
+    loop {
+        match receive(&backend) {
+            Update::Sync(SyncStatus::Progress {
+                run,
+                step: SyncStep::CodexLinks,
+                changes,
+            }) => {
+                assert!(!run.full);
+                assert_eq!(changes, 2);
+                break;
+            }
+            Update::Sync(SyncStatus::Searching(_) | SyncStatus::Progress { .. }) => {
+                step.send(()).unwrap()
+            }
+            _ => panic!("unexpected event before directory pass"),
+        }
+    }
+    let day = Some(at.date_naive());
+    let q = Query {
+        start: day,
+        end: day,
+        ..Default::default()
+    };
+    backend.request_report(ReportTarget::Quick, 1, q.clone());
+    let early = await_report(&backend, 1, &q);
+    assert_eq!(
+        (
+            early.totals.records,
+            early.totals.total,
+            early.totals.estimated_usd
+        ),
+        (2, Some(131), Some(20_400_000_000))
+    );
+    drop(step);
+    finish_sync(&backend, None);
+    backend.sync(true);
+    assert_eq!(finish_sync(&backend, None).completion.unwrap().changes, 0);
+    backend.request_report(ReportTarget::Quick, 2, q.clone());
+    assert_eq!(early, await_report(&backend, 2, &q));
+}
+
+#[test]
 fn manual_request_upgrades_a_queued_automatic_check_during_throttling() {
     let (_directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
     let step = step_worker(&backend, "litetoken-sync");

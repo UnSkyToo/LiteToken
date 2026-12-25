@@ -2,8 +2,8 @@
 //! the normal importer. Never advance or rewind the usage cursor here.
 use super::staging::Spool;
 use super::{
-    BufReader, File, READ_BUFFER, Read, RolloutKind, RolloutPath, ScanError, SourceStats,
-    archive_decoder, archive_stamp, change, guard, read_line, time_stamp,
+    BufReader, File, READ_BUFFER, Read, RolloutKind, RolloutPath, ScanError, archive_decoder,
+    archive_stamp, change, guard, read_line, time_stamp,
 };
 use crate::adapters::{
     Parser,
@@ -17,8 +17,7 @@ pub(super) fn sync(
     store: &mut Store,
     registry: Option<Registry>,
     files: &[RolloutPath],
-    stats: &mut SourceStats,
-    progress: &mut impl FnMut(&SourceStats),
+    progress: &mut impl FnMut(),
 ) -> rusqlite::Result<()> {
     let mut cached = store.codex_inference_files()?;
     if registry.is_none() && cached.is_empty() {
@@ -38,7 +37,7 @@ pub(super) fn sync(
             owner,
             &cursor,
             cached.get(&entry.key).map(String::as_str),
-            || progress(stats),
+            &mut *progress,
         ) {
             Ok(()) => {
                 cached.remove(&entry.key);
@@ -49,7 +48,7 @@ pub(super) fn sync(
                 // supplying hints from a previous copy at the same path.
             }
         }
-        progress(stats);
+        progress();
     }
     if !cached.is_empty() {
         let batch = store.begin_batch()?;

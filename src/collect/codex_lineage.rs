@@ -250,9 +250,9 @@ pub(super) fn sync(
         }
         progress();
     }
-    index.resolve(&heads, &segments, &gaps, &mut out, |hint| {
-        store.matches_gap(hint)
-    })?;
+    if !heads.is_empty() {
+        index.resolve(&heads, &segments, &gaps, &mut out, store.gap_matcher()?)?;
+    }
     witnesses.finish(&mut out);
     store.replace_recovery(out)?;
     if seen.len() == segments.len()

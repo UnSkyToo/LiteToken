@@ -296,6 +296,74 @@ fn gemini_mixed_envelopes_cannot_revise_usage_or_manufacture_cache_misses() {
 }
 
 #[test]
+fn only_verified_kv_commits_may_skip_the_message_stream() {
+    use super::opencode::metrics::STREAMS;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("活动 WAL.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+        CREATE TABLE kv(k TEXT PRIMARY KEY,v INTEGER); INSERT INTO kv VALUES ('tick',0);").unwrap();
+    let message = |n| {
+        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
+            .to_string()
+    };
+    db.execute(
+        "INSERT INTO message VALUES ('1','s',1000,2000,?)",
+        [message(10)],
+    )
+    .unwrap();
+    let mut store = Store::open(&dir.path().join("用量.db")).unwrap();
+    let mut watch = None;
+    let mut check = |full, changes, expected| {
+        STREAMS.set(0);
+        let mut stats = SourceStats {
+            verify_contents: full,
+            ..Default::default()
+        };
+        sync_cached(
+            Source::OpenCode,
+            path.to_str().unwrap(),
+            &mut store,
+            &mut stats,
+            &mut watch,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            (stats.changes, stats.io_errors, stats.skipped),
+            (changes, 0, 0)
+        );
+        let sum = report(&store, Source::OpenCode).totals;
+        assert_eq!((sum.records, sum.total), (1, Some(expected)));
+        (watch.is_some(), STREAMS.get())
+    };
+    let supported = check(true, 1, 11).0;
+    db.execute_batch("UPDATE kv SET v=1; UPDATE kv SET v=2;")
+        .unwrap();
+    let (_, streams) = check(false, 0, 11);
+    if supported {
+        assert_eq!(streams, 0);
+    }
+    db.execute_batch("BEGIN IMMEDIATE; UPDATE kv SET v=3;")
+        .unwrap();
+    db.execute("UPDATE message SET data=?", [message(20)])
+        .unwrap();
+    check(false, 0, 11);
+    db.execute_batch("COMMIT; UPDATE kv SET v=4;").unwrap();
+    assert_eq!(check(false, 1, 21).1, 1);
+    db.execute_batch("UPDATE kv SET v=5;").unwrap();
+    assert_eq!(check(true, 0, 21).1, 1);
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); UPDATE kv SET v=6;")
+        .unwrap();
+    assert_eq!(check(false, 0, 21).1, 1);
+    db.execute("UPDATE message SET data=?", [message(7)])
+        .unwrap();
+    check(false, 1, 8);
+    assert_eq!(check(true, 0, 8).1, 1);
+}
+
+#[test]
 fn live_watch_releases_read_snapshots_and_rechecks_commits_and_replacements() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("在线 日志.db");

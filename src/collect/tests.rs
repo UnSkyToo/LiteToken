@@ -32,6 +32,91 @@ fn archive(data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
+    use crate::domain::Source;
+    use rusqlite::{Connection, params};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("并发 上游.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+      CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
+    let body = |input| {
+        serde_json::json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":input,"output":1}}).to_string()
+    };
+    db.execute(
+        "INSERT INTO message VALUES('first','s',1000,2000,?1)",
+        [body(10)],
+    )
+    .unwrap();
+    let mut paths = absent_sources(dir.path());
+    paths.opencode = path.display().to_string();
+    let usage = dir.path().join("用量.db");
+    let mut store = Store::open(&usage).unwrap();
+    let mut cache = SyncCache::default();
+    let scan = |store: &mut Store, cache: &mut SyncCache| {
+        let stats = synchronize_cached(store, &paths, false, cache, |_, _| {}).unwrap();
+        assert_eq!((stats[2].skipped, stats[2].io_errors), (0, 0));
+        stats[2].changes
+    };
+    assert_eq!(scan(&mut store, &mut cache), 1);
+    let read = |store: &Store, cache: &mut SyncCache| {
+        std::thread::scope(|scope| {
+            native::opencode::prefetch(scope, &paths.opencode, store, &mut cache.opencode)
+                .unwrap()
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+    let key = file_key(Source::OpenCode, &path);
+    let initial = store.cursor(&key).unwrap();
+    db.execute("UPDATE message SET data=?1", [body(15)])
+        .unwrap();
+    let prepared = read(&store, &mut cache).unwrap();
+    db.execute("UPDATE message SET data=?1", [body(23)])
+        .unwrap();
+    assert!(
+        !prepared
+            .apply(
+                &paths.opencode,
+                &mut store,
+                &mut SourceStats::default(),
+                &mut cache.opencode
+            )
+            .unwrap()
+    );
+    assert_eq!(store.cursor(&key).unwrap(), initial);
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(11)
+    );
+    assert_eq!(scan(&mut store, &mut cache), 1);
+    let prior = store.cursor(&key).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+        INSERT INTO message SELECT printf('new%04d',i),'s',1000,2000,?2 FROM n",
+        params![(BATCH_EVENTS + 1) as i64, body(3)],
+    )
+    .unwrap();
+    assert!(read(&store, &mut cache).is_none());
+    assert_eq!(store.cursor(&key).unwrap(), prior);
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(24)
+    );
+    assert_eq!(scan(&mut store, &mut cache), BATCH_EVENTS + 1);
+    assert_eq!(scan(&mut store, &mut cache), 0);
+    let report = store.report(&Query::default()).unwrap();
+    assert_eq!(
+        report.totals.total,
+        Some(24 + 4 * (BATCH_EVENTS + 1) as u64)
+    );
+    let mut clean = Store::open(Path::new(":memory:")).unwrap();
+    synchronize_with_verification(&mut clean, &paths, true, |_, _| {}).unwrap();
+    assert_eq!(report, clean.report(&Query::default()).unwrap());
+}
+
+#[test]
 fn codex_archive_keeps_plain_event_keys_across_moves_and_materialization() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("Codex 合成日志");

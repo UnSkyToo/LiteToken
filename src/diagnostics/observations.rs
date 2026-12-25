@@ -37,6 +37,13 @@ impl Sync {
         }
     }
 
+    pub(crate) fn usage_ready(&self) {
+        send(Event::UsageReady {
+            sync: self.id,
+            elapsed_us: micros(self.start),
+        });
+    }
+
     pub(crate) fn maintenance(&self, since: Instant, hours: Option<usize>) {
         send(Event::Maintenance {
             sync: self.id,
@@ -65,7 +72,9 @@ pub(crate) fn source(start: Instant, tool: Source, stats: &SourceStats) {
     send(Event::Source {
         sync: RUN.load(Relaxed),
         source: tool.id(),
-        elapsed_us: micros(start),
+        // The OpenCode reader may already be done when the writer reaches
+        // its slot. Don't count the wait for that same read twice.
+        elapsed_us: start.elapsed().max(stats.read_ahead).as_micros() as u64,
         found: stats.found,
         files: stats.files,
         compressed: stats.compressed_files,

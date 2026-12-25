@@ -317,6 +317,10 @@ pub(super) fn activity(
         SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
         SyncStatus::Failed => "同步失败",
         SyncStatus::ConfigError => "配置读取失败",
+        SyncStatus::Progress {
+            step: SyncStep::CodexLinks,
+            ..
+        } => "核对目录中…",
         SyncStatus::Searching(_) | SyncStatus::Progress { .. } => "正在同步…",
         _ if settings_error.is_some() => "设置保存失败",
         SyncStatus::Finished(summary) if summary.io_errors != 0 => "日志读取异常",

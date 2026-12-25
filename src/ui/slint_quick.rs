@@ -108,7 +108,7 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> Result<(), String> {
     #[cfg(feature = "diagnostics")]
     litetoken::diagnostics::window(Kind::Quick, true);
     request(Kind::Quick);
-    with_ui(|ui| ui.backend.sync(false));
+    with_ui(|ui| ui.backend.refresh_tray());
     Ok(())
 }
 

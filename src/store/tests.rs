@@ -89,6 +89,50 @@ fn event(source: Source, key: &str, timestamp: i64, model: Option<&str>, count: 
 }
 
 #[test]
+fn batched_gap_matching_preserves_session_and_event_checks_past_the_budget() {
+    use crate::ingestion::lineage::Hint;
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    store
+        .connection
+        .execute_batch(
+            "CREATE TEMP TABLE lineage_keys(sid TEXT,k TEXT,PRIMARY KEY(sid,k)) WITHOUT ROWID;",
+        )
+        .unwrap();
+    let mut first = 0;
+    for end in [3, 8200] {
+        let events = (first..end)
+            .map(|n| event(Source::Codex, &format!("{n:05}"), 123, Some("gpt-5.4"), n))
+            .collect::<Vec<_>>();
+        store
+            .apply_batch("fixture", &Cursor::default(), &events)
+            .unwrap();
+        store
+            .connection
+            .execute_batch(
+                "INSERT OR IGNORE INTO lineage_keys SELECT 's',event_key FROM usage_events",
+            )
+            .unwrap();
+        let matches = store.gap_matcher().unwrap();
+        for item in [&events[0], events.last().unwrap()] {
+            let mut hint = Hint {
+                event: item.clone(),
+                session: "s".into(),
+                directory: "d".into(),
+                kind: 4,
+                response: None,
+            };
+            assert!(matches(&hint).unwrap());
+            hint.session = "other".into();
+            assert!(!matches(&hint).unwrap());
+            hint.session = "s".into();
+            hint.event.tokens.total = Some(100_000);
+            assert!(!matches(&hint).unwrap());
+        }
+        first = end;
+    }
+}
+
+#[test]
 fn explicit_zero_only_wins_native_ties_with_unchanged_counts() {
     for source in [Source::OpenCode, Source::Antigravity] {
         let mut store = Store::open(Path::new(":memory:")).unwrap();

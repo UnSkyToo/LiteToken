@@ -19,7 +19,7 @@ mod reconciliation_tests;
 mod rollouts;
 mod staging;
 pub(crate) mod titles;
-use crate::ingestion::cursor::{Verified, rollout_cursor_prefix, valid_rollout_cursor};
+use crate::ingestion::cursor::{Verified, checked_rollout_cursor, rollout_cursor_prefix};
 use codex_lineage::LineageCache;
 
 #[derive(Default)]
@@ -49,6 +49,8 @@ pub(crate) struct SourceStats {
     pub conflicts: u64,
     pub skipped: u64,
     pub io_errors: u64,
+    #[cfg(feature = "diagnostics")]
+    pub read_ahead: Duration,
     #[cfg(test)]
     pub claude_verified_bytes: u64,
     #[cfg(test)]
@@ -75,6 +77,7 @@ pub enum SyncStep {
         files: u64,
         total: Option<u64>,
     },
+    /// Every source has committed its usage. Only directory evidence follows.
     CodexLinks,
     Rollups,
 }
@@ -109,15 +112,34 @@ pub(crate) fn synchronize_cached(
     paths: &SourcePaths,
     verify_contents: bool,
     cache: &mut SyncCache,
-    mut progress: impl FnMut(SyncStep, usize),
+    progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     if verify_contents {
         *cache = SyncCache::default();
     }
+    std::thread::scope(|scope| {
+        let reader = if verify_contents {
+            None
+        } else {
+            native::opencode::prefetch(scope, &paths.opencode, store, &mut cache.opencode)?
+        };
+        scan_sources(store, paths, verify_contents, cache, reader, progress)
+    })
+}
+
+fn scan_sources(
+    store: &mut Store,
+    paths: &SourcePaths,
+    verify_contents: bool,
+    cache: &mut SyncCache,
+    mut reader: Option<native::opencode::Prefetch<'_>>,
+    mut progress: impl FnMut(SyncStep, usize),
+) -> rusqlite::Result<SyncStats> {
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
         verify_contents,
         ..SourceStats::default()
     });
+    let mut codex_files = Vec::new();
     let mut prior_changes = 0usize;
     for (source, stats) in Source::ALL.into_iter().zip(result.iter_mut()) {
         let reading = |files, total| SyncStep::Reading {
@@ -137,16 +159,23 @@ pub(crate) fn synchronize_cached(
         };
         let mut files = Vec::new();
         if !matches!(source, Source::Claude | Source::Codex) {
-            native::sync_cached(
-                source,
-                paths.get(source),
-                store,
-                stats,
-                &mut cache.opencode,
-                &mut |s| {
-                    notify(reading(s.files, None), s, false);
-                },
-            )?;
+            let mut report = |s: &SourceStats| notify(reading(s.files, None), s, false);
+            if source == Source::OpenCode
+                && let Some(job) = reader.take()
+                && let Some(prepared) = job.join().ok().flatten()
+                && prepared.apply(&paths.opencode, store, stats, &mut cache.opencode)?
+            {
+                report(stats);
+            } else {
+                native::sync_cached(
+                    source,
+                    paths.get(source),
+                    store,
+                    stats,
+                    &mut cache.opencode,
+                    &mut report,
+                )?;
+            }
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::source(started, source, stats);
             prior_changes = prior_changes.saturating_add(stats.changes);
@@ -187,18 +216,27 @@ pub(crate) fn synchronize_cached(
             }
         }
         if source == Source::Codex {
-            notify(SyncStep::CodexLinks, stats, true);
-            let mut report = |s: &SourceStats| notify(SyncStep::CodexLinks, s, false);
             stats.conflicts = store.codex_replay_conflicts()?;
-            let lineage = &mut cache.lineage;
-            let (registry, index) = codex_lineage::indexes(store, &paths.codex, &files, lineage)?;
-            codex_inference::sync(store, registry, &files, stats, &mut report)?;
-            codex_lineage::sync(store, index, &files, lineage, || report(stats))?;
+            codex_files = files;
         }
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::source(started, source, stats);
         prior_changes = prior_changes.saturating_add(stats.changes);
     }
+    // This notification is the early read barrier for the tray. No source
+    // can add usage or change pricing after it in this synchronization.
+    progress(SyncStep::CodexLinks, prior_changes);
+    let mut last = Instant::now();
+    let mut report = || {
+        if last.elapsed() >= Duration::from_millis(350) {
+            last = Instant::now();
+            progress(SyncStep::CodexLinks, prior_changes);
+        }
+    };
+    let lineage = &mut cache.lineage;
+    let (registry, index) = codex_lineage::indexes(store, &paths.codex, &codex_files, lineage)?;
+    codex_inference::sync(store, registry, &codex_files, &mut report)?;
+    codex_lineage::sync(store, index, &codex_files, lineage, report)?;
     Ok(result)
 }
 
@@ -405,9 +443,11 @@ fn scan_file(
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Plain)?;
     let mut reader = BufReader::with_capacity(READ_BUFFER, file);
     let mut cursor = store.cursor(file_key)?.unwrap_or_default();
-    if cursor.offset != 0 && !valid_rollout_cursor(source, &cursor) {
-        return Err(ScanError::File);
-    }
+    let verified = if cursor.offset != 0 {
+        checked_rollout_cursor(source, &cursor).map_err(|_| ScanError::File)?
+    } else {
+        None
+    };
     let prior_offset = cursor.offset;
     let mut continuing_replay = false;
     let mut checked_prefix = None;
@@ -448,7 +488,7 @@ fn scan_file(
     {
         cursor = Cursor::default();
     } else if cursor.offset != 0 {
-        let saved = Verified::read(&cursor).ok_or(ScanError::File)?;
+        let saved = verified.ok_or(ScanError::File)?;
         let prefix = saved.prefix.ok_or(ScanError::File)?;
         continuing_replay = saved.replay;
         if !stats.verify_contents
@@ -637,15 +677,11 @@ fn scan_archive(
     let file_key = entry.key.as_str();
     let file = File::open(path)?;
     let before = change::stamp(&file);
-    let stamp = archive_stamp(&file)?;
+    let (size, stamp) = archive_info(&file)?;
     let complete_guard = format!("zstd:complete:{stamp}");
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
     let mut cursor = store.cursor(file_key)?.unwrap_or_default();
-    if !valid_rollout_cursor(Source::Codex, &cursor) {
-        return Err(ScanError::File);
-    }
-    let size = file.metadata()?.len();
-    let saved = Verified::read(&cursor);
+    let saved = checked_rollout_cursor(Source::Codex, &cursor).map_err(|_| ScanError::File)?;
     let previous = saved.as_ref().and_then(|v| v.archive);
     let trusted = !stats.verify_contents
         && previous.is_some()
@@ -769,12 +805,16 @@ fn archive_decoder(mut file: &File, size: u64) -> Result<impl Read + '_, ScanErr
     Ok(decoder)
 }
 
-fn archive_stamp(mut file: &File) -> io::Result<String> {
+fn archive_stamp(file: &File) -> io::Result<String> {
+    archive_info(file).map(|(_, stamp)| stamp)
+}
+
+fn archive_info(mut file: &File) -> io::Result<(u64, String)> {
     let metadata = file.metadata()?;
     let size = metadata.len();
     let physical = guard(&mut file, size, metadata.created().ok())?;
     let modified = time_stamp(metadata.modified().ok());
-    Ok(format!("{size:x}:{modified:x}:{physical}"))
+    Ok((size, format!("{size:x}:{modified:x}:{physical}")))
 }
 
 fn scan_lines<R: BufRead>(

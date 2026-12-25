@@ -54,6 +54,8 @@ def summarize(folder):
                     elif event == "sync_start":
                         mode = label(row["mode"], "manual automatic settings")
                         counts[f"sync.{mode}"] += 1
+                    elif event == "usage_ready":
+                        observe("sync.usage_ready.ms", row["elapsed_us"], 1000)
                     elif event == "sync_end":
                         outcome = label(row["outcome"], "ok partial no_sources error config_error store_error superseded")
                         counts[f"sync.{outcome}"] += 1
@@ -81,7 +83,7 @@ def summarize(folder):
                             if read["cache"] is not None:
                                 counts["analysis.cache_reused"] += 1
                     elif event == "ui":
-                        action = label(row["activity"], "overview analysis details composition comparison settings main_open tray_open main_results tray_results")
+                        action = label(row["activity"], "overview analysis details composition comparison settings main_open tray_open main_results tray_results tray_fresh")
                         observe(f"{action}.redraw_ms", row["us"], 1000)
                     elif event == "fault":
                         area = label(row["area"], "settings_save label_save directory_review file_operation schema sync_state_save source_totals")

@@ -83,6 +83,7 @@ impl UpdateSender {
 #[derive(Default)]
 struct Pending {
     sync: Option<SyncMode>,
+    tray: bool,
     review: Option<(ReportVersion, DirectoryReview)>,
 }
 
@@ -114,7 +115,16 @@ impl SyncRequests {
     }
 
     pub(super) fn request(&self, mode: SyncMode) {
+        self.enqueue(mode, false);
+    }
+
+    pub(super) fn request_tray(&self) {
+        self.enqueue(SyncMode::Automatic, true);
+    }
+
+    fn enqueue(&self, mode: SyncMode, tray: bool) {
         let mut pending = self.pending.lock().unwrap();
+        pending.tray |= tray;
         if let Some(queued) = pending.sync.as_mut() {
             *queued = (*queued).max(mode);
         } else {
@@ -222,6 +232,7 @@ impl SyncWorker {
             let Pending {
                 sync: pending,
                 review,
+                tray,
             } = std::mem::take(&mut *self.pending.lock().unwrap());
             if let Some((version, review)) = review {
                 let result = if self.settings.lock().unwrap().preferences.codex_review_luna
@@ -247,7 +258,7 @@ impl SyncWorker {
                 // A timeout may have claimed a request before its wakeup.
                 continue;
             }
-            self.sync(due, pending.unwrap_or(SyncMode::Automatic));
+            self.sync(due || tray, pending.unwrap_or(SyncMode::Automatic));
             if let Some(completed) = self.last_sync {
                 next_background = completed + background_interval;
             }
@@ -339,12 +350,22 @@ impl SyncWorker {
             return;
         }
         let result = self.store.as_mut().and_then(|store| {
+            #[cfg(feature = "diagnostics")]
+            let mut measured_usage = false;
             let result = collect::synchronize_cached(
                 store,
                 &paths,
                 full,
                 &mut self.cache,
                 |step, changes| {
+                    #[cfg(feature = "diagnostics")]
+                    if step == collect::SyncStep::CodexLinks
+                        && !measured_usage
+                        && let Some(trace) = &trace
+                    {
+                        measured_usage = true;
+                        trace.usage_ready();
+                    }
                     self.updates.publish_sync(
                         &self.settings,
                         generation,

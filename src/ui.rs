@@ -581,6 +581,7 @@ fn refresh_labels(ui: &mut Ui, keep: bool) {
 fn drain_updates() {
     let mut sync_changed = false;
     let mut settings_saved = None;
+    let mut tray_usage_ready = false;
     let Some((surfaces, request_report, background, details_changed, usage_reload, usage_changed)) =
         with_ui(|ui| {
             let mut refresh = false;
@@ -690,6 +691,24 @@ fn drain_updates() {
                         }
                     }
                     Update::Sync(status) => {
+                        // All usage batches are committed before the directory
+                        // pass. The quick report can read dirty hours directly.
+                        let checking_links = |s: &SyncStatus| {
+                            matches!(
+                                s,
+                                SyncStatus::Progress {
+                                    step: crate::app::SyncStep::CodexLinks,
+                                    ..
+                                }
+                            )
+                        };
+                        if checking_links(&status) && !checking_links(&ui.sync) {
+                            tray_usage_ready = true;
+                            #[cfg(feature = "diagnostics")]
+                            if let SyncStatus::Progress { run, .. } = &status {
+                                measurements::tray_usage_ready(*run);
+                            }
+                        }
                         let finished = matches!(
                             status,
                             SyncStatus::Finished(_)
@@ -816,7 +835,7 @@ fn drain_updates() {
         window.invoke_finish_settings_save(saved);
     }
     for (kind, changed) in surfaces {
-        if request_report {
+        if request_report || (kind == Kind::Quick && tray_usage_ready) {
             request_view(kind, background);
         } else if changed {
             refresh(kind);

@@ -302,6 +302,12 @@ impl Backend {
         });
     }
 
+    /// Opening the tray is a request for current usage, even when another
+    /// automatic scan finished in the last few seconds.
+    pub fn refresh_tray(&self) {
+        self.requests.request_tray();
+    }
+
     pub fn try_recv(&self) -> Option<Update> {
         loop {
             let update = self.updates.try_recv().ok()?;
