@@ -691,6 +691,22 @@ fn drain_updates() {
                         }
                     }
                     Update::Sync(status) => {
+                        // Manual refresh publishes one committed snapshot to
+                        // both windows before the slower historical check.
+                        if let SyncStatus::Progress {
+                            step: crate::app::SyncStep::Verifying,
+                            run: _run,
+                            ..
+                        } = &status
+                        {
+                            background = true;
+                            #[cfg(feature = "diagnostics")]
+                            for kind in [Kind::Main, Kind::Quick] {
+                                if ui.is_open(kind) {
+                                    measurements::manual_ready(kind, _run.started);
+                                }
+                            }
+                        }
                         // All usage batches are committed before the directory
                         // pass. The quick report can read dirty hours directly.
                         let checking_links = |s: &SyncStatus| {

@@ -19,6 +19,7 @@ mod reconciliation_tests;
 mod rollouts;
 mod staging;
 pub(crate) mod titles;
+mod verification;
 use crate::ingestion::cursor::{Verified, checked_rollout_cursor, rollout_cursor_prefix};
 use codex_lineage::LineageCache;
 
@@ -70,6 +71,10 @@ pub(crate) type SyncStats = [SourceStats; Source::ALL.len()];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncStep {
+    /// First pass of a manual refresh, without directory reconstruction.
+    Incremental,
+    /// Incremental usage is committed. The full check is still pending.
+    Verifying,
     Reading {
         source: Source,
         // The current file counts as started, not completed. Only sources
@@ -114,29 +119,64 @@ pub(crate) fn synchronize_cached(
     cache: &mut SyncCache,
     progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
-    if verify_contents {
-        *cache = SyncCache::default();
+    let pass = if verify_contents {
+        Pass::Full
+    } else {
+        Pass::Incremental
+    };
+    run_pass(store, paths, pass, cache, progress)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    Incremental,
+    Preview,
+    Full,
+}
+
+pub(crate) fn preview_usage(
+    store: &mut Store,
+    paths: &SourcePaths,
+    cache: &mut SyncCache,
+) -> rusqlite::Result<SyncStats> {
+    run_pass(store, paths, Pass::Preview, cache, |_, _| {})
+}
+
+fn run_pass(
+    store: &mut Store,
+    paths: &SourcePaths,
+    pass: Pass,
+    cache: &mut SyncCache,
+    progress: impl FnMut(SyncStep, usize),
+) -> rusqlite::Result<SyncStats> {
+    if pass == Pass::Full {
+        // Check every source and reconstruct the overlay. Only validated
+        // per-file parsing results may survive across full checks.
+        cache.opencode = None;
+        cache.lineage.receipt = None;
     }
     std::thread::scope(|scope| {
-        let reader = if verify_contents {
-            None
-        } else {
-            native::opencode::prefetch(scope, &paths.opencode, store, &mut cache.opencode)?
-        };
-        scan_sources(store, paths, verify_contents, cache, reader, progress)
+        let reader = native::opencode::prefetch(
+            scope,
+            &paths.opencode,
+            store,
+            &mut cache.opencode,
+            pass == Pass::Full,
+        )?;
+        scan_sources(store, paths, pass, cache, reader, progress)
     })
 }
 
 fn scan_sources(
     store: &mut Store,
     paths: &SourcePaths,
-    verify_contents: bool,
+    pass: Pass,
     cache: &mut SyncCache,
     mut reader: Option<native::opencode::Prefetch<'_>>,
     mut progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
-        verify_contents,
+        verify_contents: pass == Pass::Full,
         ..SourceStats::default()
     });
     let mut codex_files = Vec::new();
@@ -177,7 +217,9 @@ fn scan_sources(
                 )?;
             }
             #[cfg(feature = "diagnostics")]
-            crate::diagnostics::source(started, source, stats);
+            if pass != Pass::Preview {
+                crate::diagnostics::source(started, source, stats);
+            }
             prior_changes = prior_changes.saturating_add(stats.changes);
             continue;
         }
@@ -211,8 +253,25 @@ fn scan_sources(
         }
         let mut report = |s: &SourceStats| notify(reading(s.files, Some(total)), s, false);
         for kind in [RolloutKind::Plain, RolloutKind::Compressed] {
-            for file in files.iter().filter(|file| file.kind == kind) {
-                visit_file(source, file, &catalog, store, stats, &mut report)?;
+            let ordered: Vec<_> = files.iter().filter(|file| file.kind == kind).collect();
+            for group in ordered.chunks(verification::GROUP_SIZE) {
+                let mut checks = if source == Source::Codex && stats.verify_contents {
+                    verification::Group::prepare(store, group)?
+                } else {
+                    verification::Group::default()
+                };
+                for file in group {
+                    visit_file(
+                        source,
+                        file,
+                        &catalog,
+                        store,
+                        stats,
+                        &mut checks,
+                        &mut report,
+                    )?;
+                }
+                checks.flush(store)?;
             }
         }
         if source == Source::Codex {
@@ -220,8 +279,13 @@ fn scan_sources(
             codex_files = files;
         }
         #[cfg(feature = "diagnostics")]
-        crate::diagnostics::source(started, source, stats);
+        if pass != Pass::Preview {
+            crate::diagnostics::source(started, source, stats);
+        }
         prior_changes = prior_changes.saturating_add(stats.changes);
+    }
+    if pass == Pass::Preview {
+        return Ok(result);
     }
     // This notification is the early read barrier for the tray. No source
     // can add usage or change pricing after it in this synchronization.
@@ -387,15 +451,16 @@ fn visit_file(
     catalog: &RolloutCatalog<'_>,
     store: &mut Store,
     stats: &mut SourceStats,
+    checks: &mut verification::Group<'_>,
     progress: &mut impl FnMut(&SourceStats),
 ) -> rusqlite::Result<()> {
     stats.files += 1;
     progress(stats);
     let result = match file.kind {
-        RolloutKind::Plain => scan_file(source, file, catalog, store, stats, progress),
+        RolloutKind::Plain => scan_file(source, file, catalog, store, stats, checks, progress),
         RolloutKind::Compressed => {
             stats.compressed_files += 1;
-            scan_archive(file, catalog, store, stats, progress)
+            scan_archive(file, catalog, store, stats, checks, progress)
         }
     };
     match result {
@@ -431,6 +496,7 @@ fn scan_file(
     catalog: &RolloutCatalog<'_>,
     store: &mut Store,
     stats: &mut SourceStats,
+    checks: &mut verification::Group<'_>,
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
     let path = &entry.path;
@@ -497,10 +563,13 @@ fn scan_file(
             && change::reusable(prior, now)
             && change::stamp(reader.get_ref()) == stamp
         {
-            let _ = entry.verified.set(now.clone());
+            entry.confirm(now, prefix);
             return Ok(());
         }
-        let actual = Fingerprint::default().through(&mut reader, cursor.offset)?;
+        let actual = match checks.digest(path, stamp.as_deref(), cursor.offset) {
+            Some(value) => value,
+            None => Fingerprint::default().through(&mut reader, cursor.offset)?,
+        };
         if actual == prefix
             && (!rollout.has_prefix_at(cursor.offset) || rollout.matches_saved_prefix(actual))
         {
@@ -514,12 +583,14 @@ fn scan_file(
                         .is_some_and(|s| change::reusable(s, now)))
             {
                 let parser = Parser::new(source, "", parser_state(source, &cursor));
-                cursor.state = Verified {
+                let state = Verified {
                     change: Some(change::verified(now)),
                     ..saved
                 }
                 .save(&parser);
-                store.begin_batch()?.commit(file_key, &cursor)?;
+                entry.confirm(now, actual);
+                checks.renew(store, file_key, cursor, state)?;
+                return Ok(());
             }
         } else {
             cursor = Cursor::default();
@@ -617,6 +688,7 @@ fn scan_file(
                         return Err(ScanError::File);
                     }
                 }
+                let confirmed = change.is_some();
                 let cursor = Cursor {
                     offset,
                     state: Verified {
@@ -630,11 +702,17 @@ fn scan_file(
                     guard: guard(reader.inner, offset, created)?,
                 };
                 let batch = store.begin_batch()?;
+                if replay && saved_offset == 0 {
+                    batch.invalidate_inference(file_key)?;
+                }
                 let changes = batch.write_codex_file(events, origin, replay)?;
                 if let Some(identity) = identity.as_ref() {
                     batch.record_rollout(file_key, &rollout.name, false, identity)?;
                 }
                 batch.commit(file_key, &cursor)?;
+                if confirmed && let Some(mark) = &stamp {
+                    entry.confirm(mark, reader.digest);
+                }
                 stats.changes += changes;
                 saved_offset = offset;
             }
@@ -671,6 +749,7 @@ fn scan_archive(
     catalog: &RolloutCatalog<'_>,
     store: &mut Store,
     stats: &mut SourceStats,
+    checks: &mut verification::Group<'_>,
     progress: &mut impl FnMut(&SourceStats),
 ) -> Result<(), ScanError> {
     let path = &entry.path;
@@ -680,7 +759,7 @@ fn scan_archive(
     let (size, stamp) = archive_info(&file)?;
     let complete_guard = format!("zstd:complete:{stamp}");
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
-    let mut cursor = store.cursor(file_key)?.unwrap_or_default();
+    let cursor = store.cursor(file_key)?.unwrap_or_default();
     let saved = checked_rollout_cursor(Source::Codex, &cursor).map_err(|_| ScanError::File)?;
     let previous = saved.as_ref().and_then(|v| v.archive);
     let trusted = !stats.verify_contents
@@ -696,7 +775,10 @@ fn scan_archive(
     // entire archive on full checks and when its change marker is uncertain.
     let digest = match previous {
         Some(prior) if matching && trusted => prior,
-        _ => Fingerprint::default().through(&mut &file, size)?,
+        _ => match checks.digest(path, before.as_deref(), size) {
+            Some(value) => value,
+            None => Fingerprint::default().through(&mut &file, size)?,
+        },
     };
     let unchanged = matching && previous == Some(digest);
     let plain = rollout.matching_plain_copy(store, path, catalog, unchanged, |requested| {
@@ -707,13 +789,12 @@ fn scan_archive(
             return Err(ScanError::File);
         }
         if let Some(mark) = before.as_ref() {
-            let _ = entry.verified.set(mark.clone());
+            entry.confirm(mark, digest);
         }
         if !trusted && let (Some(mut receipt), Some(mark)) = (saved, before.as_deref()) {
             let parser = Parser::new(Source::Codex, "", parser_state(Source::Codex, &cursor));
             receipt.change = Some(change::verified(mark));
-            cursor.state = receipt.save(&parser);
-            store.begin_batch()?.commit(file_key, &cursor)?;
+            checks.renew(store, file_key, cursor, receipt.save(&parser))?;
         }
         return Ok(());
     }
@@ -730,6 +811,9 @@ fn scan_archive(
 
     // Keep the archive's batches in one transaction until its final frame is verified.
     let batch = store.begin_batch()?;
+    if previous.is_some_and(|prior| prior != digest) {
+        batch.invalidate_inference(file_key)?;
+    }
     let mut changes = 0;
     let mut skipped = 0;
     let mut reader = BufReader::with_capacity(READ_BUFFER, decoder);
@@ -778,6 +862,9 @@ fn scan_archive(
         guard: complete_guard,
     };
     batch.commit(file_key, &cursor)?;
+    if let Some(mark) = &before {
+        entry.confirm(mark, digest);
+    }
     stats.changes += changes;
     stats.skipped += skipped;
     Ok(())

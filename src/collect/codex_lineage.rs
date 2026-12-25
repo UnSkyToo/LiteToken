@@ -225,7 +225,7 @@ pub(super) fn sync(
         };
         let saved = previous.remove(&rid).and_then(|part| {
             let mark = change::stamp(&File::open(&file.path).ok()?)?;
-            let signature = Segment::signature(&index, &mark, &cursor, &rid)?;
+            let signature = Segment::signature(&index, &file.proof(&mark)?, &cursor, &rid)?;
             if !change::reusable(&part.stamp, &signature) {
                 return None;
             }
@@ -280,8 +280,9 @@ fn header(
         )
     };
     if let Some((receipt, cached)) = previous
-        && let Some(mark) = entry.verified.get()
-        && change::reusable(receipt, &proof(mark))
+        && let Some((mark, _)) = entry.verified.get()
+        && let Some(content) = entry.proof(mark)
+        && change::reusable(receipt, &proof(&content))
     {
         return Ok((cached.clone(), Some(receipt.clone())));
     }
@@ -310,8 +311,10 @@ fn header(
         return Err(ScanError::File);
     }
     let header = Header::parse(&bytes, id).ok_or(ScanError::File)?;
-    let receipt =
-        (change::stamp(&file).as_ref() == Some(&before)).then(|| change::verified(&proof(&before)));
+    let receipt = entry
+        .proof(&before)
+        .filter(|_| change::stamp(&file).as_ref() == Some(&before))
+        .map(|content| change::verified(&proof(&content)));
     Ok((header, receipt))
 }
 
@@ -370,8 +373,10 @@ fn scan(
     if !verified || stamp(&file)? != before {
         return Err(ScanError::File);
     }
-    if change::stamp(&file).as_ref() == Some(&before) {
-        part.stamp = Segment::signature(index, &before, cursor, rid).map(|s| change::verified(&s));
+    if let Some(content) = entry.proof(&before)
+        && change::stamp(&file).as_ref() == Some(&before)
+    {
+        part.stamp = Segment::signature(index, &content, cursor, rid).map(|s| change::verified(&s));
     }
     Ok(part)
 }

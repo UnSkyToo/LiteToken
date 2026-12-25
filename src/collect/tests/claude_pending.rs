@@ -100,6 +100,7 @@ fn truncation_between_batches_aborts_before_checkpointing_an_incomplete_line() {
         &RolloutCatalog::new(),
         &mut store,
         &mut SourceStats::default(),
+        &mut verification::Group::default(),
         &mut |_| {
             if !changed {
                 changed = true;

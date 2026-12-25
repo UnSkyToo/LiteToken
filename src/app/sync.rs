@@ -349,45 +349,81 @@ impl SyncWorker {
                 .publish_sync(&self.settings, generation, status);
             return;
         }
+        let mut incremental_receipt = None;
         let result = self.store.as_mut().and_then(|store| {
             #[cfg(feature = "diagnostics")]
-            let mut measured_usage = false;
-            let result = collect::synchronize_cached(
-                store,
-                &paths,
-                full,
-                &mut self.cache,
-                |step, changes| {
-                    #[cfg(feature = "diagnostics")]
-                    if step == collect::SyncStep::CodexLinks
-                        && !measured_usage
-                        && let Some(trace) = &trace
-                    {
-                        measured_usage = true;
-                        trace.usage_ready();
+            let measured_usage = std::cell::Cell::new(false);
+            let progress = |step, changes| {
+                #[cfg(feature = "diagnostics")]
+                if matches!(
+                    step,
+                    collect::SyncStep::Verifying | collect::SyncStep::CodexLinks
+                ) && !measured_usage.replace(true)
+                    && let Some(trace) = &trace
+                {
+                    trace.usage_ready();
+                }
+                self.updates.publish_sync(
+                    &self.settings,
+                    generation,
+                    SyncStatus::Progress { run, step, changes },
+                );
+            };
+            let result: rusqlite::Result<_> = (|| {
+                // One logical run, one final receipt. Ordinary and scheduled
+                // checks don't need a separate pass before verification.
+                let mut changes_before = 0usize;
+                let preview = if mode == SyncMode::Manual {
+                    progress(collect::SyncStep::Incremental, 0);
+                    let first = collect::preview_usage(store, &paths, &mut self.cache)?;
+                    if self.settings.lock().unwrap().paths_generation != generation {
+                        // Finish maintenance for committed rows. The
+                        // generation check below discards this old result.
+                        return Ok(first);
                     }
-                    self.updates.publish_sync(
-                        &self.settings,
-                        generation,
-                        SyncStatus::Progress { run, step, changes },
-                    );
-                },
-            );
+                    changes_before = first
+                        .iter()
+                        .fold(0usize, |n, s| n.saturating_add(s.changes));
+                    if first.iter().any(|s| s.files != 0)
+                        && first
+                            .iter()
+                            .all(|s| s.skipped == 0 && s.io_errors == 0 && s.conflicts == 0)
+                    {
+                        incremental_receipt = Some(SyncReceipt {
+                            completed_at: Local::now().timestamp(),
+                            elapsed_ms: run.started.elapsed().as_millis() as u64,
+                        });
+                    }
+                    progress(collect::SyncStep::Verifying, changes_before);
+                    Some(first)
+                } else {
+                    None
+                };
+                let mut stats = collect::synchronize_cached(
+                    store,
+                    &paths,
+                    full,
+                    &mut self.cache,
+                    |step, changes| progress(step, changes_before.saturating_add(changes)),
+                )?;
+                if let Some(first) = preview {
+                    for (current, early) in stats.iter_mut().zip(first) {
+                        current.changes = current.changes.saturating_add(early.changes);
+                        // An invalid line consumed during the first pass
+                        // need not be parsed again if its digest matches.
+                        current.skipped = current.skipped.max(early.skipped);
+                        current.io_errors = current.io_errors.max(early.io_errors);
+                    }
+                }
+                Ok(stats)
+            })();
             // Coalesce all batches for the same hour. Dirty hours remain
             // readable from their events if maintenance is interrupted.
             let result = result.and_then(|stats| {
                 let changes = stats
                     .iter()
                     .fold(0usize, |total, row| total.saturating_add(row.changes));
-                self.updates.publish_sync(
-                    &self.settings,
-                    generation,
-                    SyncStatus::Progress {
-                        run,
-                        step: collect::SyncStep::Rollups,
-                        changes,
-                    },
-                );
+                progress(collect::SyncStep::Rollups, changes);
                 #[cfg(feature = "diagnostics")]
                 let start = Instant::now();
                 let maintenance = store.refresh_rollups();
@@ -414,6 +450,9 @@ impl SyncWorker {
                     return;
                 }
                 let mut summary = settings.sync.record_sync(Local::now().timestamp(), stats);
+                if let Some(receipt) = incremental_receipt {
+                    settings.sync.history.incremental = Some(receipt);
+                }
                 settings
                     .sync
                     .codex_recovery

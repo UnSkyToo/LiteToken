@@ -202,6 +202,8 @@ fn elapsed_text(duration: Duration) -> String {
 
 fn reading_label(step: SyncStep, view: &mut SyncFeedback) -> String {
     match step {
+        SyncStep::Incremental => "正在同步最新用量".into(),
+        SyncStep::Verifying => "正在后台校验历史记录".into(),
         SyncStep::Reading {
             source,
             files,
@@ -270,8 +272,16 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
     let elapsed = now.saturating_duration_since(run.started);
     view.show = run.mode != SyncMode::Automatic || elapsed >= AUTO_DELAY;
     let time = elapsed_text(elapsed);
+    let verifying = run.full
+        && !matches!(
+            sync,
+            SyncStatus::Progress {
+                step: SyncStep::Incremental,
+                ..
+            }
+        );
     view.button = if elapsed < AUTO_DELAY {
-        if run.full {
+        if verifying {
             "全量校验中…".into()
         } else {
             "增量同步中…".into()
@@ -279,7 +289,7 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
     } else if elapsed.as_secs() >= 3600 {
         format!("已用 {time}").into()
     } else {
-        let kind = if run.full { "全量" } else { "增量" };
+        let kind = if verifying { "全量" } else { "增量" };
         format!("{kind} {time}").into()
     };
     if let Some(previous) = run.previous {
@@ -321,6 +331,11 @@ pub(super) fn activity(
             step: SyncStep::CodexLinks,
             ..
         } => "核对目录中…",
+        SyncStatus::Progress {
+            step: SyncStep::Incremental,
+            ..
+        } => "增量同步中…",
+        SyncStatus::Progress { run, .. } if run.full => "全量校验中…",
         SyncStatus::Searching(_) | SyncStatus::Progress { .. } => "正在同步…",
         _ if settings_error.is_some() => "设置保存失败",
         SyncStatus::Finished(summary) if summary.io_errors != 0 => "日志读取异常",

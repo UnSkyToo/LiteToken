@@ -156,6 +156,13 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
     cached(&mut f, &mut cache);
     assert_eq!(old, version());
     assert_eq!(f.load(directories()).inferred, full.matched);
+    let verify = |f: &mut Fixture, cache: &mut SyncCache| {
+        let stats = synchronize_cached(&mut f.store, &f.paths, true, cache, |_, _| {}).unwrap();
+        assert_eq!((stats[1].io_errors, stats[1].changes), (0, 0));
+    };
+    verify(&mut f, &mut cache);
+    assert_eq!(old, version());
+    assert_eq!(f.load(directories()).inferred, full.matched);
     // Restart with only the opaque receipt. A changed history index below
     // must invalidate it even if none of the rollout files changed.
     let mut restarted = SyncCache::default();
@@ -168,6 +175,14 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
     db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset+1")
         .unwrap();
     cached(&mut f, &mut restarted);
+    assert_eq!(f.load(directories()).inferred.records, 0);
+    db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset-1")
+        .unwrap();
+    verify(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).inferred, full.matched);
+    db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset+1")
+        .unwrap();
+    verify(&mut f, &mut cache);
     assert_eq!(f.load(directories()).inferred.records, 0);
     db.execute_batch("UPDATE thread_turns SET rollout_end_byte_offset=rollout_end_byte_offset-1")
         .unwrap();

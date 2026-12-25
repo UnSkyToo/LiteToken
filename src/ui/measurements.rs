@@ -13,6 +13,7 @@ struct View {
     opening: Option<Instant>,
     tray_opened: Option<Instant>,
     usage_ready: Option<Instant>,
+    manual: Option<(Instant, Instant)>,
     query: Option<(u64, Instant)>,
     result: Option<(u64, Instant)>,
 }
@@ -50,6 +51,12 @@ pub(super) fn tray_usage_ready(run: crate::app::SyncRun) {
         }
         TRAY.set(view);
     }
+}
+
+pub(super) fn manual_ready(kind: Kind, started: Instant) {
+    let mut view = slot(kind).get();
+    view.manual = Some((started, Instant::now()));
+    slot(kind).set(view);
 }
 
 pub(super) fn close(kind: Kind) {
@@ -108,6 +115,16 @@ pub(super) fn redraw(kind: Kind) {
             && let Some(opened) = view.tray_opened.take()
         {
             diagnostics::ui(UiActivity::TrayFresh, opened, Some(id));
+        }
+        if let Some((started, ready)) = view.manual
+            && start >= ready
+        {
+            view.manual = None;
+            let activity = match kind {
+                Kind::Main => UiActivity::ManualMain,
+                Kind::Quick => UiActivity::ManualTray,
+            };
+            diagnostics::ui(activity, started, Some(id));
         }
     }
     slot(kind).set(view);

@@ -1,11 +1,12 @@
-//! Overlap the single-database incremental read with Claude and Codex.
-//! The reader owns no usage connection. Publish at most one complete
-//! normalized batch on the original writer, or fall back to streaming.
+//! Overlap one OpenCode snapshot with Claude and Codex. Only the sync
+//! thread can publish its verified batches and final cursor.
 use super::{
     Cursor, Messages, ScanError, SourceStats, Store, WalWatch, database_stamp, databases, file_key,
     is_json, message_root, roots, scan_database, write_batch,
 };
-use crate::domain::Source;
+use crate::collect::staging::Spool;
+use crate::domain::{Source, UsageEvent};
+use crate::ingestion::{Attribution, IngestEvent};
 use std::path::PathBuf;
 use std::thread::{Builder, Scope, ScopedJoinHandle};
 
@@ -16,6 +17,7 @@ pub(in crate::collect) struct Prepared {
     stamp: String,
     previous: Cursor,
     batch: Option<(Cursor, Messages)>,
+    staged: Option<Spool>,
     watch: Option<WalWatch>,
     stats: SourceStats,
 }
@@ -48,6 +50,7 @@ pub(in crate::collect) fn prefetch<'s>(
     configured: &str,
     store: &Store,
     watch: &mut Option<WalWatch>,
+    verify_contents: bool,
 ) -> rusqlite::Result<Option<Prefetch<'s>>> {
     let Some((root, path)) = single_database(configured) else {
         return Ok(None);
@@ -67,12 +70,14 @@ pub(in crate::collect) fn prefetch<'s>(
             let started = std::time::Instant::now();
             let stamp = database_stamp(&path).ok()?;
             let mut stats = SourceStats {
+                verify_contents,
                 found: true,
                 files: 1,
                 ..Default::default()
             };
             stats.record_roots(&[root]);
             let mut batch = None;
+            let mut staged = None;
             scan_database(
                 &path,
                 Some(&previous),
@@ -80,9 +85,24 @@ pub(in crate::collect) fn prefetch<'s>(
                 &mut watch,
                 &mut |_| {},
                 |cursor, events| {
-                    // An empty cursor means more batches follow, or the source
-                    // changed mid-read. No part of this speculative read is saved.
-                    if cursor.guard.is_empty() || batch.is_some() {
+                    if batch.is_some() {
+                        return Err(ScanError::File);
+                    }
+                    // Large incremental changes retain the streaming fallback.
+                    // During full verification stage normalized records only.
+                    // An empty cursor can also mean the source changed during
+                    // the scan. We always require a final verified cursor.
+                    if verify_contents && cursor.guard.is_empty() {
+                        let chunk: Vec<_> = events
+                            .iter()
+                            .map(|(record, layout)| (&record.event, &record.attribution, *layout))
+                            .collect();
+                        return staged
+                            .get_or_insert_with(Spool::default)
+                            .push(&chunk)
+                            .map(|_| 0);
+                    }
+                    if cursor.guard.is_empty() {
                         return Err(ScanError::File);
                     }
                     batch = Some((cursor.clone(), std::mem::take(events)));
@@ -90,6 +110,9 @@ pub(in crate::collect) fn prefetch<'s>(
                 },
             )
             .ok()?;
+            if staged.is_some() && batch.is_none() {
+                return None;
+            }
             #[cfg(feature = "diagnostics")]
             {
                 stats.read_ahead = started.elapsed();
@@ -99,6 +122,7 @@ pub(in crate::collect) fn prefetch<'s>(
                 stamp,
                 previous,
                 batch,
+                staged,
                 watch,
                 stats,
             })
@@ -125,10 +149,43 @@ impl Prepared {
         {
             return Ok(false);
         }
-        *stats = self.stats;
+        let mut result = self.stats;
         if let Some((cursor, events)) = self.batch {
-            stats.changes = write_batch(store, &key, &cursor, &events)?;
+            if let Some(staged) = self.staged {
+                let tx = store.begin_batch()?;
+                let mut changed = 0;
+                let replay = staged.replay(|chunk: Vec<(UsageEvent, Attribution, u8)>| {
+                    let messages = chunk
+                        .into_iter()
+                        .map(|(event, attribution, layout)| {
+                            (
+                                IngestEvent {
+                                    attribution,
+                                    ..event.into()
+                                },
+                                layout,
+                            )
+                        })
+                        .collect::<Messages>();
+                    changed += tx.write_opencode(&key, &messages)?;
+                    Ok(())
+                });
+                match replay {
+                    Err(ScanError::File) => return Ok(false),
+                    Err(ScanError::Database(err)) => return Err(err),
+                    Ok(()) => {}
+                }
+                changed += tx.write_opencode(&key, &events)?;
+                tx.commit(&key, &cursor)?;
+                result.changes = changed;
+            } else {
+                result.changes = write_batch(store, &key, &cursor, &events)?;
+            }
         }
+        // Another replica can be offline while its observations still
+        // disagree. Read the committed conflict count just as in sync().
+        result.conflicts = store.opencode_conflicts()?;
+        *stats = result;
         *watch = self.watch;
         Ok(true)
     }

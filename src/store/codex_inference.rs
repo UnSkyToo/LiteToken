@@ -40,6 +40,19 @@ impl Store {
 }
 
 impl UsageBatch<'_> {
+    // A verified replay may have changed only the middle of a log. Even
+    // if its metadata and edge guard survived, retire the old evidence in
+    // the same transaction as the first corrected usage batch.
+    pub(crate) fn invalidate_inference(&self, file: &str) -> rusqlite::Result<()> {
+        if self.clear_inference_file(file)? {
+            self.0.execute(
+                "UPDATE report_version SET generation=generation+1 WHERE singleton=1",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_inference_file(&self, file: &str) -> rusqlite::Result<bool> {
         self.0
             .prepare_cached("DELETE FROM codex_inference_files WHERE cursor_key=?1")?

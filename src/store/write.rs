@@ -5,6 +5,29 @@ use super::{UsageBatch, encode_count};
 use crate::domain::{Cursor, Source, UsageEvent};
 use crate::ingestion::{Evidence, IngestRecord};
 
+impl super::Store {
+    /// A failed renewal leaves the previous proof valid for its original
+    /// lifetime. Never overwrite a cursor advanced by a different batch.
+    pub(crate) fn renew_codex_cursors(
+        &mut self,
+        rows: &[(String, Cursor, String)],
+    ) -> rusqlite::Result<()> {
+        let batch = self.begin_batch()?;
+        {
+            let mut renew = batch.0.prepare_cached(
+                "UPDATE sync_cursors SET state=?1
+                 WHERE cursor_key=?2 AND byte_offset=?3 AND guard=?4 AND state=?5",
+            )?;
+            for (key, prior, state) in rows {
+                let offset = i64::try_from(prior.offset)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                renew.execute(params![state, key, offset, prior.guard, prior.state])?;
+            }
+        }
+        batch.0.commit()
+    }
+}
+
 const UPSERT_EVENT: &str = "
 INSERT INTO usage_events (
     source, event_key, timestamp, model, input_tokens, output_tokens,

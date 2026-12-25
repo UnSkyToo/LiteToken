@@ -93,7 +93,7 @@ fn refresh(
             ),
         )
     };
-    if let (Some(previous), Some(checked)) = (previous, entry.verified.get())
+    if let (Some(previous), Some((checked, _))) = (previous, entry.verified.get())
         && previous == signature(checked)
     {
         return Ok(());

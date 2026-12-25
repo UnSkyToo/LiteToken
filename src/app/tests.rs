@@ -1251,6 +1251,133 @@ fn sync_feedback_counts_committed_changes_and_keeps_manual_and_auto_times_separa
 }
 
 #[test]
+fn manual_preview_with_a_bad_line_keeps_the_previous_full_deadline() {
+    let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let paths = backend.paths();
+    fs::write(&paths.claude, "").unwrap();
+    backend.sync(false);
+    let previous = finish_sync(&backend, None).checked_at - 3600;
+    backend
+        .settings
+        .lock()
+        .unwrap()
+        .sync
+        .history
+        .full
+        .as_mut()
+        .unwrap()
+        .completed_at = previous;
+
+    // The full pass can verify the newly committed prefix without
+    // reparsing this line. Its error still belongs to the manual run.
+    fs::write(&paths.claude, "{bad}\n").unwrap();
+    backend.sync(true);
+    let partial = finish_sync(&backend, None);
+    assert!(partial.completion.unwrap().run.full);
+    assert_eq!(partial.skipped, 1);
+    let history = load_sync_state(dir.path(), &paths).history;
+    assert_eq!(history.next_full(), Some(previous + 86_400));
+    assert!(history.incremental.is_none());
+
+    let corrected = r#"{"type":"assistant","timestamp":"2026-12-09T03:00:00Z","message":{"id":"fixed","model":"synthetic","usage":{"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+    fs::write(&paths.claude, format!("{corrected}\n")).unwrap();
+    backend.sync(true);
+    let recovered = finish_sync(&backend, None);
+    assert_eq!(recovered.skipped, 0);
+    assert_eq!(recovered.completion.unwrap().changes, 1);
+    assert_eq!(
+        backend.sync_history().next_full(),
+        Some(recovered.checked_at + 86_400)
+    );
+}
+
+#[test]
+fn manual_preview_publishes_both_reports_before_verification_and_catches_an_append() {
+    let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let paths = backend.paths();
+    fs::write(&paths.claude, "").unwrap();
+    backend.sync(false);
+    finish_sync(&backend, None);
+    let row = |id, input| {
+        serde_json::json!({
+            "type":"assistant","timestamp":"2026-12-09T03:00:00Z",
+            "message":{"id":id,"model":"claude-sonnet-4-6","usage":{
+                "input_tokens":input,"output_tokens":3,"cache_read_input_tokens":0,
+                "cache_creation_input_tokens":0
+            }}
+        })
+    };
+    let first = row("a", 5);
+    let second = row("b", 7);
+    fs::write(&paths.claude, format!("{first}\n{first}\n{second}")).unwrap();
+    let step = step_worker(&backend, "litetoken-sync");
+    backend.sync(true);
+    let Update::Sync(SyncStatus::Searching(run)) = receive(&backend) else {
+        panic!()
+    };
+    assert!(run.full && run.mode == SyncMode::Manual);
+    for (expected, n) in [(SyncStep::Incremental, 0), (SyncStep::Verifying, 1)] {
+        step.send(()).unwrap();
+        let Update::Sync(status) = receive(&backend) else {
+            panic!()
+        };
+        assert_eq!(
+            status,
+            SyncStatus::Progress {
+                run,
+                step: expected,
+                changes: n
+            }
+        );
+        assert!(status.busy());
+    }
+    let q = Query::default();
+    backend.refresh_main(1, q.clone());
+    let early = await_report(&backend, 1, &q);
+    assert_eq!(
+        (
+            early.totals.records,
+            early.totals.total,
+            early.totals.estimated_usd
+        ),
+        (1, Some(8), Some(60_000_000))
+    );
+    backend.request_report(ReportTarget::Quick, 2, q.clone());
+    assert_eq!(await_report(&backend, 2, &q).totals, early.totals);
+    // The final newline arrives after the early result was consumed.
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.claude)
+            .unwrap()
+    )
+    .unwrap();
+    drop(step);
+    let end = finish_sync(&backend, None);
+    assert_eq!(end.completion.unwrap().changes, 2);
+    assert!(backend.sync_history().incremental.is_some());
+    assert_eq!(
+        backend.sync_history().next_full(),
+        Some(end.checked_at + 86_400)
+    );
+    backend.request_report(ReportTarget::Main, 3, q.clone());
+    let verified = await_report(&backend, 3, &q);
+    assert_eq!(
+        (
+            verified.totals.records,
+            verified.totals.total,
+            verified.totals.estimated_usd
+        ),
+        (2, Some(18), Some(126_000_000))
+    );
+    backend.sync(true);
+    assert_eq!(finish_sync(&backend, None).completion.unwrap().changes, 0);
+    let mut fresh = Store::open(&dir.path().join("独立 对账.db")).unwrap();
+    crate::collect::synchronize_with_verification(&mut fresh, &paths, true, |_, _| {}).unwrap();
+    assert_eq!(fresh.report(&q).unwrap().totals, verified.totals);
+}
+
+#[test]
 fn tray_reopens_inside_throttle_and_reads_all_committed_usage_before_links() {
     use chrono::TimeZone;
     let dir = tempfile::tempdir().unwrap();

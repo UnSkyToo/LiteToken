@@ -18,10 +18,21 @@ pub(super) struct RolloutPath {
     pub kind: RolloutKind,
     // Only populated after validating the committed cursor on this scan.
     // Later evidence passes can reuse this observation for cache hits.
-    pub verified: std::cell::OnceCell<String>,
+    pub verified: std::cell::OnceCell<(String, Fingerprint)>,
 }
 
 impl RolloutPath {
+    pub fn confirm(&self, mark: &str, digest: Fingerprint) {
+        let _ = self.verified.set((mark.to_owned(), digest));
+    }
+
+    /// Bind reusable parsed evidence to the exact bytes checked by the
+    /// importer, including rewrites that preserved the header and tail.
+    pub fn proof(&self, mark: &str) -> Option<String> {
+        let (verified, digest) = self.verified.get()?;
+        (verified == mark).then(|| format!("{mark}:{}:{:016x}", digest.length, digest.hash))
+    }
+
     pub(super) fn new(source: Source, path: PathBuf, kind: RolloutKind) -> Self {
         Self {
             key: file_key(source, &path),

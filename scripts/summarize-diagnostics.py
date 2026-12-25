@@ -83,7 +83,7 @@ def summarize(folder):
                             if read["cache"] is not None:
                                 counts["analysis.cache_reused"] += 1
                     elif event == "ui":
-                        action = label(row["activity"], "overview analysis details composition comparison settings main_open tray_open main_results tray_results tray_fresh")
+                        action = label(row["activity"], "overview analysis details composition comparison settings main_open tray_open main_results tray_results tray_fresh manual_main manual_tray")
                         observe(f"{action}.redraw_ms", row["us"], 1000)
                     elif event == "fault":
                         area = label(row["area"], "settings_save label_save directory_review file_operation schema sync_state_save source_totals")

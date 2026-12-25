@@ -111,6 +111,8 @@ pub enum UiActivity {
     MainResults,
     TrayResults,
     TrayFresh,
+    ManualMain,
+    ManualTray,
 }
 
 #[derive(Serialize)]

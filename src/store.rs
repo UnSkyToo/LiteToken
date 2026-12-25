@@ -52,6 +52,15 @@ impl Store {
         let _ = self.connection.release_memory();
     }
 
+    pub(crate) fn committed_offset(&self, key: &str) -> rusqlite::Result<Option<u64>> {
+        self.connection
+            .prepare_cached(
+                "SELECT byte_offset FROM sync_cursors WHERE cursor_key=?1 AND byte_offset>0",
+            )?
+            .query_row([key], |row| row.get::<_, i64>(0).map(|n| n as u64))
+            .optional()
+    }
+
     pub fn cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
         self.connection
             .prepare_cached(

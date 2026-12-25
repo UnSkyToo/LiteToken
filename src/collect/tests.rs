@@ -59,9 +59,9 @@ fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
         stats[2].changes
     };
     assert_eq!(scan(&mut store, &mut cache), 1);
-    let read = |store: &Store, cache: &mut SyncCache| {
+    let read = |store: &Store, cache: &mut SyncCache, full| {
         std::thread::scope(|scope| {
-            native::opencode::prefetch(scope, &paths.opencode, store, &mut cache.opencode)
+            native::opencode::prefetch(scope, &paths.opencode, store, &mut cache.opencode, full)
                 .unwrap()
                 .unwrap()
                 .join()
@@ -72,7 +72,7 @@ fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
     let initial = store.cursor(&key).unwrap();
     db.execute("UPDATE message SET data=?1", [body(15)])
         .unwrap();
-    let prepared = read(&store, &mut cache).unwrap();
+    let prepared = read(&store, &mut cache, false).unwrap();
     db.execute("UPDATE message SET data=?1", [body(23)])
         .unwrap();
     assert!(
@@ -98,13 +98,35 @@ fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
         params![(BATCH_EVENTS + 1) as i64, body(3)],
     )
     .unwrap();
-    assert!(read(&store, &mut cache).is_none());
+    assert!(read(&store, &mut cache, false).is_none());
+    // Full checks can stage multiple chunks, but a failure on the last
+    // cursor must leave the first chunk and the old receipt untouched.
+    let staged = read(&store, &mut cache, true).unwrap();
+    let inspect = Connection::open(&usage).unwrap();
+    inspect
+        .execute_batch(
+            "CREATE TRIGGER fail_full BEFORE UPDATE ON sync_cursors
+        BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END;",
+        )
+        .unwrap();
+    assert!(
+        staged
+            .apply(
+                &paths.opencode,
+                &mut store,
+                &mut SourceStats::default(),
+                &mut cache.opencode
+            )
+            .is_err()
+    );
+    inspect.execute_batch("DROP TRIGGER fail_full").unwrap();
     assert_eq!(store.cursor(&key).unwrap(), prior);
     assert_eq!(
         store.report(&Query::default()).unwrap().totals.total,
         Some(24)
     );
-    assert_eq!(scan(&mut store, &mut cache), BATCH_EVENTS + 1);
+    let checked = synchronize_cached(&mut store, &paths, true, &mut cache, |_, _| {}).unwrap();
+    assert_eq!(checked[2].changes, BATCH_EVENTS + 1);
     assert_eq!(scan(&mut store, &mut cache), 0);
     let report = store.report(&Query::default()).unwrap();
     assert_eq!(
@@ -114,6 +136,118 @@ fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
     let mut clean = Store::open(Path::new(":memory:")).unwrap();
     synchronize_with_verification(&mut clean, &paths, true, |_, _| {}).unwrap();
     assert_eq!(report, clean.report(&Query::default()).unwrap());
+
+    // Taking one replica offline must not hide an unresolved disagreement
+    // during an unchanged incremental read or the staged full pass.
+    let replica = dir.path().join("副本.db");
+    let other = Connection::open(&replica).unwrap();
+    other.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
+    other
+        .execute(
+            "INSERT INTO message VALUES('first','s',1000,2000,?1)",
+            [body(5)],
+        )
+        .unwrap();
+    let side = SourcePaths {
+        opencode: replica.display().to_string(),
+        ..absent_sources(dir.path())
+    };
+    let conflict = synchronize_cached(&mut store, &side, false, &mut cache, |_, _| {}).unwrap();
+    assert_eq!(conflict[2].conflicts, 1);
+    for full in [false, true] {
+        let recheck = synchronize_cached(&mut store, &paths, full, &mut cache, |_, _| {}).unwrap();
+        assert_eq!(recheck[2].conflicts, 1);
+        assert_eq!(store.report(&Query::default()).unwrap(), report);
+    }
+}
+
+#[test]
+fn codex_verification_discards_outdated_prefetch_and_rolls_back_renewals() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("核验.db");
+    let mut store = Store::open(&db).unwrap();
+    let paths = SourcePaths {
+        codex: dir.path().display().to_string(),
+        ..absent_sources(dir.path())
+    };
+    let file = |name: &str, kind| RolloutPath::new(Source::Codex, dir.path().join(name), kind);
+    let plain = file("活动 记录.jsonl", RolloutKind::Plain);
+    let packed = file("归档 记录.jsonl.zst", RolloutKind::Compressed);
+    fs::write(&plain.path, format!("{}\n", codex_input(1, 10))).unwrap();
+    fs::write(
+        &packed.path,
+        archive(format!("{}\n", codex_input(2, 20)).as_bytes()),
+    )
+    .unwrap();
+    synchronize_with_verification(&mut store, &paths, true, |_, _| {}).unwrap();
+    let mut checks = verification::Group::prepare(&store, &[&plain, &packed]).unwrap();
+    // Change both inputs after speculative reads have finished.
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&plain.path)
+            .unwrap(),
+        "{}",
+        codex_input(3, 30)
+    )
+    .unwrap();
+    fs::write(
+        &packed.path,
+        archive(format!("{}\n{}\n", codex_input(2, 20), codex_input(4, 40)).as_bytes()),
+    )
+    .unwrap();
+    let catalog =
+        RolloutCatalog::from([(plain.key.as_str(), &plain), (packed.key.as_str(), &packed)]);
+    let mut stats = SourceStats {
+        verify_contents: true,
+        ..Default::default()
+    };
+    for source in [&plain, &packed] {
+        visit_file(
+            Source::Codex,
+            source,
+            &catalog,
+            &mut store,
+            &mut stats,
+            &mut checks,
+            &mut |_| {},
+        )
+        .unwrap();
+    }
+    checks.flush(&mut store).unwrap();
+    assert_eq!((stats.io_errors, stats.changes), (0, 2));
+    let totals = store.report(&Query::default()).unwrap().totals;
+    assert_eq!((totals.records, totals.total), (4, Some(100)));
+    let one = store.cursor(&plain.key).unwrap().unwrap();
+    let two = store.cursor(&packed.key).unwrap().unwrap();
+    let inspect = rusqlite::Connection::open(&db).unwrap();
+    inspect
+        .execute_batch(
+            "CREATE TRIGGER fail_second BEFORE UPDATE ON sync_cursors
+        WHEN NEW.state='synthetic-failure' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .unwrap();
+    checks
+        .renew(&mut store, &plain.key, one.clone(), "synthetic".into())
+        .unwrap();
+    checks
+        .renew(
+            &mut store,
+            &packed.key,
+            two.clone(),
+            "synthetic-failure".into(),
+        )
+        .unwrap();
+    assert!(checks.flush(&mut store).is_err());
+    assert_eq!(store.cursor(&plain.key).unwrap().unwrap(), one);
+    assert_eq!(store.cursor(&packed.key).unwrap().unwrap(), two);
+    inspect.execute_batch("DROP TRIGGER fail_second").unwrap();
+    let verified = synchronize_with_verification(&mut store, &paths, true, |_, _| {}).unwrap();
+    assert_eq!(verified[1].changes, 0);
+    assert_eq!(store.report(&Query::default()).unwrap().totals, totals);
+    let mut clean = Store::open(Path::new(":memory:")).unwrap();
+    synchronize_with_verification(&mut clean, &paths, true, |_, _| {}).unwrap();
+    assert_eq!(clean.report(&Query::default()).unwrap().totals, totals);
 }
 
 #[test]
@@ -582,6 +716,7 @@ fn codex_rename_and_replace_together_keep_the_same_total_in_both_orders() {
                 &RolloutCatalog::new(),
                 &mut store,
                 &mut SourceStats::default(),
+                &mut verification::Group::default(),
                 &mut |_| {},
             )
             .unwrap();
@@ -903,6 +1038,7 @@ fn claude_inflight_replay_rejects_a_changed_prefix_but_allows_a_later_append() {
             &RolloutCatalog::new(),
             store,
             &mut SourceStats::default(),
+            &mut verification::Group::default(),
             &mut |_| write(),
         )
     };
