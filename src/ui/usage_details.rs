@@ -1,4 +1,5 @@
 use chrono::{Local, NaiveDate, TimeZone};
+use litetoken::i18n::t;
 
 use crate::domain::{
     Query, Totals, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label,
@@ -8,7 +9,7 @@ use crate::pricing::{PriceBasis, PriceError, UNITS_PER_USD, rate_label};
 use super::slint_main::{
     self, FilterSummaryView, RecordFeePart, RecordFeeView, UsageDetailView, UsageDetailsView, list,
 };
-use super::view::{cache_hit_rate, date_text, format_count, model_name, token_count};
+use super::view::{cache_hit_rate, date_text, format_count, label_value, model_name, token_count};
 use super::{Kind, Main, ReportLoad, with_ui};
 
 #[derive(Default)]
@@ -421,14 +422,11 @@ pub(super) fn summary_view(totals: &Totals) -> FilterSummaryView {
     let count = format_count(Some(totals.records));
     let sample = totals.cache_sample;
     let price_note = if totals.records == 0 {
-        "暂无匹配记录".into()
+        t::no_matches().into()
     } else if totals.priced_records == 0 {
-        "全部未计价".into()
+        t::none_priced().into()
     } else {
-        format!(
-            "已计价 {} / {count} 条",
-            format_count(Some(totals.priced_records))
-        )
+        t::priced_of(format_count(Some(totals.priced_records)), &count)
     };
     FilterSummaryView {
         open: true,
@@ -449,7 +447,7 @@ pub(super) fn summary_view(totals: &Totals) -> FilterSummaryView {
             .unwrap_or_else(|| "—".to_owned())
             .into(),
         price_note: price_note.into(),
-        sample_note: format!("有效缓存样本 {} 条", format_count(Some(sample.records))).into(),
+        sample_note: label_value(t::cache_samples(), format_count(Some(sample.records))).into(),
         ..Default::default()
     }
 }
@@ -511,9 +509,9 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
                         cost: detail_cost(totals.estimated_usd).into(),
                         cost_source: match (record.price.amount, record.price.basis) {
                             (Err(_), _) => "",
-                            (Ok(_), PriceBasis::Recorded) => "日志金额",
-                            (Ok(_), PriceBasis::ReviewZero) => "零价估算",
-                            (Ok(_), _) => "估算",
+                            (Ok(_), PriceBasis::Recorded) => t::logged_cost(),
+                            (Ok(_), PriceBasis::ReviewZero) => t::zero_estimate(),
+                            (Ok(_), _) => t::estimate(),
                         }
                         .into(),
                     }
@@ -533,8 +531,8 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
             .unwrap_or_default(),
         filters: format!(
             "{} · {}",
-            source.map_or("全部工具", app_label),
-            model.map_or("全部模型", model_name),
+            source.map_or(t::all_tools(), app_label),
+            model.map_or(t::all_models(), model_name),
         )
         .into(),
         has_period: details.period.is_some(),
@@ -544,12 +542,12 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
             UsageSort::Tokens => 2,
         },
         unpriced_only: details.options.unpriced_only,
-        page: format!("第 {} 页", details.number.max(1)).into(),
+        page: t::page_number(details.number.max(1)).into(),
         pending: details.pending.is_some() || details.waiting_for_sync,
         notice: if details.waiting_for_sync {
-            "用量正在变化，同步完成后会刷新首页。"
+            t::changing_usage()
         } else if details.restarted && details.number == 1 && !details.failed {
-            "用量或计价已更新，明细已返回首页。"
+            t::scope_reset()
         } else {
             ""
         }
@@ -592,15 +590,15 @@ pub(super) fn record_fee(
         });
     let price = record.price;
     let note = match price.amount {
-        Err(PriceError::UnknownModel) => "当前费率表里没有这个模型的单价。",
-        Err(PriceError::MissingCounts) => "日志缺少计价所需的 Token 计数。",
-        Err(PriceError::InvalidCounts) => "输入与缓存计数冲突，或超出可计算范围。",
-        Err(PriceError::MissingRate) => "有用量的分项缺少对应费率。",
+        Err(PriceError::UnknownModel) => t::unknown_price(),
+        Err(PriceError::MissingCounts) => t::missing_tokens(),
+        Err(PriceError::InvalidCounts) => t::invalid_counts(),
+        Err(PriceError::MissingRate) => t::missing_rate(),
         Ok(_) => match price.basis {
-            PriceBasis::Recorded => "金额来自工具日志。",
-            PriceBasis::ReviewZero => "Codex 自动审查按当前设置估算为 $0。",
-            PriceBasis::ReviewLuna => "Codex 自动审查按 GPT-5.6 Luna 费率估算。",
-            PriceBasis::Reference => "按内置 API 参考单价估算。",
+            PriceBasis::Recorded => t::logged_cost(),
+            PriceBasis::ReviewZero => t::free_review(),
+            PriceBasis::ReviewLuna => t::luna_review(),
+            PriceBasis::Reference => t::api_estimate(),
         },
     };
     let mut parts = Vec::new();
@@ -608,17 +606,18 @@ pub(super) fn record_fee(
         && let Some(rates) = price.rates
         && let Ok(components) = rates.components(record.tokens)
     {
-        for (label, (count, rate)) in [
-            "新增输入",
-            "输出",
-            "缓存读取",
-            "常规缓存写入",
-            "延长缓存写入",
+        for (index, (label, (count, rate))) in [
+            t::fresh_input(),
+            t::output(),
+            t::cache_read(),
+            t::regular_write(),
+            t::extended_write(),
         ]
         .into_iter()
         .zip(components)
+        .enumerate()
         {
-            if label == "延长缓存写入" && count == 0 {
+            if index == 4 && count == 0 {
                 continue;
             }
             parts.push(RecordFeePart {
@@ -640,7 +639,7 @@ pub(super) fn record_fee(
         context: format!("{} · {date_time}", app_label(&record.cursor.source)).into(),
         total: price
             .amount
-            .map_or_else(|_| "未计价".to_owned(), exact_cost)
+            .map_or_else(|_| t::unpriced().to_owned(), exact_cost)
             .into(),
         note: note.into(),
         parts: list(parts),
@@ -658,7 +657,7 @@ fn detail_cost(amount: Option<u128>) -> String {
     const PRECISION: u128 = 10_000;
     const UNITS: u128 = UNITS_PER_USD / PRECISION;
     let Some(amount) = amount else {
-        return "未计价".to_owned();
+        return t::unpriced().to_owned();
     };
     if amount > 0 && amount < UNITS {
         return "<$0.0001".to_owned();
@@ -730,7 +729,7 @@ mod tests {
         }));
         assert!(!d.begin_summary(4));
         assert_eq!(d.summary.records, "0");
-        assert_eq!(d.summary.price_note, "暂无匹配记录");
+        assert_eq!(d.summary.price_note, "没有匹配记录");
         d.options.unpriced_only = false;
         assert!(!d.begin_summary(5));
         assert_eq!(d.summary.cost, "$0.00");
@@ -922,7 +921,7 @@ mod tests {
         assert!(main.usage_details.apply(8, Some(UsagePage::default())));
         let refreshed = view(&main);
         assert!(refreshed.has_period && !refreshed.pending);
-        assert!(refreshed.notice.as_str().contains("首页"));
+        assert!(refreshed.notice.as_str().contains("第 1 页"));
         main.usage_details.leave();
         assert!(!main.usage_details.invalidate(8, false));
     }

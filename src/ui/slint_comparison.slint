@@ -1,6 +1,7 @@
+import { Strings } from "strings.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Metric } from "slint_usage_cards.slint";
-import { Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { Readout, Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { Caption, Rule, StatusPane, TableHeading } from "slint_surfaces.slint";
 import { PressTarget, SyncFeedback, Tab } from "slint_dashboard.slint";
 
@@ -33,11 +34,13 @@ export component CompareLink inherits PressTarget {
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <bool> compact: root.width < 580px;
     private property <bool> scanning: root.feedback.show && root.feedback.button != "";
-    private property <bool> has-result: root.metric.summary != "";
+    private property <bool> has-result: root.metric.summary != "" || root.metric.reason != "";
+    private property <bool> reason-only: root.metric.reason != "" && (root.sync-issue || root.metric.summary == "");
     private property <bool> comparable: root.has-result && root.metric.reason == "";
     private property <bool> has-change: root.comparable && root.rows.length > 0;
     available: root.has-result || !root.pending;
-    accessible-label: summary.text + "，" + detail.text + " " + delta.text + "，" + link.text;
+    accessible-label: Readout.join(Readout.join(summary.text,
+        detail.text + (delta.text == "" ? "" : " " + delta.text)), link.text);
     accessible-description: root.feedback.show ? root.feedback.description : root.description;
     background: root.hovered && !Appearance.high-contrast ? Appearance.soft : transparent;
 
@@ -53,34 +56,37 @@ export component CompareLink inherits PressTarget {
     HorizontalLayout {
         padding-left: 9px; padding-right: 9px; spacing: root.width < 750px ? 10px : 16px;
         summary := Label {
-            text: root.feedback.show ? root.feedback.title : root.has-result ? (root.partial && root.comparable ? "仅已入库 · " : "") + root.title + (root.comparable ? " 较上期  " : "  ") + root.metric.summary
-                : root.pending ? "正在读取用量…" : "暂无对比数据";
+            text: root.feedback.show ? root.feedback.title : root.reason-only ? root.metric.reason
+                : root.has-result ? (root.partial && root.comparable ? Strings.imported-only : "") + root.title
+                    + (root.comparable ? Strings.vs-previous : "  ") + root.metric.summary
+                : root.pending ? Strings.loading-usage : Strings.no-comparison;
             color: root.feedback.show || root.comparable ? Appearance.ink : Appearance.muted;
             font-size: 12px; font-weight: 500;
             min-width: root.scanning ? min(root.width * 0.36, 252px) : 0px;
-            max-width: root.width * (root.compact ? 0.53 : 0.43);
+            max-width: root.width * (root.reason-only && !root.feedback.show ? 0.72 : root.compact ? 0.53 : 0.43);
         }
-        if (root.feedback.show ? root.scanning || root.feedback.detail != "" : root.has-result && !root.sync-issue) : Rectangle {
+        if (root.feedback.show ? root.scanning || root.feedback.detail != "" : root.has-result && !root.reason-only) : Rectangle {
             width: 1px; height: 13px; cross-axis-self-alignment: center;
             background: root.scanning && root.feedback.detail == "" ? transparent : SurfaceColors.grid;
         }
         detail := Label {
             horizontal-stretch: 0; min-width: root.scanning ? min(root.width * 0.17, 128px) : 0px;
-            text: root.feedback.show ? root.feedback.detail : root.sync-issue ? "" : root.has-change ? (root.compact ? "" : root.by-model ? "变化最大的模型  " : "变化最大的工具  ") + root.rows[0].title
-                : root.comparable ? (root.rate ? "没有可对比的分组变化" : "各项与上期持平") : root.metric.reason;
+            text: root.feedback.show ? root.feedback.detail : root.reason-only ? "" : root.has-change ? (root.compact ? "" :
+                    Strings.largest-change(root.by-model ? Strings.model : Strings.tool) + "  ") + root.rows[0].title
+                : root.comparable ? (root.rate ? Strings.no-rate-changes : Strings.all-flat) : root.metric.reason;
             font-size: 12px; color: Appearance.muted;
         }
         delta := Label {
-            text: root.feedback.show ? root.feedback.hint : root.has-change ? root.rows[0].brief : "";
-            color: root.feedback.show ? Appearance.muted : Appearance.ink;
+            text: !root.feedback.show && root.has-change ? root.rows[0].brief : "";
+            color: Appearance.ink;
             min-width: self.preferred-width;
-            font-size: 12px; font-weight: root.feedback.show ? 400 : 600;
+            font-size: 12px; font-weight: 600;
         }
         Rectangle { horizontal-stretch: 1; }
         link := Label {
             min-width: self.preferred-width;
-            text: !root.available ? "" : root.feedback.show || !root.has-result ? "查看对比  ›" : !root.comparable ? "查看原因  ›"
-                : root.compact ? "查看对比  ›" : root.rate ? "查看对比详情  ›" : "查看变化来源  ›";
+            text: !root.available ? "" : root.feedback.show || !root.has-result ? Strings.compare-link + "  ›"
+                : !root.comparable ? Strings.reason-link : root.compact || root.rate ? Strings.compare-link + "  ›" : Strings.drivers-link;
             font-size: 12px; color: root.hovered || root.focused ? Appearance.accent : Appearance.muted; font-weight: 500;
         }
     }
@@ -117,7 +123,7 @@ export component ComparisonPanel inherits VerticalLayout {
         : root.selected == Metric.records ? root.view.records : root.view.tokens;
     private property <[ChangeItem]> rows: root.by-model ? root.metric.models : root.metric.sources;
     private property <bool> comparable: !root.pending && root.metric.summary != "" && root.metric.reason == "";
-    private property <string> unit: root.rate ? "缓存命中率" : root.selected == Metric.cost ? "费用" : root.selected == Metric.records ? "记录" : "Token";
+    private property <string> unit: root.rate ? Strings.cache-rate : root.selected == Metric.cost ? Strings.cost : root.selected == Metric.records ? Strings.records : Strings.tokens;
     private property <length> column-width: min(164px, max(102px, root.width * 0.15));
     private property <length> bar-width: root.compact ? 98px : min(270px, root.width * 0.2);
     private property <string> expanded-key;
@@ -129,18 +135,20 @@ export component ComparisonPanel inherits VerticalLayout {
         HorizontalLayout {
             padding-left: 12px; padding-right: 38px; spacing: 8px;
             Caption {
-                text: root.compact ? root.unit : root.rate ? "命中率变化" : root.unit + (root.selected == Metric.tokens ? " " : "") + "变化来源";
+                text: root.compact ? (root.rate ? Strings.hit-rate-short : root.unit)
+                    : root.rate ? Strings.rate-change : Appearance.english ? Strings.drivers
+                    : root.unit + (root.selected == Metric.tokens ? " " : "") + Strings.drivers;
                 font-weight: 600; color: Appearance.ink;
             }
             SegmentGroup {
                 width: root.compact ? 90px : 104px; height: 30px; cross-axis-self-alignment: center;
                 background: DesktopStyle.inset;
-                Choice { text: "模型"; selected: root.by-model; chosen => { root.by-model = true; } }
-                Choice { text: "工具"; selected: !root.by-model; chosen => { root.by-model = false; } }
+                Choice { text: Strings.model; selected: root.by-model; chosen => { root.by-model = true; } }
+                Choice { text: Strings.tool; selected: !root.by-model; chosen => { root.by-model = false; } }
             }
             Rectangle { horizontal-stretch: 1; }
-            Caption { text: "减少    /    增加"; width: root.bar-width; horizontal-alignment: center; }
-            for heading in ["上期", "本期", root.rate ? "百分点变化" : "增减"] : Caption {
+            Caption { text: Strings.decrease-increase; width: root.bar-width; horizontal-alignment: center; }
+            for heading in [Strings.previous, Strings.current, root.rate ? Strings.point-change : Strings.change] : Caption {
                 text: heading; width: root.column-width; horizontal-alignment: right;
             }
         }
@@ -164,8 +172,9 @@ export component ComparisonPanel inherits VerticalLayout {
                     }
                     PressTarget {
                         x: 0px; y: 0px; height: line.expanded ? 42px : (root.compact ? 38px : 44px);
-                        accessible-label: row.title + " · 上期 " + row.previous + " · 本期 " + row.current + " · 变化 " + row.change;
-                        accessible-description: line.expanded ? "收起核对" : "展开核对";
+                        accessible-label: row.title + " · " + Strings.previous + " " + row.previous
+                            + " · " + Strings.current + " " + row.current + " · " + Strings.change + " " + row.change;
+                        accessible-description: line.expanded ? Strings.collapse-check : Strings.expand-check;
                         accessible-expandable: true; accessible-expanded: line.expanded;
                         activate => { root.expanded-key = line.expanded ? "" : line.identity; }
                         changed focused => {
@@ -197,12 +206,12 @@ export component ComparisonPanel inherits VerticalLayout {
                         x: 12px; y: 42px; width: parent.width - 24px; height: parent.height - 50px;
                         for value[j] in [row.previous, row.current, row.change] : HorizontalLayout {
                             height: 21px;
-                            Caption { text: ["上期", "本期", "变化"][j]; width: 70px; }
+                            Caption { text: [Strings.previous, Strings.current, Strings.change][j]; width: 70px; }
                             Label { text: value; horizontal-stretch: 1; font-size: 13px; horizontal-alignment: right; }
                         }
                         if row.can-browse : Tab {
-                            text: "查看本期分析  ›"; height: 30px; emphasis: true;
-                            accessible-description: "查看本期的会话和工作目录";
+                            text: Strings.current-analysis; height: 30px; emphasis: true;
+                            accessible-description: Strings.current-hint;
                             activate => { root.browse(root.by-model, row.key, root.selected == Metric.cost); }
                         }
                     }
@@ -216,11 +225,12 @@ export component ComparisonPanel inherits VerticalLayout {
         StatusPane {
             on-region: true; working: root.pending;
             warning: !root.pending && (root.view.sync-issue || root.metric.pricing-issue);
-            title: root.pending ? "正在更新报表…" : !root.comparable ? "暂时无法比较" :
-                root.rate ? "暂无可展示的命中率变化" : "各项用量与上期相同";
-            detail: root.pending ? "" : root.metric.reason != "" ? root.metric.reason :
-                !root.comparable ? "当前范围暂无对比数据。" : root.rate ? "只列出两期均有有效样本且命中率有变化的分组。" : "";
-            action: !self.warning ? "" : root.view.sync-issue ? "查看同步详情" : "查看计价规则";
+            title: root.pending ? Strings.report-updating + "…" :
+                !root.comparable ? (root.metric.reason == "" ? Strings.no-comparison : Strings.cannot-compare) :
+                root.rate ? Strings.no-rate-changes : Strings.all-flat;
+            detail: root.pending ? "" : !root.comparable ? root.metric.reason :
+                root.rate ? Strings.rate-comparison-hint : "";
+            action: !self.warning ? "" : root.view.sync-issue ? Strings.sync-details : Strings.pricing;
             activate => { if root.view.sync-issue { root.sync-details(); } else { root.pricing(); } }
         }
     }
@@ -228,10 +238,10 @@ export component ComparisonPanel inherits VerticalLayout {
         height: 34px;
         HorizontalLayout {
             padding-left: 12px; padding-right: 38px; spacing: 8px;
-            Label { text: root.rate ? "整体命中率" : root.metric.unpriced ? "已计价小计" : "合计"; font-weight: 600; font-size: 13px; horizontal-stretch: 1; }
+            Label { text: root.rate ? Strings.overall-rate : root.metric.unpriced ? Strings.priced-subtotal : Strings.total; font-weight: 600; font-size: 13px; horizontal-stretch: 1; }
             Caption {
                 width: root.bar-width; font-size: 11px; horizontal-alignment: center;
-                text: !root.comparable ? "上期 / 本期" : root.rate ? "两期有效样本" : "按变化绝对值排序";
+                text: !root.comparable ? Strings.previous + " / " + Strings.current : root.rate ? Strings.sample-pair : Strings.sort-change;
             }
             for amount[i] in [root.metric.baseline, root.metric.value, root.comparable ? root.metric.net : "—"] : Rectangle {
                 width: root.column-width;
@@ -254,12 +264,12 @@ export component ComparisonPanel inherits VerticalLayout {
         }
         if root.view.partial != "" : Tab {
             width: root.compact ? 154px : min(380px, root.width - 340px);
-            text: root.compact ? "仅按已入库记录对比  ›" : "仅按已入库记录对比 · " + root.view.partial + "  ›";
-            emphasis: true; accessible-description: root.view.partial + "，查看同步详情";
+            text: root.compact ? Strings.imported-link : Strings.imported-comparison + root.view.partial + "  ›";
+            emphasis: true; accessible-description: root.view.partial + Strings.sync-suffix;
             activate => { root.sync-details(); }
         }
         if root.view.partial == "" && root.view.current != "" : Tab {
-            width: 116px; text: "时间对齐规则  ›";
+            width: 116px; text: Strings.alignment-link;
             activate => { root.period-details(); }
         }
     }

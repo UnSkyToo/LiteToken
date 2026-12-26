@@ -1,4 +1,5 @@
 use chrono::{Datelike, Days, Months, NaiveDate};
+use litetoken::i18n::{Language, t};
 use slint::ComponentHandle;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -13,7 +14,16 @@ use super::slint_main::{
 };
 use super::{Action, Kind, Range, SettingsWrite, handle_action, today, with_ui};
 
+fn language(english: bool) -> Language {
+    if english {
+        Language::English
+    } else {
+        Language::SimplifiedChinese
+    }
+}
+
 pub(super) fn hook_controls(window: &Overview) {
+    window.on_preview_language(|english| super::display_language(language(english)));
     window.on_preview_theme(|index| {
         with_ui(|ui| ui.preview_theme = Some(Theme::from_index(index)));
         refresh_palette();
@@ -30,7 +40,7 @@ pub(super) fn hook_controls(window: &Overview) {
             refresh_palette();
         }
     });
-    window.on_save_settings(|paths, index, review_luna| {
+    window.on_save_settings(|paths, index, review_luna, english| {
         with_ui(|ui| {
             ui.next_request = ui.next_request.wrapping_add(1);
             let paths = SourcePaths {
@@ -44,6 +54,7 @@ pub(super) fn hook_controls(window: &Overview) {
             ui.backend.save_desktop_settings(
                 paths,
                 Theme::from_index(index),
+                language(english),
                 review_luna,
                 ui.next_request,
             );
@@ -112,7 +123,7 @@ fn calendar(date: NaiveDate, selected: Option<NaiveDate>) -> DateCalendar {
         .collect();
     DateCalendar {
         month: month.num_days_from_ce(),
-        title: format!("{} 年 {} 月", month.year(), month.month()).into(),
+        title: t::year_month(month.year(), month.month()).into(),
         days: list(days),
         can_previous: (month.year(), month.month()) > (1, 1),
         can_next: (month.year(), month.month()) < (9999, 12),
@@ -180,10 +191,10 @@ fn parse_date(value: &str) -> Option<NaiveDate> {
 
 fn date_range(start: &str, end: &str) -> Result<Range, &'static str> {
     let (Some(start), Some(end)) = (parse_date(start), parse_date(end)) else {
-        return Err("请输入有效日期，格式为 YYYY-MM-DD。");
+        return Err(t::invalid_date());
     };
     if end < start {
-        return Err("结束日期须晚于或等于开始日期。");
+        return Err(t::invalid_range());
     }
     Ok(Range::Dates(start, end))
 }

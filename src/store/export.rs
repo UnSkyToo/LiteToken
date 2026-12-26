@@ -1,4 +1,5 @@
 //! Export the displayed query from one read-only WAL snapshot.
+use crate::i18n::t;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufWriter, Write},
@@ -18,11 +19,6 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
-
-const READ_ERROR: &str = "无法读取用量库，请刷新后重试";
-const WRITE_ERROR: &str = "无法写入 CSV，请检查目录权限和磁盘空间";
-const STALE: &str = "用量数据已变化，请刷新后重新导出";
-const EXISTS: &str = "目标文件已存在，请换一个文件名";
 
 /// None exports daily totals. Some exports every matching detail, optionally
 /// restricted to unpriced records. Returns data rows, excluding the header.
@@ -59,23 +55,23 @@ pub(crate) fn csv_with_options(
             .file_name()
             .is_none_or(|name| name.to_string_lossy().contains(':'))
     {
-        return Err("请选择以 .csv 结尾的新文件名".into());
+        return Err(t::extension("csv"));
     }
     // Avoid an expensive scan for a known collision. persist_noclobber also
     // guards against a file created while the query is running.
     match destination.symlink_metadata() {
-        Ok(_) => return Err(EXISTS.into()),
+        Ok(_) => return Err(t::export_exists().into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(WRITE_ERROR.into()),
+        Err(_) => return Err(t::export_write_error().into()),
     }
-    let reader = ReportReader::open(live_db).map_err(|_| READ_ERROR)?;
+    let reader = ReportReader::open(live_db).map_err(|_| t::export_read_error())?;
     let tx = reader
         .connection
         .unchecked_transaction()
-        .map_err(|_| READ_ERROR)?;
+        .map_err(|_| t::export_read_error())?;
     check_version(&tx, expected)?;
-    let directory = destination.parent().ok_or(WRITE_ERROR)?;
-    let mut file = NamedTempFile::new_in(directory).map_err(|_| WRITE_ERROR)?;
+    let directory = destination.parent().ok_or(t::export_write_error())?;
+    let mut file = NamedTempFile::new_in(directory).map_err(|_| t::export_write_error())?;
     let count = {
         let mut writer = BufWriter::new(file.as_file_mut());
         let count = stream(
@@ -86,11 +82,13 @@ pub(crate) fn csv_with_options(
             &Local,
             &mut writer,
         )?;
-        writer.flush().map_err(|_| WRITE_ERROR)?;
+        writer.flush().map_err(|_| t::export_write_error())?;
         count
     };
-    tx.commit().map_err(|_| READ_ERROR)?;
-    file.as_file().sync_all().map_err(|_| WRITE_ERROR)?;
+    tx.commit().map_err(|_| t::export_read_error())?;
+    file.as_file()
+        .sync_all()
+        .map_err(|_| t::export_write_error())?;
     publish(file, live_db, destination, expected)?;
     Ok(count)
 }
@@ -103,19 +101,21 @@ fn publish(
 ) -> Result<(), String> {
     // Reopen by path after releasing the pinned snapshot. This also catches
     // database replacement, which the original connection might never see.
-    let latest = ReportReader::open(live_db).map_err(|_| READ_ERROR)?;
+    let latest = ReportReader::open(live_db).map_err(|_| t::export_read_error())?;
     check_version(&latest.connection, expected)?;
     file.persist_noclobber(destination)
         .map_err(|e| match e.error.kind() {
-            io::ErrorKind::AlreadyExists => EXISTS,
-            _ => WRITE_ERROR,
+            io::ErrorKind::AlreadyExists => t::export_exists(),
+            _ => t::export_write_error(),
         })?;
     Ok(())
 }
 
 fn check_version(db: &Connection, expected: ReportVersion) -> Result<(), String> {
-    if read::snapshot_version(db, expected.review_luna).map_err(|_| READ_ERROR)? != expected {
-        return Err(STALE.into());
+    if read::snapshot_version(db, expected.review_luna).map_err(|_| t::export_read_error())?
+        != expected
+    {
+        return Err(t::export_stale().into());
     }
     Ok(())
 }
@@ -132,7 +132,7 @@ fn stream(
     timezone: &impl TimeZone,
     writer: &mut impl Write,
 ) -> Result<u64, String> {
-    let mut output = Csv::new(writer, query).map_err(|_| WRITE_ERROR)?;
+    let mut output = Csv::new(writer, query).map_err(|_| t::export_write_error())?;
     let mut days = BTreeMap::<NaiveDate, Groups>::new();
     let details = options.is_some();
     let options = options.unwrap_or_default();
@@ -145,18 +145,20 @@ fn stream(
     let bounds = read::timestamp_bounds(query);
     let args = read::filter_events(&mut sql, query, &bounds);
     sql.push_str(" ORDER BY timestamp DESC, source DESC, event_key DESC");
-    let mut statement = db.prepare(&sql).map_err(|_| READ_ERROR)?;
-    let mut rows = statement.query(args.as_slice()).map_err(|_| READ_ERROR)?;
-    while let Some(row) = rows.next().map_err(|_| READ_ERROR)? {
-        let timestamp = row.get(0).map_err(|_| READ_ERROR)?;
+    let mut statement = db.prepare(&sql).map_err(|_| t::export_read_error())?;
+    let mut rows = statement
+        .query(args.as_slice())
+        .map_err(|_| t::export_read_error())?;
+    while let Some(row) = rows.next().map_err(|_| t::export_read_error())? {
+        let timestamp = row.get(0).map_err(|_| t::export_read_error())?;
         let Some((date, offset)) =
             read::detail_time(timezone, timestamp, query, options.local_hour)
         else {
             continue;
         };
-        let (source, model) = event_names(row).map_err(|_| READ_ERROR)?;
-        let (mut totals, tokens, price) =
-            read::event_usage(row, source, model, review_luna).map_err(|_| READ_ERROR)?;
+        let (source, model) = event_names(row).map_err(|_| t::export_read_error())?;
+        let (mut totals, tokens, price) = read::event_usage(row, source, model, review_luna)
+            .map_err(|_| t::export_read_error())?;
         // Native pricing may treat an omitted read as free of cache hits.
         // Keep the observed field separate from that pricing convention.
         totals.cache_read = tokens.cache_read;
@@ -170,11 +172,11 @@ fn stream(
             let time = offset
                 .timestamp_opt(timestamp, 0)
                 .single()
-                .ok_or(READ_ERROR)?
+                .ok_or(t::export_read_error())?
                 .time();
             output
                 .row(date, Some(time), source, model, &entry)
-                .map_err(|_| WRITE_ERROR)?;
+                .map_err(|_| t::export_write_error())?;
         } else {
             // UTC offsets are strictly less than 24 hours. A local day D can
             // receive no more events once the scan passes UTC midnight D-1,
@@ -184,7 +186,9 @@ fn stream(
                     break;
                 }
                 let (day, groups) = days.pop_last().unwrap();
-                output.groups(day, groups).map_err(|_| WRITE_ERROR)?;
+                output
+                    .groups(day, groups)
+                    .map_err(|_| t::export_write_error())?;
             }
             days.entry(date)
                 .or_default()
@@ -194,7 +198,9 @@ fn stream(
         }
     }
     for (day, groups) in days.into_iter().rev() {
-        output.groups(day, groups).map_err(|_| WRITE_ERROR)?;
+        output
+            .groups(day, groups)
+            .map_err(|_| t::export_write_error())?;
     }
     Ok(output.count)
 }
@@ -247,17 +253,9 @@ struct Csv<'a, W> {
 
 impl<'a, W: Write> Csv<'a, W> {
     fn new(writer: &'a mut W, query: &Query) -> io::Result<Self> {
-        writer.write_all(
-            concat!(
-                "\u{feff}范围开始,范围结束,类型,本地日期,本地时间,时区,工具,模型,记录数,",
-                "输入,非缓存输入,输出,总Token,缓存读取,缓存写入,其中扩展写入,",
-                "金额USD,记录金额USD,参考价USD,审核免费USD,审核Luna USD,",
-                "未计价记录数,未知模型,计数缺失,计数无效,单价缺失,用量不完整,金额缺失或不完整,",
-                "缓存样本输入,缓存样本读取,缓存样本记录数\r\n"
-            )
-            .as_bytes(),
-        )?;
-        let bound = |day: Option<NaiveDate>| day.map_or_else(|| "不限".into(), |d| d.to_string());
+        write!(writer, "\u{feff}{}\r\n", t::csv_header())?;
+        let bound =
+            |day: Option<NaiveDate>| day.map_or_else(|| t::unbounded().into(), |d| d.to_string());
         let range = format!("{},{}", bound(query.start), bound(query.end));
         Ok(Self {
             writer,
@@ -283,9 +281,9 @@ impl<'a, W: Write> Csv<'a, W> {
     ) -> io::Result<()> {
         let t = &entry.totals;
         let kind = if time.is_some() {
-            "明细"
+            t::details()
         } else {
-            "本地汇总"
+            t::local_summary()
         };
         let zone = entry
             .offsets

@@ -1,5 +1,6 @@
+import { Strings } from "strings.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
-import { DownloadGlyph, DropdownGlyph, SettingsGlyph, SyncGlyph } from "slint_icons.slint";
+import { DownloadGlyph, DropdownGlyph, SettingsGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
 export component AppIcon inherits Image {
     width: 24px;
@@ -76,7 +77,7 @@ export enum ToolAction { download, settings }
 export component ToolButton inherits PressTarget {
     in property <ToolAction> action;
     in property <string> text;
-    in property <string> warning;
+    in property <bool> warning;
     private property <color> ink: root.hovered || root.focused ? Appearance.accent : Appearance.muted;
     accessible-label: root.text;
     height: 32px;
@@ -87,16 +88,14 @@ export component ToolButton inherits PressTarget {
         if root.action == ToolAction.download : DownloadGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.action == ToolAction.settings : SettingsGlyph {
+        if root.action == ToolAction.settings && !root.warning : SettingsGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
+        if root.warning : WarningGlyph {
+            cross-axis-self-alignment: center; stroke: Appearance.warning;
+        }
         if root.text != "" : Label {
-            text: root.text; color: root.ink; font-size: 13px;
-            height: root.warning == "" ? 32px : 17px; cross-axis-self-alignment: start;
-            if root.warning != "" : Label {
-                x: -5px; width: parent.width + 10px; y: parent.height; height: 15px;
-                text: root.warning; horizontal-alignment: center; color: Appearance.warning; font-size: 11px;
-            }
+            text: root.text; color: root.warning ? Appearance.warning : root.ink; font-size: 13px;
         }
     }
 }
@@ -104,8 +103,8 @@ export component ToolButton inherits PressTarget {
 export component ExportButton inherits ToolButton {
     in property <bool> compact;
     action: ToolAction.download;
-    text: root.compact ? "" : "导出";
-    accessible-label: "导出报表";
+    text: root.compact ? "" : Strings.export;
+    accessible-label: Strings.export-report;
     background: root.hovered ? SurfaceColors.hover : transparent;
     border-radius: 9px;
     width: root.compact ? 34px : 70px;
@@ -123,6 +122,7 @@ export component SyncAction inherits PressTarget {
     in property <bool> tray;
     accessible-label: root.text;
     height: 32px;
+    out property <bool> caption-fits: caption.preferred-width <= caption.width;
     SyncGlyph { x: 6px; y: 8px; stroke: caption.color; }
     caption := Label {
         x: 28px; width: parent.width - self.x - (root.tray ? 2px : 6px);
@@ -140,11 +140,11 @@ export component SyncButton inherits Rectangle {
     callback sync-now();
     callback details(bool);
     public function regain-focus() { keys.focus(); }
-    width: 216px; height: 32px;
+    width: Appearance.english ? 232px : 216px; height: 32px;
     action := SyncAction {
         x: 0px; y: 0px; width: 118px;
-        text: !root.busy ? "立即同步" : root.timer-text != "" ? root.timer-text : "同步中…";
-        accessible-description: root.busy ? root.description : "立即同步并全量校验所有数据来源";
+        text: !root.busy ? Strings.sync-now : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
+        accessible-description: root.busy ? root.description : Strings.sync-hint;
         available: !root.busy;
         activate => { root.sync-now(); }
     }
@@ -157,11 +157,11 @@ export component SyncButton inherits Rectangle {
         border-width: keys.has-focus ? 1px : 0px;
         border-color: Appearance.accent;
         background: hit.has-hover ? SurfaceColors.plate : transparent;
-        accessible-role: button; accessible-label: "同步详情"; accessible-description: root.description;
+        accessible-role: button; accessible-label: Strings.sync-details; accessible-description: root.description;
         accessible-action-default => { root.details(true); }
         Label {
             x: 9px; width: parent.width - self.x - 22px;
-            text: "同步详情"; font-size: 13px;
+            text: Strings.sync-details; font-size: 13px;
             color: hit.has-hover ? Appearance.accent : Appearance.muted;
         }
         DropdownGlyph {

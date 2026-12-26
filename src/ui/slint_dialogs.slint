@@ -1,9 +1,10 @@
+import { Strings } from "strings.slint";
 import { AboutSlint, LineEdit } from "std-widgets.slint";
-import { Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
 import { BackGlyph, CalculatorGlyph, DatabaseGlyph, DownloadGlyph, FolderGlyph, InfoGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
 import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
-import { DataView, ExportSettings, StorageSettings } from "slint_data.slint";
+import { DataAction, DataView, ExportSettings, StorageSettings } from "slint_data.slint";
 
 export struct SourceInputs {
     claude: string,
@@ -15,7 +16,7 @@ export struct SourceInputs {
 
 component PathField inherits HorizontalLayout {
     in property <string> caption;
-    in property <string> kind: "日志目录";
+    in property <string> kind: Strings.log-folder;
     in-out property <string> value <=> input.text;
     callback submit();
     public function focus-input() { input.focus(); }
@@ -25,14 +26,14 @@ component PathField inherits HorizontalLayout {
         horizontal-stretch: 1;
         font-size: 13px;
         accessible-label: root.caption + " " + root.kind;
-        placeholder-text: "自动查找" + root.kind;
+        accessible-description: root.value == "" ? self.placeholder-text : "";
+        placeholder-text: Strings.auto-detect + (Appearance.english ? " " : "") + root.kind;
         accepted(_) => { root.submit(); }
     }
-    ActionButton {
-        width: 58px; text: root.value == "" ? "自动" : "清空"; quiet: true;
-        accessible-description: root.value == "" ? "当前自动查找" : "清空路径，保存后恢复自动查找";
-        accessible-label: root.caption + " 恢复自动查找";
-        available: root.value != "";
+    if root.value != "" : ActionButton {
+        width: 58px; text: Strings.clear; quiet: true;
+        accessible-description: Strings.clear-hint;
+        accessible-label: root.caption + " · " + Strings.clear;
         activate => { root.value = ""; input.focus(); }
     }
 }
@@ -46,7 +47,7 @@ component SectionButton inherits PressTarget {
     in property <bool> selected;
     private property <color> ink: root.selected ? Appearance.active-ink : root.hovered ? Appearance.accent : Appearance.muted;
     accessible-label: title;
-    accessible-description: root.modified ? "有未保存的修改" : "";
+    accessible-description: root.modified ? Strings.unsaved-changes : "";
     accessible-checkable: true; accessible-checked: selected;
     height: 40px;
     background: root.selected ? DesktopStyle.selected : root.hovered ? SurfaceColors.plate : transparent;
@@ -118,6 +119,7 @@ export global SettingsDraft {
     private property <SourceInputs> original;
     private property <int> original-theme;
     private property <bool> original-review;
+    out property <bool> original-english;
     in-out property <int> theme;
     in-out property <bool> review;
     in-out property <string> claude-path;
@@ -127,9 +129,9 @@ export global SettingsDraft {
     in-out property <string> antigravity-path;
     out property <bool> sources-changed: claude-path != original.claude || codex-path != original.codex
         || opencode-path != original.opencode || gemini-path != original.gemini || antigravity-path != original.antigravity;
-    out property <bool> theme-changed: theme != original-theme;
+    out property <bool> appearance-changed: theme != original-theme || original-english != Appearance.english;
     out property <bool> review-changed: review != original-review;
-    out property <bool> dirty: sources-changed || theme-changed || review-changed;
+    out property <bool> dirty: sources-changed || appearance-changed || review-changed;
     out property <SourceInputs> paths: {
         claude: claude-path, codex: codex-path, opencode: opencode-path,
         gemini: gemini-path, antigravity: antigravity-path,
@@ -142,6 +144,7 @@ export global SettingsDraft {
         opencode-path = paths.opencode;
         gemini-path = paths.gemini;
         antigravity-path = paths.antigravity;
+        original-english = Appearance.english;
         original-theme = palette;
         theme = palette;
         original-review = pricing;
@@ -153,9 +156,9 @@ component LeaveSettings inherits Rectangle {
     callback save();
     callback discard();
     callback stay();
-    private property <string> categories: (SettingsDraft.theme-changed ? "外观" : "")
-        + (SettingsDraft.sources-changed ? (SettingsDraft.theme-changed ? "、" : "") + "数据来源" : "")
-        + (SettingsDraft.review-changed ? (SettingsDraft.theme-changed || SettingsDraft.sources-changed ? "、" : "") + "计价规则" : "");
+    private property <string> categories: (SettingsDraft.appearance-changed ? Strings.appearance : "")
+        + (SettingsDraft.sources-changed ? (SettingsDraft.appearance-changed ? Strings.list-separator : "") + Strings.sources : "")
+        + (SettingsDraft.review-changed ? (SettingsDraft.appearance-changed || SettingsDraft.sources-changed ? Strings.list-separator : "") + Strings.pricing : "");
     background: Appearance.scrim;
     init => { keep.regain-focus(); }
     FocusScope {
@@ -181,17 +184,17 @@ component LeaveSettings inherits Rectangle {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             background: DesktopStyle.stage; border-width: 1px; border-color: DesktopStyle.line;
             drop-shadow-color: SurfaceColors.shadow; drop-shadow-blur: 14px; drop-shadow-offset-y: 5px;
-            accessible-role: groupbox; accessible-label: "要保存设置吗？";
+            accessible-role: groupbox; accessible-label: Strings.save-question;
             TouchArea {}
             VerticalLayout {
                 padding: 20px; spacing: 8px;
-                Label { text: "要保存设置吗？"; height: 24px; font-size: 17px; font-weight: 600; }
-                Caption { text: "未保存的修改涉及" + root.categories + "。"; wrap: word-wrap; vertical-stretch: 1; }
+                Label { text: Strings.save-question; height: 24px; font-size: 17px; font-weight: 600; }
+                Caption { text: Strings.unsaved-sections(root.categories); wrap: word-wrap; vertical-stretch: 1; }
                 HorizontalLayout {
                     height: 32px; spacing: 8px; alignment: end;
-                    save := ActionButton { text: "保存并返回"; width: 110px; primary: true; activate => { root.save(); } }
-                    discard := ActionButton { text: "放弃修改"; width: 94px; activate => { root.discard(); } }
-                    keep := ActionButton { text: "继续编辑"; width: 94px; activate => { root.stay(); } }
+                    save := ActionButton { text: Strings.save-return; width: 110px; primary: true; activate => { root.save(); } }
+                    discard := ActionButton { text: Strings.discard; width: 94px; activate => { root.discard(); } }
+                    keep := ActionButton { text: Strings.keep-editing; width: 94px; activate => { root.stay(); } }
                 }
             }
         }
@@ -214,14 +217,15 @@ export component SettingsEditor inherits Rectangle {
     callback save();
     callback discard();
     callback preview-theme(int);
-    callback data-action(int);
-    private property <length> nav-width: root.width < 780px ? 134px : 166px;
+    callback preview-language(bool);
+    callback data-action(DataAction);
+    private property <length> nav-width: root.width < 780px ? (Appearance.english ? 149px : 134px) : 166px;
     private property <bool> dirty: SettingsDraft.dirty;
     private property <string> status: root.saving ? ""
-        : root.save-failed && (root.dirty || root.repair) ? "保存失败，修改仍在本页"
-        : root.dirty && root.page == SettingsPage.reports ? "有未保存的修改 · 导出使用已保存的设置"
-        : root.dirty && root.page == SettingsPage.storage ? "有未保存的修改 · 备份与恢复单独执行"
-        : root.dirty ? "有未保存的修改" : root.repair ? "配置读取失败，请核对后重新保存" : "仅在本机保存";
+        : root.save-failed && (root.dirty || root.repair) ? Strings.save-failed
+        : root.dirty && root.page == SettingsPage.reports ? Strings.saved-export
+        : root.dirty && root.page == SettingsPage.storage ? Strings.saved-backup
+        : root.dirty ? Strings.unsaved-changes : root.repair ? Strings.settings-error : "";
     background: Appearance.canvas;
     init => { keys.focus(); }
     changed confirming => { if !root.confirming && !root.saving { keys.focus(); } }
@@ -242,7 +246,7 @@ export component SettingsEditor inherits Rectangle {
                 height: 32px; spacing: 14px;
                 back-link := PressTarget {
                     width: root.nav-width; border-radius: 8px; available: !root.saving;
-                    accessible-label: "返回" + root.return-to;
+                    accessible-label: Strings.back-to(root.return-to);
                     background: self.hovered ? SurfaceColors.plate : transparent;
                     HorizontalLayout {
                         padding-left: 12px; spacing: 8px;
@@ -251,20 +255,20 @@ export component SettingsEditor inherits Rectangle {
                             stroke: back-link.hovered || back-link.focused ? Appearance.accent : Appearance.muted;
                         }
                         Label {
-                            text: "返回" + root.return-to; font-size: 13px; horizontal-stretch: 1;
+                            text: DisplayText.back-caption(root.return-to); font-size: 13px; horizontal-stretch: 1;
                             color: back-link.hovered || back-link.focused ? Appearance.accent : Appearance.muted;
                         }
                     }
                     activate => { root.back(); }
                 }
-                Label { text: "设置"; font-size: DesktopStyle.title; font-weight: 600; }
+                Label { text: Strings.settings; font-size: DesktopStyle.title; font-weight: 600; }
                 Caption {
                     text: root.status; horizontal-stretch: 1; horizontal-alignment: right;
                     color: root.repair || (root.save-failed && root.dirty) ? Appearance.warning : root.dirty ? Appearance.accent : Appearance.muted;
                 }
                 if root.dirty || root.repair || root.saving : ActionButton {
-                    text: root.saving ? "正在保存…" : root.save-failed ? "重试保存" :
-                        root.repair && !root.dirty ? "重新保存设置" : "保存并返回";
+                    text: root.saving ? Strings.saving : root.save-failed ? Strings.save-retry :
+                        root.repair && !root.dirty ? Strings.resave : Strings.save-return;
                     primary: true; width: 110px; available: !root.saving;
                     activate => { root.save(); }
                 }
@@ -274,11 +278,11 @@ export component SettingsEditor inherits Rectangle {
                 navigation := VerticalLayout {
                     width: root.nav-width;
                     spacing: 4px; alignment: start;
-                    for title[i] in ["外观", "数据来源", "计价规则", "数据与备份", "导出报表", "关于"] : SectionButton {
+                    for title[i] in [Strings.appearance, Strings.sources, Strings.pricing, Strings.storage, Strings.export-report, Strings.about] : SectionButton {
                         title: title;
                         page: [SettingsPage.appearance, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage, SettingsPage.reports, SettingsPage.about][i];
                         selected: root.page == self.page;
-                        modified: i == 0 ? SettingsDraft.theme-changed : i == 1 ? SettingsDraft.sources-changed
+                        modified: i == 0 ? SettingsDraft.appearance-changed : i == 1 ? SettingsDraft.sources-changed
                             : i == 2 && SettingsDraft.review-changed;
                         activate => { root.page = self.page; }
                     }
@@ -289,16 +293,16 @@ export component SettingsEditor inherits Rectangle {
                         padding: 18px; spacing: 12px;
                         Label {
                             height: 24px; font-size: DesktopStyle.heading; font-weight: 600;
-                            text: root.page == SettingsPage.appearance ? "外观" : root.page == SettingsPage.sources ? "数据来源"
-                                : root.page == SettingsPage.pricing ? "计价规则" : root.page == SettingsPage.storage ? "数据与备份"
-                                : root.page == SettingsPage.reports ? "导出报表" : "关于 LiteToken";
+                            text: root.page == SettingsPage.appearance ? Strings.appearance : root.page == SettingsPage.sources ? Strings.sources
+                                : root.page == SettingsPage.pricing ? Strings.pricing : root.page == SettingsPage.storage ? Strings.storage
+                                : root.page == SettingsPage.reports ? Strings.export-report : DisplayText.labelled(Strings.about, "LiteToken");
                         }
                         if root.page == SettingsPage.appearance : VerticalLayout {
                             spacing: 16px; alignment: start;
-                            Caption { text: "主窗口和托盘共用配色，明暗模式跟随 Windows。"; height: 22px; }
+                            Caption { text: Strings.palette-hint; height: 22px; }
                             HorizontalLayout {
                                 height: 106px; spacing: 10px;
-                                for name[i] in ["中性灰蓝", "暖灰靛紫", "经典青灰"] : PaletteTile {
+                                for name[i] in [Strings.neutral-blue, Strings.warm-indigo, Strings.classic-teal] : PaletteTile {
                                     name: name; selected: SettingsDraft.theme == i;
                                     tint: Appearance.dark ? [#93b0ff, #b8a3ee, #75bbc4][i] : [#3768dc, #7759c5, #14818b][i];
                                     activate => {
@@ -306,20 +310,36 @@ export component SettingsEditor inherits Rectangle {
                                     }
                                 }
                             }
-                            Caption { text: "选择后即时预览，保存后生效。"; height: 20px; }
+                            Rule { }
+                            HorizontalLayout {
+                                height: 36px; spacing: 12px;
+                                Label { text: Strings.language; font-weight: 600; horizontal-stretch: 1; }
+                                SegmentGroup {
+                                    width: 214px;
+                                    accessible-role: groupbox; accessible-label: Strings.language;
+                                    Choice {
+                                        text: Strings.chinese; selected: !Appearance.english;
+                                        chosen => { root.preview-language(false); }
+                                    }
+                                    Choice {
+                                        text: Strings.english-name; selected: Appearance.english;
+                                        chosen => { root.preview-language(true); }
+                                    }
+                                }
+                            }
                         }
                         if root.page == SettingsPage.sources : VerticalLayout {
                             alignment: start; spacing: 9px;
-                            Caption { text: "留空会自动查找。保存路径后重新检查，保留已导入的记录。"; height: 23px; }
+                            Caption { text: Strings.sources-hint; height: 23px; }
                             PathField { caption: "Claude Code"; value <=> SettingsDraft.claude-path; submit => { root.save(); } }
                             PathField { caption: "Codex CLI"; value <=> SettingsDraft.codex-path; submit => { root.save(); } }
-                            PathField { caption: "OpenCode"; kind: "数据库或目录"; value <=> SettingsDraft.opencode-path; submit => { root.save(); } }
-                            PathField { caption: "Gemini CLI"; kind: "会话目录"; value <=> SettingsDraft.gemini-path; submit => { root.save(); } }
-                            PathField { caption: "Antigravity"; kind: "会话目录"; value <=> SettingsDraft.antigravity-path; submit => { root.save(); } }
+                            PathField { caption: "OpenCode"; kind: Strings.database-path; value <=> SettingsDraft.opencode-path; submit => { root.save(); } }
+                            PathField { caption: "Gemini CLI"; kind: Strings.session-folder; value <=> SettingsDraft.gemini-path; submit => { root.save(); } }
+                            PathField { caption: "Antigravity"; kind: Strings.session-folder; value <=> SettingsDraft.antigravity-path; submit => { root.save(); } }
                             HorizontalLayout {
                                 height: 32px; alignment: start;
                                 ActionButton {
-                                    text: "全部恢复自动查找"; width: 138px; on-region: true;
+                                    text: Strings.reset-sources; width: 138px; on-region: true;
                                     available: SettingsDraft.claude-path != "" || SettingsDraft.codex-path != "" ||
                                         SettingsDraft.opencode-path != "" || SettingsDraft.gemini-path != "" ||
                                         SettingsDraft.antigravity-path != "";
@@ -332,21 +352,21 @@ export component SettingsEditor inherits Rectangle {
                         }
                         if root.page == SettingsPage.pricing : VerticalLayout {
                             spacing: 14px; alignment: start;
-                            Caption { text: "日志中的有效金额优先。其他可计价记录使用内置 API 参考单价。"; wrap: word-wrap; height: self.preferred-height; }
+                            Caption { text: Strings.pricing-hint; wrap: word-wrap; height: self.preferred-height; }
                             Region {
                                 height: 118px; background: DesktopStyle.inset;
                                 VerticalLayout {
                                     padding: 14px; spacing: 4px;
-                                    Label { text: "Codex 自动审查"; font-weight: 600; height: 22px; }
+                                    Label { text: DisplayText.codex-review; font-weight: 600; height: 22px; }
                                     HorizontalLayout {
                                         height: 32px;
                                         OptionCheck {
-                                            text: "按 GPT-5.6 Luna 估算"; checked: SettingsDraft.review; available: root.review-enabled;
+                                            text: Strings.use-luna; checked: SettingsDraft.review; available: root.review-enabled;
                                             toggled(on) => { SettingsDraft.review = on; }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
-                                    Caption { text: "默认估算为 0 美元。保存后会更新历史和后续的自动审查费用。"; wrap: word-wrap; height: self.preferred-height; }
+                                    Caption { text: Strings.review-hint; wrap: word-wrap; height: self.preferred-height; }
                                 }
                             }
                             if root.review-note != "" : Caption {
@@ -355,12 +375,12 @@ export component SettingsEditor inherits Rectangle {
                         }
                         if root.page == SettingsPage.storage : StorageSettings {
                             alignment: start; view: root.file-data;
-                            run(index) => { root.data-action(index); }
+                            run(action) => { root.data-action(action); }
                         }
                         if root.page == SettingsPage.reports : ExportSettings {
                             alignment: start; view: root.file-data;
                             from-analysis: root.from-analysis;
-                            run(index) => { root.data-action(index); }
+                            run(action) => { root.data-action(action); }
                         }
                         if root.page == SettingsPage.about : VerticalLayout {
                             alignment: start; spacing: 12px;
@@ -369,10 +389,10 @@ export component SettingsEditor inherits Rectangle {
                                 HorizontalLayout {
                                     padding-left: 14px; padding-right: 14px;
                                     Wordmark { }
-                                    Caption { text: "版本  " + root.version; horizontal-stretch: 1; horizontal-alignment: right; }
+                                    Caption { text: Strings.version + root.version; horizontal-stretch: 1; horizontal-alignment: right; }
                                 }
                             }
-                            Caption { text: "在本机查看 AI 编程工具的用量与预估费用。"; height: 22px; }
+                            Caption { text: Strings.app-summary; wrap: word-wrap; height: self.preferred-height; }
                             Rule { }
                             HorizontalLayout {
                                 height: 140px; alignment: start;
@@ -435,8 +455,8 @@ component DateField inherits VerticalLayout {
             accepted(_) => { root.submit(); }
         }
         ActionButton {
-            text: root.active ? "收起" : "日历"; width: 60px; primary: root.active;
-            accessible-label: "选择" + root.caption;
+            text: root.active ? Strings.collapse : Strings.calendar; width: Appearance.english ? 72px : 60px; primary: root.active;
+            accessible-label: Strings.select(root.caption);
             activate => { root.show-calendar(); }
         }
     }
@@ -455,7 +475,7 @@ component CalendarGrid inherits VerticalLayout {
             width: 32px;
             text: "‹";
             available: root.data.can-previous;
-            accessible-label: "上个月";
+            accessible-label: Strings.previous-calendar;
             activate => { root.step(-1); }
         }
         Label {
@@ -468,13 +488,13 @@ component CalendarGrid inherits VerticalLayout {
             width: 32px;
             text: "›";
             available: root.data.can-next;
-            accessible-label: "下个月";
+            accessible-label: Strings.next-calendar;
             activate => { root.step(1); }
         }
     }
     HorizontalLayout {
         height: 20px;
-        for weekday in ["一", "二", "三", "四", "五", "六", "日"] : Label {
+        for weekday in [Strings.mon, Strings.tue, Strings.wed, Strings.thu, Strings.fri, Strings.sat, Strings.sun] : Label {
             text: weekday;
             horizontal-stretch: 1;
             horizontal-alignment: center;
@@ -490,7 +510,7 @@ component CalendarGrid inherits VerticalLayout {
             width: parent.width / 7;
             height: 26px;
             accessible-label: item.date;
-            accessible-description: item.selected ? "已选择" : "";
+            accessible-description: item.selected ? Strings.selected : "";
             background: item.selected ? DesktopStyle.selected : self.hovered ? SurfaceColors.plate : transparent;
             drop-shadow-color: item.selected ? SurfaceColors.shadow : transparent;
             drop-shadow-blur: 2px; drop-shadow-offset-y: 1px;
@@ -514,8 +534,8 @@ export component DateEditor inherits Sheet {
     callback apply(string, string);
     callback open-calendar(string);
     callback calendar-step(int, string);
-    title: "自选日期";
-    subtitle: root.calendar-target < 0 ? "" : root.calendar-target == 0 ? "选择开始日期" : "选择结束日期";
+    title: Strings.custom-dates;
+    subtitle: root.calendar-target < 0 ? "" : Strings.select(root.calendar-target == 0 ? Strings.start-date : Strings.end-date);
     take-focus: false;
     init => { start.focus-input(); }
 
@@ -527,7 +547,7 @@ export component DateEditor inherits Sheet {
     HorizontalLayout {
         spacing: 12px;
         start := DateField {
-            caption: "开始日期";
+            caption: Strings.start-date;
             active: root.calendar-target == 0;
             edit => { root.error = ""; }
             value: root.initial-start;
@@ -535,7 +555,7 @@ export component DateEditor inherits Sheet {
             show-calendar => { root.toggle-calendar(0, start.value); }
         }
         end := DateField {
-            caption: "结束日期";
+            caption: Strings.end-date;
             active: root.calendar-target == 1;
             edit => { root.error = ""; }
             value: root.initial-end;
@@ -561,7 +581,7 @@ export component DateEditor inherits Sheet {
     }
 
     Label {
-        text: root.error == "" ? "按系统时区统计，包含起止两天。" : root.error;
+        text: root.error == "" ? Strings.date-hint : root.error;
         height: 22px;
         font-size: 12px;
         color: root.error == "" ? Appearance.muted : Appearance.warning;
@@ -571,8 +591,8 @@ export component DateEditor inherits Sheet {
         height: 32px;
         spacing: 8px;
         Rectangle { horizontal-stretch: 1; }
-        ActionButton { text: "取消"; width: 82px; activate => { root.close(false); } }
-        ActionButton { text: "应用"; width: 88px; primary: true; activate => { root.apply(start.value, end.value); } }
+        ActionButton { text: Strings.cancel; width: 82px; activate => { root.close(false); } }
+        ActionButton { text: Strings.apply; width: 88px; primary: true; activate => { root.apply(start.value, end.value); } }
     }
 }
 
@@ -596,12 +616,12 @@ export component StartupError inherits Window {
         padding: 20px;
         spacing: 10px;
         Wordmark { height: 28px; }
-        Label { text: "无法启动 LiteToken"; height: 28px; font-size: DesktopStyle.title; font-weight: 600; color: Appearance.warning; }
+        Label { text: Strings.startup-error; height: 28px; font-size: DesktopStyle.title; font-weight: 600; color: Appearance.warning; }
         Text { text: root.message; wrap: char-wrap; color: Appearance.ink; font-size: 13px; }
         HorizontalLayout {
             height: 32px;
             Rectangle { horizontal-stretch: 1; }
-            ActionButton { text: "关闭"; width: 88px; primary: true; activate => { root.dismiss(); } }
+            ActionButton { text: Strings.close; width: 88px; primary: true; activate => { root.dismiss(); } }
         }
     }
 }

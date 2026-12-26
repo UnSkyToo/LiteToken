@@ -1,3 +1,4 @@
+use litetoken::i18n::{Language, t};
 use std::time::Duration;
 
 use chrono::{Datelike, Days, Months, Timelike};
@@ -24,8 +25,8 @@ use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
     FULL_RATE, TrendAxis, TrendBar, cache_hit_rate, date_text, empty_trend, format_count,
-    hour_label, model_name, period_label, review_price_note, sample_count, token_count,
-    usage_summary,
+    hour_label, join_parts, label_value, model_name, period_label, review_price_note, sample_count,
+    token_count, usage_summary,
 };
 use super::win32::{
     WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
@@ -55,7 +56,7 @@ pub(super) fn configure() -> Result<(), String> {
         .with_winit_event_loop_builder(builder)
         .with_winit_window_attributes_hook(super::slint_quick::window_attributes)
         .select()
-        .map_err(|error| format!("无法初始化 Slint 窗口后端（{error}）"))
+        .map_err(t::init_window)
 }
 
 fn dispatch(action: Action) {
@@ -72,6 +73,7 @@ pub(super) fn main_window() -> Option<Overview> {
 }
 
 pub(super) fn apply_appearance(appearance: Appearance<'_>) {
+    appearance.set_english(Language::current() == Language::English);
     let contrast = high_contrast();
     let theme = with_ui(|ui| ui.appearance_theme()).unwrap_or_default();
     let dark = if contrast {
@@ -278,9 +280,9 @@ fn hook_controls(window: &Overview) {
 
 pub(super) fn show() -> Result<(), String> {
     let window =
-        Overview::new().map_err(|error| format!("无法打开 LiteToken 主窗口（{error}）"))?;
+        Overview::new().map_err(|error| format!("{}\nOverview::new: {error}", t::load_window()))?;
     let (data, sources, models) = with_ui(|ui| snapshot(ui, window.get_rank_capacity()))
-        .ok_or_else(|| "无法加载 LiteToken 主窗口。".to_owned())?;
+        .ok_or_else(|| t::load_window().to_owned())?;
     hook_controls(&window);
     #[cfg(feature = "diagnostics")]
     super::measurements::hook(&window);
@@ -292,7 +294,7 @@ pub(super) fn show() -> Result<(), String> {
     ));
     window
         .show()
-        .map_err(|error| format!("无法显示 LiteToken 主窗口（{error}）"))?;
+        .map_err(|error| format!("{}\nOverview::show: {error}", t::load_window()))?;
     #[cfg(feature = "diagnostics")]
     litetoken::diagnostics::window(Kind::Main, true);
     with_ui(|ui| {
@@ -380,14 +382,17 @@ pub(super) fn close() {
         ui.backend.cancel_report(Kind::Main);
         ui.analysis = None;
         ui.sync_details = None;
-        Some((dashboard, ui.preview_theme.take().is_some()))
+        let saved_language = ui.preview_theme.take().map(|_| ui.backend.language());
+        Some((dashboard, saved_language))
     })
     .flatten();
-    if let Some((previous, ended_preview)) = previous {
+    if let Some((previous, saved_language)) = previous {
         #[cfg(feature = "diagnostics")]
         super::measurements::close(Kind::Main);
         let _ = previous.window.hide();
-        if ended_preview {
+        if let Some(language) = saved_language {
+            // A forced window close may bypass the editor's discard action.
+            super::display_language(language);
             refresh_palette();
         }
     }
@@ -593,13 +598,13 @@ fn snapshot(
         sources: list(
             sources
                 .iter()
-                .map(|item| item.as_deref().map_or("全部工具", app_label).into())
+                .map(|item| item.as_deref().map_or(t::all_tools(), app_label).into())
                 .collect(),
         ),
         models: list(
             models
                 .iter()
-                .map(|item| item.as_deref().map_or("全部模型", model_name).into())
+                .map(|item| item.as_deref().map_or(t::all_models(), model_name).into())
                 .collect(),
         ),
         status: sync_status::footer(&ui.sync, ui.settings_error, &main.surface, report).into(),
@@ -626,9 +631,9 @@ fn snapshot(
         ..OverviewData::default()
     };
     if main.surface.pending() && report.is_some() {
-        state.range_caption = format!("{} · 正在更新", state.range_caption).into();
+        state.range_caption = join_parts(&state.range_caption, t::updating()).into();
     } else if main.surface.failed() && report.is_some() {
-        state.range_caption = format!("{} · 上次结果", state.range_caption).into();
+        state.range_caption = t::stale_suffix(state.range_caption).into();
     }
     let current_day = today();
     if report
@@ -645,7 +650,7 @@ fn snapshot(
         };
         if let Some(t) = last_check {
             let time = t.format("%H:%M").to_string();
-            state.today_note = format!("今日截至 {time}").into();
+            state.today_note = t::as_of(&time).into();
             if !main.surface.failed()
                 && !main.surface.pending()
                 && main.displayed_dates() == (Some(current_day), Some(current_day))
@@ -654,7 +659,7 @@ fn snapshot(
                 state.check_minute = (t.hour() * 60 + t.minute()) as i32;
             }
         } else {
-            state.today_note = "今日未结束".into();
+            state.today_note = t::today_partial().into();
         }
     }
     if state.calendar {
@@ -674,35 +679,37 @@ fn snapshot(
 
 // Use the same raw counts as the overview. A partial or inconsistent
 // breakdown must not be drawn as a complete 100% bar.
-fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString) {
+fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString, bool) {
     let counts = [
-        ("新增输入", totals.fresh_input),
-        ("缓存读取", totals.cache_read),
-        ("缓存写入", totals.cache_write),
-        ("输出", totals.output),
+        (t::fresh_input(), totals.fresh_input),
+        (t::cache_read(), totals.cache_read),
+        (t::cache_write(), totals.cache_write),
+        (t::output(), totals.output),
     ];
     let sum = counts
         .iter()
         .try_fold(0_u64, |acc, (_, count)| acc.checked_add((*count)?));
     let total = totals.total.unwrap_or_default();
     let note = if totals.records == 0 {
-        "当前范围没有用量记录"
+        t::empty_range()
     } else if totals.incomplete
         || counts.iter().any(|(_, n)| n.is_none())
         || totals.total.is_none()
         || totals.input.is_none()
     {
-        "部分计数未上报或不完整，仅列出已知数量。"
+        t::incomplete_counts()
     } else if sum != Some(total)
         || totals.input.and_then(|n| n.checked_add(totals.output?)) != Some(total)
     {
-        "分项与上报的总 Token 未对齐，暂不计算占比。"
+        t::parts_mismatch()
     } else if total == 0 {
-        "总 Token 为零，暂无占比。"
+        t::total_zero()
     } else {
         ""
     };
     let mut prefix = 0u64;
+    let mut rounded_sum = 0;
+    let mut tiny_share = false;
     let parts = counts
         .into_iter()
         .map(|(label, value)| {
@@ -716,7 +723,9 @@ fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString) {
                 && let Some(n) = value
             {
                 let tenths = (u128::from(n) * 1000 + u128::from(total) / 2) / u128::from(total);
+                rounded_sum += tenths;
                 part.share = if n > 0 && tenths == 0 {
+                    tiny_share = true;
                     "<0.1%".into()
                 } else {
                     format!("{}.{:01}%", tenths / 10, tenths % 10).into()
@@ -728,7 +737,8 @@ fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString) {
             part
         })
         .collect();
-    (list(parts), note.into())
+    let show_rounding = note.is_empty() && (tiny_share || rounded_sum != 1000);
+    (list(parts), note.into(), show_rounding)
 }
 
 fn fee_view(
@@ -750,13 +760,13 @@ fn fee_view(
     let config_error = matches!(sync, SyncStatus::ConfigError);
     let stale = main.surface.failed();
     let error = if config_error {
-        "配置读取失败，请先在设置中重新保存日志路径。"
+        sync_status::settings_problem()
     } else if stale {
-        "报表读取失败，金额和计价选项沿用上次结果。请重新同步。"
+        t::pricing_stale().to_owned()
+    } else if settings_error.is_some() {
+        t::save_error().to_owned()
     } else {
-        settings_error
-            .map(sync_status::settings_message)
-            .unwrap_or_default()
+        String::new()
     };
     let review_range = |range: Option<(NaiveDate, NaiveDate)>| {
         range.map_or_else(String::new, |(start, end)| {
@@ -769,33 +779,34 @@ fn fee_view(
         .iter()
         .map(|gap| {
             let unknown = if gap.model.is_empty() {
-                "缺少模型名"
+                t::model_missing()
             } else {
-                "模型未收录单价"
+                t::model_no_rate()
             };
             let reasons = [
                 (unknown, gap.reasons.unknown_model),
-                ("缺少 Token 计数", gap.reasons.missing_counts),
-                ("Token 计数冲突", gap.reasons.invalid_counts),
-                ("缺少对应费率", gap.reasons.missing_rate),
+                (t::tokens_missing(), gap.reasons.missing_counts),
+                (t::tokens_conflict(), gap.reasons.invalid_counts),
+                (t::rate_missing(), gap.reasons.missing_rate),
             ];
             let mut descriptions = vec![app_label(&gap.source).to_owned()];
             for (label, count) in reasons {
                 if count != 0 {
-                    descriptions.push(format!("{label} {} 条", format_count(Some(count))));
+                    descriptions.push(t::reason_count(label, format_count(Some(count))));
                 }
             }
             FeeGapRow {
                 title: model_name(&gap.model).into(),
                 reason: descriptions.join(" · ").into(),
-                count: format!("{} 条", format_count(Some(gap.reasons.count()))).into(),
+                count: super::view::row_count(gap.reasons.count()).into(),
             }
         })
         .collect();
-    let (parts, composition_note) = token_parts_view(totals);
+    let (parts, composition_note, show_rounding) = token_parts_view(totals);
     FeeView {
         parts,
         composition_note,
+        show_rounding,
         token_value: super::view::analysis_tokens(totals.total).into(),
         available: true,
         data_range: report
@@ -803,10 +814,7 @@ fn fee_view(
             .first()
             .zip(report.daily.last())
             .map_or_else(String::new, |(start, end)| {
-                format!(
-                    "数据覆盖 · {}",
-                    date_text((Some(start.date), Some(end.date)))
-                )
+                t::data_range(date_text((Some(start.date), Some(end.date))))
             })
             .into(),
         coverage: if count == 0 {
@@ -819,17 +827,15 @@ fn fee_view(
         } else {
             (priced as f64 / count as f64).min(1.0) as f32
         },
-        priced_note: format!(
-            "已计价 {} / {} 条",
-            format_count(Some(priced)),
-            format_count(Some(count))
-        )
-        .into(),
-        cache_coverage: format!(
-            "有效 {} / {} 条",
-            format_count(Some(cache.records)),
-            format_count(Some(totals.records))
-        )
+        priced_note: t::priced_of(format_count(Some(priced)), format_count(Some(count))).into(),
+        cache_coverage: if totals.records > 0 && cache.records == totals.records {
+            super::view::row_count(cache.records)
+        } else {
+            t::valid_of(
+                format_count(Some(cache.records)),
+                format_count(Some(totals.records)),
+            )
+        }
         .into(),
         unpriced: format_count(Some(unpriced)).into(),
         has_unpriced_details: unpriced > 0,
@@ -840,9 +846,9 @@ fn fee_view(
             .review_usd
             .map_or_else(String::new, |amount| {
                 format!(
-                    "{} · {} 条",
+                    "{} · {}",
                     usd(Some(amount)),
-                    format_count(Some(report.fees.review_priced_records))
+                    super::view::row_count(report.fees.review_priced_records)
                 )
             })
             .into(),
@@ -867,9 +873,9 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
     state.hourly = state.has_hours && main.prefer_hours;
     if let Some(reason) = empty_trend(points, main.metric) {
         state.plot_empty = if main.surface.failed() {
-            "报表读取失败"
+            t::report_failure()
         } else if main.surface.pending() && main.displayed_report().is_none() {
-            "正在读取用量…"
+            t::loading_usage()
         } else {
             reason
         }
@@ -939,10 +945,7 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
                         Metric::Cost | Metric::Cache => detail.clone(),
                     };
                     let detail = if main.metric == Metric::Cache && value.is_some() {
-                        format!(
-                            "{detail} · 有效输入 {}",
-                            sample_count(bucket.totals.cache_sample.input)
-                        )
+                        t::detail_input(&detail, sample_count(bucket.totals.cache_sample.input))
                     } else {
                         detail
                     };
@@ -995,7 +998,7 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
         .displayed_report()
         .map_or(&[][..], |report| &report.daily[..]);
     let next = month.checked_add_months(Months::new(1));
-    state.calendar_title = format!("{} 年 {} 月", month.year(), month.month()).into();
+    state.calendar_title = t::year_month(month.year(), month.month()).into();
     state.can_prev = month
         > start
             .or_else(|| points.first().map(|point| point.date))
@@ -1037,7 +1040,10 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
             detail: format!(
                 "{} · {}",
                 day,
-                totals.map_or_else(|| "无记录".to_owned(), |totals| main.metric.detail(totals))
+                totals.map_or_else(
+                    || t::no_records().to_owned(),
+                    |totals| main.metric.detail(totals)
+                )
             )
             .into(),
             intensity: (usage as f64 / peak as f64) as f32,
@@ -1073,7 +1079,7 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
         .displayed_report()
         .is_some_and(|report| report.fees.review_luna);
     if pages > 1 {
-        state.page = format!("{} / {} 页", page + 1, pages).into();
+        state.page = t::page_of(page + 1, pages).into();
         state.can_back = page > 0;
         state.can_forward = page + 1 < pages;
     }
@@ -1102,32 +1108,30 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 let sample = row.totals.cache_sample;
                 let note = if main.metric == Metric::Cache {
                     if sample.input == 0 {
-                        "无有效缓存样本".to_owned()
+                        t::no_valid_samples().to_owned()
                     } else {
-                        format!(
-                            "有效输入 {} · {} 条",
+                        t::valid_input(
                             sample_count(sample.input),
-                            format_count(Some(sample.records))
+                            format_count(Some(sample.records)),
                         )
                     }
                 } else if missing > 0 && row.totals.priced_records > 0 {
-                    format!("{} 条未计价", format_count(Some(missing)))
+                    t::unpriced_count(format_count(Some(missing)))
                 } else if main.metric == Metric::Records {
-                    format!("{usage} Token")
+                    format!("{usage} {}", t::tokens())
                 } else if main.rank == Rank::Sources || row.totals.estimated_usd.is_none() {
-                    format!("{} 条记录", format_count(Some(row.totals.records)))
+                    super::view::record_count(Some(row.totals.records))
                 } else if row.totals.recorded_cost_records > 0 {
-                    "含日志记录费用".into()
+                    t::includes_logged().into()
                 } else if let Some(note) = review_price_note(row, review_luna) {
                     note.into()
                 } else {
                     model_rates(&row.name).map_or_else(
-                        || format!("{} 条记录", format_count(Some(row.totals.records))),
+                        || super::view::record_count(Some(row.totals.records)),
                         |rates| {
-                            format!(
-                                "输入 {} · 输出 {}",
-                                rate_label(rates.input),
-                                rate_label(rates.output)
+                            join_parts(
+                                &label_value(t::input_short(), rate_label(rates.input)),
+                                &label_value(t::output_short(), rate_label(rates.output)),
                             )
                         },
                     )
@@ -1135,22 +1139,19 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 let cost = row
                     .totals
                     .estimated_usd
-                    .map_or_else(|| "未计价".into(), |value| Metric::Cost.tick(value));
+                    .map_or_else(|| t::unpriced().into(), |value| Metric::Cost.tick(value));
                 let (primary, secondary) = match main.metric {
                     Metric::Tokens => (usage, cost),
                     Metric::Cost => (cost, usage),
                     Metric::Cache => (
                         cache_hit_rate(sample).unwrap_or_else(|| "—".into()),
                         if sample.input > 0 {
-                            format!("命中 {}", sample_count(sample.read))
+                            label_value(t::read_short(), sample_count(sample.read))
                         } else {
                             String::new()
                         },
                     ),
-                    Metric::Records => (
-                        format!("{} 条", format_count(Some(row.totals.records))),
-                        cost,
-                    ),
+                    Metric::Records => (super::view::row_count(row.totals.records), cost),
                 };
                 let value = main.metric.value(&row.totals).unwrap_or(0);
                 RankingRow {
@@ -1383,17 +1384,28 @@ mod tests {
             total: Some(100),
             ..Default::default()
         };
-        let (parts, note) = token_parts_view(&totals);
-        assert!(note.is_empty());
+        let (parts, note, rounding) = token_parts_view(&totals);
+        assert!(note.is_empty() && !rounding);
+        let thirds = Totals {
+            records: 1,
+            total: Some(3),
+            input: Some(2),
+            fresh_input: Some(1),
+            output: Some(1),
+            cache_read: Some(1),
+            cache_write: Some(0),
+            ..Default::default()
+        };
+        assert!(token_parts_view(&thirds).2);
         let shares: Vec<_> = parts.iter().map(|p| p.share.to_string()).collect();
         assert_eq!(shares, ["30.0%", "50.0%", "10.0%", "10.0%"]);
         assert_eq!(parts.row_data(1).unwrap().value, "50");
         totals.total = Some(101);
-        let (parts, note) = token_parts_view(&totals);
+        let (parts, note, _) = token_parts_view(&totals);
         assert!(!note.is_empty() && parts.iter().all(|p| p.share == "—"));
         totals.total = Some(100);
         totals.cache_read = None;
-        let (parts, note) = token_parts_view(&totals);
+        let (parts, note, _) = token_parts_view(&totals);
         assert!(!note.is_empty());
         assert_eq!(parts.row_data(1).unwrap().value, "—");
         totals.cache_read = Some(0);
@@ -1456,7 +1468,7 @@ mod tests {
         main.apply_report(Query::default(), Box::new(previous), Default::default());
         let broken = fee_view(&main, &SyncStatus::ConfigError, None, true);
         assert!(broken.available && !broken.review_enabled && !broken.review_luna);
-        assert!(broken.error.as_str().contains("配置读取失败"));
+        assert_eq!(broken.error.as_str(), sync_status::settings_problem());
         let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
         main.surface.load = crate::ui::ReportLoad::Pending(1);
         let updating = fee_view(&main, &sync, None, true);
@@ -2140,7 +2152,7 @@ mod tests {
                 total_unit: "万".into(),
                 spent: "$12.00".into(),
                 records: "120".into(),
-                price_note: "按标准 API 单价".into(),
+                price_note: "按 API 参考价估算".into(),
                 cache_records: "110".into(),
                 cache_rate: "75.0%".into(),
                 input: "23.0万".into(),
@@ -2184,18 +2196,20 @@ mod tests {
             size: "12.45 MiB".into(),
             summary: "近 7 天 · 全部工具 · 全部模型".into(),
             details: "近 7 天 · 全部工具 · 全部模型".into(),
+            shared_scope: true,
             ..Default::default()
         });
         app.set_settings_page(SettingsPage::Reports);
         app.invoke_open_editor(true);
-        let action = Rc::new(Cell::new(-1));
-        let pressed = action.clone();
-        app.on_data_action(move |index| pressed.set(index));
+        let export = Rc::new(Cell::new(None));
+        let pressed = export.clone();
+        app.on_data_action(move |kind| pressed.set(Some(kind)));
         capture("files");
         click(844., 179.);
-        assert_eq!(action.get(), 1);
+        assert_eq!(export.get(), Some(DataAction::ExportSummary));
         escape();
         assert!(!app.get_export_open());
+        let action = Rc::new(Cell::new(-1));
         let pressed = action.clone();
         app.on_analysis_action(move |index| pressed.set(index));
         data.analysis = AnalysisView {
@@ -2203,7 +2217,7 @@ mod tests {
             scope: "2026-12-09 — 2026-12-15 · 全部工具 · 全部模型".into(),
             summary: UsageSummary {
                 total: "100.0万".into(), spent: "$12.00".into(), records: "70".into(),
-                price_note: "按标准 API 单价".into(), cache_rate: "85.7%".into(), cache_records: "70".into(), ..Default::default()
+                price_note: "按 API 参考价估算".into(), cache_rate: "85.7%".into(), cache_records: "70".into(), ..Default::default()
             },
             group_note: "7 个会话分组".into(),
             share: "72.0%".into(),
@@ -2227,7 +2241,7 @@ mod tests {
                     })
                     .collect(),
             ),
-            page: "第 1 / 1 页 · 7 项".into(),
+            page: "7 项".into(),
             ..Default::default()
         };
         app.set_data(data.clone());
@@ -2286,7 +2300,7 @@ mod tests {
             })
             .collect(),
         );
-        dirs.analysis.page = "第 1 / 1 页 · 6 项".into();
+        dirs.analysis.page = "6 项".into();
         app.set_data(dirs.clone());
         capture("directories");
         action.set(0);
@@ -2334,7 +2348,7 @@ mod tests {
                     })
                     .collect(),
             ),
-            page: "第 1 / 1 页 · 3 项".into(),
+            page: "3 项".into(),
             ..Default::default()
         };
         app.set_data(dirs.clone());
@@ -2345,7 +2359,7 @@ mod tests {
         dirs.analysis.decision = "确认此目录".into();
         dirs.analysis.directory_path = long.into();
         dirs.analysis.review_title = "12 条历史用量  ·  2 个子代理提供线索".into();
-        dirs.analysis.page = "核对后再确认，操作可以撤销。".into();
+        dirs.analysis.page = Default::default();
         dirs.analysis.rows = list(vec![AnalysisLine {
             title: long.into(),
             description: "会话 · abcdef00  ·  2026-12-02 15:00 至 2026-12-03 12:00".into(),
@@ -2386,7 +2400,7 @@ mod tests {
             enabled: true,
             short_id: "12ab34c1".into(),
         }]);
-        data.analysis.page = "第 1 / 1 页 · 1 项".into();
+        data.analysis.page = "1 项".into();
         app.set_data(data);
         capture("directory-sessions");
         click(422., 275.);
@@ -2572,7 +2586,7 @@ mod tests {
         });
         let saved = Rc::new(Cell::new(false));
         let saved_on_submit = Rc::clone(&saved);
-        overview.on_save_settings(move |_, _, _| saved_on_submit.set(true));
+        overview.on_save_settings(move |_, _, _, _| saved_on_submit.set(true));
 
         let click = |x, y| {
             let position = LogicalPosition::new(x, y);

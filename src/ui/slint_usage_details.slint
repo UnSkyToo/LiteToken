@@ -1,5 +1,6 @@
+import { Strings } from "strings.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Appearance, CloseIcon, DesktopStyle, Label, Panel, Region, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Appearance, CloseIcon, DesktopStyle, Label, Panel, Region, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget } from "slint_dashboard.slint";
 import { ChevronGlyph } from "slint_icons.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
@@ -61,7 +62,7 @@ component DetailLine inherits HorizontalLayout {
     padding-left: 10px; padding-right: 10px;
     spacing: root.stacked ? 6px : 10px;
     if root.heading : SortHeading {
-        text: "时间"; width: 80px; align-left: true; selected: root.sort == 0;
+        text: Strings.time; width: 80px; align-left: true; selected: root.sort == 0;
         available: root.available; activate => { root.sort-by(0); }
     }
     if !root.heading : VerticalLayout {
@@ -72,13 +73,15 @@ component DetailLine inherits HorizontalLayout {
     if !root.combined : Label {
         width: 100px; font-size: root.heading ? 12px : 13px;
         color: root.heading ? Appearance.muted : Appearance.ink;
-        text: root.heading ? "工具" : root.record.tool;
+        text: root.heading ? Strings.tool : root.record.tool;
     }
     VerticalLayout {
         horizontal-stretch: 1; alignment: center;
         Label {
             height: 20px;
-            text: root.heading ? (root.combined ? "模型 · 工具" : "模型") + (root.has-sessions ? " · 会话" : "") : root.record.model;
+            text: root.heading ? DisplayText.pair(
+                    root.combined ? DisplayText.pair(Strings.model, Strings.tool) : Strings.model,
+                    root.has-sessions ? Strings.session : "") : root.record.model;
             color: root.heading ? Appearance.muted : Appearance.ink;
             font-size: root.heading ? 12px : 13px; font-weight: root.heading ? 400 : 600;
         }
@@ -89,7 +92,7 @@ component DetailLine inherits HorizontalLayout {
         }
     }
     if root.heading : SortHeading {
-        width: 76px; text: "总 Token"; selected: root.sort == 2;
+        width: 76px; text: Appearance.english ? Strings.tokens : Strings.total-tokens; selected: root.sort == 2;
         available: root.available; activate => { root.sort-by(2); }
     }
     if !root.heading : NumberCell {
@@ -98,23 +101,23 @@ component DetailLine inherits HorizontalLayout {
     }
     CountPair {
         heading: root.heading; stacked: root.stacked;
-        first: root.heading ? "新增输入" : root.record.input;
-        second: root.heading ? "输出" : root.record.output;
+        first: root.heading ? Strings.fresh-input : root.record.input;
+        second: root.heading ? Strings.output : root.record.output;
     }
     CountPair {
         heading: root.heading; stacked: root.stacked;
-        first: root.heading ? "缓存读取" : root.record.cache-read;
-        second: root.heading ? "缓存写入" : root.record.cache-write;
+        first: root.heading ? Strings.cache-read : root.record.cache-read;
+        second: root.heading ? Strings.cache-write : root.record.cache-write;
     }
     if root.heading : SortHeading {
-        width: root.stacked ? 86px : 106px; text: "费用 · USD"; selected: root.sort == 1;
+        width: root.stacked ? 86px : 106px; text: DisplayText.cost-usd; selected: root.sort == 1;
         available: root.available; activate => { root.sort-by(1); }
     }
     if !root.heading : VerticalLayout {
         width: root.stacked ? 86px : 106px; alignment: center;
         NumberCell {
             height: 18px; text: root.record.cost; strong: true;
-            color: root.record.cost == "未计价" ? Appearance.warning : root.sort == 1 ? Appearance.ink : Appearance.muted;
+            color: root.record.cost == Strings.unpriced ? Appearance.warning : root.sort == 1 ? Appearance.ink : Appearance.muted;
         }
         if root.record.cost-source != "" : Caption {
             height: 16px; horizontal-alignment: right; font-size: 11px; text: root.record.cost-source;
@@ -139,9 +142,9 @@ component FilterSummary inherits Panel {
         padding: 16px; spacing: 7px;
         HorizontalLayout {
             height: 28px;
-            Label { text: "筛选汇总"; font-weight: 600; font-size: DesktopStyle.heading; }
-            Caption { text: "   ·   全部匹配记录"; horizontal-stretch: 1; }
-            CloseIcon { width: 28px; accessible-label: "关闭筛选汇总"; pressed(keyboard) => { root.dismiss(keyboard); } }
+            Label { text: Strings.filter-summary; font-weight: 600; font-size: DesktopStyle.heading; }
+            Caption { text: Strings.all-matching; horizontal-stretch: 1; }
+            CloseIcon { width: 28px; accessible-label: Strings.close-summary; pressed(keyboard) => { root.dismiss(keyboard); } }
         }
         Caption { text: root.scope; wrap: char-wrap; height: min(60px, self.preferred-height); }
         Rule {}
@@ -150,10 +153,10 @@ component FilterSummary inherits Panel {
         VerticalLayout {
             spacing: 3px;
             for entry in [
-                {title: root.summary.partial ? "已计价小计 · USD" : "预估费用 · USD", amount: root.summary.cost},
-                {title: "总记录数", amount: root.summary.records},
-                {title: root.summary.incomplete ? "已知 Token" : "总 Token", amount: root.summary.tokens},
-                {title: "缓存命中率", amount: root.summary.rate}
+                {title: root.summary.partial ? Strings.subtotal-usd : Strings.est-cost, amount: root.summary.cost},
+                {title: Strings.total-records, amount: root.summary.records},
+                {title: root.summary.incomplete ? Strings.known-tokens : Strings.total-tokens, amount: root.summary.tokens},
+                {title: Strings.cache-rate, amount: root.summary.rate}
             ] : HorizontalLayout {
                 height: 28px; spacing: 8px;
                 Caption { text: entry.title; font-size: 13px; }
@@ -166,11 +169,11 @@ component FilterSummary inherits Panel {
             if !root.ready : HorizontalLayout {
                 height: 47px;
                 Caption {
-                    text: root.summary.failed ? "汇总读取失败" : "正在统计全部匹配记录…";
+                    text: root.summary.failed ? Strings.load-failed-for(Strings.filter-summary) : Strings.summary-loading;
                     horizontal-stretch: 1; color: root.summary.failed ? Appearance.warning : Appearance.muted;
                 }
                 if root.summary.failed : ActionButton {
-                    text: "重试"; width: 64px; height: 32px; cross-axis-self-alignment: center;
+                    text: Strings.retry; accessible-description: Strings.load-failed-for(Strings.filter-summary); width: 64px; height: 32px; cross-axis-self-alignment: center;
                     activate => { root.retry(); }
                 }
             }
@@ -185,7 +188,7 @@ component FilterSummary inherits Panel {
                     Caption { text: root.summary.sample-note; horizontal-alignment: right; }
                 }
                 if root.summary.incomplete : Caption {
-                    text: "部分记录计数不完整，Token 仅合计已知数量。";
+                    text: Strings.incomplete-counts;
                     height: 18px; color: Appearance.warning;
                 }
             }
@@ -238,7 +241,8 @@ export component UsageDetailsPanel inherits Rectangle {
             HorizontalLayout {
                 height: 32px; spacing: root.width < 810px ? 8px : 12px;
                 if root.from-composition : ActionButton {
-                    text: "‹  返回构成"; width: 94px;
+                    text: "‹  " + DisplayText.back-caption(Strings.breakdown); width: 94px;
+                    accessible-label: Strings.back-to(Strings.breakdown);
                     activate => { root.back(); }
                 }
                 Region {
@@ -250,14 +254,14 @@ export component UsageDetailsPanel inherits Rectangle {
                     }
                 }
                 if root.data.has-period : ActionButton {
-                    text: "清除时段"; width: 78px; quiet: true;
+                    text: Strings.clear-interval; width: 78px; quiet: true;
                     available: !root.report-pending;
                     activate => { root.clear-period(); }
                 }
                 Caption { text: root.data.filters; horizontal-stretch: 1; }
                 OptionCheck {
                     width: 158px;
-                    text: "只看未计价" + (root.data.unpriced-count == "" ? "" : " (" + root.data.unpriced-count + ")");
+                    text: Strings.only-unpriced + (root.data.unpriced-count == "" ? "" : " (" + root.data.unpriced-count + ")");
                     checked: root.data.unpriced-only;
                     available: !root.report-pending;
                     toggled(on) => { root.filter-unpriced(on); }
@@ -286,9 +290,9 @@ export component UsageDetailsPanel inherits Rectangle {
                             height: rows.visible-width < 950px ? 52px : 46px;
                             available: !root.loading && !root.data.failed;
                             background: self.down ? Appearance.selection : self.hovered ? SurfaceColors.hover : transparent;
-                            accessible-label: "查看单条费用 · " + item.time + " · " + item.model;
+                            accessible-label: Strings.record-cost-label + item.time + " · " + item.model;
                             accessible-description: item.date + " · " + item.tool + (item.session == "" ? "" : " · " + item.session)
-                                + " · " + item.total + " Token · " + item.cost + " " + item.cost-source;
+                                + " · " + item.total + " " + Strings.tokens + " · " + item.cost + " " + item.cost-source;
                             activate => { root.open-record(index); }
                             changed focused => {
                                 if self.focused {
@@ -302,15 +306,17 @@ export component UsageDetailsPanel inherits Rectangle {
                     if root.data.rows.length == 0 : StatusPane {
                         width: rows.visible-width; height: rows.visible-height;
                         on-region: true; working: root.loading; warning: !root.loading && root.data.failed;
-                        title: root.loading ? (root.data.notice != "" ? root.data.notice : "正在读取用量明细…") :
-                            root.data.failed ? "无法读取用量明细" :
-                            root.data.unpriced-only ? "此范围内没有未计价记录" : "当前范围暂无明细";
-                        detail: root.loading ? "" : root.data.failed ? "请在下方重新加载明细。" :
-                            root.data.unpriced-only || root.data.has-period ? "" : "可在概览中调整日期、工具或模型。";
-                        action: root.loading || root.data.failed ? "" : root.data.unpriced-only ?
-                            "显示全部计价状态" : root.data.has-period ? "清除时段" : "";
+                        title-context: root.loading && root.data.notice == "" ? Strings.details : "";
+                        title: root.loading ? (root.data.notice != "" ? root.data.notice : Strings.reading) :
+                            root.data.failed ? Strings.load-failed-for(Strings.details) :
+                            root.data.unpriced-only ? Strings.no-unpriced : Strings.empty-range;
+                        detail: root.loading || root.data.failed || root.data.unpriced-only || root.data.has-period
+                            ? "" : Strings.adjust-scope;
+                        action: root.loading ? "" : root.data.failed ? Strings.retry :
+                            root.data.unpriced-only ? Strings.all-prices : root.data.has-period ? Strings.clear-interval : "";
                         activate => {
-                            if root.data.unpriced-only { root.filter-unpriced(false); }
+                            if root.data.failed { root.retry(); }
+                            else if root.data.unpriced-only { root.filter-unpriced(false); }
                             else if root.data.has-period { root.clear-period(); }
                         }
                     }
@@ -318,25 +324,27 @@ export component UsageDetailsPanel inherits Rectangle {
             }
             Rectangle {
                 height: 32px;
-                if root.data.failed && !root.loading : HorizontalLayout {
-                    Caption { color: Appearance.warning; horizontal-stretch: 1; text: root.data.rows.length > 0 ? "更新失败，当前显示上次结果。" : ""; }
-                    ActionButton { text: "重新加载明细"; width: 118px; activate => { root.retry(); } }
+                if root.data.failed && !root.loading && root.data.rows.length > 0 : HorizontalLayout {
+                    Caption { color: Appearance.warning; horizontal-stretch: 1; text: Strings.read-stale; }
+                    ActionButton { text: Strings.retry; width: 90px; accessible-description: Strings.load-failed-for(Strings.details); activate => { root.retry(); } }
                 }
                 HorizontalLayout {
                     // Keep the footer slot, but show the page and its actions together.
                     visible: root.loading ? root.data.rows.length > 0 : !root.data.failed;
                     spacing: 10px;
                     Caption {
-                        width: 146px;
-                        text: root.data.page + "  ·  本页 " + root.data.rows.length + " 条";
+                        width: Appearance.english ? 162px : 146px;
+                        private property <string> count: Strings.row-count("" + root.data.rows.length);
+                        text: root.data.can-previous || root.data.can-next
+                            ? root.data.page + "  ·  " + self.count : Strings.this-page(self.count);
                     }
                     summary-link := PressTarget {
                         width: 92px; available: !root.loading && !root.data.failed;
-                        accessible-label: "筛选汇总"; accessible-description: "查看全部匹配记录的合计";
+                        accessible-label: Strings.filter-summary; accessible-description: Strings.totals-hint;
                         accessible-expandable: true; accessible-expanded: root.summary-open;
                         activate => { root.show-summary(!root.summary-open); }
                         Label {
-                            x: 10px; text: "筛选汇总"; font-size: 12px; font-weight: 500;
+                            x: 10px; text: Strings.filter-summary; font-size: 12px; font-weight: 500;
                             color: summary-link.available ? Appearance.accent : Appearance.muted;
                         }
                         ChevronGlyph {
@@ -346,8 +354,8 @@ export component UsageDetailsPanel inherits Rectangle {
                         }
                     }
                     Pager {
-                        horizontal-stretch: 1; context: "明细";
-                        notice: root.loading ? "正在更新…" : root.data.notice;
+                        horizontal-stretch: 1; context: Strings.details;
+                        notice: root.loading ? Strings.updating + "…" : root.data.notice;
                         can-previous: root.data.can-previous; can-next: root.data.can-next; busy: root.loading;
                         step(direction) => { root.page-step(direction); }
                     }
@@ -359,7 +367,7 @@ export component UsageDetailsPanel inherits Rectangle {
             FilterSummary {
                 x: 0px; y: parent.height - self.height - 40px;
                 width: min(parent.width, 442px); summary: root.data.summary;
-                scope: root.data.scope + (root.data.unpriced-only ? " · 只看未计价" : "") + " · " + root.data.filters;
+                scope: root.data.scope + (root.data.unpriced-only ? " · " + Strings.only-unpriced : "") + " · " + root.data.filters;
                 dismiss(keyboard) => { root.close-summary(keyboard); }
                 retry => { root.show-summary(true); }
             }
@@ -384,19 +392,19 @@ component RecordFeeLine inherits HorizontalLayout {
         text: root.part.label; horizontal-stretch: 1; font-size: root.heading ? 12px : 13px;
         color: root.heading ? Appearance.muted : Appearance.ink;
     }
-    NumberCell { text: root.part.count; heading: root.heading; width: 117px; }
-    NumberCell { text: root.part.rate; heading: root.heading; width: 114px; }
-    NumberCell { text: root.part.subtotal; heading: root.heading; width: 160px; strong: !root.heading; }
+    NumberCell { text: root.part.count; heading: root.heading; width: 106px; }
+    NumberCell { text: root.part.rate; heading: root.heading; width: 158px; }
+    NumberCell { text: root.part.subtotal; heading: root.heading; width: 137px; strong: !root.heading; }
 }
 
 export component RecordFeePanel inherits Sheet {
     in property <RecordFeeView> data;
-    title: "单条费用"; subtitle: root.data.context;
+    title: Strings.record-cost; subtitle: root.data.context;
     height: 214px + (root.data.session == "" ? 0px : 50px)
         + (root.data.parts.length > 0 ? 40px + root.data.parts.length * 32px : 0px);
     if root.data.session != "" : Label {
         height: 40px; text: root.data.session; wrap: char-wrap;
-        accessible-label: "会话 · " + root.data.session;
+        accessible-label: Strings.session + " · " + root.data.session;
         color: Appearance.ink; font-size: 14px; font-weight: 600;
     }
     Label {
@@ -409,7 +417,7 @@ export component RecordFeePanel inherits Sheet {
             padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
             Label {
                 text: root.data.total; height: 30px; font-size: 22px; font-weight: 600;
-                color: root.data.total == "未计价" ? Appearance.warning : Appearance.ink;
+                color: root.data.total == Strings.unpriced ? Appearance.warning : Appearance.ink;
             }
             Caption { height: 19px; text: root.data.note; }
         }
@@ -419,7 +427,7 @@ export component RecordFeePanel inherits Sheet {
             height: 30px;
             RecordFeeLine {
                 heading: true;
-                part: { label: "计费分项", count: "Token", rate: "USD / 百万 Token", subtotal: "小计 · USD" };
+                part: { label: Strings.line-items, count: Strings.tokens, rate: Strings.rates-usd, subtotal: Strings.subtotal };
             }
         }
         for line in root.data.parts : RecordFeeLine { part: line; }

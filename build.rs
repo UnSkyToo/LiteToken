@@ -3,6 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "locales/build.rs"]
+mod locales;
+
 // Slint can embed the PNG frames from the Windows icon without a runtime ICO decoder.
 fn prepare_ui_icons(output: &Path) {
     let ico = fs::read("assets/LiteToken.ico").expect("Could not read LiteToken.ico");
@@ -26,6 +29,8 @@ fn prepare_ui_icons(output: &Path) {
 }
 
 fn main() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
+    locales::compile(&output);
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/LiteToken.rc");
     println!("cargo:rerun-if-changed=assets/LiteToken.ico");
@@ -33,7 +38,6 @@ fn main() {
         return;
     }
 
-    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
     prepare_ui_icons(&output);
     slint_build::compile_with_config(
         "src/ui/overview.slint",

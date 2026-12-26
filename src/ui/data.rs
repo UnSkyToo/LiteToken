@@ -2,12 +2,13 @@
 //! dispatch a report completion while the user is choosing a destination.
 use super::{
     Ui,
-    slint_main::{self, DataView},
+    slint_main::{self, DataAction, DataView},
     usage_details::period_text,
     with_ui,
 };
 use crate::app::DataJob;
 use crate::domain::{Query, ReportVersion, UsageOptions, app_label};
+use litetoken::i18n::t;
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -33,23 +34,23 @@ fn wide(value: &str) -> Vec<u16> {
 fn picker(owner: HWND, export: bool, open: bool) -> Result<Option<PathBuf>, String> {
     let extension = if export { "csv" } else { "sqlite3" };
     let filter = wide(if export {
-        "CSV 表格 (*.csv)\0*.csv\0"
+        t::csv_filter()
     } else {
-        "LiteToken 用量备份 (*.sqlite3)\0*.sqlite3\0"
+        t::backup_filter()
     });
     let title = wide(if open {
-        "选择要恢复的本地备份"
+        t::select_restore()
     } else if export {
-        "导出当前筛选到新文件"
+        t::export_to()
     } else {
-        "创建用量备份"
+        t::backup_database()
     });
     let default_extension = wide(extension);
     let mut name = vec![0u16; 32768];
     if !open {
         let suggestion = wide(&format!(
             "LiteToken-{}-{}.{}",
-            if export { "用量" } else { "备份" },
+            if export { t::usage() } else { t::backup() },
             chrono::Local::now().format("%Y%m%d-%H%M%S"),
             extension
         ));
@@ -84,10 +85,10 @@ fn picker(owner: HWND, export: bool, open: bool) -> Result<Option<PathBuf>, Stri
         return if unsafe { CommDlgExtendedError() } == 0 {
             Ok(None)
         } else {
-            Err("无法打开文件选择窗口。".into())
+            Err(t::picker_failed().into())
         };
     }
-    let len = name.iter().position(|&c| c == 0).ok_or("文件名过长。")?;
+    let len = name.iter().position(|&c| c == 0).ok_or(t::long_name())?;
     let file = PathBuf::from(OsString::from_wide(&name[..len]));
     if !file.is_absolute()
         || file
@@ -97,7 +98,7 @@ fn picker(owner: HWND, export: bool, open: bool) -> Result<Option<PathBuf>, Stri
             .extension()
             .is_none_or(|ext| !ext.eq_ignore_ascii_case(extension))
     {
-        return Err(format!("请选择 .{extension} 文件。"));
+        return Err(t::extension(extension));
     }
     Ok(Some(file))
 }
@@ -115,16 +116,22 @@ fn export_query(ui: &Ui, details: bool) -> Option<(Query, ReportVersion, Option<
     }
 }
 
+// Scope is defined by actual filters, never by possibly identical display names.
+// CSV details always use time order, independently of the visible table sort.
+fn same_scope(summary: &Query, details: &Query, options: UsageOptions) -> bool {
+    summary == details && !options.unpriced_only && options.local_hour.is_none()
+}
+
 pub(super) fn view(ui: &Ui) -> DataView {
     let scope = |query: &Query, hour: Option<u32>| {
         format!(
             "{} · {} · {}",
             period_text((query.start, query.end), hour),
-            query.source.as_deref().map_or("全部工具", app_label),
+            query.source.as_deref().map_or(t::all_tools(), app_label),
             query
                 .model
                 .as_deref()
-                .map_or("全部模型", super::view::model_name)
+                .map_or(t::all_models(), super::view::model_name)
         )
     };
     let summary = export_query(ui, false);
@@ -135,6 +142,11 @@ pub(super) fn view(ui: &Ui) -> DataView {
         busy: ui.data.active,
         report_failed: ui.main.surface.failed(),
         details_failed: ui.main.usage_details.export_failed(),
+        shared_scope: summary.as_ref().zip(details.as_ref()).is_some_and(
+            |((a, av, _), (b, bv, options))| {
+                av == bv && same_scope(a, b, options.unwrap_or_default())
+            },
+        ),
         export_notice: ui.data.export,
         summary: summary
             .as_ref()
@@ -147,7 +159,8 @@ pub(super) fn view(ui: &Ui) -> DataView {
                 let options = options.unwrap_or_default();
                 let mut s = scope(q, options.local_hour);
                 if options.unpriced_only {
-                    s.push_str(" · 只看未计价");
+                    s.push_str(" · ");
+                    s.push_str(t::only_unpriced());
                 }
                 s
             })
@@ -164,19 +177,19 @@ pub(super) fn view(ui: &Ui) -> DataView {
     view
 }
 
-pub(super) fn action(kind: i32) {
+pub(super) fn action(kind: DataAction) {
     let Some((owner, dir, export)) = with_ui(|ui| {
         (
             ui.main.surface.hwnd,
             ui.backend.data_directory().to_owned(),
-            export_query(ui, kind == 2),
+            export_query(ui, kind == DataAction::ExportDetails),
         )
     }) else {
         return;
     };
     let prepare = || -> Result<Option<DataJob>, String> {
         match kind {
-            0 => {
+            DataAction::OpenFolder => {
                 let path = dir.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
                 // SAFETY: only open the application's own directory. No shell
                 // command or argument string is formed from user input.
@@ -192,19 +205,19 @@ pub(super) fn action(kind: i32) {
                 } as isize
                     <= 32
                 {
-                    return Err("系统无法打开数据目录。".into());
+                    return Err(t::open_failed().into());
                 }
                 Ok(None)
             }
-            1 | 2 => {
-                let (query, version, options) = export.ok_or("请等待当前报表加载完成。")?;
+            DataAction::ExportSummary | DataAction::ExportDetails => {
+                let (query, version, options) = export.ok_or(t::wait_report())?;
                 let Some(destination) = picker(owner, true, false)? else {
                     return Ok(None);
                 };
-                if with_ui(|ui| export_query(ui, kind == 2))
+                if with_ui(|ui| export_query(ui, kind == DataAction::ExportDetails))
                     != Some(Some((query.clone(), version, options)))
                 {
-                    return Err("报表已变化，请重新导出。".into());
+                    return Err(t::export_stale().into());
                 }
                 Ok(Some(DataJob::Export {
                     destination,
@@ -213,32 +226,30 @@ pub(super) fn action(kind: i32) {
                     options,
                 }))
             }
-            3 => Ok(picker(owner, false, false)?.map(DataJob::Backup)),
-            4 => {
+            DataAction::Backup => Ok(picker(owner, false, false)?.map(DataJob::Backup)),
+            DataAction::Restore => {
                 let Some(file) = picker(owner, false, true)? else {
                     return Ok(None);
                 };
-                let message = wide(&format!(
-                    "恢复以下备份？\n\n{}\n\n下次启动时将替换用量库，原库会另存备份。当前设置与日志不会改变。请仅选择可信备份。",
-                    file.display()
-                ));
+                let message = wide(&t::restore_question(file.display()));
                 let accepted = unsafe {
                     MessageBoxW(
                         owner,
                         message.as_ptr(),
-                        wide("确认恢复").as_ptr(),
+                        wide(t::confirm_restore()).as_ptr(),
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                     )
                 };
                 Ok((accepted == IDYES).then_some(DataJob::Restore(file)))
             }
-            5 => Ok(Some(DataJob::CancelRestore)),
-            _ => Err("未知的数据操作。".into()),
+            DataAction::CancelRestore => Ok(Some(DataJob::CancelRestore)),
         }
     };
     let result = prepare();
     if !matches!(&result, Ok(None)) {
-        with_ui(|ui| ui.data.export = matches!(kind, 1 | 2));
+        with_ui(|ui| {
+            ui.data.export = matches!(kind, DataAction::ExportSummary | DataAction::ExportDetails)
+        });
     }
     with_ui(move |ui| match result {
         Ok(None) => (),
@@ -252,4 +263,34 @@ pub(super) fn action(kind: i32) {
         Err(message) => ui.data.notice = Some(Err(message)),
     });
     slint_main::refresh_data();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_scope_checks_filters_and_hours_not_the_table_sort_or_labels() {
+        let summary = Query {
+            source: Some("codex".into()),
+            ..Default::default()
+        };
+        let mut details = summary.clone();
+        let mut options = UsageOptions {
+            sort: crate::domain::UsageSort::Cost,
+            ..Default::default()
+        };
+        assert!(same_scope(&summary, &details, options));
+        options.local_hour = Some(0);
+        assert!(!same_scope(&summary, &details, options));
+        options.local_hour = None;
+        options.unpriced_only = true;
+        assert!(!same_scope(&summary, &details, options));
+        options.unpriced_only = false;
+        details.start = chrono::NaiveDate::from_ymd_opt(2026, 12, 25);
+        assert!(!same_scope(&summary, &details, options));
+        details.start = None;
+        details.model = Some(String::new());
+        assert!(!same_scope(&summary, &details, options));
+    }
 }

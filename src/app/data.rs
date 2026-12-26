@@ -1,6 +1,7 @@
 //! User-initiated file operations run separately from both report and import work.
 use super::{Backend, DATABASE_NAME, Update};
 use crate::domain::{Query, ReportVersion, UsageOptions};
+use crate::i18n::t;
 use crate::store::{backup, export};
 use std::{
     path::{Path, PathBuf},
@@ -36,8 +37,8 @@ impl Files {
         // connections, readers or sync workers have been started at this point.
         let restore = backup::pending(&db).then(|| {
             backup::apply_pending(&db).map(|original| match original {
-                Some(path) => format!("恢复完成。原库已保存在 {}", path.display()),
-                None => "用量库已恢复。".to_owned(),
+                Some(path) => t::restore_original(path.display()),
+                None => t::restored().to_owned(),
             })
         });
         Self {
@@ -92,26 +93,29 @@ impl Backend {
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
         {
-            return Err("正在处理另一项数据操作，请稍后再试。".into());
+            return Err(t::job_busy().into());
         }
         if let DataJob::ReviewDirectory { version, review } = job {
             return self.requests.review(version, review);
         }
         let db = self.data.directory.join(DATABASE_NAME);
         let updates = self.preferences.updates.clone();
+        let language = self.language();
         self.data.active = Some(
             thread::Builder::new()
                 .name("litetoken-files".to_owned())
                 .spawn(move || {
+                    language.activate();
                     let result = match job {
                         DataJob::ReviewDirectory { .. } => unreachable!(),
-                        DataJob::Backup(path) => backup::create(&db, &path)
-                            .map(|()| format!("备份已保存至 {}", path.display())),
-                        DataJob::Restore(path) => backup::stage_restore(&db, &path).map(|()| {
-                            "备份已验证。请从托盘退出后重新启动，恢复将在启动时完成。".into()
-                        }),
+                        DataJob::Backup(path) => {
+                            backup::create(&db, &path).map(|()| t::backup_saved(path.display()))
+                        }
+                        DataJob::Restore(path) => {
+                            backup::stage_restore(&db, &path).map(|()| t::restore_ready().into())
+                        }
                         DataJob::CancelRestore => {
-                            backup::cancel(&db).map(|()| "已取消恢复，当前用量库保持不变。".into())
+                            backup::cancel(&db).map(|()| t::restore_cancelled().into())
                         }
                         DataJob::Export {
                             destination,
@@ -119,11 +123,11 @@ impl Backend {
                             version,
                             options,
                         } => export::csv_with_options(&db, &destination, &query, version, options)
-                            .map(|rows| format!("已导出 {rows} 行至 {}", destination.display())),
+                            .map(|rows| t::exported(rows, destination.display())),
                     };
                     updates.publish(Update::DataFinished(result));
                 })
-                .map_err(|_| "无法启动数据处理线程。".to_owned())?,
+                .map_err(|_| t::job_error().to_owned())?,
         );
         Ok(())
     }

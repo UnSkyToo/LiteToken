@@ -1,6 +1,5 @@
-use std::fmt::Write;
-
 use chrono::{Local, TimeZone};
+use litetoken::i18n::t;
 
 use crate::app::{SourceSync, SyncStatus};
 use crate::domain::{Source, SourceCoverages};
@@ -75,64 +74,83 @@ pub(super) fn request(ui: &mut Ui, dates: DateBounds) {
         .request_coverage(details.request_id, details.dates.0, details.dates.1);
 }
 
+fn check_counts(recent: &SourceSync) -> String {
+    let mut counts = t::files_checked(recent.files);
+    if recent.compressed_files > 0 {
+        counts.push_str(&t::compressed_files(recent.compressed_files));
+    }
+    for message in [
+        (recent.skipped > 0).then(|| t::sync_skipped(recent.skipped)),
+        (recent.io_errors > 0).then(|| t::read_errors(recent.io_errors)),
+        (recent.conflicts > 0).then(|| t::source_conflicts(recent.conflicts)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        counts.push_str(" · ");
+        counts.push_str(&message);
+    }
+    counts
+}
+
+fn duplicate_check(recent: &SourceSync) -> bool {
+    recent.found
+        && recent.files > 0
+        && !has_warning(recent)
+        && recent.last_success_at == Some(recent.checked_at)
+}
+
 pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     let details = ui.sync_details.as_ref()?;
     let source = *Source::ALL.get(index)?;
     let (configured, recent) = ui.backend.source_sync(source);
     let scope = date_text(details.dates);
-    let scope = match ui.sync {
-        SyncStatus::Failed => format!("主窗口日期 · {scope}    同步失败，显示上次检查结果"),
-        SyncStatus::IncompatibleDatabase => format!("主窗口日期 · {scope}    数据库格式不兼容"),
-        SyncStatus::ConfigError => format!("主窗口日期 · {scope}    配置读取失败"),
-        _ if ui.sync.busy() => format!("主窗口日期 · {scope}    正在同步，显示已入库用量"),
-        _ => format!("主窗口日期 · {scope}"),
-    };
-    let mut counts = String::new();
-    if let Some(recent) = &recent {
-        let _ = write!(counts, "检查 {} 个文件", recent.files);
-        if recent.compressed_files > 0 {
-            let _ = write!(counts, "（{} 个压缩）", recent.compressed_files);
-        }
-        let _ = write!(
-            counts,
-            " · 跳过 {} 条 · 读取异常 {}",
-            recent.skipped, recent.io_errors,
-        );
-        if recent.conflicts != 0 {
-            let _ = write!(counts, " · 冲突 {} 条", recent.conflicts);
-        }
+    // Errors and recovery instructions already appear in the global summary.
+    let mut scope = t::scope_dates(scope);
+    if ui.sync.busy() {
+        scope.push_str(" · ");
+        scope.push_str(t::sync_imported());
     }
+    let counts = recent.as_ref().map(check_counts).unwrap_or_default();
     let (coverage, date_hint) = match &details.coverage {
-        Coverage::Loading => ("正在查询…".into(), ""),
+        Coverage::Loading => (t::reading().into(), ""),
         Coverage::Ready(entries) => {
             let source_coverage = entries[index];
             if let Some((first, last)) = source_coverage.dates {
                 let hint = if details.dates.0.is_none() && details.dates.1.is_none() {
                     ""
                 } else if source_coverage.in_range {
-                    "所选日期范围内有记录"
+                    t::range_has_usage()
                 } else {
-                    "所选日期范围内暂无记录"
+                    t::empty_range()
                 };
                 (date_text((Some(first), Some(last))), hint)
             } else {
-                ("暂无已入库记录".into(), "")
+                (t::not_imported().into(), "")
             }
         }
-        Coverage::Unavailable => ("无法读取本地用量数据库。".into(), ""),
+        Coverage::Unavailable => (t::database_error().into(), ""),
     };
     let paths = match &recent {
         Some(stats) if !stats.paths.is_empty() => stats.paths.join("\n"),
-        Some(_) => "未解析到检查路径".into(),
-        None if configured.is_empty() => "自动查找".into(),
+        Some(_) => t::paths_unknown().into(),
+        None if configured.is_empty() => t::auto_detect().into(),
         None => configured,
     };
     Some(DetailsText {
         scope,
-        status: recent.as_ref().map_or("尚无同步检查结果", check_status),
+        status: recent.as_ref().map_or(t::never_checked(), check_status),
         warning: recent.as_ref().is_some_and(has_warning),
         counts,
-        checked: display_time(recent.as_ref().map(|stats| stats.checked_at)),
+        checked: if !matches!(
+            ui.sync,
+            SyncStatus::Failed | SyncStatus::IncompatibleDatabase | SyncStatus::ConfigError
+        ) && recent.as_ref().is_some_and(duplicate_check)
+        {
+            String::new()
+        } else {
+            display_time(recent.as_ref().map(|stats| stats.checked_at))
+        },
         last_success: display_time(recent.as_ref().and_then(|stats| stats.last_success_at)),
         coverage,
         date_hint,
@@ -142,31 +160,31 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
 
 fn check_status(recent: &SourceSync) -> &'static str {
     if recent.io_errors != 0 {
-        "读取有异常"
+        t::logs_error()
     } else if recent.conflicts != 0 {
-        "来源记录有冲突"
+        t::conflicts()
     } else if !recent.found {
-        "路径未找到"
+        t::path_missing()
     } else if recent.files == 0 {
-        "路径中没有可用日志"
+        t::no_logs()
     } else if recent.skipped != 0 {
-        "部分记录已跳过"
+        t::some_skipped()
     } else {
-        "检查完成"
+        t::checked()
     }
 }
 
 pub(super) fn receipt(receipt: Option<crate::app::SyncReceipt>) -> String {
     let Some(r) = receipt else {
-        return "暂无".into();
+        return t::none_yet().into();
     };
     let Some(at) = Local.timestamp_opt(r.completed_at, 0).single() else {
-        return "暂无".into();
+        return t::none_yet().into();
     };
     let elapsed = if r.elapsed_ms < 1000 {
-        format!("{} 毫秒", r.elapsed_ms)
+        t::millis(r.elapsed_ms)
     } else {
-        format!("{:.1} 秒", r.elapsed_ms as f64 / 1000.0)
+        t::seconds(format_args!("{:.1}", r.elapsed_ms as f64 / 1000.0))
     };
     format!("{} · {elapsed}", at.format("%m-%d %H:%M"))
 }
@@ -175,7 +193,7 @@ pub(super) fn next_full(history: crate::app::SyncHistory) -> String {
     let now = Local::now().timestamp();
     match history.next_full() {
         Some(at) if at > now && at <= now + 86400 => display_time(Some(at)),
-        _ => "待校验".into(),
+        _ => t::due().into(),
     }
 }
 
@@ -183,7 +201,7 @@ fn display_time(timestamp: Option<i64>) -> String {
     timestamp
         .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
         .map_or_else(
-            || "暂无".into(),
+            || t::none_yet().into(),
             |time| time.format("%Y-%m-%d %H:%M:%S").to_string(),
         )
 }
@@ -191,6 +209,43 @@ fn display_time(timestamp: Option<i64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_identical_clean_check_is_redundant() {
+        let mut row = SourceSync {
+            paths: vec![],
+            checked_at: 42,
+            last_success_at: Some(42),
+            found: true,
+            files: 267,
+            compressed_files: 85,
+            skipped: 0,
+            io_errors: 0,
+            conflicts: 0,
+        };
+        assert!(duplicate_check(&row));
+        assert_eq!(check_counts(&row), "检查 267 个文件（85 个压缩）");
+        row.last_success_at = None;
+        assert!(!duplicate_check(&row));
+        row.last_success_at = Some(41);
+        assert!(!duplicate_check(&row));
+        row.last_success_at = Some(42);
+        row.skipped = 2;
+        assert!(!duplicate_check(&row));
+        assert_eq!(
+            check_counts(&row),
+            "检查 267 个文件（85 个压缩） · 跳过 2 条"
+        );
+        row.io_errors = 3;
+        row.conflicts = 4;
+        assert_eq!(
+            check_counts(&row),
+            "检查 267 个文件（85 个压缩） · 跳过 2 条 · 读取异常 3 项 · 来源冲突 4 条"
+        );
+        row.files = 0;
+        row.found = false;
+        assert!(!duplicate_check(&row));
+    }
 
     #[test]
     fn sync_details_prefer_the_filtered_tool_then_the_first_warning() {

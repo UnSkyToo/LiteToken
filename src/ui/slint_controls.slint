@@ -1,3 +1,4 @@
+import { Strings } from "strings.slint";
 import { Palette } from "std-widgets.slint";
 import { CloseGlyph } from "slint_icons.slint";
 
@@ -9,7 +10,31 @@ struct PaletteColors {
     heat-low: color, heat-mid: color, heat-high: color, heat-peak: color, on-heat-peak: color,
 }
 
+// Compose independent captions and formatted values, never sentence fragments.
+// The language catalog controls word order for actions and compound headings.
+export global DisplayText {
+    pure public function pair(first: string, second: string) -> string {
+        return first == "" ? second : second == "" ? first : first + " · " + second;
+    }
+    pure public function labelled(name: string, value: string) -> string {
+        return value == "" ? "" : name + " " + value;
+    }
+    pure public function back-caption(destination: string) -> string {
+        return Strings.english ? destination : Strings.back-to(destination);
+    }
+    out property <string> cost-usd: DisplayText.pair(Strings.cost, "USD");
+    out property <string> codex-review: DisplayText.labelled("Codex", Strings.review);
+}
+
+// Omit empty clauses without leaving punctuation in the accessible name.
+export global Readout {
+    pure public function join(first: string, second: string) -> string {
+        return first == "" ? second : second == "" ? first : Strings.readout-pair(first, second);
+    }
+}
+
 export global Appearance {
+    in-out property <bool> english <=> Strings.english;
     in property <bool> dark;
     changed dark => { Palette.color-scheme = Appearance.dark ? ColorScheme.dark : ColorScheme.light; }
     in property <int> palette-index;
@@ -172,7 +197,7 @@ export component CloseIcon inherits Rectangle {
     background: pointer.pressed ? Appearance.selection : pointer.has-hover ? Appearance.soft : transparent;
     animate background { duration: 100ms; enabled: Appearance.motion-enabled; }
     accessible-role: button;
-    accessible-label: "关闭";
+    accessible-label: Strings.close;
     accessible-action-default => { root.pressed(true); }
 
     CloseGlyph {

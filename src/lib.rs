@@ -5,6 +5,7 @@ mod collect;
 pub mod diagnostics;
 pub mod domain;
 mod external_db;
+pub mod i18n;
 mod ingestion;
 pub mod pricing;
 pub mod reporting;

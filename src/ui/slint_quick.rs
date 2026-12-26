@@ -1,3 +1,4 @@
+use litetoken::i18n::t;
 use std::cell::Cell;
 use std::mem::size_of_val;
 use std::time::Duration;
@@ -93,14 +94,14 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> Result<(), String> {
         pending.set(None);
         popup
     });
-    let popup = popup.map_err(|error| format!("无法打开 LiteToken 托盘浮窗（{error}）"))?;
-    let data = with_ui(|ui| snapshot(ui)).ok_or_else(|| "无法获取托盘用量。".to_owned())?;
+    let popup = popup.map_err(|error| format!("QuickPanel::new: {error}"))?;
+    let data = with_ui(|ui| snapshot(ui)).ok_or_else(|| "QuickPanel::snapshot".to_owned())?;
     hook_controls(&popup);
     set_data(&popup, data);
     with_ui(|ui| ui.quick_panel = Some(popup.clone_strong()));
     if let Err(error) = popup.show() {
         close();
-        return Err(format!("无法显示 LiteToken 托盘浮窗（{error}）"));
+        return Err(format!("QuickPanel::show: {error}"));
     }
     if !attach_window(&popup, rect) {
         wait_for_window(popup.as_weak(), rect, 20);
@@ -280,9 +281,9 @@ pub(super) fn report_view(quick: &Quick) -> QuickData {
         fill_chart(&mut data, report, quick.displayed_dates());
     } else {
         data.empty = if quick.surface.failed() {
-            "报表读取失败"
+            t::report_failure()
         } else {
-            "正在读取用量…"
+            t::loading_usage()
         }
         .into();
     }

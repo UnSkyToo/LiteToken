@@ -6,6 +6,7 @@ use super::{
     schema,
 };
 use crate::domain::Query;
+use crate::i18n::t;
 use crate::ingestion::file_id;
 use rusqlite::{
     Connection, OpenFlags,
@@ -24,11 +25,11 @@ const JOURNALS: [&str; 3] = ["-wal", "-shm", "-journal"];
 const MARKER: &str = "LiteToken-restore-v1 ";
 
 fn io_error(error: io::Error) -> String {
-    format!("无法读写备份文件，请检查路径、权限和剩余空间。{error}")
+    t::backup_io(error)
 }
 
 fn db_error(error: rusqlite::Error) -> String {
-    format!("无法读取或完整写入用量库，请检查文件、占用情况及剩余空间。{error}")
+    t::db_io(error)
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -45,7 +46,7 @@ fn available(path: &Path) -> Result<(), String> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_error(e)),
-        Ok(_) => Err(format!("文件已存在，无法覆盖 {}", path.display())),
+        Ok(_) => Err(t::exists(path.display())),
     }
 }
 
@@ -76,17 +77,14 @@ fn copy(source: &Connection, dest: &mut Connection) -> Result<(), String> {
     let backup = Backup::new(source, dest).map_err(db_error)?;
     match backup.step(-1).map_err(db_error)? {
         StepResult::Done => Ok(()),
-        _ => Err("用量库正忙，请稍后重试。".into()),
+        _ => Err(t::db_busy().into()),
     }
 }
 
 fn check_format(db: &Connection) -> Result<(), String> {
     schema::require_current(db).map_err(|error| {
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::SchemaChanged) {
-            format!(
-                "备份格式不兼容，请选择 LiteToken 格式 {} 的用量库。",
-                schema::VERSION
-            )
+            t::backup_version(schema::VERSION)
         } else {
             db_error(error)
         }
@@ -104,14 +102,13 @@ fn integrity(db: &Connection) -> Result<(), String> {
             .exists([])
             .map_err(db_error)?
     {
-        return Err("用量库完整性检查失败。".into());
+        return Err(t::integrity_error().into());
     }
     Ok(())
 }
 
 fn validate_schema(db: &Connection) -> Result<(), String> {
-    schema::require_layout(db)
-        .map_err(|_| "文件不是完整的 LiteToken 用量库，表结构、索引或触发器不匹配。".to_owned())
+    schema::require_layout(db).map_err(|_| t::invalid_database().to_owned())
 }
 
 fn validate(db: &Connection) -> Result<(), String> {
@@ -154,7 +151,7 @@ fn validate(db: &Connection) -> Result<(), String> {
         )
         .map_err(db_error)?;
     if invalid {
-        return Err("用量库的事件或同步游标不完整。".into());
+        return Err(t::incomplete_database().into());
     }
     let mut statement = db
         .prepare("SELECT cursor_key,byte_offset,state,guard FROM sync_cursors")
@@ -170,10 +167,10 @@ fn validate(db: &Connection) -> Result<(), String> {
             row.get_ref(0)
                 .map_err(db_error)?
                 .as_str()
-                .map_err(|_| "无效游标")?,
+                .map_err(|_| t::invalid_cursor())?,
             &cursor,
         ) {
-            return Err("备份中的同步游标损坏或版本不匹配。".into());
+            return Err(t::bad_cursor().into());
         }
     }
     validate_attribution(db)?;
@@ -192,7 +189,7 @@ fn validate(db: &Connection) -> Result<(), String> {
             .and_then(|value| value.parse::<u128>().ok())
             .is_none()
         {
-            return Err("用量库中的记录金额无效。".into());
+            return Err(t::invalid_amount().into());
         }
     }
     Ok(())
@@ -202,7 +199,7 @@ fn validate(db: &Connection) -> Result<(), String> {
 // by SQLite foreign keys. A well-formed database can still contain bad links
 // or non-text values in its non-STRICT identifier columns.
 fn validate_attribution(db: &Connection) -> Result<(), String> {
-    const INVALID: &str = "备份中的会话或工作目录标识无效，或缺少对应的用量证据。";
+    let invalid = t::invalid_attribution();
     let mut stmt = db
         .prepare(
             "SELECT session_key,directory_key,
@@ -293,7 +290,7 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
                 .get_ref(column)
                 .map_err(db_error)?
                 .as_str_or_null()
-                .map_err(|_| INVALID)?
+                .map_err(|_| invalid)?
             else {
                 continue;
             };
@@ -305,12 +302,12 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
                         .bytes()
                         .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
             {
-                return Err(INVALID.into());
+                return Err(invalid.into());
             }
             present = true;
         }
         if !present || !row.get::<_, bool>(2).map_err(db_error)? {
-            return Err(INVALID.into());
+            return Err(invalid.into());
         }
     }
     Ok(())
@@ -319,12 +316,12 @@ fn validate_attribution(db: &Connection) -> Result<(), String> {
 // Run the real report and both drill-down queries once during background
 // staging. The startup path verifies the checksum and the same row contracts.
 fn check_restore_reports(reader: &ReportReader) -> Result<(), String> {
-    const INVALID: &str = "备份中的用量报表和归属数据无法核对，请选择其他备份。";
+    let invalid = t::invalid_report();
     let query = Query::default();
     let (version, report) = reader
         .report_interruptible(&query, false, || false)
-        .map_err(|_| INVALID)?
-        .ok_or(INVALID)?;
+        .map_err(|_| invalid)?
+        .ok_or(invalid)?;
     for dimension in [Dimension::Session, Dimension::Directory] {
         let selection = Selection {
             dimension,
@@ -332,10 +329,10 @@ fn check_restore_reports(reader: &ReportReader) -> Result<(), String> {
         };
         let groups = reader
             .analysis(&query, version, &selection, || false)
-            .map_err(|_| INVALID)?
-            .ok_or(INVALID)?;
+            .map_err(|_| invalid)?
+            .ok_or(invalid)?;
         if groups.stale || groups.matched != report.totals {
-            return Err(INVALID.into());
+            return Err(invalid.into());
         }
     }
     Ok(())
@@ -403,7 +400,7 @@ fn prepare_snapshot(
         .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
         .map_err(db_error)?;
     if mode != "delete" {
-        return Err("无法生成独立的备份文件。".into());
+        return Err(t::snapshot_failed().into());
     }
     if purpose == Snapshot::Restore {
         // A matching pricing policy cannot prove cached hours are complete.
@@ -428,7 +425,7 @@ fn directory(path: &Path) -> Result<&Path, String> {
     match path.parent() {
         Some(dir) if dir.as_os_str().is_empty() => Ok(Path::new(".")),
         Some(dir) => Ok(dir),
-        None => Err("请指定完整文件名。".into()),
+        None => Err(t::full_name().into()),
     }
 }
 
@@ -442,7 +439,7 @@ pub fn create(live_db: &Path, destination: &Path) -> Result<(), String> {
     {
         let name = destination
             .file_name()
-            .ok_or("请指定备份文件名。")?
+            .ok_or(t::full_name())?
             .to_string_lossy();
         let reserved = JOURNALS.into_iter().chain([".restore-pending"]).any(|s| {
             sibling(live_db, s)
@@ -450,7 +447,7 @@ pub fn create(live_db: &Path, destination: &Path) -> Result<(), String> {
                 .is_some_and(|n| name.eq_ignore_ascii_case(&n.to_string_lossy()))
         });
         if reserved {
-            return Err("备份名称与用量库的内部文件冲突。".into());
+            return Err(t::reserved_name().into());
         }
     }
     publish(snapshot(live_db, dir, Snapshot::Backup)?, destination)
@@ -465,7 +462,7 @@ fn checksum(path: &Path) -> Result<u64, String> {
     // copy orphaned by interruption between publishing the file and request.
     digest.write(
         file_id(reader.get_ref())
-            .ok_or("无法确认恢复副本文件标识。")?
+            .ok_or(t::restore_file_id())?
             .as_bytes(),
     );
     loop {
@@ -489,10 +486,10 @@ pub fn stage_restore(live_db: &Path, source: &Path) -> Result<(), String> {
     if live_db.try_exists().map_err(io_error)? {
         let identity = |path: &Path| {
             file_id(&File::open(path).map_err(io_error)?)
-                .ok_or_else(|| "无法确认用量库文件标识。".to_owned())
+                .ok_or_else(|| t::database_file_id().to_owned())
         };
         if identity(live_db)? == identity(source)? {
-            return Err("不能选择正在使用的用量库作为恢复来源。".into());
+            return Err(t::restore_live().into());
         }
     }
     let dir = directory(live_db)?;
@@ -524,7 +521,7 @@ fn take_pending(live_db: &Path) -> Result<Option<TempPath>, String> {
     if !request.try_exists().map_err(io_error)? {
         return Ok(None);
     }
-    let invalid = "恢复请求已损坏，请重新选择备份。";
+    let invalid = t::restore_invalid();
     let metadata = request.symlink_metadata().map_err(io_error)?;
     if !metadata.is_file() {
         return Err(invalid.into());
@@ -549,12 +546,12 @@ fn take_pending(live_db: &Path) -> Result<Option<TempPath>, String> {
             .keep()
             .map_err(|e| io_error(e.error))?;
         fs::rename(request, &path).map_err(io_error)?;
-        return Err(format!("{invalid} 原文件保留在 {}", path.display()));
+        return Err(t::restore_kept(invalid, path.display()));
     };
     fs::remove_file(request).map_err(io_error)?;
     let path = staged(live_db, hash);
     if !path.symlink_metadata().map_err(io_error)?.is_file() || checksum(&path)? != hash {
-        return Err("恢复副本已变更，请重新选择备份。".into());
+        return Err(t::restore_changed().into());
     }
     TempPath::try_from_path(path).map(Some).map_err(io_error)
 }

@@ -24,6 +24,7 @@ use crate::app::{
     Backend, ReportTarget as Kind, SettingsError, SyncMode, SyncRun, SyncStatus, Theme, Update,
 };
 use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion};
+use litetoken::i18n::{Language, t};
 
 use icon::AppIcons;
 use slint_main::Metric;
@@ -466,7 +467,7 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
         }
         (ui.is_open(Kind::Main), ui.main.surface.hwnd)
     })
-    .ok_or_else(|| "无法初始化 LiteToken 主窗口。".to_owned())?;
+    .ok_or_else(|| t::load_window().to_owned())?;
     if !open {
         #[cfg(feature = "diagnostics")]
         measurements::opening(Kind::Main);
@@ -800,7 +801,7 @@ fn drain_updates() {
                     }
                     Update::SettingsFinished { request_id, saved } => {
                         if ui.settings_write == SettingsWrite::Saving(request_id) {
-                            settings_saved = Some(saved);
+                            settings_saved = Some((saved, ui.backend.language()));
                             if saved {
                                 ui.settings_write = SettingsWrite::Idle;
                                 ui.settings_error = None;
@@ -844,11 +845,14 @@ fn drain_updates() {
     else {
         return;
     };
-    // Closing the popup ends the theme preview, which borrows Ui again.
-    if let Some(saved) = settings_saved
-        && let Some(window) = slint_main::main_window()
-    {
-        window.invoke_finish_settings_save(saved);
+    // Finishing the editor borrows Ui again. Keep a rejected draft on screen.
+    if let Some((saved, language)) = settings_saved {
+        if saved {
+            display_language(language);
+        }
+        if let Some(window) = slint_main::main_window() {
+            window.invoke_finish_settings_save(saved);
+        }
     }
     for (kind, changed) in surfaces {
         if request_report || (kind == Kind::Quick && tray_usage_ready) {
@@ -868,6 +872,19 @@ fn drain_updates() {
     } else if usage_changed {
         slint_main::refresh_usage_details();
     }
+}
+
+// Only the UI thread previews the draft. File jobs retain the saved language.
+fn display_language(language: Language) {
+    if language == Language::current() {
+        return;
+    }
+    language.activate();
+    win32::register_tray();
+    slint_main::refresh();
+    slint_main::refresh_sync_feedback();
+    slint_main::refresh_sync_details();
+    slint_quick::refresh();
 }
 
 fn refresh(kind: Kind) {

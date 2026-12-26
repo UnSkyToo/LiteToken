@@ -8,6 +8,10 @@ LiteToken 在 Windows 11 x64 上统计 AI 编程工具的 Token 用量和预估�
 2. 在「概览」选择日期、工具和模型。点预估费用、总记录数、总 Token 或缓存命中率可切换图表和排行。「今天」默认按小时展示，点击趋势柱或日历日期可查看对应明细。[分析页](docs/usage.md#分析页)四个页签使用同一排指标卡。点概览底部的对比摘要可直达「分析 → 对比」。在「分析 → 构成」查看 Token 占比、费用来源和未计价原因。在「明细」底栏点「筛选汇总」，可核对当前筛选下全部记录的总量和费用。
 3. 关闭主窗口后程序留在托盘。单击或右键点击图标打开浮窗，双击打开主窗口。要完全退出，在浮窗中点「退出」。找不到图标时，展开任务栏的隐藏图标区。
 
+在「设置 → 外观 → 界面语言」点选「简体中文」或「English」即可预览。点击右上角的「保存并返回」或「Save & return」保留选择。默认使用简体中文。
+
+Open **设置 → 外观 → 界面语言** and select **English** to preview the interface immediately. Click **Save & return** to keep it.
+
 首次打开没有看到记录时，可按[趋势区的提示](docs/usage.md#趋势图没有数据时)检查数据来源、切换日期或清除工具和模型筛选。报表读取失败时可单独重试，不需要重新导入。
 
 首版的数据库格式和小时汇总策略均为 1。用量库位于 `%LOCALAPPDATA%\LiteToken\litetoken.sqlite3`。首发前直接维护当前结构，不迁移开发库。即使格式号相同，表结构不匹配的测试库及备份也不能载入。原文件会保留，详见[备份与恢复](docs/usage.md#备份与恢复)。
@@ -51,7 +55,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-构建产物为 `target/release/LiteToken.exe`。SQLite、图标与 Slint 界面编译进同一文件，字体由 Windows 提供。文件版本、产品版本和「关于」中的版本号取自 [Cargo.toml](Cargo.toml)。Slint 授权信息见「关于」。
+构建产物为 `target/release/LiteToken.exe`。SQLite、图标、Slint 界面和中英文资源编译进同一文件，字体由 Windows 提供。文件版本、产品版本和「关于」中的版本号取自 [Cargo.toml](Cargo.toml)。Slint 授权信息见「关于」。
 
 默认构建不包含试用诊断。只有通过 `cargo build --release --locked --features diagnostics` 构建的[诊断版](docs/usage.md#可选的本地诊断)会在首次启动后进行 14 天本地采样。诊断包文件名包含 `-diagnostics-`，请和普通版分开保存。
 

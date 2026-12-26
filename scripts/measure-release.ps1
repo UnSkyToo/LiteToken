@@ -74,6 +74,7 @@ public static class LiteTokenProbe {
     static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
@@ -93,10 +94,14 @@ public static class LiteTokenProbe {
     }
     public static IntPtr Find(Process child, string role) {
         string cls = role == "Owner" ? "LiteToken.Desktop.Owner.v1" : null;
-        string title = role == "Owner" ? null : role == "Main" ? "LiteToken" : "LiteToken · 托盘用量";
+        string title = role == "Main" ? "LiteToken" : null;
+        // The popup title is localized. Identify it by its tray owner (GW_OWNER).
+        IntPtr owner = role == "Quick" ? Find(child, "Owner") : IntPtr.Zero;
+        if (role == "Quick" && owner == IntPtr.Zero) return IntPtr.Zero;
         IntPtr w = IntPtr.Zero;
         while ((w = FindWindowExW(IntPtr.Zero, w, cls, title)) != IntPtr.Zero)
-            if (Owned(child, w) && (cls != null || IsWindowVisible(w))) return w;
+            if (Owned(child, w) && (cls != null || IsWindowVisible(w))
+                && (role != "Quick" || GetWindow(w, 4) == owner)) return w;
         return IntPtr.Zero;
     }
     public static void MoveOffscreen(Process child, IntPtr w) {

@@ -1,3 +1,4 @@
+use crate::i18n::{Language, t};
 use std::cell::Cell;
 use std::io;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum Request {
     Label(String, String),
-    Settings(SourcePaths, Option<(u64, Theme)>, Option<bool>),
+    Settings(SourcePaths, Option<(u64, Theme)>, Option<(Language, bool)>),
     CodexReviewPricing(bool),
     DiscardFailedDraft(u64),
     Flush(Sender<bool>),
@@ -49,7 +50,7 @@ impl PreferenceWriter {
         thread::Builder::new()
             .name("litetoken-preferences".into())
             .spawn(move || worker.run(incoming))
-            .map_err(|_| "无法启动 LiteToken 设置保存线程。".to_owned())?;
+            .map_err(|_| t::settings_thread_error().to_owned())?;
         Ok(Self {
             requests,
             updates,
@@ -61,12 +62,12 @@ impl PreferenceWriter {
         &self,
         paths: SourcePaths,
         selection: Option<(u64, Theme)>,
-        pricing: Option<bool>,
+        desktop: Option<(Language, bool)>,
     ) {
         self.unconfirmed.set(true);
         if self
             .requests
-            .send(Request::Settings(paths, selection, pricing))
+            .send(Request::Settings(paths, selection, desktop))
             .is_err()
         {
             self.updates.settings_finished(selection, false);
@@ -95,8 +96,8 @@ impl PreferenceWriter {
         let _ = self.requests.send(Request::Flush(reply));
         match result.recv_timeout(FLUSH_TIMEOUT) {
             Ok(true) => Ok(()),
-            Ok(false) => Err("部分设置或计价选项未能保存，请重新打开 LiteToken 检查。".into()),
-            Err(_) => Err("未能确认设置和计价选项已保存，请重新打开 LiteToken 检查。".into()),
+            Ok(false) => Err(t::preferences_failed().into()),
+            Err(_) => Err(t::preferences_unconfirmed().into()),
         }
     }
 }
@@ -154,16 +155,16 @@ impl Worker {
                     }
                     self.updates.publish(Update::LabelSaved(ok));
                 }
-                Request::Settings(paths, selection, pricing) => {
-                    let result = self.apply_settings(paths, selection, pricing);
+                Request::Settings(paths, selection, desktop) => {
+                    let result = self.apply_settings(paths, selection, desktop);
                     settings_saved = result.is_ok();
-                    failed_draft = match (settings_saved, selection, pricing) {
+                    failed_draft = match (settings_saved, selection, desktop) {
                         (false, Some((id, _)), Some(_)) => Some(id),
                         _ => None,
                     };
                     self.updates.settings_finished(selection, settings_saved);
                     if let Ok((resync, repriced)) = result {
-                        if pricing.is_some() {
+                        if desktop.is_some() {
                             pricing_saved = true;
                         }
                         if repriced {
@@ -220,7 +221,7 @@ impl Worker {
         &self,
         paths: SourcePaths,
         selection: Option<(u64, Theme)>,
-        pricing: Option<bool>,
+        desktop: Option<(Language, bool)>,
     ) -> io::Result<(bool, bool)> {
         let paths = SourcePaths {
             claude: paths.claude.trim().to_owned(),
@@ -235,9 +236,11 @@ impl Worker {
         let theme = selection.map_or(preferences.theme, |(_, theme)| theme);
         // One settings edit is persisted as a unit. A price-only change
         // invalidates the displayed report but does not rescan the logs.
-        let review = pricing.unwrap_or(preferences.codex_review_luna);
+        let (language, review) =
+            desktop.unwrap_or((preferences.language, preferences.codex_review_luna));
         let repriced = review != preferences.codex_review_luna;
-        if resync || theme != preferences.theme || repriced {
+        if resync || theme != preferences.theme || language != preferences.language || repriced {
+            preferences.language = language;
             preferences.codex_review_luna = review;
             preferences.paths = paths;
             preferences.theme = theme;

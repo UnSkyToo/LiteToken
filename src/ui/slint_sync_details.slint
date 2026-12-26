@@ -1,3 +1,4 @@
+import { Strings } from "strings.slint";
 import { TextEdit } from "std-widgets.slint";
 import { Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup } from "slint_controls.slint";
 import { ActionButton, Caption, Sheet } from "slint_surfaces.slint";
@@ -22,7 +23,7 @@ component DetailLine inherits HorizontalLayout {
     in property <string> value;
     height: 25px;
     spacing: 12px;
-    Caption { width: 90px; text: root.caption; }
+    Caption { width: Appearance.english ? 132px : 90px; text: root.caption; }
     Label { text: root.value; horizontal-stretch: 1; font-size: 13px; }
 }
 
@@ -35,7 +36,7 @@ export component SyncDetailsPanel inherits Sheet {
     in property <string> timer-text;
     callback sources();
     callback sync-now();
-    title: "同步详情";
+    title: Strings.sync-details;
     content-spacing: root.view.next-full != "" ? 7px : 10px;
     subtitle: root.view.scope;
     private property <bool> copied;
@@ -48,9 +49,9 @@ export component SyncDetailsPanel inherits Sheet {
     if root.view.next-full != "" : HorizontalLayout {
         height: 38px; spacing: 8px;
         for entry in [
-            {label: "上次增量同步", value: root.view.incremental},
-            {label: "上次全量校验", value: root.view.full},
-            {label: "下次自动全量校验", value: root.view.next-full}
+            {label: Strings.last-incremental, value: root.view.incremental},
+            {label: Strings.last-full, value: root.view.full},
+            {label: Strings.next-full, value: root.view.next-full}
         ] : VerticalLayout {
             horizontal-stretch: 1;
             Caption { text: entry.label; height: 17px; }
@@ -72,28 +73,27 @@ export component SyncDetailsPanel inherits Sheet {
                 text: root.view.status; font-size: DesktopStyle.heading; font-weight: 600; height: 23px;
                 color: root.view.warning ? Appearance.warning : Appearance.ink;
             }
-            Caption {
-                text: root.view.counts != "" ? root.view.counts :
-                    root.busy ? "本次检查结束后会显示文件数和异常记录。" : "核对下方路径后，可点「全量校验」开始检查。";
-                height: 19px;
+            if root.view.counts != "" || !root.busy : Caption {
+                text: root.view.counts != "" ? root.view.counts : Strings.check-paths;
+                height: self.preferred-height; wrap: word-wrap;
             }
         }
     }
     VerticalLayout {
         spacing: 2px;
-        DetailLine { caption: "最近检查"; value: root.view.checked; }
-        DetailLine { caption: "最近成功同步"; value: root.view.last-success; }
+        if root.view.checked != "" : DetailLine { caption: Strings.last-check; value: root.view.checked; }
+        DetailLine { caption: Strings.last-success; value: root.view.last-success; }
         HorizontalLayout {
-            DetailLine { caption: "已入库日期"; value: root.view.coverage; horizontal-stretch: 1; }
+            DetailLine { caption: Strings.imported-dates; value: root.view.coverage; horizontal-stretch: 1; }
             Caption { text: root.view.date-hint; }
         }
     }
     HorizontalLayout {
         height: 28px;
-        Label { text: "检查路径"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
+        Label { text: Strings.checked-paths; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
         ActionButton {
-            text: root.copied ? "已复制" : "复制路径"; width: 84px;
-            available: root.paths != "" && root.paths != "自动查找" && root.paths != "未解析到检查路径";
+            text: root.copied ? Strings.copied : Strings.copy-path; width: 84px;
+            available: root.paths != "" && root.paths != Strings.auto-detect && root.paths != Strings.paths-unknown;
             activate => { addresses.select-all(); addresses.copy(); root.copied = true; }
         }
     }
@@ -101,17 +101,17 @@ export component SyncDetailsPanel inherits Sheet {
         vertical-stretch: 1;
         text: root.paths; read-only: true;
         wrap: char-wrap; font-size: 12px;
-        accessible-label: "检查路径";
+        accessible-label: Strings.checked-paths;
         key-pressed(event) => {
             if event.text == Key.Escape { root.close(true); accept } else { reject }
         }
     }
     HorizontalLayout {
         height: 32px; spacing: 10px;
-        ActionButton { text: "管理数据来源"; width: 116px; activate => { root.sources(); } }
+        ActionButton { text: Strings.source-settings; width: Appearance.english ? 132px : 116px; activate => { root.sources(); } }
         Rectangle { horizontal-stretch: 1; }
         ActionButton {
-            text: !root.busy ? "全量校验" : root.timer-text != "" ? root.timer-text : "同步中…";
+            text: !root.busy ? Strings.full-check : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
             width: 116px; available: !root.busy; primary: true;
             activate => { root.sync-now(); }
         }

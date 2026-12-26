@@ -1,5 +1,6 @@
+import { Strings } from "strings.slint";
 import { PressTarget } from "slint_dashboard.slint";
-import { Appearance, Label, DesktopStyle, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Appearance, Label, DesktopStyle, SurfaceColors } from "slint_controls.slint";
 import { CardCheckGlyph } from "slint_icons.slint";
 
 export enum Metric { tokens, records, cost, cache }
@@ -54,7 +55,7 @@ component UsageCard inherits Rectangle {
     border-radius: root.tray ? 11px : DesktopStyle.corner;
     if root.selectable : PressTarget {
         accessible-label: root.caption + " · " + root.amount + root.unit;
-        accessible-description: root.note + " " + root.second-note + " " + root.explanation + " · 切换趋势指标";
+        accessible-description: root.note + " " + root.second-note + " " + root.explanation + Strings.select-metric;
         changed hovered => { root.hovering = self.hovered; }
         changed focused => { root.focused = self.focused; }
         accessible-checkable: true; accessible-checked: root.selected;
@@ -83,10 +84,6 @@ component UsageCard inherits Rectangle {
         x: parent.width - root.pad - self.width;
         y: caption.y + (caption.height - self.height) / 2;
         stroke: Appearance.accent;
-    }
-    if !root.tray && !root.active && (root.hovering || root.focused) && root.available-width > 148px : Label {
-        x: parent.width - root.pad - self.width; y: caption.y; height: root.line; width: 36px;
-        text: "切换"; font-size: 11px; horizontal-alignment: right; color: Appearance.accent;
     }
     measure := Label {
         visible: false; text: number.text;
@@ -142,10 +139,11 @@ export component UsageCards inherits Rectangle {
     in property <bool> tight;
     in property <bool> hide-trend;
     in property <length> gap: 7px;
-    out property <length> card-width: (self.width - root.gap) / 2;
+    in property <bool> single-row;
+    out property <length> card-width: root.single-row ? (self.width - 3 * root.gap) / 4 : (self.width - root.gap) / 2;
     private property <length> step: root.card-width + root.gap;
-    private property <length> top-height: root.tray ? (root.tight ? 60px : 70px) : (root.height - root.gap) / 2;
-    private property <length> second-y: root.top-height + (root.tray && root.tight ? 5px : root.gap);
+    private property <length> top-height: root.single-row ? root.height : root.tray ? (root.tight ? 60px : 70px) : (root.height - root.gap) / 2;
+    private property <length> second-y: root.single-row ? 0px : root.top-height + (root.tray && root.tight ? 5px : root.gap);
     private property <bool> wrap-notes: tokens.needs-wrap || cache.needs-wrap;
     private property <bool> populated: root.data.records != "" && root.data.records != "—" && root.data.records != "0";
     callback select-metric(Metric);
@@ -154,49 +152,48 @@ export component UsageCards inherits Rectangle {
     out property <length> help-y: root.help-left ? root.top-height : root.height;
 
     cost-card := UsageCard {
-        explanation: root.tray ? "" : "优先使用日志金额，其余按参考单价估算。未计价记录不计入金额，可在「分析 → 构成」核对。";
+        explanation: root.tray ? "" : Strings.cost-explanation;
         x: 0px; y: 0px; width: root.card-width; height: root.top-height;
         tray: root.tray; show-selection: root.hide-trend;
-        caption: root.data.unpriced && root.data.spent != "—" ? "已计价 · USD" : "预估费用 · USD";
+        caption: root.data.unpriced && root.data.spent != "—" ? Strings.priced-usd : Strings.est-cost;
         selected: root.metric == Metric.cost;
-        amount: root.data.unpriced && root.data.spent == "—" ? "未计价" : root.data.spent;
-        note: root.data.unpriced && root.data.spent == "—" ? "共 " + root.data.records + " 条记录" : root.data.price-note;
+        amount: root.data.unpriced && root.data.spent == "—" ? Strings.unpriced : root.data.spent;
+        note: root.data.unpriced && root.data.spent == "—" ? Strings.record-count(root.data.records) : root.data.price-note;
         warning: root.data.unpriced;
         activate => { root.select-metric(Metric.cost); }
     }
     UsageCard {
         x: root.step; y: 0px; width: root.card-width; height: root.top-height;
         tray: root.tray; show-selection: root.hide-trend;
-        caption: "总记录数"; selected: root.metric == Metric.records;
+        caption: Strings.total-records; selected: root.metric == Metric.records;
         amount: root.data.records;
-        note: !root.populated || root.data.cache-records == "" ? "" :
-            !root.tray && root.data.cache-records == root.data.records
-            ? "全部为有效缓存样本" : "缓存样本 " + root.data.cache-records + " 条";
+        note: !root.populated || root.data.cache-records == "" || root.data.cache-records == root.data.records
+            ? "" : DisplayText.labelled(Strings.cache-samples, root.data.cache-records);
         activate => { root.select-metric(Metric.records); }
     }
     tokens := UsageCard {
-        x: 0px; y: root.second-y;
+        x: root.single-row ? 2 * root.step : 0px; y: root.second-y;
         width: root.card-width; height: root.height - self.y;
         tray: root.tray; show-selection: root.hide-trend;
-        caption: root.data.incomplete ? "已知 Token" : "总 Token"; selected: root.metric == Metric.tokens;
+        caption: root.data.incomplete ? Strings.known-tokens : Strings.total-tokens; selected: root.metric == Metric.tokens;
         amount: root.data.total; unit: root.data.total-unit;
-        note: !root.populated ? "" : "新增输入 " + root.data.input;
-        short-note: root.populated && (root.tray || self.width < 168px) ? "输入 " + root.data.input : self.note;
-        second-note: root.populated ? "输出 " + root.data.output : "";
+        note: !root.populated ? "" : DisplayText.labelled(Strings.fresh-input, root.data.input);
+        short-note: root.populated && (root.tray || self.width < 168px) ? DisplayText.labelled(Strings.input-short, root.data.input) : self.note;
+        second-note: root.populated ? DisplayText.labelled(Strings.output-short, root.data.output) : "";
         stacked: root.wrap-notes;
         activate => { root.select-metric(Metric.tokens); }
     }
     cache := UsageCard {
-        x: root.step; y: root.second-y;
+        x: root.single-row ? 3 * root.step : root.step; y: root.second-y;
         width: root.card-width; height: root.height - self.y;
         tray: root.tray;
-        caption: "缓存命中率"; amount: root.data.cache-rate; selectable: !root.tray;
+        caption: Strings.cache-rate; amount: root.data.cache-rate; selectable: !root.tray;
         selected: !root.tray && root.metric == Metric.cache;
-        explanation: root.tray ? "" : "有效样本的缓存读取量 ÷ 同批总输入量，按 Token 计算。缺失的读取量不计入，明确上报的零值计入。";
+        explanation: root.tray ? "" : Strings.cache-explanation;
         activate => { root.select-metric(Metric.cache); }
         property <bool> no-counts: root.data.cache-read == "—" && root.data.cache-write == "—";
-        note: !root.populated ? "" : self.no-counts ? "暂无有效缓存样本" : "创建 " + root.data.cache-write;
-        second-note: root.populated && !self.no-counts ? "命中 " + root.data.cache-read : "";
+        note: !root.populated ? "" : self.no-counts ? Strings.no-valid-samples : DisplayText.labelled(Strings.write-short, root.data.cache-write);
+        second-note: root.populated && !self.no-counts ? DisplayText.labelled(Strings.read-short, root.data.cache-read) : "";
         stacked: root.wrap-notes;
     }
 }

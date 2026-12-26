@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::{SyncMode, SyncStatus, SyncSummary};
 use crate::collect::SyncStats;
 use crate::domain::{Source, SourcePaths};
+use crate::i18n::Language;
 use std::time::Duration;
 
 pub(super) const PREFERENCES_NAME: &str = "settings.json";
@@ -62,6 +63,7 @@ pub(super) struct Preferences {
     pub(super) analysis_names: BTreeMap<String, String>,
     pub(super) paths: SourcePaths,
     pub(super) theme: Theme,
+    pub(super) language: Language,
     pub(super) codex_review_luna: bool,
 }
 

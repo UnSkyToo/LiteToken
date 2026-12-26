@@ -1,10 +1,24 @@
 use chrono::{Datelike, NaiveDate};
+use litetoken::i18n::t;
 
 use crate::domain::{Breakdown, CacheSample, GroupBy, Period, Totals};
 use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD, usd};
 
 use super::slint_main::UsageSummary;
 use super::{DateBounds, Metric};
+
+// Keep spacing and separators out of translations for independent labels and
+// already formatted values. Sentences with language-specific order stay in t.
+pub(super) fn label_value(label: &str, value: impl std::fmt::Display) -> String {
+    format!("{label} {value}")
+}
+
+pub(super) fn join_parts(first: &str, second: &str) -> String {
+    match (first, second) {
+        ("", part) | (part, "") => part.to_owned(),
+        _ => format!("{first} · {second}"),
+    }
+}
 
 pub(super) fn session_title(
     key: &str,
@@ -14,7 +28,7 @@ pub(super) fn session_title(
     let short = key.chars().take(8).collect::<String>();
     match alias.or(upstream) {
         Some(name) => (name.to_owned(), short),
-        None => (format!("会话 · {short}"), String::new()),
+        None => (join_parts(t::session(), &short), String::new()),
     }
 }
 
@@ -41,15 +55,11 @@ pub(super) fn token_count(value: Option<u64>) -> String {
 
 // Keep the same precision on every analysis tab. Compare unrounded totals.
 pub(super) fn analysis_tokens(value: Option<u64>) -> String {
-    let Some(count) = value.filter(|n| *n >= 10_000) else {
+    let Some(count) = value else {
         return format_count(value);
     };
-    let (unit, divisor) = if count >= 1_000_000_000_000 {
-        ("万亿", 1_000_000_000_000)
-    } else if count >= 100_000_000 {
-        ("亿", 100_000_000)
-    } else {
-        ("万", 10_000)
+    let Some(&(divisor, unit)) = scale(u128::from(count)) else {
+        return format_count(value);
     };
     let hundredths = (u128::from(count) * 100 + divisor / 2) / divisor;
     format!("{}.{:02}{unit}", hundredths / 100, hundredths % 100)
@@ -104,7 +114,10 @@ pub(super) fn cache_hit_rate(sample: CacheSample) -> Option<String> {
 pub(super) fn sample_count(n: u128) -> String {
     match u64::try_from(n) {
         Ok(count) => token_count(Some(count)),
-        Err(_) => format!("{:.1}万亿", n as f64 / 1e12),
+        Err(_) => {
+            let &(factor, unit) = t::compact_units().last().unwrap();
+            format!("{:.1}{unit}", n as f64 / factor as f64)
+        }
     }
 }
 
@@ -112,21 +125,37 @@ pub(super) fn hour_label(hour: u32) -> String {
     format!("{hour:02}:00 – {:02}:00", hour + 1)
 }
 
+fn scale(value: u128) -> Option<&'static (u128, &'static str)> {
+    t::compact_units()
+        .iter()
+        .rev()
+        .find(|(factor, _)| value >= *factor)
+}
+
 pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
-    let Some(count) = value.filter(|&count| count >= 10_000) else {
+    let units = t::compact_units();
+    let Some(count) = value.filter(|&count| u128::from(count) >= units[0].0) else {
         return (format_count(value), "");
     };
-    for (unit, factor) in [
-        ("万", 10_000),
-        ("亿", 100_000_000),
-        ("万亿", 1_000_000_000_000),
-    ] {
+    for (index, &(factor, unit)) in units.iter().enumerate() {
         let tenths = (u128::from(count) * 10 + factor / 2) / factor;
-        if tenths < 100_000 || unit == "万亿" {
+        // Carry 1000.0K into 1.0M (or the corresponding Chinese scale).
+        if units
+            .get(index + 1)
+            .is_none_or(|&(next, _)| tenths * factor < next * 10)
+        {
             return (format!("{}.{}", tenths / 10, tenths % 10), unit);
         }
     }
     unreachable!("the largest Token unit has no upper bound")
+}
+
+pub(super) fn record_count(value: Option<u64>) -> String {
+    t::record_count(&format_count(value))
+}
+
+pub(super) fn row_count(count: u64) -> String {
+    t::row_count(&format_count(Some(count)))
 }
 
 /// Presentation scale for the main chart. All grid lines use one unit.
@@ -171,18 +200,11 @@ impl TrendAxis {
         } else {
             1
         };
-        let (unit, divisor) = [
-            ("万亿", 1_000_000_000_000),
-            ("亿", 100_000_000),
-            ("万", 10_000),
-        ]
-        .into_iter()
-        .find(|&(_, n)| ceiling / base >= n)
-        .unwrap_or(("", 1));
+        let &(divisor, unit) = scale(ceiling / base).unwrap_or(&(1, ""));
         let label = if unit.is_empty() {
             metric.unit().to_owned()
         } else if metric == Metric::Records {
-            format!("{unit}条")
+            t::record_axis(unit)
         } else {
             format!("{unit} {}", metric.unit())
         };
@@ -213,15 +235,13 @@ impl TrendAxis {
 }
 
 fn compact_usd(value: Option<u128>) -> String {
-    if let Some(value) = value {
-        for (unit, factor) in [("亿", 100_000_000), ("万", 10_000)] {
-            if value >= UNITS_PER_USD * factor {
-                return format!(
-                    "${:.1}{unit}",
-                    value as f64 / (UNITS_PER_USD * factor) as f64
-                );
-            }
-        }
+    if let Some(value) = value
+        && let Some(&(factor, unit)) = scale(value / UNITS_PER_USD)
+    {
+        return format!(
+            "${:.1}{unit}",
+            value as f64 / (UNITS_PER_USD * factor) as f64
+        );
     }
     usd(value)
 }
@@ -229,8 +249,8 @@ fn compact_usd(value: Option<u128>) -> String {
 impl Metric {
     pub(super) fn unit(self) -> &'static str {
         match self {
-            Self::Tokens => "Token",
-            Self::Records => "条",
+            Self::Tokens => t::tokens(),
+            Self::Records => t::record_unit(),
             Self::Cost => "USD",
             Self::Cache => "%",
         }
@@ -251,10 +271,10 @@ impl Metric {
 
     pub(super) fn detail_value(self, value: Option<u128>) -> String {
         match self {
-            Self::Tokens => format!("{} Token", token_count(value.map(|v| v as u64))),
-            Self::Records => format!("{} 条记录", format_count(value.map(|v| v as u64))),
+            Self::Tokens => format!("{} {}", token_count(value.map(|v| v as u64)), t::tokens()),
+            Self::Records => record_count(value.map(|v| v as u64)),
             Self::Cost => usd(value),
-            Self::Cache => value.map_or_else(|| "无有效样本".into(), rate_text),
+            Self::Cache => value.map_or_else(|| t::no_valid_samples().into(), rate_text),
         }
     }
 
@@ -285,7 +305,7 @@ pub(super) fn date_text(bounds: DateBounds) -> String {
             start.format("%Y-%m-%d"),
             end.format("%Y-%m-%d")
         ),
-        _ => "全部日期".to_owned(),
+        _ => t::all_dates().to_owned(),
     }
 }
 
@@ -295,11 +315,11 @@ pub(super) fn price_note(totals: Option<&Totals>) -> String {
     };
     let missing = totals.records.saturating_sub(totals.priced_records);
     if missing != 0 {
-        format!("{} 条未计价", format_count(Some(missing)))
+        t::unpriced_count(format_count(Some(missing)))
     } else if totals.recorded_cost_records > 0 {
-        "含日志记录费用".into()
+        t::includes_logged().into()
     } else if totals.estimated_usd.is_some() {
-        "按标准 API 单价".into()
+        t::api_estimate().into()
     } else {
         String::new()
     }
@@ -307,9 +327,9 @@ pub(super) fn price_note(totals: Option<&Totals>) -> String {
 
 pub(super) fn review_price_note(row: &Breakdown, use_luna: bool) -> Option<&'static str> {
     (row.name == CODEX_AUTO_REVIEW_MODEL && row.totals.priced_records != 0).then_some(if use_luna {
-        "含 GPT-5.6 Luna 估算"
+        t::luna_estimate()
     } else {
-        "含本地零价估算"
+        t::free_estimate()
     })
 }
 
@@ -326,13 +346,13 @@ impl TrendBar {
         if self.start == self.end {
             start.to_string()
         } else {
-            format!("{start} 至 {}", self.end.format("%Y-%m-%d"))
+            t::date_range(start, self.end.format("%Y-%m-%d"))
         }
     }
 
     pub(super) fn value_label(self, metric: Metric) -> String {
         if metric == Metric::Cost && self.value.is_none() {
-            "未计价".to_owned()
+            t::unpriced().to_owned()
         } else {
             metric.detail_value(self.value)
         }
@@ -345,19 +365,19 @@ impl TrendBar {
 
 pub(super) fn empty_trend(series: &[Period], metric: Metric) -> Option<&'static str> {
     if series.is_empty() {
-        Some("这个范围内暂无用量")
+        Some(t::empty_range())
     } else if metric == Metric::Cache
         && !series
             .iter()
             .any(|point| metric.value(&point.totals).is_some())
     {
-        Some("这个范围内暂无有效缓存样本")
+        Some(t::no_valid_samples())
     } else if metric == Metric::Cost
         && !series
             .iter()
             .any(|point| point.totals.estimated_usd.is_some())
     {
-        Some("这个范围内暂无可计价记录")
+        Some(t::no_cost_trend())
     } else {
         None
     }
@@ -373,7 +393,7 @@ pub(super) fn period_label(date: NaiveDate, group: GroupBy) -> String {
 
 pub(super) fn model_name(name: &str) -> &str {
     if name.is_empty() {
-        "未知模型"
+        t::unknown_model()
     } else {
         name
     }
@@ -382,6 +402,78 @@ pub(super) fn model_name(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{FULL_RATE, Metric, TrendAxis, UNITS_PER_USD, token_count};
+
+    #[test]
+    fn labels_and_compact_session_ids_use_the_active_language() {
+        use litetoken::i18n::{Language, t};
+        for (language, session, samples) in [
+            (
+                Language::SimplifiedChinese,
+                "会话 · 12345678",
+                "缓存样本 1,024",
+            ),
+            (
+                Language::English,
+                "Session · 12345678",
+                "Cache samples 1,024",
+            ),
+        ] {
+            language.activate();
+            assert_eq!(super::session_title("123456789", None, None).0, session);
+            assert_eq!(
+                super::label_value(t::cache_samples(), super::format_count(Some(1024))),
+                samples
+            );
+            assert_eq!(super::join_parts("", t::updating()), t::updating());
+            assert_eq!(super::join_parts(t::last_check(), ""), t::last_check());
+        }
+        Language::SimplifiedChinese.activate();
+    }
+
+    #[test]
+    fn counts_use_the_same_integer_forms_for_rows_and_records() {
+        use litetoken::i18n::Language;
+
+        for (n, label) in [(0, "0"), (1, "1"), (2, "2"), (1_001, "1,001")] {
+            Language::SimplifiedChinese.activate();
+            assert_eq!(super::record_count(Some(n)), format!("{label} 条记录"));
+            assert_eq!(super::row_count(n), format!("{label} 条"));
+            Language::English.activate();
+            let plural = if n == 1 { "" } else { "s" };
+            assert_eq!(
+                super::record_count(Some(n)),
+                format!("{label} record{plural}")
+            );
+            assert_eq!(super::row_count(n), format!("{label} row{plural}"));
+        }
+        assert_eq!(super::record_count(None), "— records");
+        Language::SimplifiedChinese.activate();
+    }
+
+    #[test]
+    fn english_scales_change_labels_but_keep_chart_values() {
+        use litetoken::i18n::Language;
+        Language::English.activate();
+        for (count, label) in [
+            (999, "999"),
+            (1_000, "1.0K"),
+            (999_949, "999.9K"),
+            (999_950, "1.0M"),
+            (1_120_156_766, "1.1B"),
+            (999_950_000_000, "1.0T"),
+        ] {
+            assert_eq!(token_count(Some(count)), label);
+        }
+        assert_eq!(super::analysis_tokens(Some(1_234_500)), "1.23M");
+        assert_eq!(Metric::Records.detail_value(Some(1)), "1 record");
+        assert_eq!(Metric::Records.detail_value(Some(2)), "2 records");
+        let axis = TrendAxis::new(Metric::Tokens, 104_640_000);
+        assert_eq!(axis.unit, "M Tokens");
+        assert_eq!(axis.ceiling, 120_000_000);
+        assert_eq!(axis.labels, ["120", "80", "40", "0"]);
+        Language::SimplifiedChinese.activate();
+        assert_eq!(token_count(Some(10_000)), "1.0万");
+    }
 
     #[test]
     fn chart_units_are_uniform_and_always_cover_the_original_peak() {

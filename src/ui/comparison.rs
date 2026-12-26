@@ -2,12 +2,13 @@
 //! reconcile to the exact total before we show a ranking of contributors.
 use super::slint_main::{ChangeItem, ChangeMetric, ChangeView, list};
 use super::usage_details::exact_cost;
-use super::view::{FULL_RATE, format_count, model_name, rate_text};
+use super::view::{FULL_RATE, format_count, label_value, model_name, rate_text};
 use super::{Main, Metric, Ui};
 use crate::app::{SourceSync, SyncStatus};
 use crate::domain::{
     Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Source, Totals, app_label,
 };
+use litetoken::i18n::t;
 use std::collections::BTreeMap;
 
 fn bounds(p: &ComparisonPeriod) -> String {
@@ -35,11 +36,11 @@ fn period_caption(p: &ComparisonPeriod, years: bool) -> String {
 
 fn problem(status: ComparisonStatus) -> &'static str {
     match status {
-        ComparisonStatus::NotApplicable => "此范围没有可用的上一周期",
-        ComparisonStatus::AmbiguousTime => "本地时区变化，无法确定同一截止时间",
-        ComparisonStatus::MissingDays => "部分日期没有记录，无法确认数据覆盖",
-        ComparisonStatus::NoPrevious => "上一周期暂无记录",
-        ComparisonStatus::NoCurrent => "本期暂无记录",
+        ComparisonStatus::NotApplicable => t::no_prior_range(),
+        ComparisonStatus::AmbiguousTime => t::ambiguous_clock(),
+        ComparisonStatus::MissingDays => t::missing_days(),
+        ComparisonStatus::NoPrevious => t::empty_prior(),
+        ComparisonStatus::NoCurrent => t::empty_current(),
         ComparisonStatus::Ready => "",
     }
 }
@@ -69,11 +70,11 @@ fn source_warning(
             continue;
         }
         let reason = match recent(tool) {
-            None => "尚无检查结果".to_string(),
-            Some(row) if !row.found => "未找到来源".to_string(),
-            Some(row) if row.io_errors > 0 => format!("读取异常 {} 项", row.io_errors),
-            Some(row) if row.conflicts > 0 => format!("来源冲突 {} 条", row.conflicts),
-            Some(row) if row.files == 0 => "没有可读取的日志".to_string(),
+            None => t::never_checked().to_string(),
+            Some(row) if !row.found => t::sources_missing().to_string(),
+            Some(row) if row.io_errors > 0 => t::read_errors(row.io_errors),
+            Some(row) if row.conflicts > 0 => t::source_conflicts(row.conflicts),
+            Some(row) if row.files == 0 => t::no_logs().to_string(),
             Some(row) => {
                 if row.skipped != 0 {
                     first.get_or_insert(index);
@@ -92,9 +93,9 @@ fn source_warning(
         let source = if tools == 1 {
             Source::ALL[index].label().to_owned()
         } else {
-            format!("{tools} 个工具")
+            t::tool_count(tools)
         };
-        SourceWarning::Partial(index, format!("{source} 最近检查跳过 {skipped} 条"))
+        SourceWarning::Partial(index, t::skipped_recent(source, skipped))
     })
 }
 
@@ -120,20 +121,20 @@ pub(super) fn report_view(
     let mut partial = String::new();
     let source_issue;
     let issue = if main.surface.failed() {
-        "读取失败，当前显示上次结果"
+        t::read_stale()
     } else if main.surface.pending() {
-        "正在更新报表"
+        t::report_updating()
     } else if sync.busy() {
-        "正在同步，完成后再比较"
+        t::sync_before_compare()
     } else if matches!(
         sync,
         SyncStatus::Failed | SyncStatus::ConfigError | SyncStatus::IncompatibleDatabase
     ) {
         sync_issue = true;
         match sync {
-            SyncStatus::ConfigError => "配置读取失败",
-            SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
-            _ => "同步失败，当前使用上次结果",
+            SyncStatus::ConfigError => t::settings_error(),
+            SyncStatus::IncompatibleDatabase => t::incompatible(),
+            _ => t::sync_stale(),
         }
     } else {
         match source_warning(pair, recent) {
@@ -167,8 +168,16 @@ pub(super) fn report_view(
     };
     let scope = format!(
         "{}  ·  {}",
-        shown.query.source.as_deref().map_or("全部工具", app_label),
-        shown.query.model.as_deref().map_or("全部模型", model_name)
+        shown
+            .query
+            .source
+            .as_deref()
+            .map_or(t::all_tools(), app_label),
+        shown
+            .query
+            .model
+            .as_deref()
+            .map_or(t::all_models(), model_name)
     );
     let periods = if unavailable {
         String::new()
@@ -176,9 +185,9 @@ pub(super) fn report_view(
         use chrono::Datelike;
         let years = pair.previous.start.year() != pair.current.end.year();
         format!(
-            "本期 {}  ·  上期 {}",
-            period_caption(&pair.current, years),
-            period_caption(&pair.previous, years)
+            "{}  ·  {}",
+            label_value(t::current(), period_caption(&pair.current, years)),
+            label_value(t::previous(), period_caption(&pair.previous, years)),
         )
     };
     ChangeView {
@@ -198,10 +207,10 @@ pub(super) fn report_view(
 
 fn relative(now: u128, old: u128) -> String {
     if now == old {
-        return "持平".into();
+        return t::unchanged().into();
     }
     if old == 0 {
-        return "新增".into();
+        return t::added().into();
     }
     let sign = if now > old { "+" } else { "−" };
     let percent = now.abs_diff(old) as f64 * 100.0 / old as f64;
@@ -220,21 +229,21 @@ fn relative(now: u128, old: u128) -> String {
 
 fn delta(metric: Metric, now: u128, old: u128) -> String {
     if now == old {
-        return "持平".into();
+        return t::unchanged().into();
     }
     let sign = if now > old { "+" } else { "−" };
     let diff = now.abs_diff(old);
     if metric == Metric::Cache {
         let points = diff as f64 * 100.0 / FULL_RATE as f64;
         return if points < 0.05 {
-            format!("{sign}<0.1 个百分点")
+            t::rate_delta(format_args!("{sign}<0.1"))
         } else {
-            format!("{sign}{points:.1} 个百分点")
+            t::rate_delta(format_args!("{sign}{points:.1}"))
         };
     }
     let amount = metric.tick(diff);
     if old == 0 {
-        return format!("新增 {amount}");
+        return format!("{} {amount}", t::added());
     }
     format!("{sign}{amount}  ·  {}", relative(now, old))
 }
@@ -283,7 +292,7 @@ fn metric_view(
     };
     let mut result = ChangeMetric {
         value: value(now).into(),
-        baseline: value(old).into(),
+        baseline: value(old.filter(|_| b.records != 0)).into(),
         card_value: card_value(metric, if !show { metric.value(shown) } else { now }).into(),
         card_baseline: card_value(metric, old.filter(|_| show && b.records > 0)).into(),
         unpriced: metric == Metric::Cost
@@ -293,17 +302,16 @@ fn metric_view(
         ..Default::default()
     };
     if show && metric == Metric::Cache {
-        result.coverage = format!(
-            "有效缓存样本  本期 {}/{} 条  ·  上期 {}/{} 条",
-            a.cache_sample.records, a.records, b.cache_sample.records, b.records
+        result.coverage = t::sample_coverage(
+            a.cache_sample.records,
+            a.records,
+            b.cache_sample.records,
+            b.records,
         )
         .into();
     } else if show {
-        result.coverage = format!(
-            "计价覆盖  本期 {}/{} 条  ·  上期 {}/{} 条",
-            a.priced_records, a.records, b.priced_records, b.records
-        )
-        .into();
+        result.coverage =
+            t::priced_coverage(a.priced_records, a.records, b.priced_records, b.records).into();
     }
     let issue = if !problem.is_empty() {
         problem
@@ -311,27 +319,29 @@ fn metric_view(
         || metric.value(shown) != now
         || (metric == Metric::Cache && shown.cache_sample != a.cache_sample)
     {
-        "本期有截止时间以后的记录"
+        t::past_cutoff()
     } else if metric == Metric::Tokens && (a.incomplete || b.incomplete) {
-        "部分记录的 Token 计数不完整"
+        t::partial_tokens()
     } else if metric == Metric::Cost
         && (a.priced_records < a.records || b.priced_records < b.records)
     {
         result.pricing_issue = true;
-        "部分记录未计价，仅列已计价小计"
+        t::partial_cost()
     } else if metric == Metric::Cache && (now.is_none() || old.is_none()) {
-        "本期或上期没有有效缓存样本"
+        t::missing_samples()
     } else if now.is_none() || old.is_none() {
-        "暂无可比数据"
+        // Missing values with no specific failure are the generic empty state.
+        return result;
     } else {
         ""
     };
     if !issue.is_empty() {
         result.summary = match pair.status {
-            ComparisonStatus::NotApplicable => "此范围不比较",
-            ComparisonStatus::NoPrevious => "暂无上期数据",
-            ComparisonStatus::NoCurrent => "本期暂无数据",
-            _ => "暂无法比较",
+            // Use the specific reason once, including any higher priority source error.
+            ComparisonStatus::NotApplicable
+            | ComparisonStatus::NoPrevious
+            | ComparisonStatus::NoCurrent => "",
+            _ => t::cannot_compare(),
         }
         .into();
         result.reason = issue.into();
@@ -376,8 +386,8 @@ fn metric_view(
         result.models = list(models);
         result.sources = list(sources);
     } else {
-        result.summary = "暂无法比较".into();
-        result.reason = "分组数据无法与总量核对".into();
+        result.summary = t::cannot_compare().into();
+        result.reason = t::mismatch().into();
     }
     result
 }
@@ -499,7 +509,7 @@ fn contributors(
         result.push(row);
     }
     if let Some((a, b)) = rest {
-        result.push(item("其他变化项", a, b));
+        result.push(item(t::other_changes(), a, b));
     }
     Some(result)
 }
@@ -507,6 +517,25 @@ fn contributors(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signed_percentage_points_preserve_small_nonzero_changes_in_both_languages() {
+        use litetoken::i18n::Language;
+        for (language, unit) in [
+            (Language::SimplifiedChinese, "个百分点"),
+            (Language::English, "pp"),
+        ] {
+            language.activate();
+            assert_eq!(delta(Metric::Cache, 1, 0), format!("+<0.1 {unit}"));
+            assert_eq!(delta(Metric::Cache, 0, 1), format!("−<0.1 {unit}"));
+            assert_eq!(
+                delta(Metric::Cache, FULL_RATE / 500, 0),
+                format!("+0.2 {unit}")
+            );
+            assert_eq!(delta(Metric::Cache, 0, 0), t::unchanged());
+        }
+        Language::SimplifiedChinese.activate();
+    }
+
     #[test]
     fn short_periods_include_the_last_partial_day_but_exclude_a_midnight_cutoff() {
         let day = |year, month, date| chrono::NaiveDate::from_ymd_opt(year, month, date).unwrap();

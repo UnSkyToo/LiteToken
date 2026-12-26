@@ -6,6 +6,7 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
+use crate::i18n::{Language, t};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -115,15 +116,16 @@ impl Backend {
         let directory = env::var_os("LOCALAPPDATA")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
-            .ok_or_else(|| "无法定位 Windows 本地应用数据目录。".to_owned())?
+            .ok_or_else(|| t::local_data_error().to_owned())?
             .join("LiteToken");
         Self::open_in(directory, BACKGROUND_SYNC_INTERVAL)
     }
 
     fn open_in(directory: PathBuf, background_interval: Duration) -> Result<Self, String> {
-        fs::create_dir_all(&directory).map_err(|_| "无法创建 LiteToken 数据目录。".to_owned())?;
-        let data = data::Files::open(directory.clone());
+        fs::create_dir_all(&directory).map_err(|_| t::create_data_error().to_owned())?;
         let (preferences, config_error) = load_preferences(&directory);
+        preferences.language.activate();
+        let data = data::Files::open(directory.clone());
         let sync = if data.restored() || !directory.join(DATABASE_NAME).is_file() {
             // New and restored databases ignore stale diagnostics, but their
             // first saved check must already belong to the configured paths.
@@ -167,7 +169,7 @@ impl Backend {
                     );
                 }
             })
-            .map_err(|_| "无法启动 LiteToken 报表线程。".to_owned())?;
+            .map_err(|_| t::report_thread_error().to_owned())?;
 
         let (requests, mut worker) =
             SyncWorker::new(directory.clone(), Arc::clone(&settings), updates.clone());
@@ -180,7 +182,7 @@ impl Backend {
                 let _ = initialized_tx.send(());
                 worker.run(background_interval);
             })
-            .map_err(|_| "无法启动 LiteToken 后台线程。".to_owned())?;
+            .map_err(|_| t::sync_thread_error().to_owned())?;
         Ok(Self {
             data,
             preferences,
@@ -215,14 +217,14 @@ impl Backend {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '-')
         {
-            return Err("无法识别这个分组。".into());
+            return Err(t::unknown_group().into());
         }
         if label.chars().count() > 40
             || label
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '/' | '\\'))
         {
-            return Err("请填写 40 字以内的名称，避免输入路径。".into());
+            return Err(t::invalid_name().into());
         }
         self.preferences.set_label(key, label.to_owned());
         Ok(())
@@ -250,6 +252,10 @@ impl Backend {
         self.preferences.set_settings(paths, None, None);
     }
 
+    pub fn language(&self) -> Language {
+        self.settings.lock().unwrap().preferences.language
+    }
+
     pub fn theme(&self) -> Theme {
         self.settings.lock().unwrap().preferences.theme
     }
@@ -263,11 +269,15 @@ impl Backend {
         &self,
         paths: SourcePaths,
         theme: Theme,
+        language: Language,
         review_luna: bool,
         request_id: u64,
     ) {
-        self.preferences
-            .set_settings(paths, Some((request_id, theme)), Some(review_luna));
+        self.preferences.set_settings(
+            paths,
+            Some((request_id, theme)),
+            Some((language, review_luna)),
+        );
     }
 
     pub fn codex_review_luna(&self) -> bool {

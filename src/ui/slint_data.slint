@@ -1,16 +1,20 @@
+import { Strings } from "strings.slint";
 import { Appearance, DesktopStyle, Label } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, SummaryBand, SummaryValue } from "slint_surfaces.slint";
 import { CardCheckGlyph, InfoGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
+export enum DataAction { open-folder, export-summary, export-details, backup, restore, cancel-restore }
+
 export struct DataView {
     size: string, summary: string, details: string, message: string,
     busy: bool, pending: bool, error: bool, export-notice: bool,
-    report-failed: bool, details-failed: bool,
+    report-failed: bool, details-failed: bool, shared-scope: bool,
 }
 
 component DataLine inherits HorizontalLayout {
     in property <string> title;
     in property <string> subtitle;
+    in property <bool> shared-scope;
     in property <string> action;
     in property <bool> enabled;
     callback invoked();
@@ -19,7 +23,7 @@ component DataLine inherits HorizontalLayout {
     VerticalLayout {
         horizontal-stretch: 1; alignment: center; spacing: 2px;
         Label { text: root.title; font-weight: 600; font-size: 13px; height: 20px; }
-        Caption { text: root.subtitle; wrap: char-wrap; height: min(self.preferred-height, 36px); }
+        if !root.shared-scope : Caption { text: root.subtitle; wrap: Appearance.english ? word-wrap : char-wrap; height: min(self.preferred-height, 36px); }
     }
     ActionButton {
         width: 124px; height: 32px; cross-axis-self-alignment: center;
@@ -43,10 +47,9 @@ component FileStatus inherits Rectangle {
     if !root.view.busy && !root.has-message : InfoGlyph { x: 13px; y: 18px; stroke: Appearance.muted; }
     Caption {
         x: 39px; width: parent.width - self.x - 12px;
-        text: root.view.busy ? "正在处理，关闭面板后任务会继续执行。" :
-            root.has-message ? root.view.message :
-            root.exporting ? "导出全部匹配记录。请使用新文件名。" : "恢复前会保留当前库副本。设置、来源路径和原始日志不变。";
-        wrap: char-wrap;
+        text: root.view.busy ? Strings.job-running :
+            root.has-message ? root.view.message : Strings.restore-hint;
+        wrap: Appearance.english ? word-wrap : char-wrap;
         color: root.warning ? Appearance.warning :
             root.view.busy || root.has-message ? Appearance.accent : Appearance.muted;
     }
@@ -55,56 +58,61 @@ component FileStatus inherits Rectangle {
 export component ExportSettings inherits VerticalLayout {
     in property <DataView> view;
     in property <bool> from-analysis;
-    callback run(int);
+    callback run(DataAction);
     spacing: 10px;
-    Caption {
+    if root.from-analysis : Caption {
         height: self.preferred-height; wrap: word-wrap;
-        text: root.from-analysis ? "沿用概览筛选，不限于选中的会话或目录。"
-            : "按下方显示的筛选范围导出 CSV 文件。";
+        text: Strings.export-analysis;
+    }
+    if root.view.shared-scope : Label {
+        height: self.preferred-height; wrap: word-wrap; font-size: 13px;
+        text: root.view.summary;
     }
     DataLine {
-        title: "每日汇总";
-        subtitle: root.view.report-failed ? "概览读取失败，请返回概览重新加载。" :
-            root.view.summary == "" ? "正在读取概览，完成后可导出。" : root.view.summary;
-        action: "导出汇总 CSV"; enabled: !root.view.busy && root.view.summary != "";
-        invoked => { root.run(1); }
+        title: Strings.daily-summary; shared-scope: root.view.shared-scope;
+        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
+            root.view.summary == "" ? Strings.export-wait(Strings.overview) : root.view.summary;
+        action: Strings.summary-csv; enabled: !root.view.busy && root.view.summary != "";
+        invoked => { root.run(DataAction.export-summary); }
     }
     Rule { }
     DataLine {
-        title: "匹配明细 · 按时间倒序";
-        subtitle: root.view.report-failed ? "概览读取失败，请返回概览重新加载。" :
-            root.view.details-failed ? "明细读取失败，请返回明细重新加载。" :
-            root.view.details == "" ? "正在读取明细，完成后可导出。" : root.view.details;
-        action: "导出明细 CSV"; enabled: !root.view.busy && root.view.details != "";
-        invoked => { root.run(2); }
+        title: Strings.matching-rows; shared-scope: root.view.shared-scope;
+        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
+            root.view.details-failed ? Strings.export-failure(Strings.details) :
+            root.view.details == "" ? Strings.export-wait(Strings.details) : root.view.details;
+        action: Strings.details-csv; enabled: !root.view.busy && root.view.details != "";
+        invoked => { root.run(DataAction.export-details); }
     }
-    FileStatus { view: root.view; exporting: true; }
+    if root.view.busy || (root.view.export-notice && root.view.message != "") : FileStatus {
+        view: root.view; exporting: true;
+    }
 }
 
 export component StorageSettings inherits VerticalLayout {
     in property <DataView> view;
-    callback run(int);
+    callback run(DataAction);
     spacing: 10px;
     SummaryBand {
         height: 68px;
-        SummaryValue { background: DesktopStyle.inset; caption: "本地用量库"; value: root.view.size; }
+        SummaryValue { background: DesktopStyle.inset; caption: Strings.local-database; value: root.view.size; }
         ActionButton {
-            text: "打开目录"; on-region: true; width: 110px; height: 32px; cross-axis-self-alignment: center;
-            activate => { root.run(0); }
+            text: Strings.open-folder; on-region: true; width: 110px; height: 32px; cross-axis-self-alignment: center;
+            activate => { root.run(DataAction.open-folder); }
         }
     }
     DataLine {
-        title: "备份用量库";
-        subtitle: "包含用量历史、归属和同步进度。";
-        action: "新建备份"; enabled: !root.view.busy;
-        invoked => { root.run(3); }
+        title: Strings.backup-database;
+        subtitle: Strings.backup-hint;
+        action: Strings.new-backup; enabled: !root.view.busy;
+        invoked => { root.run(DataAction.backup); }
     }
     Rule { }
     DataLine {
-        title: root.view.pending ? "下次启动时恢复" : "从备份恢复";
-        subtitle: root.view.pending ? "从托盘退出并重启后生效，生效前可以取消。" : "请仅选择可信的备份文件。";
-        action: root.view.pending ? "取消恢复" : "选择备份…";
-        enabled: !root.view.busy; invoked => { root.run(root.view.pending ? 5 : 4); }
+        title: root.view.pending ? Strings.pending-restore : Strings.restore-backup;
+        subtitle: root.view.pending ? Strings.restore-next : Strings.trusted-backup;
+        action: root.view.pending ? Strings.cancel-restore : Strings.choose-backup;
+        enabled: !root.view.busy; invoked => { root.run(root.view.pending ? DataAction.cancel-restore : DataAction.restore); }
     }
     FileStatus { view: root.view; }
 }

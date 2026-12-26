@@ -1,5 +1,6 @@
+import { Strings } from "strings.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { Appearance, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Readout, Appearance, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { ExportButton, PressTarget, Tab } from "slint_dashboard.slint";
 import { CardCheckGlyph, ChevronGlyph, SortGlyph } from "slint_icons.slint";
 import { CompositionPanel, FeeView } from "slint_fees.slint";
@@ -29,6 +30,8 @@ component AnalysisCard inherits Rectangle {
     in property <ChangeMetric> comparison;
     in property <bool> comparing;
     in property <bool> interactive;
+    in property <bool> show-baseline;
+    in property <string> hover-note;
     in property <string> value;
     in property <string> note;
     in property <bool> warning;
@@ -42,18 +45,28 @@ component AnalysisCard inherits Rectangle {
         : root.comparison.value != "" ? root.comparison.value : "—";
     private property <string> old: root.comparison.card-baseline != "" ? root.comparison.card-baseline
         : root.comparison.baseline != "" ? root.comparison.baseline : "—";
-    private property <string> difference: !root.comparing ? "" : root.pending ? "更新中" : root.comparison.reason != "" ?
-        (root.comparison.pricing-issue ? "未计全" : "暂无对比") : root.comparison.relative;
-    private property <string> description: !root.comparing ? root.caption + "，" + root.now + "，" + root.note : root.caption + "，本期 " + root.comparison.value + "，上期 " + root.comparison.baseline + "，" + root.difference;
+    private property <string> difference: !root.comparing ? "" : root.pending ? Strings.updating :
+        root.comparison.pricing-issue ? Strings.partial : !root.show-baseline ? "" :
+        root.comparison.relative == "" ? Strings.no-comparison : root.comparison.relative;
+    private property <string> description: root.comparing && root.show-baseline
+        ? Strings.comparison-readout(root.caption, root.comparison.value, root.comparison.baseline, root.difference)
+        : Readout.join(Readout.join(root.caption, root.now), root.comparing ? "" : root.note);
+    private property <bool> target-hovered;
+    private property <bool> target-focused;
+    private property <bool> inspect: root.hover-note != "" &&
+        (root.interactive ? root.target-hovered || root.target-focused : hover.has-hover || focus.has-focus);
     border-radius: DesktopStyle.corner;
-    border-width: root.selected && Appearance.high-contrast ? 2px :
+    border-width: focus.has-focus || (root.selected && Appearance.high-contrast) ? 2px :
         root.selected || Appearance.high-contrast ? 1px : 0px;
     border-color: Appearance.high-contrast ?
         (root.selected ? Appearance.selection : Appearance.ink) : Appearance.bar.with-alpha(Appearance.dark ? 0.60 : 0.45);
     background: root.selected && !Appearance.high-contrast ? Appearance.selection : SurfaceColors.plate;
     if root.interactive : PressTarget {
         accessible-label: root.description;
-        accessible-description: root.comparing ? "切换对比指标 " + root.comparison.reason : "按此指标降序排列";
+        accessible-description: root.comparing ? Readout.join(Strings.compare-metric(root.caption), root.comparison.reason) :
+            Readout.join(Strings.sort-descending, root.hover-note == "" ? "" : Strings.attribution-coverage(root.hover-note));
+        changed hovered => { root.target-hovered = self.hovered; }
+        changed focused => { root.target-focused = self.focused; }
         accessible-checkable: true;
         accessible-checked: root.selected;
         border-radius: DesktopStyle.corner;
@@ -65,17 +78,15 @@ component AnalysisCard inherits Rectangle {
             y: root.compact ? 7px : 10px;
             stroke: parent.hovered || parent.focused ? Appearance.accent : Appearance.muted;
         }
-        if !root.selected && root.comparing && (self.hovered || self.focused) : Caption {
-            x: parent.width - root.pad - self.width; y: root.compact ? 4px : 7px;
-            width: 28px; height: 18px; text: "切换"; font-size: 11px;
-            horizontal-alignment: right; color: Appearance.accent;
-        }
         activate => { root.activate(); }
     }
     if !root.interactive : Rectangle {
         accessible-role: text;
         accessible-label: root.description;
+        accessible-description: root.hover-note;
     }
+    focus := FocusScope { enabled: !root.interactive && root.hover-note != ""; }
+    hover := TouchArea { enabled: !root.interactive && root.hover-note != ""; clicked => { focus.focus(); } }
     Label {
         x: root.pad; y: root.compact ? 4px : 7px; height: 18px; width: parent.width - 2 * root.pad - 17px;
         text: root.caption; font-size: 12px; font-weight: root.selected ? 600 : 400;
@@ -94,7 +105,8 @@ component AnalysisCard inherits Rectangle {
     Caption {
         x: root.pad; y: root.compact && root.comparing ? 46px : 57px; height: 18px;
         width: root.compact || !root.comparing ? root.width - 2 * root.pad : change.x - root.pad - 4px;
-        text: root.comparing ? "上期 " + root.old : root.note;
+        text: root.comparing ? (root.show-baseline ? Strings.previous + " " + root.old : "")
+            : root.inspect ? root.hover-note : root.note;
         color: root.warning ? Appearance.warning : Appearance.muted;
         font-size: root.compact ? 11px : 12px;
     }
@@ -108,6 +120,7 @@ component AnalysisCard inherits Rectangle {
 }
 
 component BrowserRow inherits PressTarget {
+    in property <bool> reviewing;
     in property <AnalysisLine> item;
     in property <GroupSort> sort;
     in property <bool> sorted;
@@ -119,9 +132,9 @@ component BrowserRow inherits PressTarget {
     available: root.item.enabled;
     background: root.down ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
-        + " · " + root.item.tokens + (root.item.tokens.ends-with("条") ? " · " : " Token · ") + root.item.cost;
+        + " · " + root.item.tokens + (root.reviewing ? " · " : " " + Strings.tokens + " · ") + root.item.cost;
     accessible-description: root.item.evidence + " " + root.item.description
-        + (root.sorted ? " · 最近活跃 " + root.item.last-date + " " + root.item.last-time : "");
+        + (root.sorted ? " · " + Strings.last-active + " " + root.item.last-date + " " + root.item.last-time : "");
     HorizontalLayout {
         padding-left: 10px; padding-right: 18px - root.column-spacing; spacing: root.column-spacing;
         VerticalLayout {
@@ -187,6 +200,14 @@ export component AnalysisPanel inherits Rectangle {
     in property <FeeView> fees;
     in property <UsageSummary> report-summary;
     private property <bool> comparing: !root.browsing && root.section == AnalysisSection.comparison;
+    private property <bool> showing-parts: !root.browsing && !root.comparing && root.fees.available;
+    pure function has-baseline(metric: ChangeMetric) -> bool {
+        return (metric.baseline != "" && metric.baseline != "—") ||
+            (metric.card-baseline != "" && metric.card-baseline != "—");
+    }
+    out property <bool> show-baseline: has-baseline(root.comparison.cost) || has-baseline(root.comparison.records)
+        || has-baseline(root.comparison.tokens) || has-baseline(root.comparison.cache);
+    private property <bool> stale: root.view.failed && root.view.rows.length > 0 && !root.view.reviewing;
     // While a top-level list loads its groups, its totals already exist in
     // this report. A drill-down cannot use that broader snapshot.
     private property <bool> same-report: root.browsing && root.view.busy && !root.view.failed && !root.view.refreshing
@@ -219,7 +240,7 @@ export component AnalysisPanel inherits Rectangle {
     private property <bool> compact: self.width < 810px;
     private property <bool> tight-heading: self.width < 860px;
     private property <length> figure-width: root.tight-heading && root.sorted ? 86px : root.compact ? 88px : 114px;
-    private property <length> activity-width: root.tight-heading ? 72px : 88px;
+    private property <length> activity-width: root.tight-heading && !Appearance.english ? 72px : 88px;
     private property <length> column-spacing: root.tight-heading && root.sorted ? 4px : 8px;
     private property <bool> sorted: !root.view.events && !root.view.reviewing;
     private property <bool> show-evidence;
@@ -262,44 +283,45 @@ export component AnalysisPanel inherits Rectangle {
             HorizontalLayout {
                 height: 32px; spacing: 8px;
                 if root.view.can-back : ActionButton {
-                    text: "‹  返回"; width: 74px; available: !root.view.saving;
+                    text: Strings.back-link; width: 74px; available: !root.view.saving;
                     activate => { root.navigate(1); }
                 }
                 if !root.view.can-back && root.from-comparison : ActionButton {
-                    text: "‹  返回对比"; width: 94px;
+                    text: "‹  " + DisplayText.back-caption(Strings.compare); width: 94px;
+                    accessible-label: Strings.back-to(Strings.compare);
                     activate => { root.close(false); }
                 }
                 if root.view.can-back : Label {
                     text: root.view.parent-title; horizontal-stretch: 1; font-size: DesktopStyle.title; font-weight: 600;
                 }
                 if !root.view.can-back : SegmentGroup {
-                    width: root.from-comparison ? 126px : 246px;
+                    width: Appearance.english ? (root.from-comparison ? 158px : 344px) : root.from-comparison ? 126px : 246px;
                     Tab {
-                        text: "会话"; width: 60px; primary: true;
+                        text: Strings.sessions; width: Appearance.english ? 80px : 60px; primary: true;
                         selected: root.browsing && !root.view.directory;
                         activate => { root.browse(false); }
                     }
                     Tab {
-                        text: "目录"; width: 60px; primary: true;
-                        accessible-description: "按工作目录查看用量";
+                        text: Strings.folders; width: Appearance.english ? 72px : 60px; primary: true;
+                        accessible-description: Strings.folder-hint;
                         selected: root.browsing && root.view.directory;
                         activate => { root.browse(true); }
                     }
                     // A drilled group has a narrower scope than either report section.
                     if !root.from-comparison : Tab {
-                        text: "构成"; width: 60px; primary: true; selected: root.section == AnalysisSection.composition;
-                        accessible-description: "查看 Token 构成、费用来源和未计价原因";
+                        text: Strings.breakdown; width: Appearance.english ? 104px : 60px; primary: true; selected: root.section == AnalysisSection.composition;
+                        accessible-description: Strings.breakdown-hint;
                         activate => { root.leave-editor(); root.section = AnalysisSection.composition; }
                     }
                     if !root.from-comparison : Tab {
-                        text: "对比"; width: 60px; primary: true; selected: root.section == AnalysisSection.comparison;
-                        accessible-description: "对比本期和上期，查看模型或工具的变化";
+                        text: Strings.compare; width: Appearance.english ? 82px : 60px; primary: true; selected: root.section == AnalysisSection.comparison;
+                        accessible-description: Strings.comparison-hint;
                         activate => { root.leave-editor(); root.section = AnalysisSection.comparison; }
                     }
                 }
                 if !root.view.can-back : PressTarget {
                     horizontal-stretch: 1;
-                    accessible-label: root.comparing ? "查看两期时间和筛选范围" : "查看筛选范围";
+                    accessible-label: root.comparing ? Strings.compare-scope : Strings.scope-hint;
                     accessible-description: root.period-label;
                     activate => { root.show-scope = true; keys.focus(); }
                     Caption {
@@ -315,11 +337,11 @@ export component AnalysisPanel inherits Rectangle {
                 }
                 if root.view.parent-id != "" : Caption { text: root.view.parent-id; width: 74px; }
                 if root.view.can-name && !root.view.events && root.view.directory-path == "" : ActionButton {
-                    text: root.checking ? "取消核对" : "核对目录"; width: 84px;
+                    text: root.checking ? Strings.cancel-verify : Strings.verify-folder; width: 84px;
                     activate => { root.editing = false; root.checking = !root.checking; }
                 }
                 if root.view.can-name : ActionButton {
-                    text: root.editing ? "取消" : "命名"; width: 60px;
+                    text: root.editing ? Strings.cancel : Strings.rename; width: 60px;
                     activate => { root.checking = false; root.editing = !root.editing; }
                 }
                 ExportButton {
@@ -327,7 +349,7 @@ export component AnalysisPanel inherits Rectangle {
                     activate => { root.export-report(); }
                 }
                 CloseIcon {
-                    width: 32px; accessible-label: root.from-comparison ? "返回对比" : "返回概览";
+                    width: 32px; accessible-label: Strings.back-to(root.from-comparison ? Strings.compare : Strings.overview);
                     pressed(keyboard) => { root.close(keyboard); }
                 }
             }
@@ -337,33 +359,33 @@ export component AnalysisPanel inherits Rectangle {
             if !root.view.reviewing && !(root.height < 490px && (root.editing || root.checking)) : HorizontalLayout {
                 height: 84px; spacing: DesktopStyle.gutter;
                 for item in [
-                    { kind: Metric.cost, caption: "预估费用 · USD", comparison: root.comparison.cost,
-                      value: root.summary.unpriced && root.summary.spent == "—" ? "未计价" : root.summary.spent,
-                      note: root.browsing ? root.summary.price-note : root.fees.available ? "计价覆盖 " + root.fees.coverage : "" },
-                    { kind: Metric.records, caption: "总记录数", comparison: root.comparison.records,
+                    { kind: Metric.cost, caption: Strings.est-cost, comparison: root.comparison.cost,
+                      value: root.summary.unpriced && root.summary.spent == "—" ? Strings.unpriced : root.summary.spent,
+                      note: root.browsing || (root.showing-parts && root.summary.unpriced) ? root.summary.price-note : "" },
+                    { kind: Metric.records, caption: Strings.total-records, comparison: root.comparison.records,
                       value: root.summary.records,
-                      note: root.browsing ? root.view.group-note :
-                          !root.fees.available || root.summary.records == "0" ? "" :
-                          root.fees.has-unpriced-details ? "未计价 " + root.fees.unpriced + " 条" : "全部记录已计价" },
-                    { kind: Metric.tokens, caption: !root.comparing && root.summary.incomplete ? "已知 Token" : "总 Token", comparison: root.comparison.tokens,
+                      note: root.browsing ? root.view.group-note : "" },
+                    { kind: Metric.tokens, caption: !root.comparing && root.summary.incomplete ? Strings.known-tokens : Strings.total-tokens, comparison: root.comparison.tokens,
                       value: root.browsing && root.view.token-value != "" ? root.view.token-value :
                           (!root.browsing || root.same-report) && root.fees.token-value != "" ? root.fees.token-value : root.summary.total + root.summary.total-unit,
-                      note: root.browsing && root.view.share-note != "" ? "归属覆盖 " + root.view.share :
-                          !root.browsing && root.fees.parts.length > 1 && root.fees.composition-note == "" ? "缓存读取占 " + root.fees.parts[1].share :
-                          root.summary.output != "" ? "输出 " + root.summary.output : "" },
-                    { kind: Metric.cache, caption: "缓存命中率", comparison: root.comparison.cache,
+                      note: root.browsing && root.view.share-note != "" ? Strings.attribution-coverage(root.view.share) :
+                          !root.showing-parts && root.summary.output != "" ? DisplayText.labelled(Strings.output-short, root.summary.output) : "" },
+                    { kind: Metric.cache, caption: Strings.cache-rate, comparison: root.comparison.cache,
                       value: root.summary.cache-rate,
-                      note: root.summary.cache-records == "" ? "" : "有效样本 " + root.summary.cache-records + " 条" }
+                      note: root.showing-parts || root.summary.cache-records == "" ? "" : DisplayText.labelled(Strings.cache-samples, root.summary.cache-records) }
                 ] : AnalysisCard {
                     width: (root.width - DesktopStyle.gutter * 3) / 4;
                     caption: item.kind == Metric.cost && (root.comparing ? item.comparison.unpriced :
                         root.summary.unpriced && root.summary.spent != "—")
-                        ? "已计价 · USD" : item.caption;
+                        ? Strings.priced-usd : item.caption;
                     value: root.blocked && !root.same-report ? "" : item.value;
                     note: root.blocked ? "" : item.note;
-                    warning: !root.comparing && !root.blocked && root.summary.unpriced &&
-                        (root.browsing ? item.kind == Metric.cost : item.kind == Metric.records);
+                    warning: !root.comparing && !root.blocked && root.summary.unpriced && item.kind == Metric.cost;
+                    hover-note: root.showing-parts && item.kind == Metric.cost && root.fees.coverage != ""
+                        && root.fees.coverage != "—" ? Strings.price-coverage + root.fees.coverage :
+                        root.browsing && !root.blocked && item.kind == Metric.tokens && root.view.share != "—" ? root.view.share-note : "";
                     comparing: root.comparing;
+                    show-baseline: root.show-baseline;
                     comparison: item.comparison;
                     pending: root.report-pending;
                     interactive: root.comparing || (root.browsing && root.sorted && !root.blocked
@@ -405,10 +427,10 @@ export component AnalysisPanel inherits Rectangle {
                         height: 32px; spacing: 8px;
                         address := LineEdit {
                             text: root.view.directory-path; read-only: true; font-size: 12px;
-                            horizontal-stretch: 1; accessible-label: "完整工作目录";
+                            horizontal-stretch: 1; accessible-label: Strings.full-path;
                         }
                         ActionButton {
-                            text: root.copied ? "已复制" : "复制路径"; width: 86px;
+                            text: root.copied ? Strings.copied : Strings.copy-path; width: 86px;
                             activate => { address.select-all(); address.copy(); root.copied = true; }
                         }
                     }
@@ -416,12 +438,12 @@ export component AnalysisPanel inherits Rectangle {
                         height: 32px; spacing: 8px;
                         path := LineEdit {
                             init => { self.focus(); }
-                            placeholder-text: "粘贴完整路径进行本机核对，路径不会保存";
-                            accessible-label: "核对工作目录";
+                            placeholder-text: Strings.paste-path;
+                            accessible-label: Strings.verify-path;
                             accepted(text) => { root.verify-directory(text); root.leave-editor(); }
                         }
                         ActionButton {
-                            text: "核对"; width: 86px; primary: true;
+                            text: Strings.verify; width: 86px; primary: true;
                             activate => { root.verify-directory(path.text); root.leave-editor(); }
                         }
                     }
@@ -430,12 +452,12 @@ export component AnalysisPanel inherits Rectangle {
                         alias := LineEdit {
                             init => { self.focus(); self.select-all(); }
                             text: root.view.alias;
-                            placeholder-text: root.view.events ? "仅保存在本机，留空恢复会话标题或短标识" : "仅保存在本机，留空恢复默认名称";
-                            accessible-label: "自定义名称";
+                            placeholder-text: root.view.events ? Strings.session-alias : Strings.folder-alias;
+                            accessible-label: Strings.custom-name;
                             accepted(text) => { root.save-name(text); root.leave-editor(); }
                         }
                         ActionButton {
-                            text: "保存"; width: 86px; primary: true;
+                            text: Strings.save; width: 86px; primary: true;
                             activate => { root.save-name(alias.text); root.leave-editor(); }
                         }
                     }
@@ -450,68 +472,72 @@ export component AnalysisPanel inherits Rectangle {
                     TableHeading {
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 30px; spacing: root.column-spacing;
-                            Caption {
-                                text: root.view.reviewing ? (root.view.deciding ? "待核对会话" : "候选目录与父会话") :
-                                    root.view.events ? "模型 · 时间倒序" : !root.view.directory ? "会话" :
-                                    root.width < 700px ? "目录" : "工作目录";
+                            // In the narrow layout the active Folders tab already names this column.
+                            if !(Appearance.english && root.width < 760px && root.sorted
+                                && root.view.can-infer && root.view.review-button != "") : Caption {
+                                text: root.view.reviewing ? (root.view.deciding ? Strings.pending-sessions : Strings.candidate-folder) :
+                                    root.view.events ? Strings.models-newest : !root.view.directory ? Strings.sessions :
+                                    root.width < 700px ? Strings.folders : Strings.working-folder;
                                 font-weight: 600; color: Appearance.ink;
                             }
                             if root.has-evidence && !root.editing && !root.checking : Tab {
-                                text: root.compact ? "依据" : "归属依据";
-                                accessible-label: "归属依据";
-                                width: root.compact ? 38px : 70px; emphasis: true;
+                                text: Appearance.english || root.compact ? Strings.evidence : Strings.attribution-evidence;
+                                accessible-label: Strings.attribution-evidence;
+                                width: Appearance.english ? 48px : root.compact ? 38px : 70px; emphasis: true;
                                 activate => { root.show-evidence = true; keys.focus(); }
                             }
                             if root.view.can-infer && root.view.review-button != "" : Tab {
-                                text: root.view.review-button; width: root.tight-heading ? 96px : 120px;
+                                text: root.view.review-button; width: Appearance.english && root.tight-heading ? 84px : root.tight-heading ? 96px : 120px;
                                 emphasis: true; available: !root.blocked;
                                 activate => { root.navigate(-3); }
                             }
                             Rectangle { horizontal-stretch: 1; }
                             if root.view.can-infer : OptionCheck {
-                                text: "含推断"; checked: root.view.include-inferred;
+                                text: Strings.include-inferred; checked: root.view.include-inferred;
                                 available: !root.blocked; toggled => { root.action(-1); }
                             }
                             if root.view.can-infer && root.view.review-button != "" : OptionCheck {
-                                text: root.width < 700px ? "子代理推断" : "子代理相关推断";
-                                accessible-label: "子代理相关推断"; checked: root.view.include-agents;
+                                text: Appearance.english || root.width < 700px ? Strings.subagent-inferred : Strings.subagent-hint;
+                                accessible-label: Strings.subagent-hint; checked: root.view.include-agents;
                                 available: !root.blocked && root.view.include-inferred; toggled => { root.action(-2); }
                             }
                             if root.sorted : SortHeading {
-                                text: "最近活跃"; selected: root.view.sort == GroupSort.recent; width: root.activity-width;
-                                available: !root.view.busy; activate => { root.navigate(-6); }
+                                text: Strings.last-active; selected: root.view.sort == GroupSort.recent; width: root.activity-width;
+                                available: !root.blocked; activate => { root.navigate(-6); }
                             }
                             if root.sorted : SortHeading {
-                                text: "Token"; selected: root.view.sort == GroupSort.tokens; width: root.figure-width;
-                                available: !root.view.busy; activate => { root.navigate(5); }
+                                text: Strings.tokens; selected: root.view.sort == GroupSort.tokens; width: root.figure-width;
+                                available: !root.blocked; activate => { root.navigate(5); }
                             }
                             if root.sorted : SortHeading {
-                                text: "费用 · USD"; selected: root.view.sort == GroupSort.cost; width: root.figure-width;
-                                available: !root.view.busy; activate => { root.navigate(6); }
+                                text: DisplayText.cost-usd; selected: root.view.sort == GroupSort.cost; width: root.figure-width;
+                                available: !root.blocked; activate => { root.navigate(6); }
                             }
-                            if !root.sorted : Caption { text: root.view.reviewing ? "用量记录" : "Token"; width: root.figure-width; horizontal-alignment: right; }
-                            if !root.sorted : Caption { text: root.view.reviewing ? "线索" : "费用 · USD"; width: root.figure-width; horizontal-alignment: right; }
+                            if !root.sorted : Caption { text: root.view.reviewing ? Strings.records : Strings.tokens; width: root.figure-width; horizontal-alignment: right; }
+                            if !root.sorted : Caption { text: root.view.reviewing ? Strings.clues : DisplayText.cost-usd; width: root.figure-width; horizontal-alignment: right; }
                         }
                     }
-                    if root.blocked || root.view.rows.length == 0 : StatusPane {
+                    if !root.stale && (root.blocked || root.view.rows.length == 0) : StatusPane {
                         vertical-stretch: 1;
                         warning: root.view.failed; working: root.view.busy || root.view.refreshing;
-                        title: root.view.failed ? "无法读取分析结果" : root.view.saving ? "正在保存目录归属…" :
-                            root.view.refreshing ? "用量已更新，正在刷新…" :
-                            root.view.busy ? "正在核对归属…" : root.view.notice != "" ? root.view.notice :
-                            root.view.events ? "该会话暂无用量记录" : root.view.directory ? "暂无目录用量" : "暂无会话用量";
-                        detail: root.view.failed ? "请在下方重新加载，当前范围和排序会保留。" :
-                            root.blocked || root.view.notice != "" ? "" :
-                            root.view.can-back || root.from-comparison ? "返回上一级查看其他分组。" : "可在概览中调整日期、工具或模型。";
+                        title: root.view.failed ? Strings.load-failed-for(Strings.analysis) : root.view.saving ? Strings.saving-attribution :
+                            root.view.refreshing ? Strings.usage-changed :
+                            root.view.busy ? Strings.checking-match : root.view.notice != "" ? root.view.notice :
+                            root.view.events ? Strings.empty-session : Strings.empty-usage;
+                        detail: root.view.failed ? Strings.analysis-retry :
+                            root.blocked || root.view.notice != "" || root.view.can-back || root.from-comparison ? "" : Strings.adjust-scope;
+                        action: root.view.failed ? Strings.retry : "";
+                        activate => { root.action(7); }
                     }
-                    if !root.view.busy && !root.view.failed && root.view.rows.length > 0 : Region {
+                    if (!root.blocked || root.stale) && root.view.rows.length > 0 : Region {
                         clip: true; vertical-stretch: 1;
                         list := ScrollView {
                             content-width: self.visible-width;
                             VerticalLayout {
                                 width: list.visible-width;
                                 for row[i] in root.view.rows : BrowserRow {
-                                    item: row; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
+                                    available: row.enabled && !root.blocked;
+                                    item: row; reviewing: root.view.reviewing; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
                                     compact: root.compact; figure-width: root.figure-width; column-spacing: root.column-spacing;
                                     activate => { root.navigate(10 + i); }
                                     changed focused => {
@@ -521,32 +547,32 @@ export component AnalysisPanel inherits Rectangle {
                             }
                         }
                     }
-                    if root.view.reviewing : Caption {
-                        text: root.list-notice != "" ? root.list-notice :
-                            "仅改变工作目录分组。证据变化时会撤回，关闭「含推断」可只看直接确认。";
-                        height: 18px; color: root.list-notice != "" ? Appearance.accent : Appearance.muted;
+                    if root.view.reviewing && !root.blocked && (root.list-notice != "" || !root.view.deciding || root.view.decision != "") : Caption {
+                        text: root.list-notice != "" ? root.list-notice : Strings.review-help;
+                        height: self.preferred-height; wrap: word-wrap;
+                        color: root.list-notice != "" ? Appearance.accent : Appearance.muted;
                     }
                     if !root.view.deciding && !root.view.failed : HorizontalLayout {
                         height: 32px; spacing: 12px;
                         Pager {
                             horizontal-stretch: 1;
-                            text: root.view.page; context: "归属";
-                            notice: root.view.reviewing ? "" : root.list-notice;
+                            text: root.view.page; context: Strings.attribution;
+                            notice: root.view.reviewing || root.blocked ? "" : root.list-notice != "" ? root.list-notice :
+                                root.view.share == "—" ? root.view.share-note : "";
                             can-previous: root.view.can-previous; can-next: root.view.can-next; busy: root.view.busy;
                             step(direction) => { root.navigate(direction < 0 ? 8 : 9); }
                         }
-                        if root.view.share-note != "" : Caption {
-                            text: root.blocked ? "" : "Token 归属  " + root.view.share-note;
-                            width: min(250px, root.width * 0.34); horizontal-alignment: right;
-                        }
                     }
-                    if root.view.deciding || root.view.failed : HorizontalLayout {
+                    if root.view.deciding || root.stale : HorizontalLayout {
                         height: 32px; spacing: 8px;
-                        Caption { text: root.view.page; horizontal-stretch: 1; }
-                        if root.view.failed : ActionButton { text: "重新加载"; width: 102px; activate => { root.action(7); } }
-                        if root.view.deciding : ActionButton { text: "取消"; width: 72px; available: !root.view.busy; activate => { root.action(-5); } }
+                        Caption { text: root.stale ? Strings.read-stale : ""; horizontal-stretch: 1; color: Appearance.warning; }
+                        if root.stale : ActionButton {
+                            text: Strings.retry; width: 102px; accessible-description: Strings.load-failed-for(Strings.analysis);
+                            activate => { root.action(7); }
+                        }
+                        if root.view.deciding : ActionButton { text: Strings.cancel; width: 72px; available: !root.blocked; activate => { root.action(-5); } }
                         if root.view.deciding && root.view.decision != "" : ActionButton {
-                            text: root.view.decision; primary: true; width: 110px; available: !root.view.busy;
+                            text: root.view.decision; primary: true; width: 110px; available: !root.blocked;
                             activate => { root.action(-4); }
                         }
                     }
@@ -569,25 +595,31 @@ export component AnalysisPanel inherits Rectangle {
                 HorizontalLayout {
                     height: 28px;
                     Label {
-                        text: root.show-evidence ? "归属依据" : root.comparing ? "周期与筛选范围" : "筛选范围";
+                        text: root.show-evidence ? Strings.attribution-evidence : root.comparing ? Strings.ranges-and-filters : Strings.filters;
                         font-size: 14px; font-weight: 600; horizontal-stretch: 1;
                     }
-                    CloseIcon { width: 28px; accessible-label: "关闭说明"; pressed(keyboard) => { root.close-info(); } }
+                    CloseIcon { width: 28px; accessible-label: Strings.close-help; pressed(keyboard) => { root.close-info(); } }
                 }
                 if root.show-scope : Caption { text: root.scope; wrap: char-wrap; height: self.preferred-height; }
                 if root.show-scope && root.comparing && root.comparison.current != "" : VerticalLayout {
                     spacing: 6px;
-                    Label { text: "本期　" + root.comparison.current; font-size: 13px; height: 21px; }
-                    Label { text: "上期　" + root.comparison.previous; font-size: 13px; height: 21px; }
-                    Caption { text: "按本地时间对齐 · 不含截止时刻"; height: 18px; }
+                    for period in [
+                        { label: Strings.current, dates: root.comparison.current },
+                        { label: Strings.previous, dates: root.comparison.previous }
+                    ] : HorizontalLayout {
+                        height: 21px; spacing: 12px;
+                        Label { text: period.label; font-size: 13px; width: Appearance.english ? 60px : 28px; }
+                        Label { text: period.dates; font-size: 13px; horizontal-stretch: 1; }
+                    }
+                    Caption { text: Strings.local-cutoff; height: 18px; }
                 }
                 if root.show-evidence : Caption {
                     text: root.view.coverage + (root.view.extra-coverage == "" ? "" : "\n" + root.view.extra-coverage);
                     wrap: word-wrap; height: self.preferred-height;
                 }
                 if root.show-evidence && root.view.can-infer : Caption {
-                    text: root.view.include-inferred ? "证据冲突时自动撤回推断。关闭「含推断」可只看直接确认。" :
-                        "仅显示直接确认的目录，关闭推断不影响总量和费用。";
+                    text: root.view.include-inferred ? Strings.inferred-help :
+                        Strings.direct-help;
                     wrap: word-wrap; height: self.preferred-height;
                 }
             }

@@ -4,12 +4,13 @@ use super::{
     Metric, Ui,
     slint_main::{self, AnalysisLine, AnalysisView, GroupSort, list},
     usage_details,
-    view::{analysis_tokens, date_text, model_name},
+    view::{analysis_tokens, date_text, join_parts, model_name},
     with_ui,
 };
 use crate::domain::{ReportVersion, Totals, app_label};
 use crate::pricing::usd;
 use chrono::{Local, NaiveDate, TimeZone};
+use litetoken::i18n::t;
 use litetoken::store::analysis::{
     Analysis, Bucket, Dimension, Inference, PAGE_SIZE, Selection, Sort,
 };
@@ -25,6 +26,8 @@ pub(super) struct State {
     version: Option<ReportVersion>,
     dates: Option<super::DateBounds>,
     result: Option<Box<Analysis>>,
+    // A failed refresh may show this page read-only, but never for a different scope.
+    requested: Option<(super::Query, Selection)>,
     message: String,
     load: ListLoad,
     selected_review: Option<usize>,
@@ -56,7 +59,7 @@ impl State {
             for previous in &mut self.parents {
                 previous.page = 0;
             }
-            self.message = "范围、用量或计价已更新，返回首页。".into();
+            self.message = t::scope_reset().into();
         }
         self.version = Some(version);
         self.dates = Some(dates);
@@ -74,6 +77,17 @@ impl State {
         query
     }
 
+    fn prepare_page(&mut self, query: &super::Query) {
+        let same_page = self
+            .requested
+            .as_ref()
+            .is_some_and(|(q, s)| q == query && s == &self.selection);
+        if !same_page || self.selection.review {
+            self.result = None;
+        }
+        self.requested = Some((query.clone(), self.selection.clone()));
+    }
+
     pub(super) fn reviewed(&mut self, result: Result<bool, String>) {
         if !self.saving_review {
             return;
@@ -84,8 +98,8 @@ impl State {
             self.version = None;
         }
         self.message = match result {
-            Ok(true) => "已更新目录归属。可以在此处撤销确认。".into(),
-            Ok(false) => "记录或目录证据已改变，未保存。请重新核对。".into(),
+            Ok(true) => t::folder_saved().into(),
+            Ok(false) => t::folder_changed().into(),
             Err(message) => message,
         };
     }
@@ -106,6 +120,9 @@ impl State {
             }
             Some(data) => {
                 self.selection.page = data.page;
+                if let Some((_, requested)) = &mut self.requested {
+                    requested.page = data.page;
+                }
                 self.labels_id = Some(id);
                 self.result = Some(data);
             }
@@ -160,9 +177,9 @@ impl State {
 
     pub(super) fn saved(&mut self, saved: bool) {
         self.message = if saved {
-            "名称已保存到本机设置。"
+            t::name_saved()
         } else {
-            "名称保存失败，请检查设置文件。"
+            t::name_error()
         }
         .into();
     }
@@ -178,13 +195,14 @@ pub(super) fn reload(ui: &mut Ui) {
     state.set_snapshot(shown.version, (shown.query.start, shown.query.end));
     state.selected_review = None;
     ui.next_request = ui.next_request.wrapping_add(1);
-    state.result = None;
+    let query = state.query(&shown.query);
+    state.prepare_page(&query);
     state.labels_id = None;
     state.receipt = Default::default();
     state.pending = Some(ui.next_request);
     ui.backend.request_analysis(
         ui.next_request,
-        state.query(&shown.query),
+        query,
         shown.version,
         state.selection.clone(),
     );
@@ -199,9 +217,9 @@ pub(super) fn verify(value: slint::SharedString) {
             return;
         };
         state.message = if key.matches_directory(&value) {
-            "目录标识匹配。可为此工作目录设置项目名称。"
+            t::path_matched()
         } else {
-            "目录不匹配。请使用日志中的完整路径，注意大小写和分隔符。"
+            t::path_mismatch()
         }
         .into();
     });
@@ -217,7 +235,7 @@ pub(super) fn label(value: slint::SharedString) {
             return;
         };
         state.message = match ui.backend.set_analysis_label(key.to_owned(), &value) {
-            Ok(()) => "正在保存名称…".into(),
+            Ok(()) => t::saving_name().into(),
             Err(message) => message,
         };
     });
@@ -415,9 +433,9 @@ fn last_activity(stamp: Option<i64>, today: NaiveDate) -> (String, String) {
     };
     let date = time.date_naive();
     let day = if date == today {
-        "今天".into()
+        t::today().into()
     } else if Some(date) == today.pred_opt() {
-        "昨天".into()
+        t::yesterday().into()
     } else {
         date.to_string()
     };
@@ -466,18 +484,18 @@ fn display_title(
                 directory_title(path, alias)
             } else {
                 let short = key.chars().take(8).collect::<String>();
-                format!("{} · {short}", alias.unwrap_or("工作目录"))
+                format!("{} · {short}", alias.unwrap_or(t::working_folder()))
             }
         }
-        Bucket::Unknown => "未归属".into(),
-        Bucket::Conflict => "归属冲突".into(),
+        Bucket::Unknown => t::unassigned().into(),
+        Bucket::Conflict => t::conflict().into(),
     };
     (title, String::new())
 }
 
 fn amount(t: &Totals) -> String {
     match t.estimated_usd {
-        None => "未计价".to_owned(),
+        None => t::unpriced().to_owned(),
         value if t.priced_records < t.records => format!("{} *", usd(value)),
         value => usd(value),
     }
@@ -497,10 +515,7 @@ fn coverage(known: &Totals, total: &Totals) -> (String, String) {
             ),
         )
     } else {
-        (
-            "—".into(),
-            format!("已识别 {}，总量不完整或为零", analysis_tokens(Some(known))),
-        )
+        ("—".into(), t::matched_partial(analysis_tokens(Some(known))))
     }
 }
 
@@ -520,7 +535,7 @@ fn directory_summary(result: &Analysis, cost: bool) -> (String, String) {
             })
         }
     };
-    let mut line = format!("直接确认 {}", value(&result.direct));
+    let mut line = format!("{} {}", t::direct(), value(&result.direct));
     let mut extra = Vec::new();
     for method in Inference::ALL {
         let totals = &result.inference_totals[method as usize];
@@ -540,24 +555,26 @@ fn directory_summary(result: &Analysis, cost: bool) -> (String, String) {
         }
     }
     if !cost {
-        line.push_str(" Token");
+        line.push(' ');
+        line.push_str(t::tokens());
     }
     let mut extra = extra.join("  ·  ");
     if !cost && !extra.is_empty() {
-        extra.push_str(" Token")
+        extra.push(' ');
+        extra.push_str(t::tokens());
     }
     (line, extra)
 }
 
 fn method_name(method: Inference) -> &'static str {
     match method {
-        Inference::Session => "按会话推断",
-        Inference::Turn => "按轮次推断",
-        Inference::Agent => "子代理启动目录推断",
-        Inference::History => "历史继承推断",
-        Inference::Agreement => "父子目录一致推断",
-        Inference::Manual => "人工确认",
-        Inference::Workspace => "按工作区推断",
+        Inference::Session => t::by_session(),
+        Inference::Turn => t::by_turn(),
+        Inference::Agent => t::by_agent(),
+        Inference::History => t::by_history(),
+        Inference::Agreement => t::by_agreement(),
+        Inference::Manual => t::manual_match(),
+        Inference::Workspace => t::by_workspace(),
     }
 }
 
@@ -575,36 +592,32 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
             return method_name(method).into();
         }
         let label = match method {
-            Inference::Session => "会话",
-            Inference::Turn => "轮次",
-            Inference::Agent => "子代理",
-            Inference::History => "继承",
-            Inference::Agreement => "父子一致",
-            Inference::Manual => "人工确认",
-            Inference::Workspace => "工作区",
+            Inference::Session => t::sessions(),
+            Inference::Turn => t::turn(),
+            Inference::Agent => t::agent(),
+            Inference::History => t::history(),
+            Inference::Agreement => t::agreement(),
+            Inference::Manual => t::manual_match(),
+            Inference::Workspace => t::workspace(),
         };
         parts.push(format!("{label} {n}"));
     }
     if parts.is_empty() {
-        "直接确认".into()
+        t::direct().into()
     } else if parts.len() > 2 {
-        format!("{} 种来源 · {} 条", parts.len(), counts.iter().sum::<u64>())
+        t::mixed_evidence(parts.len(), counts.iter().sum::<u64>())
     } else if counts[Inference::Manual as usize] != 0 {
         parts.join(" / ")
     } else {
-        format!("推断 · {}", parts.join(" / "))
+        t::inferred(parts.join(" / "))
     }
 }
 
 fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> AnalysisView {
     let selected = state.selected_review.and_then(|i| data.reviews.get(i));
-    view.scope = "Codex · 全部历史和模型 · 按父会话核对，不受主窗口筛选影响".into();
-    view.review_title = format!(
-        "{} 个会话待确认 · 共 {} 个会话",
-        data.pending_reviews, data.group_count
-    )
-    .into();
-    view.coverage = "原始日志缺失。子代理启动目录仅供参考，请确认父会话全程使用了此目录。".into();
+    view.scope = t::review_scope().into();
+    view.review_title = t::review_count(data.pending_reviews, data.group_count).into();
+    view.coverage = t::review_warning().into();
     if let Some(review) = selected {
         view.directory_path = data
             .directory_paths
@@ -612,28 +625,23 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
             .map(String::as_str)
             .unwrap_or("")
             .into();
-        view.review_title = format!(
-            "{} 条历史用量  ·  {} 个子代理提供线索",
-            review.records, review.children
-        )
-        .into();
+        view.review_title = t::review_clues(review.records, review.children).into();
         view.decision = if review.confirmed {
-            "撤销确认"
+            t::undo_match()
         } else if !view.directory_path.is_empty() {
-            "确认此目录"
+            t::confirm_folder()
         } else {
             ""
         }
         .into();
         if review.confirmed {
-            view.coverage = "撤销后，这批记录将恢复为未归属。Token 和费用保持不变。".into();
+            view.coverage = t::undo_help().into();
         } else if view.directory_path.is_empty() {
-            view.coverage =
-                "未能读到完整路径，暂时无法确认。请检查 Codex 数据源后重新同步。".into();
+            view.coverage = t::missing_path().into();
         }
         view.can_previous = false;
         view.can_next = false;
-        view.page = "核对后再确认，操作可以撤销。".into();
+        view.page = Default::default();
     }
     view.rows = list(
         data.reviews
@@ -645,21 +653,23 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
                     title: data
                         .directory_paths
                         .get(&r.directory)
-                        .map_or_else(|| "路径暂不可用".into(), |path| directory_title(path, None))
+                        .map_or_else(
+                            || t::unavailable_path().into(),
+                            |path| directory_title(path, None),
+                        )
                         .into(),
                     short_id: short.into(),
-                    description: format!(
-                        "{name}  ·  {} 至 {}",
-                        when(Some(r.first)),
-                        when(Some(r.last))
+                    description: join_parts(
+                        &name,
+                        &t::date_range(when(Some(r.first)), when(Some(r.last))),
                     )
                     .into(),
-                    tokens: format!("{} 条", r.records).into(),
-                    cost: format!("{} 个子代理", r.children).into(),
+                    tokens: t::row_count(&r.records.to_string()).into(),
+                    cost: t::subagent_count(r.children).into(),
                     evidence: if r.confirmed {
-                        "已确认"
+                        t::confirmed()
                     } else {
-                        "待核对"
+                        t::pending_review()
                     }
                     .into(),
                     inferred: !r.confirmed,
@@ -670,7 +680,7 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
             .collect(),
     );
     if data.reviews.is_empty() {
-        view.notice = "没有符合条件的待核对会话。".into()
+        view.notice = t::no_pending().into()
     }
     view
 }
@@ -681,12 +691,14 @@ fn fill_cards(view: &mut AnalysisView, result: &Analysis, in_directory: bool) {
     // browser was opened from a comparison row. Use only the matched set.
     view.summary = super::view::usage_summary(Some(sum));
     view.token_value = analysis_tokens(sum.total).into();
-    view.group_note = if view.events {
-        "按时间倒序".into()
-    } else {
-        let dimension = if view.directory { "目录" } else { "会话" };
-        format!("{} 个{dimension}分组", result.group_count).into()
-    };
+    if !view.events {
+        let dimension = if view.directory {
+            t::folders()
+        } else {
+            t::sessions()
+        };
+        view.group_note = t::group_count(result.group_count, dimension).into();
+    }
     if !view.events && !in_directory {
         let (percent, counts) = coverage(&result.identified, sum);
         view.share = percent.into();
@@ -706,8 +718,8 @@ fn inference_controls(view: &mut AnalysisView, source: Option<&str>, pending: Op
     // inference checkboxes change position as each new page arrives.
     if codex {
         view.review_button = match pending {
-            Some(count) if count > 0 => format!("人工确认 ({count})").into(),
-            _ => "人工确认".into(),
+            Some(count) if count > 0 => format!("{} ({count})", t::manual_review()).into(),
+            _ => t::manual_review().into(),
         };
     }
 }
@@ -748,7 +760,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         ..Default::default()
     };
     if choice.review {
-        view.parent_title = "人工确认工作目录".into()
+        view.parent_title = t::review_folders().into()
     }
     if let Some(q) = scope {
         inference_controls(
@@ -759,8 +771,8 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
         view.scope = format!(
             "{}  ·  {}  ·  {}",
             date_text((q.start, q.end)),
-            q.source.as_deref().map_or("全部工具", app_label),
-            q.model.as_deref().map_or("全部模型", model_name)
+            q.source.as_deref().map_or(t::all_tools(), app_label),
+            q.model.as_deref().map_or(t::all_models(), model_name)
         )
         .into();
     }
@@ -798,17 +810,28 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     }
     if view.failed {
         view.busy = false;
+        view.can_name = false;
+        // A report refresh can fail while the last displayed analysis is still
+        // available. Never offer stale directory evidence for confirmation.
+        if choice.review {
+            view.deciding = false;
+            return view;
+        }
+    } else if view.busy || view.refreshing {
         return view;
     }
     let Some(result) = &state.result else {
         return view;
     };
-    view.page = format!(
-        "第 {} / {} 页  ·  {} 项",
-        result.page + 1,
-        result.group_count.div_ceil(PAGE_SIZE).max(1),
-        result.group_count
-    )
+    view.page = if result.page == 0 && !result.has_next {
+        t::item_count(result.group_count)
+    } else {
+        t::page_items(
+            result.page + 1,
+            result.group_count.div_ceil(PAGE_SIZE).max(1),
+            result.group_count,
+        )
+    }
     .into();
     view.can_next = result.has_next;
     view.can_previous = result.page > 0;
@@ -833,7 +856,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                         .inferred_events
                         .get(&index)
                         .copied()
-                        .map_or("直接确认", method_name)
+                        .map_or(t::direct(), method_name)
                         .into()
                 } else {
                     Default::default()
@@ -857,11 +880,11 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
             .rows
             .iter()
             .map(|item| {
-                let source = item.source.as_deref().map_or("多来源", app_label);
+                let source = item.source.as_deref().map_or(t::multi_tool(), app_label);
                 let (last_date, last_time) = last_activity(item.last, today);
-                let mut description = format!("{source}  ·  {} 条", item.totals.records);
+                let mut description = t::tool_rows(source, item.totals.records);
                 if item.first != item.last {
-                    description.push_str(&format!("  ·  首次 {}", when(item.first)));
+                    description.push_str(&t::first_seen(when(item.first)));
                 }
                 let (name, short) = title(&item.key, choice.dimension, ui, state);
                 AnalysisLine {
@@ -940,6 +963,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn failed_analysis_may_only_reuse_the_same_page_and_sort() {
+        let query = crate::domain::Query::default();
+        let mut state = State::default();
+        state.selection.page = 2;
+        state.selection.sort = Sort::Cost;
+        state.prepare_page(&query);
+        state.result = Some(Box::default());
+        state.prepare_page(&query);
+        state.pending = Some(9);
+        assert!(!state.apply(9, None));
+        assert!(state.result.is_some());
+        assert_eq!(state.selection.page, 2);
+        assert_eq!(state.selection.sort, Sort::Cost);
+        state.selection.page = 1;
+        state.prepare_page(&query);
+        assert!(state.result.is_none());
+        state.result = Some(Box::default());
+        state.selection.sort = Sort::Tokens;
+        state.prepare_page(&query);
+        assert!(state.result.is_none());
+        state.result = Some(Box::default());
+        state.prepare_page(&crate::domain::Query {
+            model: Some("other".into()),
+            ..query
+        });
+        assert!(state.result.is_none());
     }
 
     #[test]

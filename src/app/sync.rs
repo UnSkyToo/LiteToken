@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -101,7 +102,7 @@ impl SyncRequests {
     ) -> Result<(), String> {
         let mut pending = self.pending.lock().unwrap();
         if pending.review.is_some() {
-            return Err("正在处理另一项目录确认，请稍后再试。".into());
+            return Err(t::review_busy().into());
         }
         pending.review = Some((version, review));
         if matches!(
@@ -109,7 +110,7 @@ impl SyncRequests {
             Err(mpsc::TrySendError::Disconnected(_))
         ) {
             pending.review = None;
-            return Err("无法保存目录确认，请稍后重试。".into());
+            return Err(t::review_error().into());
         }
         Ok(())
     }
@@ -235,9 +236,11 @@ impl SyncWorker {
                 tray,
             } = std::mem::take(&mut *self.pending.lock().unwrap());
             if let Some((version, review)) = review {
-                let result = if self.settings.lock().unwrap().preferences.codex_review_luna
-                    != version.review_luna
-                {
+                let settings = self.settings.lock().unwrap();
+                settings.preferences.language.activate();
+                let luna = settings.preferences.codex_review_luna;
+                drop(settings);
+                let result = if luna != version.review_luna {
                     Ok(false)
                 } else {
                     self.open_store()
@@ -249,7 +252,7 @@ impl SyncWorker {
                                 .review_directory(version, &review)
                                 .map_err(|_| ())
                         })
-                        .map_err(|_| "无法保存目录确认，请稍后重试。".to_owned())
+                        .map_err(|_| t::review_error().to_owned())
                 };
                 self.updates.publish(Update::DirectoryReviewed(result));
             }

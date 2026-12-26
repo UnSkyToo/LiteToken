@@ -9,6 +9,58 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
 
 #[test]
+fn language_defaults_and_persists_without_changing_sources_or_syncing() {
+    for document in [r#"{}"#, r#"{"language":"unsupported"}"#] {
+        let prefs: Preferences = serde_json::from_str(document).unwrap();
+        assert_eq!(prefs.language, Language::SimplifiedChinese);
+    }
+    let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let paths = backend.paths();
+    backend.save_desktop_settings(paths.clone(), backend.theme(), Language::English, false, 1);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 1,
+            saved: true
+        }
+    ));
+    backend.flush_preferences().unwrap();
+    assert_eq!(backend.language(), Language::English);
+    assert_eq!(backend.paths(), paths);
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    ));
+    drop(backend);
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(PREFERENCES_NAME)).unwrap()).unwrap();
+    assert_eq!(saved["language"], "en");
+    let backend = Backend::open_in(dir.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    assert_eq!(Language::current(), Language::English);
+    assert_eq!(t::all_tools(), "All tools");
+    backend.save_desktop_settings(
+        paths,
+        backend.theme(),
+        Language::SimplifiedChinese,
+        false,
+        2,
+    );
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 2,
+            saved: true
+        }
+    ));
+    let (saved, error) = load_preferences(dir.path());
+    assert!(!error);
+    assert_eq!(saved.language, Language::SimplifiedChinese);
+    assert_eq!(serde_json::to_value(saved).unwrap()["language"], "zh-CN");
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
 fn theme_settings_keep_paths_and_apply_without_syncing_them() {
     let directory = tempfile::tempdir().unwrap();
     let paths = SourcePaths {
@@ -962,6 +1014,7 @@ fn settings_and_imported_usage_survive_restart() {
         &Preferences {
             paths: paths.clone(),
             theme: Theme::WarmIndigo,
+            language: Language::SimplifiedChinese,
             codex_review_luna: true,
             analysis_names: [("id".to_owned(), "合成别名".to_owned())].into(),
         },
@@ -1606,7 +1659,7 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
         .unwrap();
     let mut changed = before.clone();
     changed.codex = "中文 日志".into();
-    backend.save_desktop_settings(changed, Theme::ClassicTeal, true, 31);
+    backend.save_desktop_settings(changed, Theme::ClassicTeal, Language::English, true, 31);
     assert!(matches!(
         receive(&backend),
         Update::SettingsFinished {
@@ -1615,11 +1668,18 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
         }
     ));
     assert_eq!(backend.settings(), (before.clone(), Theme::NeutralBlue));
+    assert_eq!(backend.language(), Language::SimplifiedChinese);
     assert!(!backend.codex_review_luna());
     assert!(backend.flush_preferences().is_err());
     blocker.close().unwrap();
 
-    backend.save_desktop_settings(before.clone(), Theme::WarmIndigo, true, 32);
+    backend.save_desktop_settings(
+        before.clone(),
+        Theme::WarmIndigo,
+        Language::English,
+        true,
+        32,
+    );
     assert!(matches!(
         receive(&backend),
         Update::SettingsFinished {
@@ -1635,9 +1695,10 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
     let (saved, error) = load_preferences(directory.path());
     assert!(!error && saved.codex_review_luna);
     assert_eq!(saved.theme, Theme::WarmIndigo);
+    assert_eq!(saved.language, Language::English);
     assert_eq!(saved.paths, before);
     // No import or pricing refresh when the user saves the same values.
-    backend.save_desktop_settings(before, Theme::WarmIndigo, true, 33);
+    backend.save_desktop_settings(before, Theme::WarmIndigo, Language::English, true, 33);
     assert!(matches!(
         receive(&backend),
         Update::SettingsFinished {
@@ -1662,7 +1723,13 @@ fn discarding_a_rejected_desktop_draft_only_acknowledges_that_save() {
     let settings = directory.path().join(PREFERENCES_NAME);
     let initial = fs::read(&settings).unwrap();
     let fail_save = |id| {
-        backend.save_desktop_settings(backend.paths(), Theme::WarmIndigo, true, id);
+        backend.save_desktop_settings(
+            backend.paths(),
+            Theme::WarmIndigo,
+            Language::English,
+            true,
+            id,
+        );
         assert!(matches!(
             receive(&backend),
             Update::SettingsFinished {request_id,saved:false} if request_id == id

@@ -1,4 +1,5 @@
-import { Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
+import { Strings } from "strings.slint";
+import { Readout, Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
 import { CheckboxGlyph, EmptyChartGlyph, SortGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
@@ -32,7 +33,7 @@ export component Sheet inherits Panel {
                 height: 32px; spacing: 12px;
                 Label { text: root.title; font-size: DesktopStyle.title; font-weight: 600; }
                 Label { text: root.subtitle; horizontal-stretch: 1; font-size: 12px; color: Appearance.muted; }
-                CloseIcon { width: 32px; accessible-label: "关闭" + root.title; pressed(keyboard) => { root.close(keyboard); } }
+                CloseIcon { width: 32px; accessible-label: Strings.close + (Appearance.english ? " " : "") + root.title; pressed(keyboard) => { root.close(keyboard); } }
             }
             @children
         }
@@ -107,7 +108,7 @@ export component SortHeading inherits PressTarget {
     in property <bool> selected;
     in property <bool> align-left;
     background: root.available && (self.hovered || self.focused) ? DesktopStyle.inset : transparent;
-    accessible-label: root.text + (root.selected ? "，当前按降序排列" : "，点击按降序排列");
+    accessible-label: Readout.join(root.text, root.selected ? Strings.sorted-desc : Strings.sort-descending);
     caption := Label {
         x: root.align-left ? 0px : parent.width - self.width;
         width: min(self.preferred-width, parent.width - 16px);
@@ -141,6 +142,7 @@ export struct ReportHint {
 // and no animation or timer while a window is waiting for a report.
 export component StatusPane inherits Rectangle {
     in property <string> title;
+    in property <string> title-context;
     in property <string> detail;
     in property <string> action;
     in property <bool> warning;
@@ -165,6 +167,8 @@ export component StatusPane inherits Rectangle {
     Label {
         x: 8px; width: parent.width - 16px; y: root.title-y; height: 22px;
         text: root.title; horizontal-alignment: center; font-size: 14px; font-weight: 600;
+        accessible-role: text;
+        accessible-label: Readout.join(root.title-context, root.title);
         color: root.warning ? Appearance.warning : Appearance.ink;
     }
     hint := Caption {
@@ -176,6 +180,7 @@ export component StatusPane inherits Rectangle {
         height: 30px; width: min(parent.width - 16px, max(96px, self.preferred-width));
         x: (parent.width - self.width) / 2; y: root.title-y + 34px + root.extra;
         text: root.action; on-region: root.on-region;
+        accessible-description: root.title;
         activate => { root.activate(); }
     }
 }
@@ -201,12 +206,12 @@ export component Pager inherits HorizontalLayout {
         }
     }
     if root.can-previous || root.can-next : ActionButton {
-        text: "‹  上一页"; width: 86px; accessible-label: root.context + "上一页";
+        text: "‹  " + Strings.prev-page; width: Appearance.english ? 122px : 86px; accessible-label: root.context + (Appearance.english ? " " : "") + Strings.prev-page;
         available: root.can-previous && !root.busy;
         activate => { root.step(-1); }
     }
     if root.can-previous || root.can-next : ActionButton {
-        text: "下一页  ›"; width: 86px; accessible-label: root.context + "下一页";
+        text: Strings.next-page + "  ›"; width: Appearance.english ? 122px : 86px; accessible-label: root.context + (Appearance.english ? " " : "") + Strings.next-page;
         available: root.can-next && !root.busy;
         activate => { root.step(1); }
     }

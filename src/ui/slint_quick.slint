@@ -1,6 +1,7 @@
+import { Strings } from "strings.slint";
 import { AppIcon, PressTarget, SyncAction, ToolAction, ToolButton } from "slint_dashboard.slint";
 import { OpenWindowGlyph, PowerGlyph } from "slint_icons.slint";
-import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Appearance, Label, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 import { ReportAction, ReportHint, Caption } from "slint_surfaces.slint";
 
@@ -72,6 +73,7 @@ component TrayCommand inherits PressTarget {
 component TrayTrend inherits Rectangle {
     in property <QuickData> data;
     in property <string> period-name;
+    in property <bool> header-shows-cause;
     callback select-metric(Metric);
     in-out property <int> pinned: -1;
     private property <int> hovered: -1;
@@ -95,13 +97,13 @@ component TrayTrend inherits Rectangle {
     background: SurfaceColors.plate; border-radius: 11px;
     Label {
         x: 12px; y: root.tight ? 6px : 10px; width: parent.width - switcher.width - 26px; height: 28px;
-        text: parent.width < 284px ? "使用趋势" : "使用趋势 · " + root.period-name;
+        text: DisplayText.pair(Strings.trend, parent.width < 284px ? "" : root.period-name);
         font-size: parent.width < 265px ? 12px : 13px; font-weight: 600;
     }
     switcher := TraySwitch {
         x: parent.width - self.width - 12px; y: root.tight ? 6px : 10px;
-        width: parent.width < 284px ? 136px : 156px; height: 28px;
-        labels: ["Token", "记录", "费用"];
+        width: parent.width < 284px && !Appearance.english ? 136px : 156px; height: 28px;
+        labels: [Strings.tokens, Strings.records, Strings.cost];
         selected: root.metric == Metric.tokens ? 0 : root.metric == Metric.records ? 1 : 2;
         choose(i) => { root.select-metric([Metric.tokens, Metric.records, Metric.cost][i]); }
     }
@@ -110,20 +112,21 @@ component TrayTrend inherits Rectangle {
         alignment: center; spacing: 3px;
         Label {
             height: 18px; font-size: 12px; font-weight: 600; horizontal-alignment: center;
-            // The header already names the sync or source issue. Keep the
-            // chart focused on the selected range and how to recover.
-            text: root.data.hint.warning ? "暂时无法显示趋势" :
-                root.data.hint.action == ReportAction.sources ? "当前范围暂无用量" :
+            // Hovering Sync now can replace the header status. Keep the cause
+            // here whenever the header no longer shows it in full.
+            text: root.header-shows-cause ? Strings.path-hint :
+                root.data.hint.action == ReportAction.sources ? root.data.hint.title :
+                root.data.hint.warning ? Strings.trend-error :
                 root.data.hint.title != "" ? root.data.hint.title : root.data.empty;
             color: root.data.hint.warning ? Appearance.warning : Appearance.ink;
         }
-        if root.height >= 98px && !root.data.hint.working : Caption {
+        if !root.header-shows-cause && !root.data.hint.working && (root.height >= 98px || root.data.hint.action == ReportAction.sources) : Caption {
             height: 17px; font-size: 11px; horizontal-alignment: center;
-            text: root.data.hint.action == ReportAction.sources ? "点右上角的设置，核对日志路径" :
-                root.data.hint.action == ReportAction.retry ? "在主窗口重新加载报表" :
-                root.data.hint.action == ReportAction.all-dates ? "切换到「全部」查看历史记录" :
-                root.data.hint.title == "" && root.metric == Metric.cost ? "在主窗口查看费用构成" :
-                "在主窗口查看同步详情";
+            text: root.data.hint.action == ReportAction.sources ? Strings.path-hint :
+                root.data.hint.action == ReportAction.retry ? Strings.reload-hint :
+                root.data.hint.action == ReportAction.all-dates ? Strings.history-hint :
+                root.data.hint.title == "" && root.metric == Metric.cost ? Strings.cost-hint :
+                Strings.sync-details-hint;
         }
     }
     if root.data.empty == "" && root.n > 0 : plot := Rectangle {
@@ -141,7 +144,7 @@ component TrayTrend inherits Rectangle {
             x: 52px; width: parent.width - self.x;
             height: parent.height;
             accessible-role: slider;
-            accessible-label: switcher.labels[switcher.selected] + "趋势，左右键查看时段";
+            accessible-label: switcher.labels[switcher.selected] + Strings.trend-keys;
             accessible-value: root.inspecting ? root.data.bars[root.current].date + " " + root.data.bars[root.current].value : "";
             accessible-action-increment => { root.seek(1); }
             accessible-action-decrement => { root.seek(-1); }
@@ -231,7 +234,7 @@ component TrayTrend inherits Rectangle {
 }
 
 export component QuickPanel inherits Window {
-    title: "LiteToken · 托盘用量";
+    title: Strings.tray-title;
     no-frame: true;
     always-on-top: true;
     preferred-width: 344px;
@@ -265,18 +268,18 @@ export component QuickPanel inherits Window {
             x: parent.width - root.inset + 6px - self.width;
             y: (parent.height - self.height) / 2;
             width: 32px; action: ToolAction.settings;
-            accessible-label: "设置";
+            accessible-label: Strings.settings;
             activate => { root.settings(); }
         }
-        SyncAction {
+        header-sync := SyncAction {
             x: settings.x - self.width;
             y: (parent.height - self.height) / 2;
             width: min(132px, settings.x - root.inset - 98px);
             tray: true;
             text: (self.available && (self.hovered || self.focused)) || root.data.activity == "" ?
-                "立即同步" : root.data.activity;
+                Strings.sync-now : root.data.activity;
             available: !root.data.busy;
-            accessible-label: root.data.busy ? "正在同步" : "立即同步";
+            accessible-label: root.data.busy ? Strings.syncing : Strings.sync-now;
             accessible-description: root.data.activity;
             activate => { root.sync-now(); }
         }
@@ -284,7 +287,7 @@ export component QuickPanel inherits Window {
     dates := TraySwitch {
         x: root.inset; y: header.height; width: parent.width - 2 * self.x;
         height: root.tight ? 30px : 32px;
-        labels: ["今天", "近 7 天", "近 30 天", "全部"]; selected: root.data.period;
+        labels: [Strings.today, Strings.rolling-days("7"), Strings.rolling-days("30"), Strings.all]; selected: root.data.period;
         choose(i) => { root.select-range(i); }
     }
     metrics := UsageCards {
@@ -300,14 +303,16 @@ export component QuickPanel inherits Window {
         y: metrics.y + metrics.height + root.gap; height: commands.y - self.y - (root.tight ? 4px : 8px);
         data: root.data;
         period-name: dates.labels[root.data.period];
+        header-shows-cause: root.data.hint.action == ReportAction.sources && !root.data.hint.warning
+            && header-sync.caption-fits && header-sync.text == root.data.hint.title;
         select-metric(metric) => { root.select-metric(metric); }
     }
     commands := HorizontalLayout {
         x: root.inset - 5px; width: parent.width - 2 * self.x;
         y: parent.height - (root.tight ? 35px : 40px);
         height: 32px;
-        TrayCommand { text: "打开主窗口"; width: 105px; activate => { root.open-main(); } }
+        TrayCommand { text: Strings.open-main; width: 105px; activate => { root.open-main(); } }
         Rectangle { horizontal-stretch: 1; }
-        TrayCommand { text: "退出"; exit: true; width: 66px; activate => { root.quit(); } }
+        TrayCommand { text: Strings.quit; exit: true; width: 66px; activate => { root.quit(); } }
     }
 }

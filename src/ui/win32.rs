@@ -1,3 +1,4 @@
+use litetoken::i18n::t;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
@@ -61,7 +62,7 @@ pub fn run() -> Result<(), String> {
         let mutex = CreateMutexW(null(), 0, wide("Local\\LiteToken.Desktop.v1").as_ptr());
         let code = GetLastError();
         if mutex.is_null() {
-            return Err(format!("无法创建 LiteToken 实例锁（{code}）"));
+            return Err(t::mutex_error(code));
         }
         let _mutex = InstanceMutex(mutex);
         if code == ERROR_ALREADY_EXISTS {
@@ -77,7 +78,7 @@ pub fn run() -> Result<(), String> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            return Err("LiteToken 正在启动，请稍后再试。".into());
+            return Err(t::starting().into());
         }
 
         let backend = Backend::open()?;
@@ -90,7 +91,7 @@ pub fn run() -> Result<(), String> {
         let mut icons = AppIcons::new(instance);
         let window_icons = icons.for_dpi(GetDpiForSystem());
         if !register_class(instance, OWNER, Some(owner_proc), window_icons) {
-            return Err("无法注册 LiteToken 窗口。".into());
+            return Err(t::register_error().into());
         }
         UI.with(|cell| {
             *cell.borrow_mut() = Some(Ui::new(
@@ -115,7 +116,7 @@ pub fn run() -> Result<(), String> {
         );
         if owner.is_null() {
             UI.with(|cell| cell.borrow_mut().take());
-            return Err("无法启动 LiteToken 托盘窗口。".into());
+            return Err(t::tray_error().into());
         }
         with_ui(|ui| {
             ui.owner = owner;
@@ -188,7 +189,7 @@ fn tray_data(owner: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-fn register_tray() -> bool {
+pub(super) fn register_tray() -> bool {
     let dpi = unsafe { GetDpiForSystem() };
     let Some((owner, icon)) = with_ui(|ui| (ui.owner, ui.icons.for_dpi(dpi).small)) else {
         return false;
@@ -197,7 +198,7 @@ fn register_tray() -> bool {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     data.hIcon = icon;
     data.uCallbackMessage = WM_TRAY;
-    let tip = wide("LiteToken · 本地 Token 用量");
+    let tip = wide(t::tray_tip());
     data.szTip[..tip.len()].copy_from_slice(&tip);
     let success = unsafe {
         Shell_NotifyIconW(NIM_ADD, &data) != 0 || Shell_NotifyIconW(NIM_MODIFY, &data) != 0

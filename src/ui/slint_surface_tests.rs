@@ -64,7 +64,7 @@ fn overview_empty_states_offer_only_the_relevant_action() {
     let empty = crate::domain::Report::default();
     let mut data = ui.get_data();
     data.summary = usage_summary(Some(&empty.totals));
-    data.plot_empty = "这个范围内暂无用量".into();
+    data.plot_empty = "当前范围暂无记录".into();
     let healthy = SyncStatus::Finished(SyncSummary {
         found: true,
         files: 2,
@@ -97,7 +97,14 @@ fn overview_empty_states_offer_only_the_relevant_action() {
             sync_status::empty_report(&surface, Some(&empty), sync, name == "filtered", false);
         ui.set_data(data.clone());
         capture_window(w, &format!("empty-{name}"));
-        press(w, 682., 382.);
+        assert!(ui.get_empty_report());
+        assert!(!ui.get_show_comparison());
+        let y = if data.hint.detail.is_empty() {
+            438.
+        } else {
+            450.
+        };
+        press(w, 500., y);
         assert_eq!(action.replace(0), expected, "{name}");
         assert_eq!(ui.get_editor_open(), name == "sources");
     }
@@ -114,7 +121,7 @@ fn overview_empty_states_offer_only_the_relevant_action() {
             (520. * scale_factor) as u32,
         ));
         w.take_snapshot().unwrap();
-        press(w, 340., 469.);
+        press(w, 340., 450.);
         assert!(
             ui.get_editor_open(),
             "source action at scale {scale_factor}"
@@ -148,7 +155,7 @@ fn unavailable_metrics_preserve_usage_and_zero_values() {
     assert!(ui.get_composition_open());
     escape(w);
     data.metric = Metric::Cache;
-    data.plot_empty = "这个范围内暂无有效缓存样本".into();
+    data.plot_empty = t::no_valid_samples().into();
     ui.set_data(data.clone());
     assert_eq!(data.summary.cache_rate, "—");
     capture_window(w, "empty-cache");
@@ -429,7 +436,7 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     assert!(data.bars.row_data(2).unwrap().detail.contains("0.0%"));
     assert!(data.bars.row_data(19).unwrap().unavailable);
     assert!(!data.bars.row_data(2).unwrap().unavailable);
-    assert_eq!(data.bars.row_data(19).unwrap().amount, "无有效样本");
+    assert_eq!(data.bars.row_data(19).unwrap().amount, "无有效缓存样本");
     assert_eq!(data.bars.row_data(2).unwrap().amount, "0.0%");
     app.set_data(data.clone());
     let selected = Rc::new(Cell::new(-2));
@@ -655,6 +662,60 @@ fn comparison_sample() -> (Main, ChangeView, ChangeView) {
 }
 
 #[test]
+fn empty_overview_retains_comparison_only_for_history_or_an_issue() {
+    let app = app(680, 520);
+    let mut data = app.get_data();
+    data.summary = usage_summary(Some(&Totals::default()));
+    data.hint.title = t::empty_range().into();
+    data.hint.action = ReportAction::AllDates;
+    app.set_data(data.clone());
+    assert!(app.get_empty_report() && !app.get_show_comparison());
+    data.comparison.records.baseline = "5".into();
+    app.set_data(data.clone());
+    assert!(app.get_show_comparison());
+    data.comparison.records.baseline = "—".into();
+    data.comparison.sync_issue = true;
+    app.set_data(data.clone());
+    assert!(app.get_show_comparison());
+    data.comparison.sync_issue = false;
+    data.summary.records = "1".into();
+    data.summary.unpriced = true;
+    app.set_data(data);
+    assert!(!app.get_empty_report() && app.get_show_comparison());
+}
+
+#[test]
+fn analysis_retry_is_next_to_the_error_or_the_retained_page() {
+    let app = app(680, 520);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.analysis.open = true;
+    data.analysis.failed = true;
+    data.analysis.scope = "2026-12-21 · Codex CLI".into();
+    data.analysis.sort = GroupSort::Cost;
+    let calls = Rc::new(Cell::new(0));
+    let out = calls.clone();
+    app.on_analysis_action(move |action| out.set(action));
+    app.set_data(data.clone());
+    capture_window(w, "analysis-error");
+    press(w, 340., 412.);
+    assert_eq!(calls.replace(0), 7);
+    data.analysis.rows = list(vec![AnalysisLine {
+        title: "Synthetic session".into(),
+        enabled: true,
+        ..Default::default()
+    }]);
+    app.global::<Appearance>().set_english(true);
+    app.set_data(data);
+    capture_window(w, "analysis-stale");
+    press(w, 80., 250.);
+    assert_eq!(calls.get(), 0);
+    press(w, 605., 492.);
+    assert_eq!(calls.get(), 7);
+    assert_eq!(app.get_data().analysis.sort, GroupSort::Cost);
+}
+
+#[test]
 fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
     let (main, comparison, _) = comparison_sample();
     let report = main.displayed_report().unwrap();
@@ -742,7 +803,7 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
             },
             share: "100.0%".into(),
             share_note: "46.61亿 / 46.61亿".into(),
-            page: "第 1 / 1 页 · 5 项".into(),
+            page: "5 项".into(),
             rows: list(rows),
             ..Default::default()
         }
@@ -819,6 +880,34 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
 }
 
 #[test]
+fn english_comparison_keeps_the_period_order_and_the_largest_change_visible() {
+    Language::English.activate();
+    let (main, comparison, _) = comparison_sample();
+    assert_eq!(
+        comparison.periods,
+        "Current 12/17–12/23  ·  Previous 12/10–12/16"
+    );
+    let ui = app(1000, 600);
+    ui.global::<Appearance>().set_english(true);
+    let mut data = ui.get_data();
+    data.metric = Metric::Tokens;
+    data.sources = list(vec![t::all_tools().into()]);
+    data.models = list(vec![t::all_models().into()]);
+    data.summary = usage_summary(main.displayed_report().map(|r| &r.totals));
+    data.comparison = comparison;
+    ui.set_data(data.clone());
+    capture_window(ui.window(), "comparison-model-en");
+    data.by_model = false;
+    ui.set_data(data);
+    capture_window(ui.window(), "comparison-tool-en");
+    ui.window().set_size(PhysicalSize::new(680, 520));
+    capture_window(ui.window(), "comparison-tool-en-compact");
+    press(ui.window(), 604., 308.);
+    assert!(ui.get_comparison_open());
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
 fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
     use slint::Model;
     let (_, ok, partial) = comparison_sample();
@@ -891,7 +980,7 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
     data.metric = Metric::Cost;
     data.by_model = false;
     data.summary.unpriced = false;
-    data.summary.price_note = "按标准 API 单价".into();
+    data.summary.price_note = "按 API 参考价估算".into();
     let change = |key: &str, name: &str, old: &str, new: &str, delta: &str| ChangeItem {
         key: key.into(),
         title: name.into(),
@@ -1039,6 +1128,75 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
     escape(w);
     w.take_snapshot().unwrap();
     assert!(!app.get_data().analysis.open && !app.get_comparison_open());
+}
+
+#[test]
+fn missing_period_has_one_reason_and_yields_to_source_errors() {
+    use crate::domain::{ComparisonPeriod, ComparisonStatus, PeriodComparison, Report};
+    use crate::ui::comparison::report_view;
+
+    let app = app(680, 520);
+    let w = app.window();
+    let mut main = Main::new();
+    let sync = SyncStatus::Finished(Default::default());
+    let period = |day| {
+        let start = NaiveDate::from_ymd_opt(2026, 12, day)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        ComparisonPeriod {
+            start,
+            end: start + chrono::Days::new(7),
+            ..Default::default()
+        }
+    };
+    for (status, language, expected, name) in [
+        (
+            ComparisonStatus::NoPrevious,
+            Language::SimplifiedChinese,
+            "上期暂无记录",
+            "prior",
+        ),
+        (
+            ComparisonStatus::NoCurrent,
+            Language::English,
+            "No records in this period",
+            "current",
+        ),
+    ] {
+        language.activate();
+        app.global::<Appearance>()
+            .set_english(language == Language::English);
+        main.apply_report(
+            Query::default(),
+            Box::new(Report {
+                comparison: Some(Box::new(PeriodComparison {
+                    status,
+                    previous: period(8),
+                    current: period(15),
+                })),
+                ..Default::default()
+            }),
+            Default::default(),
+        );
+        let mut data = app.get_data();
+        data.summary = usage_summary(Some(&Totals::default()));
+        data.sources = list(vec![t::all_tools().into()]);
+        data.models = list(vec![t::all_models().into()]);
+        data.comparison = report_view(&main, &sync, |_| None);
+        assert!(data.comparison.tokens.summary.is_empty());
+        assert_eq!(data.comparison.tokens.reason, expected);
+        app.set_data(data.clone());
+        capture_window(w, &format!("empty-period-{name}"));
+        press(w, 600., 308.);
+        assert!(app.get_comparison_open());
+        escape(w);
+        let failure = report_view(&main, &SyncStatus::ConfigError, |_| None);
+        assert!(failure.sync_issue);
+        assert_eq!(failure.tokens.reason, t::settings_error());
+        assert!(failure.tokens.summary.is_empty());
+    }
+    Language::SimplifiedChinese.activate();
 }
 
 #[test]
@@ -1334,9 +1492,9 @@ fn compact_overview_centers_the_footer_and_exports_from_settings() {
     let loaded = Rc::new(Cell::new(0));
     let counter = loaded.clone();
     app.on_load_data(move || counter.set(counter.get() + 1));
-    let command = Rc::new(Cell::new(0));
+    let command = Rc::new(Cell::new(None));
     let out = command.clone();
-    app.on_data_action(move |kind| out.set(kind));
+    app.on_data_action(move |kind| out.set(Some(kind)));
     for (factor, width, height) in [
         (1., 1000, 600),
         (1.5, 1500, 900),
@@ -1382,17 +1540,18 @@ fn compact_overview_centers_the_footer_and_exports_from_settings() {
     // An unavailable query must not launch either export.
     press(w, 905., 172.);
     press(w, 905., 256.);
-    assert_eq!(command.get(), 0);
+    assert_eq!(command.get(), None);
     app.set_file_data(DataView {
         summary: "2026-12-17 — 2026-12-23 · 全部工具 · 全部模型".into(),
         details: "2026-12-17 — 2026-12-23 · 全部工具 · 全部模型".into(),
+        shared_scope: true,
         ..Default::default()
     });
     capture_window(w, "export-default");
     press(w, 905., 172.);
-    assert_eq!(command.replace(0), 1);
+    assert_eq!(command.take(), Some(DataAction::ExportSummary));
     press(w, 905., 256.);
-    assert_eq!(command.replace(0), 2);
+    assert_eq!(command.take(), Some(DataAction::ExportDetails));
     app.set_file_data(DataView {
         busy: true,
         ..app.get_file_data()
@@ -1400,7 +1559,7 @@ fn compact_overview_centers_the_footer_and_exports_from_settings() {
     w.take_snapshot().unwrap();
     press(w, 905., 172.);
     press(w, 905., 256.);
-    assert_eq!(command.get(), 0);
+    assert_eq!(command.get(), None);
     escape(w);
     assert!(!app.get_editor_open() && !app.get_export_open());
 }
@@ -1644,6 +1803,31 @@ fn detail_footer_waits_for_a_result_but_keeps_a_completed_empty_summary() {
 }
 
 #[test]
+fn english_detail_counts_and_both_page_actions_fit_a_narrow_footer() {
+    let app = app(680, 520);
+    let w = app.window();
+    app.global::<Appearance>().set_english(true);
+    Language::English.activate();
+    let step = Rc::new(Cell::new(0));
+    let out = step.clone();
+    app.on_usage_page_step(move |direction| out.set(direction));
+    let mut page = details();
+    page.can_previous = true;
+    page.page = t::page_number(2).into();
+    page.filters = t::all_tools().into();
+    for count in [1, 2] {
+        page.rows = list(vec![UsageDetailView::default(); count]);
+        app.set_usage_details(page.clone());
+        capture_window(w, &format!("details-en-page-{count}"));
+        press(w, 470., 492.);
+        assert_eq!(step.replace(0), -1);
+        press(w, 600., 492.);
+        assert_eq!(step.replace(0), 1);
+    }
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
 fn detail_notices_counts_and_page_numbers_keep_action_targets_in_place() {
     let ui = app(1000, 600);
     let w = ui.window();
@@ -1825,6 +2009,47 @@ fn detail_summary_opens_above_the_footer_and_keeps_the_underlying_page() {
     assert!(loading.as_slice()[..680 * 270] == ready.as_slice()[..680 * 270]);
     escape(w);
     assert!(!button.get());
+}
+
+#[test]
+fn failed_details_retry_in_place_without_clearing_filters_or_stale_rows() {
+    let app = app(680, 520);
+    let w = app.window();
+    let retries = Rc::new(Cell::new(0));
+    let calls = retries.clone();
+    app.on_reload_usage_details(move || calls.set(calls.get() + 1));
+    app.on_filter_unpriced(|_| panic!("retry must keep the pricing filter"));
+    app.on_clear_usage_period(|| panic!("retry must keep the selected period"));
+    for (english, lang) in [(false, "zh"), (true, "en")] {
+        app.global::<Appearance>().set_english(english);
+        let mut page = details();
+        page.failed = true;
+        page.unpriced_only = true;
+        page.filters = "Codex CLI".into();
+        page.rows = list(vec![]);
+        app.set_usage_details(page.clone());
+        capture_window(w, &format!("details-empty-error-{lang}"));
+        press(w, 595., 492.);
+        assert_eq!(retries.get(), 0);
+        press(w, 340., 334.);
+        assert_eq!(retries.replace(0), 1);
+        page.pending = true;
+        app.set_usage_details(page.clone());
+        capture_window(w, &format!("details-loading-{lang}"));
+        press(w, 340., 334.);
+        assert_eq!(retries.get(), 0);
+
+        page.pending = false;
+        page.rows = list(vec![UsageDetailView {
+            model: "gpt-5.4".into(),
+            ..Default::default()
+        }]);
+        app.set_usage_details(page);
+        capture_window(w, &format!("details-stale-error-{lang}"));
+        press(w, 595., 492.);
+        assert_eq!(retries.replace(0), 1);
+        assert!(app.get_usage_details().unpriced_only && app.get_usage_details().has_period);
+    }
 }
 
 #[test]
@@ -2035,7 +2260,7 @@ fn record_and_about_close_without_losing_details() {
         model: "claude-sonnet-4-6".into(),
         context: "OpenCode · 2026-12-21 14:48:38".into(),
         session: "测试项目 · 修复增量导入并核对同一会话在不同日期范围内的用量".into(),
-        note: "按内置 API 参考单价估算。".into(),
+        note: t::api_estimate().into(),
         total: "$0.01815".into(),
         parts: list(
             [
@@ -2054,6 +2279,40 @@ fn record_and_about_close_without_losing_details() {
         ),
     });
     capture_window(w, "record");
+    w.set_size(PhysicalSize::new(680, 520));
+    app.global::<Appearance>().set_english(true);
+    Language::English.activate();
+    let mut english = details();
+    english.page = t::page_number(1).into();
+    english.filters = format!("{} · {}", t::all_tools(), t::all_models()).into();
+    english.rows = list(vec![UsageDetailView {
+        model: "claude-sonnet-4-6".into(),
+        time: "14:48:38".into(),
+        date: "2026-12-21".into(),
+        tool: "OpenCode".into(),
+        cost_source: t::estimate().into(),
+        ..Default::default()
+    }]);
+    english.can_next = false;
+    app.set_usage_details(english);
+    app.invoke_show_record_fee(RecordFeeView {
+        model: "claude-sonnet-4-6".into(),
+        context: "OpenCode · 2026-12-21 14:48:38".into(),
+        note: t::api_estimate().into(),
+        total: "$0.00075".into(),
+        parts: list(vec![RecordFeePart {
+            label: t::extended_write().into(),
+            count: "200".into(),
+            rate: "$3.75".into(),
+            subtotal: "$0.00075".into(),
+        }]),
+        ..Default::default()
+    });
+    capture_window(w, "record-en");
+    app.set_usage_details(details());
+    app.global::<Appearance>().set_english(false);
+    Language::SimplifiedChinese.activate();
+    w.set_size(PhysicalSize::new(950, 610));
     escape(w);
     assert!(!app.get_record_fee_open());
     assert!(app.get_usage_details().open);
@@ -2115,7 +2374,7 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
     app.set_data(data);
     let saved = Rc::new(Cell::new(false));
     let out = saved.clone();
-    app.on_save_settings(move |_, _, _| out.set(true));
+    app.on_save_settings(move |_, _, _, _| out.set(true));
     for (scale_factor, width, height, name) in [
         (1.5, 1020, 780, "pricing-150"),
         (2., 1360, 1040, "pricing-200"),
@@ -2149,6 +2408,154 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
 }
 
 #[test]
+fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
+    let app = app(680, 520);
+    slint_dialogs::hook_controls(&app);
+    let w = app.window();
+    let submitted = Rc::new(Cell::new(None));
+    let out = submitted.clone();
+    app.on_save_settings(move |_, _, _, english| out.set(Some(english)));
+    app.invoke_settings(SettingsPage::Appearance);
+    capture_window(w, "language-zh");
+    press(w, 588., 311.);
+    assert!(app.global::<Appearance>().get_english());
+    assert_eq!(t::all_tools(), "All tools");
+    capture_window(w, "language-draft");
+    assert!(app.get_settings_dirty() && submitted.get().is_none());
+    press(w, 480., 311.);
+    w.take_snapshot().unwrap();
+    assert!(!app.global::<Appearance>().get_english());
+    assert_eq!(t::all_tools(), "全部工具");
+    assert!(!app.get_settings_dirty());
+    press(w, 588., 311.);
+    w.take_snapshot().unwrap();
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_confirming_settings());
+    settings_key(w, Key::Backtab);
+    settings_key(w, Key::Return);
+    assert!(!app.get_editor_open() && submitted.get().is_none());
+    assert!(!app.global::<Appearance>().get_english());
+    assert_eq!(Language::current(), Language::SimplifiedChinese);
+
+    app.invoke_settings(SettingsPage::Appearance);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_settings_dirty());
+    press(w, 588., 311.);
+    app.set_settings_page(SettingsPage::Sources);
+    w.take_snapshot().unwrap();
+    press(w, 596., 35.);
+    assert_eq!(submitted.take(), Some(true));
+    app.invoke_finish_settings_save(false);
+    assert!(app.get_settings_dirty() && app.get_save_failed());
+    assert!(app.global::<Appearance>().get_english());
+    assert_eq!(Language::current(), Language::English);
+    w.take_snapshot().unwrap();
+    press(w, 596., 35.);
+    assert_eq!(submitted.take(), Some(true));
+    app.invoke_finish_settings_save(true);
+    assert_eq!(Language::current(), Language::English);
+    apply_appearance(app.global::<Appearance>());
+    assert!(app.global::<Appearance>().get_english());
+    let mut data = app.get_data();
+    data.sources = list(vec![t::all_tools().into()]);
+    data.models = list(vec![t::all_models().into()]);
+    data.summary = usage_summary(Some(&Totals {
+        records: 12,
+        priced_records: 12,
+        total: Some(1_234_567),
+        fresh_input: Some(8_000),
+        output: Some(3_000),
+        estimated_usd: Some(12_300_000_000_000),
+        ..Default::default()
+    }));
+    data.status = label_value(t::last_check(), "14:32").into();
+    data.has_hours = true;
+    data.hint.title = t::loading_usage().into();
+    data.unit = Metric::Tokens.unit().into();
+    app.set_data(data.clone());
+    capture_window(w, "language-en-overview");
+    app.set_usage_details(UsageDetailsView {
+        open: true,
+        ..Default::default()
+    });
+    capture_window(w, "language-en-details");
+    app.set_usage_details(UsageDetailsView::default());
+    data.analysis.open = true;
+    data.analysis.summary = data.summary.clone();
+    data.analysis.scope = data.range_caption.clone();
+    app.set_data(data.clone());
+    capture_window(w, "language-en-analysis");
+    data.analysis.directory = true;
+    data.analysis.coverage = format!("{} 1.2M", t::direct()).into();
+    data.analysis.can_infer = true;
+    data.analysis.review_button = format!("{} (12)", t::manual_review()).into();
+    app.set_data(data.clone());
+    capture_window(w, "language-en-folders");
+    press(w, 209., 70.);
+    capture_window(w, "language-en-breakdown");
+    press(w, 313., 70.);
+    capture_window(w, "language-en-comparison");
+    app.invoke_reset_analysis();
+    data.analysis.open = false;
+    app.set_data(data.clone());
+    app.set_sync_tools(list(
+        Source::ALL
+            .iter()
+            .map(|source| source.label().into())
+            .collect(),
+    ));
+    app.set_sync_details_view(SyncDetailsView {
+        open: true,
+        scope: t::scope_dates(&data.range_caption).into(),
+        last_success: t::none_yet().into(),
+        next_full: t::due().into(),
+        paths: t::auto_detect().into(),
+        ..Default::default()
+    });
+    capture_window(w, "language-en-sync");
+    app.set_sync_details_view(SyncDetailsView::default());
+    let tray = QuickPanel::new().unwrap();
+    tray.window().set_size(PhysicalSize::new(344, 460));
+    apply_appearance(tray.global::<Appearance>());
+    assert!(tray.global::<Appearance>().get_english());
+    tray.set_data(QuickData {
+        summary: data.summary.clone(),
+        activity: t::checked_time("14:32").into(),
+        empty: t::loading_usage().into(),
+        ..Default::default()
+    });
+    capture_window(tray.window(), "language-en-tray");
+    tray.window().set_size(PhysicalSize::new(250, 350));
+    capture_window(tray.window(), "language-en-tray-narrow");
+    for (page, name) in [
+        (SettingsPage::Sources, "sources"),
+        (SettingsPage::Pricing, "pricing"),
+        (SettingsPage::Storage, "storage"),
+        (SettingsPage::Reports, "reports"),
+        (SettingsPage::Appearance, "appearance"),
+    ] {
+        if !app.get_editor_open() {
+            app.invoke_settings(page);
+        }
+        app.set_settings_page(page);
+        capture_window(w, &format!("language-en-{name}"));
+    }
+    assert!(!app.get_settings_dirty());
+    press(w, 480., 311.);
+    w.take_snapshot().unwrap();
+    assert!(app.get_settings_dirty());
+    assert!(!app.global::<Appearance>().get_english());
+    assert_eq!(Language::current(), Language::SimplifiedChinese);
+    press(w, 596., 35.);
+    assert_eq!(submitted.take(), Some(false));
+    app.invoke_finish_settings_save(true);
+    apply_appearance(app.global::<Appearance>());
+    assert!(!app.global::<Appearance>().get_english());
+    assert!(!app.get_editor_open());
+}
+
+#[test]
 fn settings_sections_keep_drafts_and_backup_actions_separate() {
     let app = app(950, 610);
     let w = app.window();
@@ -2159,15 +2566,15 @@ fn settings_sections_keep_drafts_and_backup_actions_separate() {
         size: "42.91 MiB".into(),
         ..Default::default()
     });
-    let storage = Rc::new(Cell::new(-1));
+    let storage = Rc::new(Cell::new(None));
     let out = storage.clone();
-    app.on_data_action(move |index| out.set(index));
+    app.on_data_action(move |kind| out.set(Some(kind)));
     let loaded = Rc::new(Cell::new(false));
     let out = loaded.clone();
     app.on_load_data(move || out.set(true));
     let saved = Rc::new(Cell::new(None));
     let out = saved.clone();
-    app.on_save_settings(move |paths, theme, review| out.set(Some((paths, theme, review))));
+    app.on_save_settings(move |paths, theme, review, _| out.set(Some((paths, theme, review))));
     press(w, 903., 27.);
     assert!(app.get_editor_open());
     w.take_snapshot().unwrap();
@@ -2181,18 +2588,18 @@ fn settings_sections_keep_drafts_and_backup_actions_separate() {
     assert!(app.get_storage_open());
     assert!(loaded.get());
     press(w, 843., 225.);
-    assert_eq!(storage.replace(-1), 3);
+    assert_eq!(storage.take(), Some(DataAction::Backup));
     press(w, 845., 310.);
-    assert_eq!(storage.replace(-1), 4);
+    assert_eq!(storage.take(), Some(DataAction::Restore));
     app.set_file_data(DataView {
         pending: true,
         ..app.get_file_data()
     });
     w.take_snapshot().unwrap();
     press(w, 845., 310.);
-    assert_eq!(storage.replace(-1), 5);
+    assert_eq!(storage.take(), Some(DataAction::CancelRestore));
     press(w, 845., 151.);
-    assert_eq!(storage.replace(-1), 0);
+    assert_eq!(storage.take(), Some(DataAction::OpenFolder));
     loaded.set(false);
     press(w, 88., 258.);
     w.take_snapshot().unwrap();
@@ -2201,11 +2608,12 @@ fn settings_sections_keep_drafts_and_backup_actions_separate() {
     app.set_file_data(DataView {
         summary: "近 7 天 · 全部工具 · 全部模型".into(),
         details: "近 7 天 · 全部工具 · 全部模型".into(),
+        shared_scope: true,
         ..app.get_file_data()
     });
     capture_window(w, "settings-export-draft");
     press(w, 845., 172.);
-    assert_eq!(storage.replace(-1), 1);
+    assert_eq!(storage.take(), Some(DataAction::ExportSummary));
     assert!(saved.take().is_none());
     press(w, 870., 36.);
     assert!(app.get_saving_settings() && app.get_editor_open());
@@ -2237,7 +2645,7 @@ fn settings_back_and_native_close_protect_drafts_until_save_succeeds() {
     app.set_data(data);
     let submits = Rc::new(Cell::new(0));
     let out = submits.clone();
-    app.on_save_settings(move |paths, theme, review| {
+    app.on_save_settings(move |paths, theme, review, _| {
         assert_eq!(theme, 1);
         assert!(paths.claude.is_empty() && review);
         out.set(out.get() + 1);
@@ -2328,7 +2736,7 @@ fn unsaved_confirmation_keeps_focus_and_defaults_to_continue() {
     let w = app.window();
     let count = Rc::new(Cell::new(0));
     let out = count.clone();
-    app.on_save_settings(move |_, _, _| out.set(out.get() + 1));
+    app.on_save_settings(move |_, _, _, _| out.set(out.get() + 1));
     app.global::<Appearance>().set_dark(true);
     app.invoke_settings(SettingsPage::Appearance);
     w.take_snapshot().unwrap();
@@ -2363,7 +2771,7 @@ fn settings_paths_submit_by_keyboard_and_recover_an_unreadable_configuration() {
     let w = app.window();
     let submit = Rc::new(Cell::new(None));
     let out = submit.clone();
-    app.on_save_settings(move |p, _, _| out.set(Some(p)));
+    app.on_save_settings(move |p, _, _, _| out.set(Some(p)));
     app.invoke_settings(SettingsPage::Sources);
     w.take_snapshot().unwrap();
     press(w, 875., 36.);
@@ -2397,9 +2805,9 @@ fn settings_paths_submit_by_keyboard_and_recover_an_unreadable_configuration() {
 fn export_is_available_on_the_detail_and_analysis_pages() {
     let app = app(680, 520);
     let w = app.window();
-    let action = Rc::new(Cell::new(-1));
+    let action = Rc::new(Cell::new(None));
     let out = action.clone();
-    app.on_data_action(move |index| out.set(index));
+    app.on_data_action(move |kind| out.set(Some(kind)));
     app.set_usage_details(details());
     app.set_file_data(DataView {
         summary: "近 7 天 · 全部工具 · 全部模型".into(),
@@ -2410,8 +2818,8 @@ fn export_is_available_on_the_detail_and_analysis_pages() {
     press(w, 643., 75.);
     assert!(app.get_export_open());
     capture_window(w, "export-filtered");
-    press(w, 555., 257.);
-    assert_eq!(action.replace(-1), 2);
+    press(w, 555., 230.);
+    assert_eq!(action.take(), Some(DataAction::ExportDetails));
     escape(w);
     assert!(!app.get_export_open() && app.get_usage_details().open);
     app.set_usage_details(Default::default());
@@ -2438,7 +2846,7 @@ fn settings_clear_only_the_selected_source_and_keep_palette() {
     app.set_source_inputs(paths.clone());
     let result = Rc::new(Cell::new(None));
     let out = result.clone();
-    app.on_save_settings(move |paths, theme, review| out.set(Some((paths, theme, review))));
+    app.on_save_settings(move |paths, theme, review, _| out.set(Some((paths, theme, review))));
     app.set_settings_page(SettingsPage::Sources);
     app.invoke_open_editor(true);
     capture_window(w, "settings-paths");
@@ -2529,8 +2937,8 @@ fn sync_icons_keep_their_anchor_across_hover_status_and_elapsed_time() {
         for (activity, busy) in [
             ("14:39 已检查", false),
             ("部分记录已跳过", false),
-            ("正在同步…", true),
-            ("数据库格式不兼容\n报表读取失败", false),
+            ("同步中…", true),
+            ("用量库格式不兼容\n报表读取失败", false),
         ] {
             tray.set_data(QuickData {
                 activity: activity.into(),
@@ -2675,7 +3083,7 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
         tool_index: 1,
         scope: "主窗口日期 · 2026-12-15 — 2026-12-21".into(),
         status: "检查完成".into(),
-        counts: "检查 267 个文件（85 个压缩） · 跳过 0 条 · 读取异常 0".into(),
+        counts: "检查 267 个文件（85 个压缩）".into(),
         checked: "2026-12-21 14:32:07".into(),
         last_success: "2026-12-21 14:32:07".into(),
         coverage: "2026-10-01 — 2026-12-21".into(),
@@ -2695,7 +3103,7 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
     });
     app.set_sync_details_view(SyncDetailsView {
         counts: "".into(),
-        status: "尚无同步检查结果".into(),
+        status: "尚无检查结果".into(),
         ..checked.clone()
     });
     w.take_snapshot().unwrap();
@@ -2715,6 +3123,7 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
     escape(w);
     assert!(!app.get_editor_open() && app.get_sync_details_view().open);
     app.set_sync_details_view(SyncDetailsView {
+        checked: Default::default(),
         incremental: "12-21 14:32 · 423 毫秒".into(),
         full: "12-21 08:15 · 12.7 秒".into(),
         next_full: "2026-12-22 08:15:03".into(),
@@ -2821,7 +3230,7 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
             ..Default::default()
         })
         .0,
-        data_range: "数据覆盖 · 2026-12-15 — 2026-12-21".into(),
+        data_range: "数据覆盖 2026-12-15 — 2026-12-21".into(),
         coverage: "89.3%".into(),
         priced_note: "已计价 25 / 28 条".into(),
         priced_fraction: 25. / 28.,
@@ -2856,6 +3265,38 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
     capture_window(w, "composition");
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "composition-narrow");
+    let normal = w.take_snapshot().unwrap();
+    w.dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(72., 135.),
+    });
+    capture_window(w, "composition-coverage");
+    let hovered = w.take_snapshot().unwrap();
+    let note = 680 * 148..680 * 173;
+    assert_ne!(
+        &normal.as_slice()[note.clone()],
+        &hovered.as_slice()[note.clone()]
+    );
+    w.dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(320., 330.),
+    });
+    assert_eq!(
+        &normal.as_slice()[note.clone()],
+        &w.take_snapshot().unwrap().as_slice()[note.clone()]
+    );
+    let focused = (0..25).any(|_| {
+        settings_key(w, Key::Tab);
+        let frame = w.take_snapshot().unwrap();
+        // The note changes to coverage when the cost card gains keyboard focus.
+        frame.as_slice()[note.clone()]
+            .as_chunks::<680>()
+            .0
+            .iter()
+            .zip(hovered.as_slice()[note.clone()].as_chunks::<680>().0)
+            .all(|(row, expected)| row[24..156] == expected[24..156])
+    });
+    assert!(focused, "coverage should be reachable by keyboard");
+    capture_window(w, "composition-focus");
+    settings_key(w, Key::Tab);
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(1000, 600));
     capture_window(w, "composition-dark");
@@ -2953,6 +3394,54 @@ fn workspace_directory_filter_keeps_the_inference_checkbox_without_agent_actions
 }
 
 #[test]
+fn attribution_counts_are_available_on_hover_and_keyboard_focus_without_breaking_sort() {
+    let app = app(680, 520);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.analysis = AnalysisView {
+        open: true,
+        sort: GroupSort::Cost,
+        share: "75.0%".into(),
+        share_note: "93.60万 / 124.80万".into(),
+        summary: data.summary.clone(),
+        ..Default::default()
+    };
+    let action = Rc::new(Cell::new(-1));
+    let out = action.clone();
+    app.on_analysis_action(move |code| out.set(code));
+    app.set_data(data);
+    let note = || {
+        let frame = w.take_snapshot().unwrap();
+        frame.as_slice().as_chunks::<680>().0[148..173]
+            .iter()
+            .flat_map(|row| row[358..490].iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let normal = note();
+    w.dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(420., 135.),
+    });
+    let hovered = note();
+    assert!(hovered != normal);
+    capture_window(w, "attribution-hover");
+    w.dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(320., 330.),
+    });
+    assert!(note() == normal);
+    assert!(
+        (0..30).any(|_| {
+            settings_key(w, Key::Tab);
+            note() == hovered
+        }),
+        "the token card should reveal the same counts on focus"
+    );
+    capture_window(w, "attribution-focus");
+    assert_eq!(action.get(), -1);
+    settings_key(w, Key::Return);
+    assert_eq!(action.get(), 5);
+}
+
+#[test]
 fn directory_sort_evidence_and_back_use_distinct_actions() {
     let app = app(1120, 664);
     let w = app.window();
@@ -2968,7 +3457,7 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
             total: "124.8万".into(),
             spent: "$12.80".into(),
             records: "28".into(),
-            price_note: "按标准 API 单价".into(),
+            price_note: "按 API 参考价估算".into(),
             cache_rate: "60.0%".into(),
             cache_records: "28".into(),
             ..Default::default()
@@ -2977,7 +3466,7 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
         share: "90.0%".into(),
         share_note: "112.3万 / 124.8万".into(),
         coverage: "直接确认 92.3万  ·  按会话推断 12.0万  ·  按轮次推断 8.0万 Token".into(),
-        page: "第 1 / 1 页  ·  4 项".into(),
+        page: t::item_count(4).into(),
         review_button: "人工确认 (2)".into(),
         rows: list(
             [
@@ -3128,7 +3617,7 @@ fn tray_empty_hints_preserve_period_and_main_window_actions() {
         hint: sync_status::empty_report(&surface, Some(&empty), &status, false, false),
         activity: sync_status::activity(&status, None, &surface).into(),
         summary: usage_summary(Some(&empty.totals)),
-        empty: "这个范围内暂无用量".into(),
+        empty: "当前范围暂无记录".into(),
         ..Default::default()
     });
     for (width, height, scale) in [(344, 460, 1.), (250, 350, 1.), (250, 350, 2.)] {
@@ -3140,6 +3629,10 @@ fn tray_empty_hints_preserve_period_and_main_window_actions() {
             (height as f32 * scale) as u32,
         ));
         capture_window(w, &format!("tray-empty-{width}-{scale}"));
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(width as f32 - 85., 18.),
+        });
+        capture_window(w, &format!("tray-source-hover-{width}-{scale}"));
         press(w, width as f32 - 42., 60.);
         assert_eq!(actions.replace(-1), 3);
         press(w, 55., height as f32 - 22.);
@@ -3335,7 +3828,7 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
         check(319., 25., 10);
     }
     data.busy = true;
-    data.activity = "正在同步…".into();
+    data.activity = "同步中…".into();
     tray.set_data(data.clone());
     window.dispatch_event(WindowEvent::PointerExited);
     tray.global::<Appearance>().set_dark(true);

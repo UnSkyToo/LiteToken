@@ -1,5 +1,6 @@
+import { Strings } from "strings.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, StatusPane, TableHeading } from "slint_surfaces.slint";
 
 export struct TokenPart {
@@ -11,7 +12,7 @@ export struct FeeGapRow {
 }
 
 export struct FeeView {
-    available: bool, token-value: string, parts: [TokenPart], composition-note: string,
+    available: bool, token-value: string, parts: [TokenPart], composition-note: string, show-rounding: bool,
     data-range: string, coverage: string, priced-fraction: float, priced-note: string,
     cache-coverage: string, unpriced: string, has-unpriced-details: bool,
     recorded: string, reference: string, review-amount: string,
@@ -48,9 +49,9 @@ component TokenComposition inherits Region {
         }
         HorizontalLayout {
             height: 22px; spacing: 8px;
-            Caption { text: "类别"; horizontal-stretch: 1; }
-            Caption { text: "Token 数"; horizontal-alignment: right; }
-            Caption { text: "占比"; width: 62px; horizontal-alignment: right; }
+            Caption { text: Strings.category; horizontal-stretch: 1; }
+            Caption { text: Strings.tokens; horizontal-alignment: right; }
+            Caption { text: Strings.share; width: 62px; horizontal-alignment: right; }
         }
         for part[i] in root.data.parts : Rectangle {
             min-height: 26px; max-height: 60px; vertical-stretch: 1;
@@ -61,13 +62,13 @@ component TokenComposition inherits Region {
                     cross-axis-self-alignment: center; width: 9px; height: 9px; border-radius: 2px;
                     background: Appearance.high-contrast ? Appearance.ink : root.colors[i];
                 }
-                Label { text: part.label; font-size: 13px; width: 62px; }
+                Label { text: part.label; font-size: 13px; width: Appearance.english ? 88px : 62px; }
                 Label { text: part.value; font-size: 13px; font-family: "Segoe UI"; font-weight: 600; horizontal-stretch: 1; horizontal-alignment: right; }
                 Caption { text: part.share; font-size: 13px; font-family: "Segoe UI"; width: 62px; horizontal-alignment: right; }
             }
         }
         Rectangle { vertical-stretch: 1; }
-        FeeLine { title: "缓存样本"; value: root.data.cache-coverage; }
+        FeeLine { title: Strings.cache-samples; value: root.data.cache-coverage; }
     }
 }
 
@@ -79,9 +80,9 @@ component CostComposition inherits Region {
         padding: root.pad; spacing: 6px;
         HorizontalLayout {
             height: 21px; spacing: 6px;
-            Label { text: "费用来源"; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
+            Label { text: Strings.cost-sources; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
             if root.pending : Caption {
-                text: root.data.review-updating ? "正在更新估算…" : "正在更新报表…";
+                text: root.data.review-updating ? Strings.updating-cost : Strings.report-updating + "…";
             }
             Caption { text: root.data.priced-note; horizontal-alignment: right; }
         }
@@ -100,22 +101,22 @@ component CostComposition inherits Region {
                 if root.data.error != "" : Caption {
                     text: root.data.error; color: Appearance.warning; wrap: word-wrap; height: self.preferred-height;
                 }
-                FeeLine { title: "日志金额"; value: root.data.recorded; }
-                FeeLine { title: "公开 API 单价估算"; value: root.data.reference; }
+                FeeLine { title: Strings.logged-cost; value: root.data.recorded; }
+                FeeLine { title: Strings.api-estimate; value: root.data.reference; }
                 if root.data.review-amount != "" : FeeLine {
-                    title: (root.width < 380px ? "自动审查" : "Codex 自动审查")
-                        + (root.data.review-luna ? " · GPT-5.6 Luna" : " · 默认零价");
+                    title: (root.width < 380px ? Strings.review : DisplayText.codex-review)
+                        + (root.data.review-luna ? " · GPT-5.6 Luna" : Strings.free-default);
                     value: root.data.review-amount;
                 }
                 if root.data.review-range != "" : Caption {
-                    text: "自动审查记录 · " + root.data.review-range; height: self.preferred-height; wrap: word-wrap;
+                    text: Strings.review-records + root.data.review-range; height: self.preferred-height; wrap: word-wrap;
                 }
                 if root.data.data-range != "" : Caption {
                     text: root.data.data-range; height: self.preferred-height; wrap: word-wrap;
                 }
                 if root.data.gaps.length > 0 : Rule { }
                 if root.data.gaps.length > 0 : Label {
-                    text: "未计价原因"; font-size: 13px; font-weight: 600; height: 22px;
+                    text: Strings.price-gaps; font-size: 13px; font-weight: 600; height: 22px;
                 }
                 for gap in root.data.gaps : VerticalLayout {
                     spacing: 3px;
@@ -146,17 +147,17 @@ export component CompositionPanel inherits VerticalLayout {
             width: root.column-width;
             HorizontalLayout {
                 padding-left: root.pad; padding-right: root.pad; spacing: 6px;
-                Caption { text: "Token 构成"; font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
-                Caption { text: "占总量比例 · 分项四舍五入"; }
+                Caption { text: Strings.token-mix; font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
+                if root.data.show-rounding : Caption { text: Strings.rounded-shares; }
             }
         }
         TableHeading {
             width: root.column-width;
             HorizontalLayout {
                 padding-left: root.pad; padding-right: 4px;
-                Caption { text: "费用构成"; font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
+                Caption { text: Strings.chart-title(Strings.cost, Strings.breakdown); font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
                 ActionButton {
-                    text: "计价规则  ›"; width: 94px; height: 28px;
+                    text: Strings.pricing + "  ›"; width: 94px; height: 28px;
                     cross-axis-self-alignment: center; on-region: true;
                     activate => { root.pricing(); }
                 }
@@ -164,9 +165,9 @@ export component CompositionPanel inherits VerticalLayout {
         }
     }
     if !root.data.available : StatusPane {
-        title: root.pending ? "正在读取用量…" : "暂时无法读取用量构成";
+        title: root.pending ? Strings.loading-usage : Strings.load-failed-for(Strings.breakdown);
         vertical-stretch: 1; working: root.pending; warning: !root.pending;
-        action: root.pending ? "" : "重新加载";
+        action: root.pending ? "" : Strings.retry;
         activate => { root.retry(); }
     }
     if root.data.available : HorizontalLayout {
@@ -176,10 +177,10 @@ export component CompositionPanel inherits VerticalLayout {
     }
     HorizontalLayout {
         height: 32px; spacing: 10px;
-        Caption { text: "读取占比基于总 Token，命中率基于有效输入。"; horizontal-stretch: 1; }
-        if root.data.available : Caption { text: "USD · 以实际账单为准"; }
+        Caption { text: Strings.cache-help; horizontal-stretch: 1; wrap: word-wrap; }
+        if root.data.available : Caption { text: Strings.billing-hint; }
         if root.data.has-unpriced-details : ActionButton {
-            text: "查看未计价明细  ›"; width: 138px; primary: true;
+            text: Strings.unpriced-link; width: 138px; primary: true;
             available: !root.pending; activate => { root.view-unpriced(); }
         }
     }

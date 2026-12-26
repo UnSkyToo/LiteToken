@@ -35,6 +35,41 @@ fn write(store: &mut Store, events: &[UsageEvent]) {
 }
 
 #[test]
+fn export_translates_labels_without_changing_columns_or_model_names() {
+    use crate::i18n::Language;
+    let work = tempdir().unwrap();
+    let db = work.path().join("统计 库.db");
+    let mut store = Store::open(&db).unwrap();
+    write(&mut store, &[event(1)]);
+    let version = read::snapshot_version(&store.connection, false).unwrap();
+    let export = |language: Language, filename: &str| {
+        language.activate();
+        let path = work.path().join(filename);
+        assert_eq!(
+            csv(&db, &path, &Query::default(), version, Some(false)).unwrap(),
+            1
+        );
+        fs::read_to_string(path).unwrap()
+    };
+    let english = export(Language::English, "English.csv");
+    let chinese = export(Language::SimplifiedChinese, "简体中文.csv");
+    assert!(english.starts_with("\u{feff}Range start,Range end,Type,"));
+    assert_eq!(english.lines().next().unwrap().split(',').count(), 31);
+    let row = |s: &str| {
+        s.lines()
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .skip(3)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    assert_eq!(row(&english), row(&chinese));
+    assert!(english.contains("样本"));
+    assert!(english.contains("\r\nAny,Any,Details,"));
+}
+
+#[test]
 fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
     let work = tempdir().unwrap();
     let db = work.path().join("统计 库.db");
@@ -317,15 +352,24 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
         1
     );
     tx.commit().unwrap();
-    assert_eq!(publish(file, &db, &dest, expected).unwrap_err(), STALE);
+    assert_eq!(
+        publish(file, &db, &dest, expected).unwrap_err(),
+        t::export_stale()
+    );
     assert!(!path.exists());
-    assert_eq!(csv(&db, &dest, &query, expected, None).unwrap_err(), STALE);
+    assert_eq!(
+        csv(&db, &dest, &query, expected, None).unwrap_err(),
+        t::export_stale()
+    );
     let current = read::snapshot_version(&store.connection, false).unwrap();
     let other = ReportVersion {
         database: !current.database,
         ..current
     };
-    assert_eq!(csv(&db, &dest, &query, other, None).unwrap_err(), STALE);
+    assert_eq!(
+        csv(&db, &dest, &query, other, None).unwrap_err(),
+        t::export_stale()
+    );
     assert!(!dest.exists());
     for file in ["backup.db", "live.db", "live.db:extra.csv", "live.db-wal"] {
         assert!(csv(&db, &work.path().join(file), &query, current, None).is_err());

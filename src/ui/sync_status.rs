@@ -1,3 +1,4 @@
+use litetoken::i18n::t;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
@@ -6,15 +7,12 @@ use chrono::{Local, TimeZone};
 use super::{
     Report, SettingsError, Surface, SyncStatus,
     slint_main::{ReportAction, ReportHint, SyncFeedback},
-    view::date_text,
+    view::{date_text, format_count, join_parts, label_value},
 };
 use crate::app::{SyncMode, SyncStep};
 
-pub(super) fn settings_message(error: SettingsError) -> &'static str {
-    match error {
-        SettingsError::Save => "无法保存设置。",
-        SettingsError::Pricing => "无法保存自动审查估算选项。",
-    }
+pub(super) fn settings_problem() -> String {
+    format!("{} · {}", t::settings_error(), t::settings_help())
 }
 
 // A sync describes the available sources, not the contents of the local
@@ -46,60 +44,34 @@ pub(super) fn empty_report(
     };
     match sync {
         SyncStatus::IncompatibleDatabase => warning(
-            "用量库格式不兼容",
-            "请使用匹配的 LiteToken 版本，原数据库已保留。",
+            t::incompatible(),
+            t::unsupported_help(),
             Action::SyncDetails,
         ),
-        SyncStatus::ConfigError => warning(
-            "无法读取设置",
-            "请核对数据来源并重新保存设置。",
-            Action::Sources,
-        ),
-        _ if surface.failed() => warning(
-            "无法读取本地用量",
-            "请重试。若问题持续，可在同步详情中检查状态。",
-            Action::Retry,
-        ),
-        _ if surface.pending() => working("正在读取用量…", ""),
-        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => {
-            working("正在检查本地记录", "同步完成后会自动刷新。")
+        SyncStatus::ConfigError => {
+            warning(t::settings_error(), t::settings_help(), Action::Sources)
         }
+        _ if surface.failed() => warning(t::report_failure(), t::usage_help(), Action::Retry),
+        _ if surface.pending() => working(t::loading_usage(), ""),
+        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => working(t::checking(), ""),
         SyncStatus::Failed => warning(
-            "同步未完成",
-            "已入库的记录会保留，请检查来源后重试。",
+            t::incomplete_sync(),
+            t::incomplete_sync_help(),
             Action::SyncDetails,
         ),
-        _ if report.is_none() => working("正在读取用量…", ""),
-        SyncStatus::Finished(s) if s.io_errors > 0 || s.skipped > 0 || s.conflicts > 0 => warning(
-            "当前范围暂无记录",
-            "最近检查发现异常，可查看受影响的工具和路径。",
-            Action::SyncDetails,
-        ),
-        _ if filtered => info(
-            "没有匹配的用量",
-            "可保留当前日期，查看全部工具和模型。",
-            Action::ClearFilters,
-        ),
-        SyncStatus::Finished(s) if !s.found => info(
-            "未找到用量数据源",
-            "检查工具的日志目录，或在设置中指定路径。",
-            Action::Sources,
-        ),
-        SyncStatus::Finished(s) if s.files == 0 => info(
-            "尚未发现用量日志",
-            "使用工具产生记录后再同步，或核对数据来源。",
-            Action::Sources,
-        ),
-        _ if !all_dates => info(
-            "这段时间没有用量",
-            "试试其他日期，或查看全部历史记录。",
-            Action::AllDates,
-        ),
-        _ => info(
-            "暂无用量记录",
-            "可在同步详情中核对最近的检查结果和日志路径。",
-            Action::SyncDetails,
-        ),
+        _ if report.is_none() => working(t::loading_usage(), ""),
+        SyncStatus::Finished(s) if s.io_errors > 0 || s.skipped > 0 || s.conflicts > 0 => {
+            warning(t::empty_range(), t::recent_issues(), Action::SyncDetails)
+        }
+        _ if filtered => info(t::no_matches(), "", Action::ClearFilters),
+        SyncStatus::Finished(s) if !s.found => {
+            info(t::sources_missing(), t::path_hint(), Action::Sources)
+        }
+        SyncStatus::Finished(s) if s.files == 0 => {
+            info(t::no_logs(), t::logs_help(), Action::Sources)
+        }
+        _ if !all_dates => info(t::empty_range(), "", Action::AllDates),
+        _ => info(t::empty_usage(), "", Action::SyncDetails),
     }
 }
 
@@ -111,52 +83,56 @@ pub(super) fn footer(
 ) -> String {
     let mut text = match sync {
         SyncStatus::IncompatibleDatabase => {
-            "数据库格式不兼容，请使用匹配的 LiteToken 版本。".to_owned()
+            format!("{} · {}", t::incompatible(), t::unsupported_help())
         }
         // Active scan text is delivered separately from report snapshots.
         SyncStatus::Searching(_) | SyncStatus::Progress { .. } => String::new(),
-        SyncStatus::Failed => "同步失败，已完成的批次保存在本地，可以重试。".to_owned(),
-        SyncStatus::ConfigError => "配置读取失败，重新保存设置后可同步。".to_owned(),
+        SyncStatus::Failed => t::sync_failed_help().to_owned(),
+        SyncStatus::ConfigError => settings_problem(),
         SyncStatus::Finished(summary) => {
             let mut text = Local
                 .timestamp_opt(summary.checked_at, 0)
                 .single()
                 .map_or_else(
-                    || "检查完成".to_owned(),
-                    |time| format!("最近检查 {}", time.format("%m-%d %H:%M")),
+                    || t::checked().to_owned(),
+                    |time| label_value(t::last_check(), time.format("%m-%d %H:%M")),
                 );
+            let mut append = |message: &str| {
+                text.push_str(" · ");
+                text.push_str(message);
+            };
             if let Some(done) = summary.completion {
                 let label = match done.run.mode {
-                    SyncMode::Manual => "手动全量校验",
-                    SyncMode::Automatic if done.run.full => "自动全量校验",
-                    SyncMode::Automatic => "增量同步",
-                    SyncMode::Settings => "全量校验",
+                    SyncMode::Manual => join_parts(t::manual(), t::full_check()),
+                    SyncMode::Automatic if done.run.full => join_parts(t::auto(), t::full_check()),
+                    SyncMode::Automatic => t::incremental_sync().to_owned(),
+                    SyncMode::Settings => t::full_check().to_owned(),
                 };
                 let time = elapsed_text(done.ended.saturating_duration_since(done.run.started));
-                let _ = write!(text, " · {label}用时 {time} · 更新 {} 条", done.changes);
+                append(&format!("{label} · {}", t::sync_result(done.changes, time)));
             }
             if summary.io_errors != 0 {
-                let _ = write!(text, " · 读取异常 {}", summary.io_errors);
+                append(&t::read_errors(summary.io_errors));
             } else if !summary.found {
-                text.push_str(" · 未找到用量数据源");
+                append(t::sources_missing());
             } else if summary.files == 0 {
-                text.push_str(" · 暂无日志");
+                append(t::no_logs());
             }
             if summary.skipped != 0 {
-                let _ = write!(text, " · 跳过 {} 条", summary.skipped);
+                append(&t::sync_skipped(summary.skipped));
             }
             if summary.conflicts != 0 {
-                let _ = write!(text, " · 来源冲突 {} 条", summary.conflicts);
+                append(&t::source_conflicts(summary.conflicts));
             }
             if let Some(report) = report {
                 if let Some((first, last)) = report.daily.first().zip(report.daily.last()) {
                     let range = date_text((Some(first.date), Some(last.date)));
-                    let _ = write!(text, " · 数据覆盖 {range}");
+                    append(&t::data_range(range));
                 } else if summary.files > 0 && !surface.failed() && !surface.pending() {
-                    text.push_str(" · 当前筛选暂无记录");
+                    append(t::no_matches());
                 }
                 if report.totals.incomplete {
-                    text.push_str(" · 部分计数缺失");
+                    append(t::sync_missing_counts());
                 }
             }
             text
@@ -168,16 +144,16 @@ pub(super) fn footer(
         }
         text.insert_str(0, note);
     };
-    if let Some(error) = settings_error {
-        prepend(&mut text, settings_message(error));
+    if settings_error.is_some() {
+        prepend(&mut text, t::save_error());
     }
     if surface.failed() && !matches!(sync, SyncStatus::IncompatibleDatabase) {
-        prepend(&mut text, "无法读取本地用量数据库。");
+        prepend(&mut text, t::database_error());
     } else if surface.pending() && report.is_none() {
         if !text.is_empty() {
             text.push_str(" · ");
         }
-        text.push_str("正在读取用量…");
+        text.push_str(t::loading_usage());
     }
     text
 }
@@ -188,8 +164,8 @@ const RECEIPT: Duration = Duration::from_secs(2);
 fn elapsed_text(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match seconds {
-        0 => "不足 1 秒".into(),
-        1..60 => format!("{seconds} 秒"),
+        0 => t::under_second().into(),
+        1..60 => t::seconds(seconds),
         60..3600 => format!("{}:{:02}", seconds / 60, seconds % 60),
         _ => format!(
             "{}:{:02}:{:02}",
@@ -202,25 +178,26 @@ fn elapsed_text(duration: Duration) -> String {
 
 fn reading_label(step: SyncStep, view: &mut SyncFeedback) -> String {
     match step {
-        SyncStep::Incremental => "正在同步最新用量".into(),
-        SyncStep::Verifying => "正在后台校验历史记录".into(),
+        SyncStep::Incremental => t::sync_latest().into(),
+        SyncStep::Verifying => t::verify_history().into(),
         SyncStep::Reading {
             source,
             files,
-            total: Some(total),
-        } if files > 0 && files <= total => {
-            // The active file is still being read. A single large file has
-            // no useful progress denominator until its transaction commits.
-            view.has_total = total > 1;
-            view.progress = (files - 1) as f32 / total as f32;
-            format!("{} · 第 {files} / {total} 个文件", source.label())
+            total,
+        } if files > 0 => {
+            let mut position = format_count(Some(files));
+            if let Some(total) = total.filter(|&n| n >= files) {
+                // The active file is still being read. Only completed files
+                // contribute to the progress bar.
+                view.has_total = total > 1;
+                view.progress = (files - 1) as f32 / total as f32;
+                let _ = write!(position, " / {}", format_count(Some(total)));
+            }
+            t::file_index(source.label(), position)
         }
-        SyncStep::Reading { source, files, .. } if files > 0 => {
-            format!("{} · 第 {files} 个文件", source.label())
-        }
-        SyncStep::Reading { source, .. } => format!("正在检查 {}", source.label()),
-        SyncStep::CodexLinks => "正在核对 Codex 会话与目录".into(),
-        SyncStep::Rollups => "正在汇总用量".into(),
+        SyncStep::Reading { source, .. } => t::check_source(source.label()),
+        SyncStep::CodexLinks => t::check_codex().into(),
+        SyncStep::Rollups => t::rollups().into(),
     }
 }
 
@@ -230,12 +207,12 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
     let mut view = SyncFeedback::default();
     let run = match sync {
         SyncStatus::Searching(run) => {
-            view.title = "正在查找本地日志".into();
+            view.title = t::search_logs().into();
             run
         }
         SyncStatus::Progress { run, step, changes } => {
             view.title = reading_label(*step, &mut view).into();
-            view.detail = format!("已更新 {changes} 条").into();
+            view.detail = t::updated(changes).into();
             run
         }
         SyncStatus::Finished(summary) => {
@@ -250,21 +227,20 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
             view.show = true;
             view.title =
                 if summary.io_errors != 0 || summary.conflicts != 0 || summary.skipped != 0 {
-                    "同步结束 · 部分记录需检查"
+                    t::sync_review()
                 } else if !summary.found {
-                    "未找到用量数据源"
+                    t::sources_missing()
                 } else if summary.files == 0 {
-                    "暂无日志"
+                    t::no_logs()
                 } else {
                     if done.run.full {
-                        "全量校验完成"
+                        t::full_done()
                     } else {
-                        "增量同步完成"
+                        t::sync_done()
                     }
                 }
                 .into();
-            view.detail =
-                format!("更新 {} 条 · 用时 {}", done.changes, elapsed_text(duration)).into();
+            view.detail = t::sync_result(done.changes, elapsed_text(duration)).into();
             return (view, Some(RECEIPT - age));
         }
         _ => return (view, None),
@@ -282,34 +258,39 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
         );
     view.button = if elapsed < AUTO_DELAY {
         if verifying {
-            "全量校验中…".into()
+            t::full_busy().into()
         } else {
-            "增量同步中…".into()
+            t::incremental_busy().into()
         }
     } else if elapsed.as_secs() >= 3600 {
-        format!("已用 {time}").into()
+        t::elapsed(&time).into()
     } else {
-        let kind = if verifying { "全量" } else { "增量" };
+        let kind = if verifying {
+            t::full_label()
+        } else {
+            t::incremental_label()
+        };
         format!("{kind} {time}").into()
     };
     if let Some(previous) = run.previous {
         let mode = if run.mode == SyncMode::Manual {
-            "手动"
+            t::manual()
         } else {
-            "自动"
+            t::auto()
         };
         let kind = if run.full {
-            "全量校验"
+            t::full_check()
         } else {
-            "增量同步"
+            t::incremental_sync()
         };
-        view.hint = format!("上次{mode}{kind}用时 {}", elapsed_text(previous)).into();
+        view.hint = t::last_duration(mode, kind, elapsed_text(previous)).into();
     }
     let mut description = view.title.to_string();
     if !view.detail.is_empty() {
         let _ = write!(description, " · {}", view.detail);
     }
-    let _ = write!(description, " · 已用 {time}");
+    description.push_str(" · ");
+    description.push_str(&t::elapsed(time));
     if !view.hint.is_empty() {
         let _ = write!(description, " · {}", view.hint);
     }
@@ -323,32 +304,36 @@ pub(super) fn activity(
     settings_error: Option<SettingsError>,
     surface: &Surface,
 ) -> String {
+    let syncing;
     let status = match sync {
-        SyncStatus::IncompatibleDatabase => "数据库格式不兼容",
-        SyncStatus::Failed => "同步失败",
-        SyncStatus::ConfigError => "配置读取失败",
+        SyncStatus::IncompatibleDatabase => t::incompatible(),
+        SyncStatus::Failed => t::sync_failed(),
+        SyncStatus::ConfigError => t::settings_error(),
         SyncStatus::Progress {
             step: SyncStep::CodexLinks,
             ..
-        } => "核对目录中…",
+        } => t::folders_busy(),
         SyncStatus::Progress {
             step: SyncStep::Incremental,
             ..
-        } => "增量同步中…",
-        SyncStatus::Progress { run, .. } if run.full => "全量校验中…",
-        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => "正在同步…",
-        _ if settings_error.is_some() => "设置保存失败",
-        SyncStatus::Finished(summary) if summary.io_errors != 0 => "日志读取异常",
-        SyncStatus::Finished(summary) if summary.conflicts != 0 => "用量来源有冲突",
-        SyncStatus::Finished(summary) if summary.skipped != 0 => "部分记录已跳过",
-        SyncStatus::Finished(summary) if !summary.found => "未找到用量数据源",
-        SyncStatus::Finished(summary) if summary.files == 0 => "暂无日志",
+        } => t::incremental_busy(),
+        SyncStatus::Progress { run, .. } if run.full => t::full_busy(),
+        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => {
+            syncing = format!("{}…", t::syncing());
+            &syncing
+        }
+        _ if settings_error.is_some() => t::save_error(),
+        SyncStatus::Finished(summary) if summary.io_errors != 0 => t::logs_error(),
+        SyncStatus::Finished(summary) if summary.conflicts != 0 => t::conflicts(),
+        SyncStatus::Finished(summary) if summary.skipped != 0 => t::some_skipped(),
+        SyncStatus::Finished(summary) if !summary.found => t::sources_missing(),
+        SyncStatus::Finished(summary) if summary.files == 0 => t::no_logs(),
         _ => "",
     };
     let read = if surface.failed() {
-        "报表读取失败"
+        t::report_failure()
     } else if surface.pending() {
-        "正在读取…"
+        t::reading()
     } else {
         ""
     };
@@ -357,8 +342,8 @@ pub(super) fn activity(
             .timestamp_opt(summary.checked_at, 0)
             .single()
             .map_or_else(
-                || "已检查".into(),
-                |time| format!("{} 已检查", time.format("%H:%M")),
+                || t::checked_short().into(),
+                |time| t::checked_time(time.format("%H:%M")),
             ),
         ("", read) => read.into(),
         (status, "") => status.into(),
@@ -417,6 +402,44 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn bilingual_file_positions_keep_the_active_file_out_of_the_completed_count() {
+        use litetoken::i18n::Language;
+        for (language, with_total, without_total) in [
+            (
+                Language::SimplifiedChinese,
+                "Codex CLI · 第 3 / 1,240 个文件",
+                "Codex CLI · 第 3 个文件",
+            ),
+            (
+                Language::English,
+                "Codex CLI · File 3 / 1,240",
+                "Codex CLI · File 3",
+            ),
+        ] {
+            language.activate();
+            for (total, expected) in [
+                (Some(1240), with_total),
+                (None, without_total),
+                (Some(2), without_total),
+            ] {
+                let mut view = SyncFeedback::default();
+                let step = SyncStep::Reading {
+                    source: Source::Codex,
+                    files: 3,
+                    total,
+                };
+                assert_eq!(reading_label(step, &mut view), expected);
+                assert_eq!(view.has_total, total == Some(1240));
+                assert_eq!(
+                    view.progress,
+                    if view.has_total { 2.0 / 1240.0 } else { 0.0 }
+                );
+            }
+        }
+        Language::SimplifiedChinese.activate();
     }
 
     #[test]
@@ -505,7 +528,7 @@ mod tests {
         assert_eq!(delay, Some(RECEIPT));
         assert!(
             footer(&finished, None, &Surface::default(), None)
-                .contains("手动全量校验用时 不足 1 秒 · 更新 2 条")
+                .contains("手动 · 全量校验 · 更新 2 条 · 用时 不足 1 秒")
         );
         let (view, delay) = feedback(&finished, now + RECEIPT);
         assert!(!view.show && delay.is_none());
@@ -527,11 +550,62 @@ mod tests {
         let failed = SyncStatus::Failed;
         assert!(!failed.busy());
         assert!(footer(&failed, None, &surface, None).contains("同步失败"));
-        assert_eq!(activity(&failed, None, &surface), "同步失败\n正在读取…");
+        assert_eq!(activity(&failed, None, &surface), "同步失败\n加载中…");
         surface.load = crate::ui::ReportLoad::Failed;
         let text = footer(&failed, None, &surface, None);
         assert!(text.contains("同步失败") && text.contains("无法读取本地用量数据库"));
         assert_eq!(activity(&failed, None, &surface), "同步失败\n报表读取失败");
+    }
+
+    #[test]
+    fn bilingual_help_keeps_recovery_steps_and_separates_elapsed_from_history() {
+        use crate::app::SyncReceipt;
+        use litetoken::i18n::Language;
+        let surface = Surface::default();
+        for (language, seconds, decimal, preserved, saved, old_result) in [
+            (
+                Language::SimplifiedChinese,
+                "3 秒",
+                "3.2 秒",
+                "原数据库已保留",
+                "重新保存",
+                "上次检查结果",
+            ),
+            (
+                Language::English,
+                "3 s",
+                "3.2 s",
+                "original database",
+                "save settings",
+                "last check",
+            ),
+        ] {
+            language.activate();
+            assert_eq!(elapsed_text(Duration::from_millis(3200)), seconds);
+            let history = super::super::sync_details::receipt(Some(SyncReceipt {
+                completed_at: 60,
+                elapsed_ms: 3200,
+            }));
+            assert!(history.ends_with(decimal));
+            let message = |state| footer(&state, None, &surface, None);
+            let db = message(SyncStatus::IncompatibleDatabase);
+            assert!(db.contains(preserved) && db.contains(t::incompatible()));
+            let config = message(SyncStatus::ConfigError);
+            assert!(config.contains(saved) && config.contains(t::settings_error()));
+            assert!(message(SyncStatus::Failed).contains(old_result));
+            for err in [SettingsError::Pricing, SettingsError::Save] {
+                assert!(
+                    footer(
+                        &SyncStatus::Finished(SyncSummary::default()),
+                        Some(err),
+                        &surface,
+                        None
+                    )
+                    .contains(t::save_error())
+                );
+            }
+        }
+        Language::SimplifiedChinese.activate();
     }
 
     #[test]
@@ -552,6 +626,6 @@ mod tests {
         assert!(text.contains("来源冲突 2 条"));
         let incompatible = SyncStatus::IncompatibleDatabase;
         assert!(footer(&incompatible, None, &surface, None).contains("匹配的 LiteToken 版本"));
-        assert!(activity(&incompatible, None, &surface).contains("数据库格式不兼容"));
+        assert!(activity(&incompatible, None, &surface).contains("用量库格式不兼容"));
     }
 }
