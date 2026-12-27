@@ -548,7 +548,7 @@ mod tests {
         let rect = quick_window_rect(bottom, work, slint_quick::POPUP_SIZE, 144);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
-            (-540, 578, -24, 1268)
+            (-540, 614, -24, 1268)
         );
 
         let top = RECT {
@@ -560,7 +560,7 @@ mod tests {
         let rect = quick_window_rect(top, work, slint_quick::POPUP_SIZE, 144);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
-            (-540, 252, -24, 942)
+            (-540, 252, -24, 906)
         );
     }
 }

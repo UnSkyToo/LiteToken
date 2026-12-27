@@ -123,6 +123,19 @@ struct DisplayedReport {
     data: Box<Report>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RankPeriod {
+    start: NaiveDate,
+    end: NaiveDate,
+    hour: Option<u32>,
+}
+
+struct PinnedRank {
+    period: RankPeriod,
+    request: Option<u64>,
+    report: Option<Box<Report>>,
+}
+
 struct Main {
     surface: Surface,
     range: Range,
@@ -134,6 +147,7 @@ struct Main {
     metric: Metric,
     rank: Rank,
     rank_page: usize,
+    pinned: Option<PinnedRank>,
     calendar_month: Option<NaiveDate>,
     report: Option<DisplayedReport>,
     refreshing: Option<u64>,
@@ -153,6 +167,7 @@ impl Main {
             metric: Metric::Tokens,
             rank: Rank::Models,
             rank_page: 0,
+            pinned: None,
             calendar_month: None,
             report: None,
             refreshing: None,
@@ -185,11 +200,20 @@ impl Main {
     }
 
     fn ranking_rows(&self) -> &[Breakdown] {
-        self.displayed_report()
-            .map_or(&[], |report| match self.rank {
-                Rank::Models => &report.models,
-                Rank::Sources => &report.sources,
-            })
+        let report = match &self.pinned {
+            Some(pin) => pin.report.as_deref(),
+            None => self.displayed_report(),
+        };
+        report.map_or(&[], |report| match self.rank {
+            Rank::Models => &report.models,
+            Rank::Sources => &report.sources,
+        })
+    }
+
+    fn clear_pin(&mut self) {
+        if self.pinned.take().is_some() {
+            self.rank_page = 0;
+        }
     }
 
     fn ranking_page(&self, with_pager: usize, without_pager: usize) -> (usize, usize, usize) {
@@ -213,6 +237,19 @@ impl Main {
             || self.range.bounds(),
             |shown| (shown.query.start, shown.query.end),
         )
+    }
+
+    // Give the picker concrete endpoints without narrowing an All query.
+    // The displayed report can differ from the requested range during a reload.
+    fn picker_dates(&self) -> DateBounds {
+        let shown = self.displayed_dates();
+        if shown == (None, None)
+            && let Some(report) = self.displayed_report()
+            && let (Some(first), Some(last)) = (report.daily.first(), report.daily.last())
+        {
+            return (Some(first.date), Some(last.date));
+        }
+        shown
     }
 
     fn displayed_group(&self) -> GroupBy {
@@ -242,6 +279,7 @@ impl Main {
             self.rank_page = 0;
         }
         if dates_changed {
+            self.clear_pin();
             self.calendar_month = None;
             self.usage_details.clear_period();
         }
@@ -257,6 +295,42 @@ impl Main {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_dates_show_the_covered_days_without_binding_the_query() {
+        use crate::domain::Period;
+        let first = NaiveDate::from_ymd_opt(2025, 12, 31).unwrap();
+        let last = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut main = Main::new();
+        main.range = Range::All;
+        main.model = Some("synthetic".into());
+        let query = main.query();
+        for (days, expected) in [
+            (vec![], (None, None)),
+            (vec![first], (Some(first), Some(first))),
+            (vec![first, last], (Some(first), Some(last))),
+        ] {
+            let daily = days
+                .into_iter()
+                .map(|date| Period {
+                    date,
+                    totals: Default::default(),
+                })
+                .collect();
+            let report = Report {
+                daily,
+                ..Default::default()
+            };
+            main.apply_report(query.clone(), Box::new(report), Default::default());
+            assert_eq!(main.picker_dates(), expected);
+            assert_eq!(main.displayed_dates(), (None, None));
+            assert_eq!(main.query(), query);
+        }
+        // Explicit ranges include days without records at either end.
+        main.range = Range::Dates(first, last);
+        main.apply_report(main.query(), Box::default(), Default::default());
+        assert_eq!(main.picker_dates(), (Some(first), Some(last)));
+    }
 
     #[test]
     fn displayed_dates_follow_the_report_during_a_range_change() {
@@ -276,6 +350,7 @@ mod tests {
         main.range = Range::Month;
         main.surface.load = ReportLoad::Pending(1);
         assert_eq!(main.displayed_dates(), (week.start, week.end));
+        assert_eq!(main.picker_dates(), (week.start, week.end));
         assert!(main.displayed_report().is_some());
 
         main.apply_report(month.clone(), Box::default(), ReportVersion::default());
@@ -344,7 +419,6 @@ impl Ui {
             data: data::State {
                 active: false,
                 notice: backend.restore_status().cloned(),
-                export: false,
             },
             show_restore_once: backend.restore_status().is_some(),
             backend,
@@ -439,7 +513,15 @@ fn activate_main(selection: Option<(Range, Metric)>) {
 }
 
 fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
-    with_ui(|ui| ui.report_cache_timer.stop());
+    let period = with_ui(|ui| {
+        ui.report_cache_timer.stop();
+        selection?;
+        if ui.quick.displayed_dates() != ui.quick.range.bounds() {
+            return None;
+        }
+        slint_quick::selected_period(ui.quick_panel.as_ref()?)
+    })
+    .flatten();
     slint_quick::close();
     if slint_dialogs::focus_open() {
         return Ok(());
@@ -452,6 +534,14 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
     }
     let (open, hwnd) = with_ui(|ui| {
         if let Some((range, metric)) = selection {
+            ui.main.clear_pin();
+            ui.main.report = None;
+            ui.main.rank = Rank::Models;
+            ui.main.pinned = period.map(|period| PinnedRank {
+                period,
+                request: None,
+                report: None,
+            });
             ui.main.range = range;
             ui.main.source = None;
             ui.main.model = None;
@@ -535,6 +625,15 @@ fn request_view(kind: Kind, background: bool) {
                     }
                     return true;
                 }
+                if ui
+                    .main
+                    .report
+                    .as_ref()
+                    .is_some_and(|shown| shown.query != query)
+                {
+                    ui.main.clear_pin();
+                    ui.main.usage_details.clear_period();
+                }
                 ui.main.usage_details.cancel();
                 query
             }
@@ -563,6 +662,62 @@ fn request_view(kind: Kind, background: bool) {
             slint_main::refresh_sync_details();
         }
     }
+}
+
+fn request_rank(ui: &mut Ui, period: RankPeriod) {
+    let Some(shown) = &ui.main.report else { return };
+    let mut query = shown.query.clone();
+    query.start = Some(period.start);
+    query.end = Some(period.end);
+    ui.next_request = ui.next_request.wrapping_add(1);
+    let id = ui.next_request;
+    ui.backend
+        .request_ranking(id, query, period.hour, shown.version);
+    ui.main.rank_page = 0;
+    ui.main.pinned = Some(PinnedRank {
+        period,
+        request: Some(id),
+        report: None,
+    });
+}
+
+fn pin_rank(first: i32, last: i32, clock_hour: i32) {
+    with_ui(|ui| {
+        let main = &mut ui.main;
+        if first == 0 && last == 0 && clock_hour < 0 {
+            ui.backend.cancel_ranking();
+            main.clear_pin();
+            return;
+        }
+        if main.surface.load != ReportLoad::Idle {
+            return;
+        }
+        let Some(shown) = &main.report else { return };
+        let (Some(mut start), Some(mut end)) = (
+            NaiveDate::from_num_days_from_ce_opt(first),
+            NaiveDate::from_num_days_from_ce_opt(last),
+        ) else {
+            return;
+        };
+        start = start.max(shown.query.start.unwrap_or(start));
+        end = end.min(shown.query.end.unwrap_or(end));
+        let hour = u32::try_from(clock_hour).ok();
+        if start > end
+            || hour.is_some_and(|h| h >= 24 || start != end || shown.data.hourly.len() != 24)
+        {
+            return;
+        }
+        let period = RankPeriod { start, end, hour };
+        if main.pinned.as_ref().is_some_and(|pin| {
+            pin.period == period && (pin.request.is_some() || pin.report.is_some())
+        }) {
+            ui.backend.cancel_ranking();
+            main.clear_pin();
+        } else {
+            request_rank(ui, period);
+        }
+    });
+    refresh(Kind::Main);
 }
 
 fn refresh_labels(ui: &mut Ui, keep: bool) {
@@ -615,6 +770,23 @@ fn drain_updates() {
                             } else {
                                 ui.main.usage_details.cancel();
                                 ui.backend.cancel_usage_page();
+                                if let Some(pin) = &ui.main.pinned {
+                                    if ui
+                                        .main
+                                        .displayed_report()
+                                        .and_then(|r| {
+                                            r.detail_totals(
+                                                Some((pin.period.start, pin.period.end)),
+                                                pin.period.hour,
+                                            )
+                                        })
+                                        .is_some_and(|t| t.records > 0)
+                                    {
+                                        request_rank(ui, pin.period);
+                                    } else {
+                                        ui.main.clear_pin();
+                                    }
+                                }
                                 analysis::reload(ui);
                                 usage_reload = true;
                             }
@@ -647,11 +819,24 @@ fn drain_updates() {
                                 && ui.surface(kind).load == ReportLoad::Pending(request_id)
                             {
                                 ui.surface(kind).load = ReportLoad::Failed;
-                                if kind == Kind::Quick {
+                                // Never relabel yesterday's cached totals as today's.
+                                if kind == Kind::Quick
+                                    && ui.quick.displayed_dates() != ui.quick.range.bounds()
+                                {
                                     ui.quick.report = None;
                                 }
                                 *changed = true;
                             }
+                        }
+                    }
+                    Update::Ranking { request_id, report } => {
+                        if let Some(pin) = &mut ui.main.pinned
+                            && pin.request == Some(request_id)
+                        {
+                            pin.request = None;
+                            pin.report = report;
+                            main_changed = true;
+                            usage_reload |= ui.main.usage_details.grouped();
                         }
                     }
                     Update::Coverage {
@@ -900,7 +1085,7 @@ fn handle_action(kind: Kind, action: Action) {
             if kind == Kind::Quick {
                 activate_main(None);
             }
-            slint_dialogs::show_settings(slint_main::SettingsPage::Appearance);
+            slint_dialogs::show_settings(slint_main::SettingsPage::General);
         }
         Action::Sync => {
             with_ui(|ui| {
@@ -915,6 +1100,9 @@ fn handle_action(kind: Kind, action: Action) {
             });
         }
         Action::SyncDetails => {
+            if kind == Kind::Quick {
+                activate_main(with_ui(|ui| (ui.quick.range, ui.quick.metric)));
+            }
             sync_details::open();
             slint_main::refresh_sync_details();
         }
@@ -956,6 +1144,7 @@ fn handle_action(kind: Kind, action: Action) {
         }
         Action::Group(group) => {
             let reload = with_ui(|ui| {
+                ui.main.clear_pin();
                 ui.main.prefer_hours = group.is_none();
                 group.is_some_and(|group| std::mem::replace(&mut ui.main.group, group) != group)
             });
@@ -966,7 +1155,14 @@ fn handle_action(kind: Kind, action: Action) {
             }
         }
         Action::Chart(chart) => {
-            change_main_chart(|main| std::mem::replace(&mut main.chart, chart) != chart);
+            change_main_chart(|main| {
+                if main.chart == chart {
+                    return false;
+                }
+                main.clear_pin();
+                main.chart = chart;
+                true
+            });
         }
         Action::Metric(metric) => match kind {
             Kind::Main => change_main_chart(|main| main.set_metric(metric)),
@@ -990,6 +1186,7 @@ fn handle_action(kind: Kind, action: Action) {
         }
         Action::CalendarMonth(month) => {
             with_ui(|ui| {
+                ui.main.clear_pin();
                 ui.main.calendar_month = Some(month);
             });
             refresh(kind);

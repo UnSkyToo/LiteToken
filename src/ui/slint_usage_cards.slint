@@ -11,124 +11,97 @@ export struct UsageSummary {
 }
 
 component UsageCard inherits Rectangle {
-    in property <bool> tray;
     in property <string> caption;
     in property <string> amount;
     in property <string> unit;
+    in property <string> description;
     in property <string> note;
-    in property <string> short-note: root.note;
     in property <string> second-note;
-    in property <bool> stacked;
-    out property <bool> needs-wrap: detail-size.preferred-width > note.width;
     in property <bool> selectable: true;
     in property <bool> selected;
+    in property <bool> primary;
+    in property <bool> tray;
     in property <bool> warning;
-    in property <bool> show-selection;
-    in property <string> explanation;
-    private property <bool> hovering;
-    private property <bool> focused;
+    in property <bool> link;
+    in property <bool> show-help;
+    out property <bool> showing-help: show-help && (target.focused || (target.hovered && ready));
     private property <bool> ready;
-    out property <bool> showing-help: (self.ready && self.hovering) ||
-        (!root.tray && root.focused && root.explanation != "");
-    changed hovering => { root.ready = false; }
+    private property <bool> hovered: target.hovered;
+    changed hovered => { root.ready = false; }
     Timer {
-        interval: 450ms;
-        running: !root.tray && root.explanation != "" && root.hovering && !root.ready;
+        interval: 450ms; running: root.show-help && root.hovered && !root.ready;
         triggered => { root.ready = true; }
     }
-    callback activate();
-    private property <length> pad: root.tray ? (self.width < 135px ? 7px : 10px)
-        : self.width < 180px ? 10px : self.width < 230px ? 12px : 15px;
-    private property <length> available-width: self.width - 2 * pad;
-    private property <string> detail: root.short-note + (root.second-note != "" ? " · " + root.second-note : "");
-    private property <bool> tight: self.height <= 68px;
-    private property <length> line: root.tray ? (root.tight || root.stacked ? 14px : 17px)
-        : root.stacked ? 15px : 18px;
-    private property <length> value-size: root.tray ? (root.tight ? 17px : 20px) : 21px;
-    private property <bool> compact: root.tray || self.width < 215px;
-    private property <bool> active: !root.tray && root.selected;
-    background: root.active && !Appearance.high-contrast ? Appearance.selection : SurfaceColors.plate;
-    border-width: root.active && Appearance.high-contrast ? 2px
-        : root.active || (!root.tray && Appearance.high-contrast) ? 1px : 0px;
-    border-color: Appearance.high-contrast ? (root.active ? Appearance.selection : Appearance.ink)
-        : Appearance.bar.with-alpha(Appearance.dark ? 0.6 : 0.45);
-    border-radius: root.tray ? 11px : DesktopStyle.corner;
-    if root.selectable : PressTarget {
+    callback choose();
+    callback follow();
+    private property <string> detail: DisplayText.pair(root.note,root.second-note);
+    private property <bool> small: root.tray || root.width < 185px;
+    private property <bool> short: root.height < 70px;
+    private property <bool> stacked: root.second-note != "" && root.height >= 65px && note-measure.preferred-width > root.width - root.pad - 3px;
+    private property <length> note-height: root.stacked ? (root.short ? 28px : 31px) : 17px;
+    private property <length> value-height: root.short ? 19px : root.tray ? 25px : 30px;
+    property <length> pad: root.width < 140px ? 7px : root.width < 200px ? 10px : 14px;
+    property <length> value-size: root.short ? 16px : root.tray ? 20px : root.primary ? 26px : 21px;
+    property <length> caption-y: max(0px, (root.height - 17px - root.value-height - (root.height >= 52px ? root.note-height : 0px)) / 2);
+    if !root.selectable : Rectangle {
+        accessible-role: text;
+        accessible-label: root.caption + " · " + root.amount;
+        accessible-description: root.description;
+    }
+    background: root.selected && !Appearance.high-contrast ? Appearance.selection : SurfaceColors.plate;
+    border-radius: DesktopStyle.corner;
+    border-width: root.selected || Appearance.high-contrast ? 1px : 0px;
+    border-color: Appearance.high-contrast ? Appearance.ink : Appearance.bar.with-alpha(0.65);
+    target := PressTarget {
+        visible: root.selectable;
+        available: root.selectable;
+        width: root.width; height: root.height - (root.link ? 24px : 0px);
         accessible-label: root.caption + " · " + root.amount + root.unit;
-        accessible-description: root.note + " " + root.second-note + " " + root.explanation + Strings.select-metric;
-        changed hovered => { root.hovering = self.hovered; }
-        changed focused => { root.focused = self.focused; }
+        accessible-description: root.description + Strings.select-metric;
         accessible-checkable: true; accessible-checked: root.selected;
-        border-radius: root.border-radius;
-        background: root.active
-            ? (Appearance.high-contrast ? transparent : Appearance.bar.with-alpha(self.down ? 0.15 : self.hovered ? 0.06 : 0))
-            : self.down && !Appearance.high-contrast ? Appearance.selection
-            : self.hovered ? SurfaceColors.hover : transparent;
-        activate => { root.activate(); }
+        background: self.hovered ? Appearance.bar.with-alpha(0.08) : transparent;
+        activate => { root.choose(); }
     }
-    caption := Label {
-        x: root.pad; y: number.y - root.line;
-        width: self.preferred-width; height: root.line;
-        text: root.caption; font-size: root.tight ? 11px : 12px;
-        color: root.active || root.hovering || root.focused ? Appearance.accent : Appearance.muted;
-        font-weight: root.active ? 600 : 400;
+    Label {
+        x: root.pad; y: root.caption-y; height: 17px;
+        width: parent.width - self.x - (root.selected ? 23px : 4px);
+        text: root.caption; font-size: root.width < 145px ? 11px : 12px;
+        color: root.selected ? Appearance.accent : Appearance.muted; font-weight: root.selected ? 600 : 400;
     }
-    if !root.tray && root.explanation != "" : Rectangle {
-        x: caption.x + caption.width + 6px; y: caption.y + (caption.height - self.height) / 2;
-        width: 13px; height: 13px; border-radius: 7px;
-        border-width: 1px; border-color: root.hovering ? Appearance.accent : Appearance.muted;
-        Label { text: "?"; font-family: "Segoe UI"; font-size: 10px; horizontal-alignment: center;
-            color: root.hovering ? Appearance.accent : Appearance.muted; }
+    if root.selected : CardCheckGlyph {
+        x: parent.width - root.pad - self.width; y: root.caption-y + 1px; stroke: Appearance.accent;
     }
-    if root.active : CardCheckGlyph {
-        x: parent.width - root.pad - self.width;
-        y: caption.y + (caption.height - self.height) / 2;
-        stroke: Appearance.accent;
+    measure := Label { visible: false; text: value.text; font-size: root.value-size; font-weight: 600; font-family: "Segoe UI"; }
+    value := Label {
+        x: root.pad; y: root.caption-y + 17px;
+        width: root.width - 2 * root.pad - unit.width;
+        height: root.value-height;
+        text: root.amount == "" ? "—" : root.amount;
+        font-size: min(root.value-size, max(12px, floor(root.value-size / 1px * self.width / max(measure.preferred-width,1px)) * 1px));
+        font-weight: 600; font-family: "Segoe UI";
     }
-    measure := Label {
-        visible: false; text: number.text;
-        font-family: "Segoe UI"; font-weight: 600; font-size: root.tray ? 20px : 26px;
+    unit := Label {
+        x: value.x + min(value.width, value.preferred-width) + 3px; y: value.y + 1px;
+        width: root.unit == "" ? 0px : self.preferred-width + 3px;
+        height: value.height; text: root.unit; font-size: root.short ? 12px : root.tray ? 15px : 18px;
     }
-    number := Label {
-        x: root.pad; y: (parent.height - self.height - (root.stacked ? root.line : 0px)) / 2;
-        height: root.tray ? (root.tight ? 21px : 26px) : root.value-size + 8px;
-        width: root.available-width - suffix.preferred-width - (root.unit != "" ? 3px : 0px);
-        text: root.amount == "" ? "—" : root.amount; font-weight: 600;
-        font-family: "Segoe UI";
-        font-size: min(root.value-size, max(12px,
-            floor(measure.font-size / 1px * self.width / max(measure.preferred-width, 1px)) * 1px));
+    if root.link : PressTarget {
+        x: 4px; y: root.height - 24px; height: 23px; width: root.width - 8px;
+        accessible-label: root.note;
+        activate => { root.follow(); }
     }
-    suffix := Label {
-        x: number.x + min(number.width, number.preferred-width) + 3px;
-        y: number.y + (root.compact ? 2px : 4px); width: self.preferred-width; height: number.height;
-        text: root.unit; font-size: root.tight ? 12px : root.compact ? 14px : 17px;
+    note-measure := Label {
+        visible: false; text: root.detail;
+        font-size: root.small ? 11px : 12px;
+        letter-spacing: root.small ? -0.2px : 0px;
     }
-    if root.warning : Rectangle {
-        x: root.pad; y: note.y + 6px; width: 5px; height: 5px; border-radius: 3px;
-        background: SurfaceColors.warning;
-    }
-    detail-size := Label {
-        visible: false; text: root.detail; font-size: root.compact ? 11px : 12px;
-        font-family: root.compact && root.second-note != "" ? "Segoe UI" : "Microsoft YaHei UI";
-        letter-spacing: root.compact && root.second-note != "" ? -0.2px : 0px;
-    }
-    note := Label {
-        x: root.pad + (root.warning ? 9px : 0px);
-        y: number.y + number.height;
-        width: parent.width - self.x - 6px; height: root.line;
-        text: root.stacked ? root.note : root.detail; color: Appearance.muted;
-        font-family: root.stacked ? "Microsoft YaHei UI" : detail-size.font-family;
-        letter-spacing: root.stacked ? 0px : detail-size.letter-spacing;
-        font-size: root.compact && (root.tight || root.second-note != "" ||
-            detail-size.preferred-width * 12 / 11 > self.width) ? 11px : 12px;
-    }
-    if root.stacked && root.second-note != "" : Label {
-        x: root.pad; y: note.y + root.line; width: root.available-width; height: root.line;
-        text: root.second-note; color: Appearance.muted; font-size: detail-size.font-size;
-    }
-    if root.show-selection && root.selected : Rectangle {
-        height: 2px; x: root.pad; width: root.available-width;
-        y: parent.height - self.height; background: Appearance.bar;
+    Label {
+        visible: root.height >= 52px;
+        x: root.pad; y: value.y + value.height; height: root.note-height;
+        width: parent.width - self.x - 3px;
+        text: root.stacked ? root.note + "\n" + root.second-note : root.detail + (root.link ? "  ›" : "");
+        color: root.warning ? Appearance.warning : root.link ? Appearance.accent : Appearance.muted;
+        font-size: note-measure.font-size; letter-spacing: note-measure.letter-spacing;
     }
 }
 
@@ -136,64 +109,63 @@ export component UsageCards inherits Rectangle {
     in property <UsageSummary> data;
     in property <Metric> metric;
     in property <bool> tray;
-    in property <bool> tight;
-    in property <bool> hide-trend;
-    in property <length> gap: 7px;
     in property <bool> single-row;
-    out property <length> card-width: root.single-row ? (self.width - 3 * root.gap) / 4 : (self.width - root.gap) / 2;
-    private property <length> step: root.card-width + root.gap;
-    private property <length> top-height: root.single-row ? root.height : root.tray ? (root.tight ? 60px : 70px) : (root.height - root.gap) / 2;
-    private property <length> second-y: root.single-row ? 0px : root.top-height + (root.tray && root.tight ? 5px : root.gap);
-    private property <bool> wrap-notes: tokens.needs-wrap || cache.needs-wrap;
-    private property <bool> populated: root.data.records != "" && root.data.records != "—" && root.data.records != "0";
+    in property <length> gap: 8px;
     callback select-metric(Metric);
-    out property <string> help: cost-card.showing-help ? cost-card.explanation : cache.showing-help ? cache.explanation : "";
-    out property <bool> help-left: cost-card.showing-help;
-    out property <length> help-y: root.help-left ? root.top-height : root.height;
+    callback unpriced();
+    private property <length> space: root.width - root.gap * (root.single-row ? 3 : 1);
+    private property <length> left: root.single-row ? root.space * 0.28 : root.space / 2;
+    private property <length> right: root.single-row ? root.space * 0.22 : root.space / 2;
+    private property <length> upper: root.single-row ? root.height : (root.height - root.gap) / 2;
+    private property <length> next: root.single-row ? 2 * (root.left + root.gap) : 0px;
+    private property <length> lower: root.single-row ? 0px : root.upper + root.gap;
+    private property <bool> populated: root.data.records != "" && root.data.records != "—" && root.data.records != "0";
+    private property <string> input-note: DisplayText.pair(DisplayText.labelled(Strings.fresh-input, root.data.input), DisplayText.labelled(Strings.output-short, root.data.output));
+    private property <string> cache-note: DisplayText.pair(DisplayText.labelled(Strings.write-short,root.data.cache-write),DisplayText.labelled(Strings.read-short,root.data.cache-read));
+    private property <string> samples: DisplayText.labelled(Strings.cache-samples, root.data.cache-records);
+    out property <string> help: cost.showing-help ? cost.description : cache.showing-help ? cache.description : "";
+    out property <length> help-x: cost.showing-help ? cost.x : cache.x;
+    out property <length> help-y: (cache.showing-help ? cache.y : cost.y) + root.upper;
 
-    cost-card := UsageCard {
-        explanation: root.tray ? "" : Strings.cost-explanation;
-        x: 0px; y: 0px; width: root.card-width; height: root.top-height;
-        tray: root.tray; show-selection: root.hide-trend;
+    tokens := UsageCard {
+        x: 0px; y: 0px; width: root.left; height: root.upper;
+        caption: root.data.incomplete ? Strings.known-tokens : Strings.total-tokens;
+        amount: root.data.total; unit: root.data.total-unit;
+        tray: root.tray; primary: true;
+        selected: root.metric == Metric.tokens;
+        description: root.input-note;
+        note: root.populated ? DisplayText.labelled(root.tray ? Strings.input-short : Strings.fresh-input, root.data.input) : "";
+        second-note: root.populated ? DisplayText.labelled(Strings.output-short, root.data.output) : "";
+        choose => { root.select-metric(Metric.tokens); }
+    }
+    cost := UsageCard {
+        x: root.left + root.gap; y: 0px; width: root.left; height: root.upper;
+        tray: root.tray; primary: true; show-help: !root.tray && root.populated;
         caption: root.data.unpriced && root.data.spent != "—" ? Strings.priced-usd : Strings.est-cost;
         selected: root.metric == Metric.cost;
         amount: root.data.unpriced && root.data.spent == "—" ? Strings.unpriced : root.data.spent;
         note: root.data.unpriced && root.data.spent == "—" ? Strings.record-count(root.data.records) : root.data.price-note;
+        link: !root.tray && root.data.unpriced;
+        description: DisplayText.pair(root.data.price-note,Strings.cost-explanation);
         warning: root.data.unpriced;
-        activate => { root.select-metric(Metric.cost); }
+        choose => { root.select-metric(Metric.cost); }
+        follow => { root.unpriced(); }
     }
-    UsageCard {
-        x: root.step; y: 0px; width: root.card-width; height: root.top-height;
-        tray: root.tray; show-selection: root.hide-trend;
-        caption: Strings.total-records; selected: root.metric == Metric.records;
-        amount: root.data.records;
-        note: !root.populated || root.data.cache-records == "" || root.data.cache-records == root.data.records
-            ? "" : DisplayText.labelled(Strings.cache-samples, root.data.cache-records);
-        activate => { root.select-metric(Metric.records); }
-    }
-    tokens := UsageCard {
-        x: root.single-row ? 2 * root.step : 0px; y: root.second-y;
-        width: root.card-width; height: root.height - self.y;
-        tray: root.tray; show-selection: root.hide-trend;
-        caption: root.data.incomplete ? Strings.known-tokens : Strings.total-tokens; selected: root.metric == Metric.tokens;
-        amount: root.data.total; unit: root.data.total-unit;
-        note: !root.populated ? "" : DisplayText.labelled(Strings.fresh-input, root.data.input);
-        short-note: root.populated && (root.tray || self.width < 168px) ? DisplayText.labelled(Strings.input-short, root.data.input) : self.note;
-        second-note: root.populated ? DisplayText.labelled(Strings.output-short, root.data.output) : "";
-        stacked: root.wrap-notes;
-        activate => { root.select-metric(Metric.tokens); }
+    records := UsageCard {
+        tray: root.tray; x: root.next; y: root.lower; width: root.right; height: root.upper;
+        caption: Strings.total-records; amount: root.data.records; description: root.samples;
+        selected: root.metric == Metric.records;
+        note: !root.populated ? "" : root.tray ? root.samples : root.samples + " / " + root.data.records;
+        choose => { root.select-metric(Metric.records); }
     }
     cache := UsageCard {
-        x: root.single-row ? 3 * root.step : root.step; y: root.second-y;
-        width: root.card-width; height: root.height - self.y;
-        tray: root.tray;
-        caption: Strings.cache-rate; amount: root.data.cache-rate; selectable: !root.tray;
-        selected: !root.tray && root.metric == Metric.cache;
-        explanation: root.tray ? "" : Strings.cache-explanation;
-        activate => { root.select-metric(Metric.cache); }
-        property <bool> no-counts: root.data.cache-read == "—" && root.data.cache-write == "—";
-        note: !root.populated ? "" : self.no-counts ? Strings.no-valid-samples : DisplayText.labelled(Strings.write-short, root.data.cache-write);
-        second-note: root.populated && !self.no-counts ? DisplayText.labelled(Strings.read-short, root.data.cache-read) : "";
-        stacked: root.wrap-notes;
+        tray: root.tray; selectable: !root.tray; x: root.next + root.right + root.gap; y: root.lower; width: root.right; height: root.upper;
+        caption: Strings.cache-rate; amount: root.data.cache-rate;
+        show-help: !root.tray; selected: self.selectable && root.metric == Metric.cache;
+        description: root.samples + " · " + root.cache-note + " · " + Strings.cache-explanation;
+        property <bool> missing: root.data.cache-rate == "—";
+        note: !root.populated ? "" : self.missing ? Strings.no-valid-samples : DisplayText.labelled(Strings.write-short,root.data.cache-write);
+        second-note: root.populated && !self.missing ? DisplayText.labelled(Strings.read-short,root.data.cache-read) : "";
+        choose => { root.select-metric(Metric.cache); }
     }
 }

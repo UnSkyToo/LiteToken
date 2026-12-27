@@ -65,6 +65,10 @@ pub enum Update {
         result: Option<Box<crate::store::analysis::Analysis>>,
     },
     DataFinished(Result<String, String>),
+    Ranking {
+        request_id: u64,
+        report: Option<Box<Report>>,
+    },
     Report {
         request_id: u64,
         query: Query,

@@ -74,7 +74,7 @@ def summarize(folder):
                         observe("rollup.ms", row["elapsed_us"], 1000)
                     elif event == "query":
                         read = row["read"]
-                        kind = label(read["kind"], "overview tray refresh coverage labels sessions directories session_events review details summary")
+                        kind = label(read["kind"], "overview tray refresh coverage ranking labels sessions directories session_events review details summary")
                         outcome = label(read["outcome"], "ok stale error cancelled retry")
                         counts[f"query.{outcome}"] += 1
                         if outcome == "ok":

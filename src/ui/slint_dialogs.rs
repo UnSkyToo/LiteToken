@@ -9,7 +9,7 @@ use crate::app::Theme;
 use crate::domain::SourcePaths;
 
 use super::slint_main::{
-    DateCalendar, DateChoice, Overview, SettingsPage, SourceInputs, list, main_window,
+    DateCalendar, DateChoice, EditorKind, Overview, SettingsPage, SourceInputs, list, main_window,
     native_handle, refresh_palette,
 };
 use super::{Action, Kind, Range, SettingsWrite, handle_action, today, with_ui};
@@ -151,21 +151,21 @@ pub(super) fn show_settings(page: SettingsPage) {
     window.set_settings_theme(theme.index());
     window.set_settings_review_luna(review_luna);
     window.set_settings_page(page);
-    window.invoke_open_editor(true);
+    window.invoke_open_editor(EditorKind::Settings);
 }
 
 pub(super) fn show_dates() {
     let Some(window) = main_window().filter(|window| !window.get_editor_open()) else {
         return;
     };
-    let Some((start, end)) = with_ui(|ui| ui.main.range.bounds()) else {
+    let Some((start, end)) = with_ui(|ui| ui.main.picker_dates()) else {
         return;
     };
     let now = today();
     window.set_start_date(start.unwrap_or(now).to_string().into());
     window.set_end_date(end.unwrap_or(now).to_string().into());
     window.set_date_error(Default::default());
-    window.invoke_open_editor(false);
+    window.invoke_open_editor(EditorKind::Dates);
 }
 
 pub(super) fn focus_open() -> bool {

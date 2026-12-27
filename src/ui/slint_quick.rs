@@ -1,3 +1,4 @@
+use chrono::Datelike;
 use litetoken::i18n::t;
 use std::cell::Cell;
 use std::mem::size_of_val;
@@ -14,7 +15,7 @@ use slint::winit_030::{
         window::WindowAttributes,
     },
 };
-use slint::{CloseRequestResponse, ComponentHandle};
+use slint::{CloseRequestResponse, ComponentHandle, Model};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::{
@@ -38,7 +39,7 @@ use super::{
     with_ui,
 };
 
-pub(super) const POPUP_SIZE: (i32, i32) = (344, 460);
+pub(super) const POPUP_SIZE: (i32, i32) = (344, 436);
 const MAX_BARS: usize = 32;
 const RANGES: [Range; 4] = [Range::Today, Range::Week, Range::Month, Range::All];
 
@@ -123,6 +124,8 @@ fn hook_controls(popup: &QuickPanel) {
     popup.on_settings(|| dispatch(Action::Settings));
     popup.on_open_main(|| dispatch(Action::MainFromQuick));
     popup.on_sync_now(|| dispatch(Action::Sync));
+    popup.on_sync_details(|| dispatch(Action::SyncDetails));
+    popup.on_retry_report(|| request(Kind::Quick));
     popup.on_quit(|| dispatch(Action::Exit));
 
     let weak = popup.as_weak();
@@ -219,6 +222,22 @@ fn attach_window(popup: &QuickPanel, rect: RECT) -> bool {
     true
 }
 
+// A compact tray bar can span several days. Transfer the actual boundaries,
+// never its screen index, to the wider overview.
+pub(super) fn selected_period(popup: &QuickPanel) -> Option<super::RankPeriod> {
+    let index = usize::try_from(popup.get_pinned()).ok()?;
+    let data = popup.get_data();
+    let bar = data.bars.row_data(index)?;
+    if !bar.present || data.stale {
+        return None;
+    }
+    Some(super::RankPeriod {
+        start: chrono::NaiveDate::from_num_days_from_ce_opt(bar.start_day)?,
+        end: chrono::NaiveDate::from_num_days_from_ce_opt(bar.end_day)?,
+        hour: data.hourly.then_some(index as u32),
+    })
+}
+
 pub(super) fn close() {
     let popup = with_ui(|ui| {
         let popup = ui.quick_panel.take()?;
@@ -253,7 +272,9 @@ fn set_data(popup: &QuickPanel, data: QuickData) {
 
 fn snapshot(ui: &Ui) -> QuickData {
     QuickData {
-        activity: sync_status::activity(&ui.sync, ui.settings_error, &ui.quick.surface).into(),
+        activity: sync_status::check_caption(&ui.sync).into(),
+        warning: sync_status::warning(ui).into(),
+        stale: ui.quick.surface.failed() && ui.quick.report.is_some(),
         hint: sync_status::empty_report(
             &ui.quick.surface,
             ui.quick.displayed_report(),
@@ -324,12 +345,13 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds) {
             })
             .collect()
     };
-    let peak = points
+    let best = points
         .iter()
-        .flatten()
-        .filter_map(|bar| bar.value)
-        .max()
-        .unwrap_or(0);
+        .enumerate()
+        .filter_map(|(i, point)| Some((i, point.as_ref()?.value?)))
+        .max_by_key(|&(_, value)| value);
+    data.peak_index = best.map_or(-1, |(i, _)| i as i32);
+    let peak = best.map_or(0, |(_, value)| value);
     data.peak = metric.tick(peak).into();
     data.zero = metric.tick(0).into();
     let middle = metric.tick(peak / 2);
@@ -363,8 +385,18 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds) {
                 } else {
                     bar.date_label()
                 };
+                let interval = if data.hourly || bar.start.year() != bar.end.year() {
+                    date.clone()
+                } else if bar.start == bar.end {
+                    short_date(bar.start)
+                } else {
+                    format!("{}–{}", short_date(bar.start), short_date(bar.end))
+                };
                 QuickBar {
+                    interval: interval.into(),
                     ratio: (bar.value.unwrap_or(0) as f64 / peak.max(1) as f64) as f32,
+                    start_day: bar.start.num_days_from_ce(),
+                    end_day: bar.end.num_days_from_ce(),
                     date: date.into(),
                     value: bar.value_label(metric).into(),
                     present: true,
@@ -436,6 +468,8 @@ fn tray_record_trend_counts_unpriced_rows_and_preserves_empty_days() {
     };
     fill_chart(&mut data, &report, (Some(start), Some(end)));
     assert_eq!(data.peak, "1,234");
+    assert_eq!(data.peak_index, 0);
+    assert_eq!(data.bars.row_data(0).unwrap().interval, "12/28");
     assert_eq!(data.bars.row_count(), 7);
     assert_eq!(data.bars.row_data(0).unwrap().value, "1,234 条记录");
     assert!(!data.bars.row_data(1).unwrap().present);
@@ -489,6 +523,7 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     };
     fill_chart(&mut data, &report, dates);
     assert!(data.hourly);
+    assert_eq!(data.peak_index, 23);
     assert_eq!(data.labels.row_count(), 5);
     assert_eq!(data.bars.row_count(), 24);
     let bar = |i| data.bars.row_data(i).unwrap();
@@ -505,6 +540,7 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     };
     fill_chart(&mut records, &report, dates);
     assert_eq!(records.bars.row_count(), 24);
+    assert_eq!(records.peak_index, 23, "last tied hour is the peak");
     assert_eq!(records.bars.row_data(0).unwrap().value, "1 条记录");
     assert!(!records.bars.row_data(7).unwrap().present);
     assert_eq!(records.bars.row_data(8).unwrap().ratio, 1.0);

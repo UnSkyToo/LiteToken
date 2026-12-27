@@ -685,6 +685,20 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
     view
 }
 
+// A page may start well below the largest group. Keep a stable denominator
+// across pages, and leave groups with no priced amount without a cost bar.
+fn group_share(totals: &Totals, matched: &Totals, sort: Sort) -> f32 {
+    let metric = match sort {
+        Sort::Recent => return 0.,
+        Sort::Tokens => Metric::Tokens,
+        Sort::Cost => Metric::Cost,
+    };
+    match (metric.value(totals), metric.value(matched)) {
+        (Some(part), Some(all)) if all > 0 && part <= all => (part as f64 / all as f64) as f32,
+        _ => 0.,
+    }
+}
+
 fn fill_cards(view: &mut AnalysisView, result: &Analysis, in_directory: bool) {
     let sum = &result.matched;
     // The report totals also include other models and tools when this
@@ -902,6 +916,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                     last_time: last_time.into(),
                     tokens: analysis_tokens(item.totals.total).into(),
                     cost: amount(&item.totals).into(),
+                    share: group_share(&item.totals, &result.matched, choice.sort),
                     enabled: true,
                 }
             })
@@ -914,6 +929,25 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_bars_use_the_matched_scope_and_keep_unknown_costs_empty() {
+        let mut item = Totals {
+            total: Some(5),
+            ..Default::default()
+        };
+        let matched = Totals {
+            total: Some(20),
+            estimated_usd: Some(50),
+            ..Default::default()
+        };
+        assert_eq!(group_share(&item, &matched, Sort::Tokens), 0.25);
+        assert_eq!(group_share(&item, &matched, Sort::Cost), 0.);
+        item.estimated_usd = Some(25);
+        assert_eq!(group_share(&item, &matched, Sort::Cost), 0.5);
+        assert_eq!(group_share(&item, &matched, Sort::Recent), 0.);
+        assert_eq!(group_share(&item, &Totals::default(), Sort::Tokens), 0.);
+    }
 
     #[test]
     fn recent_activity_uses_local_days_and_keeps_seconds_across_new_year() {

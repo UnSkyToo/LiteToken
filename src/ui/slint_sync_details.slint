@@ -1,11 +1,13 @@
 import { Strings } from "strings.slint";
-import { TextEdit } from "std-widgets.slint";
-import { Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup } from "slint_controls.slint";
+import { TextEdit, ScrollView } from "std-widgets.slint";
+import { DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
+import { PressTarget } from "slint_dashboard.slint";
 import { ActionButton, Caption, Sheet } from "slint_surfaces.slint";
 
 export struct SyncDetailsView {
     open: bool,
     tool-index: int,
+    tool-status: [string], tool-warning: [bool],
     scope: string,
     status: string,
     warning: bool,
@@ -36,83 +38,138 @@ export component SyncDetailsPanel inherits Sheet {
     in property <string> timer-text;
     callback sources();
     callback sync-now();
-    title: Strings.sync-details;
-    content-spacing: root.view.next-full != "" ? 7px : 10px;
+    title: root.history ? Strings.sync-history : Strings.sync-details;
+    content-spacing: 6px;
     subtitle: root.view.scope;
+    in property <float> progress: -1;
+    out property <bool> history;
+    out property <bool> expanded;
+    private property <bool> show-path;
     private property <bool> copied;
     private property <string> paths: root.view.paths;
     changed paths => { root.copied = false; }
+    init => { root.expanded = root.view.warning || root.busy; }
     Timer { interval: 1400ms; running: root.copied; triggered => { root.copied = false; } }
     Caption {
-        text: root.summary; height: 36px; wrap: word-wrap;
+        text: root.summary; height: 42px; wrap: word-wrap;
+        accessible-label: root.summary;
     }
-    if root.view.next-full != "" : HorizontalLayout {
-        height: 38px; spacing: 8px;
+    if root.progress >= 0 && root.busy : Rectangle {
+        height: 3px; background: SurfaceColors.grid;
+        Rectangle { width: parent.width * clamp(root.progress, 0, 1); background: Appearance.bar; }
+    }
+    if root.history : VerticalLayout {
+        vertical-stretch: 1; spacing: 6px;
         for entry in [
             {label: Strings.last-incremental, value: root.view.incremental},
             {label: Strings.last-full, value: root.view.full},
             {label: Strings.next-full, value: root.view.next-full}
-        ] : VerticalLayout {
-            horizontal-stretch: 1;
-            Caption { text: entry.label; height: 17px; }
-            Label { text: entry.value; height: 21px; font-size: 12px; font-weight: 600; }
-        }
-    }
-    SegmentGroup {
-        height: 34px;
-        for name[index] in root.tools : Choice {
-            text: name; selected: index == root.view.tool-index;
-            chosen => { root.select-tool(index); }
-        }
-    }
-    Region {
-        height: 66px;
-        VerticalLayout {
-            padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
-            Label {
-                text: root.view.status; font-size: DesktopStyle.heading; font-weight: 600; height: 23px;
-                color: root.view.warning ? Appearance.warning : Appearance.ink;
-            }
-            if root.view.counts != "" || !root.busy : Caption {
-                text: root.view.counts != "" ? root.view.counts : Strings.check-paths;
-                height: self.preferred-height; wrap: word-wrap;
+        ] : Region {
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                Caption { text: entry.label; horizontal-stretch: 1; }
+                Label { text: entry.value; font-size: 12px; font-weight: 600; }
             }
         }
+        Caption { text: Strings.sync-hint; height: 24px; }
     }
-    VerticalLayout {
-        spacing: 2px;
-        if root.view.checked != "" : DetailLine { caption: Strings.last-check; value: root.view.checked; }
-        DetailLine { caption: Strings.last-success; value: root.view.last-success; }
-        HorizontalLayout {
-            DetailLine { caption: Strings.imported-dates; value: root.view.coverage; horizontal-stretch: 1; }
-            Caption { text: root.view.date-hint; }
-        }
-    }
-    HorizontalLayout {
-        height: 28px;
-        Label { text: Strings.checked-paths; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
-        ActionButton {
-            text: root.copied ? Strings.copied : Strings.copy-path; width: 84px;
-            available: root.paths != "" && root.paths != Strings.auto-detect && root.paths != Strings.paths-unknown;
-            activate => { addresses.select-all(); addresses.copy(); root.copied = true; }
-        }
-    }
-    addresses := TextEdit {
+    if !root.history : Region {
         vertical-stretch: 1;
-        text: root.paths; read-only: true;
-        wrap: char-wrap; font-size: 12px;
-        accessible-label: Strings.checked-paths;
-        key-pressed(event) => {
-            if event.text == Key.Escape { root.close(true); accept } else { reject }
+        scroller := ScrollView {
+            width: parent.width; height: parent.height;
+            content-width: self.visible-width;
+            VerticalLayout {
+                width: scroller.visible-width;
+                for tool[index] in root.tools : group := VerticalLayout {
+                    changed height => {
+                        if entry.current {
+                            scroller.content-y = clamp(scroller.content-y, -self.y,
+                                max(-self.y, scroller.visible-height - self.y - self.height));
+                        }
+                    }
+                    entry := PressTarget {
+                        height: 37px;
+                        property <bool> current: root.expanded && root.view.tool-index == index;
+                        property <bool> warning: root.view.tool-warning[index];
+                        changed focused => {
+                            if self.focused {
+                                scroller.content-y = clamp(scroller.content-y, -group.y,
+                                    max(-group.y, scroller.visible-height - group.y - self.height));
+                            }
+                        }
+                        accessible-label: tool + " · " + root.view.tool-status[index];
+                        accessible-checkable: true; accessible-checked: self.current;
+                        activate => {
+                            let hide = self.current;
+                            root.show-path = false;
+                            if !hide { root.select-tool(index); }
+                            root.expanded = !hide;
+                        }
+                        HorizontalLayout {
+                            padding-left: 12px; padding-right: 12px; spacing: 10px;
+                            Label { text: tool; font-size: 13px; font-weight: entry.current ? 600 : 400;
+                                horizontal-stretch: 1; color: entry.current ? Appearance.accent : Appearance.ink; }
+                            Caption { text: root.view.tool-status[index]; color: entry.warning ? Appearance.warning : Appearance.muted; }
+                            Label { text: entry.current ? "−" : "+"; color: Appearance.muted; }
+                        }
+                    }
+                    if root.expanded && root.view.tool-index == index : Rectangle {
+                        height: root.show-path ? 230px : 154px;
+                        background: DesktopStyle.inset; border-radius: 8px;
+                        VerticalLayout {
+                            padding-left: 12px; padding-right: 12px; padding-top: 6px; alignment: start;
+                            Caption {
+                                height: 37px; wrap: word-wrap;
+                                text: root.view.status + (root.view.counts == "" ? "" : " · " + root.view.counts);
+                                color: root.view.warning ? Appearance.warning : Appearance.muted;
+                            }
+                            if root.view.checked != "" : DetailLine { caption: Strings.last-check; value: root.view.checked; }
+                            DetailLine { caption: Strings.last-success; value: root.view.last-success; }
+                            DetailLine { caption: Strings.imported-dates; value: root.view.coverage; }
+                            HorizontalLayout {
+                                height: 32px; spacing: 8px;
+                                ActionButton { text: Strings.checked-paths + (root.show-path ? "  −" : "  +"); width: 126px; quiet: true;
+                                    accessible-checkable: true; accessible-checked: root.show-path;
+                                    activate => { root.show-path = !root.show-path; }
+                                }
+                                Caption { text: root.view.date-hint; horizontal-stretch: 1; horizontal-alignment: right; }
+                            }
+                            if root.show-path : HorizontalLayout {
+                                height: 64px; spacing: 6px;
+                                addresses := TextEdit {
+                                    horizontal-stretch: 1;
+                                    text: root.paths; read-only: true; wrap: char-wrap; font-size: 12px;
+                                    accessible-label: Strings.checked-paths;
+                                    key-pressed(event) => {
+                                        if event.text == Key.Escape { root.show-path = false; entry.regain-focus(); accept } else { reject }
+                                    }
+                                }
+                                ActionButton {
+                                    width: 84px; height: 32px; cross-axis-self-alignment: center;
+                                    text: root.copied ? Strings.copied : Strings.copy-path;
+                                    available: root.paths != "" && root.paths != Strings.auto-detect && root.paths != Strings.paths-unknown;
+                                    activate => { addresses.select-all(); addresses.copy(); root.copied = true; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     HorizontalLayout {
-        height: 32px; spacing: 10px;
-        ActionButton { text: Strings.source-settings; width: Appearance.english ? 132px : 116px; activate => { root.sources(); } }
-        Rectangle { horizontal-stretch: 1; }
+        height: 32px; spacing: 6px;
         ActionButton {
-            text: !root.busy ? Strings.full-check : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
-            width: 116px; available: !root.busy; primary: true;
+            text: root.history ? DisplayText.back-caption(Strings.sync-details) : Strings.sync-history;
+            width: Appearance.english ? 134px : 110px; quiet: true;
+            activate => { root.history = !root.history; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton { text: Strings.source-settings; width: Appearance.english ? 132px : 110px; activate => { root.sources(); } }
+        ActionButton {
+            text: !root.busy ? Strings.sync-now : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
+            accessible-description: Strings.sync-hint;
+            width: 113px; available: !root.busy; primary: true;
             activate => { root.sync-now(); }
         }
     }

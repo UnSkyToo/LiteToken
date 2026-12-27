@@ -87,7 +87,7 @@ export component CompareLink inherits PressTarget {
             min-width: self.preferred-width;
             text: !root.available ? "" : root.feedback.show || !root.has-result ? Strings.compare-link + "  ›"
                 : !root.comparable ? Strings.reason-link : root.compact || root.rate ? Strings.compare-link + "  ›" : Strings.drivers-link;
-            font-size: 12px; color: root.hovered || root.focused ? Appearance.accent : Appearance.muted; font-weight: 500;
+            font-size: 12px; color: Appearance.accent; font-weight: 500;
         }
     }
 }
@@ -175,7 +175,7 @@ export component ComparisonPanel inherits VerticalLayout {
                         accessible-label: row.title + " · " + Strings.previous + " " + row.previous
                             + " · " + Strings.current + " " + row.current + " · " + Strings.change + " " + row.change;
                         accessible-description: line.expanded ? Strings.collapse-check : Strings.expand-check;
-                        accessible-expandable: true; accessible-expanded: line.expanded;
+                        accessible-checkable: true; accessible-checked: line.expanded;
                         activate => { root.expanded-key = line.expanded ? "" : line.identity; }
                         changed focused => {
                             if self.focused {

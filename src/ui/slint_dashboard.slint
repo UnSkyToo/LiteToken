@@ -1,6 +1,6 @@
 import { Strings } from "strings.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
-import { DownloadGlyph, DropdownGlyph, SettingsGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
+import { DropdownGlyph, SettingsGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
 export component AppIcon inherits Image {
     width: 24px;
@@ -21,6 +21,8 @@ export component Wordmark inherits Rectangle {
 }
 
 // Shared pointer, keyboard and accessible actions for the two report surfaces.
+// Disclosures use checkable buttons (UIA Toggle). Slint 1.19 does not route
+// UIA Collapse to the default action of a button with an expanded state.
 export component PressTarget inherits Rectangle {
     in property <bool> available: true;
     out property <bool> hovered: hit.has-hover;
@@ -72,10 +74,7 @@ export component Tab inherits PressTarget {
     }
 }
 
-export enum ToolAction { download, settings }
-
-export component ToolButton inherits PressTarget {
-    in property <ToolAction> action;
+export component SettingsButton inherits PressTarget {
     in property <string> text;
     in property <bool> warning;
     private property <color> ink: root.hovered || root.focused ? Appearance.accent : Appearance.muted;
@@ -85,10 +84,7 @@ export component ToolButton inherits PressTarget {
         height: parent.height;
         alignment: center;
         spacing: 6px;
-        if root.action == ToolAction.download : DownloadGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink;
-        }
-        if root.action == ToolAction.settings && !root.warning : SettingsGlyph {
+        if !root.warning : SettingsGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
         if root.warning : WarningGlyph {
@@ -100,80 +96,49 @@ export component ToolButton inherits PressTarget {
     }
 }
 
-export component ExportButton inherits ToolButton {
-    in property <bool> compact;
-    action: ToolAction.download;
-    text: root.compact ? "" : Strings.export;
-    accessible-label: Strings.export-report;
-    background: root.hovered ? SurfaceColors.hover : transparent;
-    border-radius: 9px;
-    width: root.compact ? 34px : 70px;
-}
-
 export struct SyncFeedback {
     button: string, title: string, detail: string, hint: string, description: string,
     show: bool, has-total: bool, progress: float,
 }
 
-// Hover, keyboard focus and elapsed time only change the caption and ink.
-// Both windows reserve the icon and text origins independently of the caption.
-export component SyncAction inherits PressTarget {
-    in property <string> text;
-    in property <bool> tray;
-    accessible-label: root.text;
-    height: 32px;
-    out property <bool> caption-fits: caption.preferred-width <= caption.width;
-    SyncGlyph { x: 6px; y: 8px; stroke: caption.color; }
-    caption := Label {
-        x: 28px; width: parent.width - self.x - (root.tray ? 2px : 6px);
-        // Even at the minimum tray width, each status fits on its own line.
-        text: root.text; font-size: root.tray ? min(12px, self.width / 8) : 13px;
-        wrap: root.tray ? word-wrap : no-wrap;
-        color: root.hovered || root.focused || (!root.tray && !root.available) ? Appearance.accent : Appearance.muted;
-    }
-}
-
+// A stable refresh target next to a separate, always reachable status button.
 export component SyncButton inherits Rectangle {
     in property <string> timer-text;
+    in property <string> status;
     in property <string> description;
     in property <bool> busy;
+    in property <bool> tray;
+    in property <float> progress: -1;
     callback sync-now();
     callback details(bool);
-    public function regain-focus() { keys.focus(); }
-    width: Appearance.english ? 232px : 216px; height: 32px;
-    action := SyncAction {
-        x: 0px; y: 0px; width: 118px;
-        text: !root.busy ? Strings.sync-now : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
-        accessible-description: root.busy ? root.description : Strings.sync-hint;
-        available: !root.busy;
+    public function regain-focus() { info.regain-focus(); }
+    width: root.tray ? 148px : 170px; height: 32px;
+    background: SurfaceColors.plate; border-radius: 8px;
+    refresh := PressTarget {
+        x: 0px; width: 32px; height: parent.height;
+        available: !root.busy; accessible-label: Strings.sync-now;
+        accessible-description: Strings.sync-hint;
+        SyncGlyph { x: 8px; y: 8px; stroke: parent.hovered || parent.focused ? Appearance.accent : Appearance.muted; }
         activate => { root.sync-now(); }
     }
-    Rectangle {
-        x: action.width + 4px; y: 9px; width: 1px; height: 14px; background: SurfaceColors.grid;
+    Rectangle { x: 32px; y: 8px; width: 1px; height: 16px; background: SurfaceColors.grid; }
+    info := PressTarget {
+        x: 34px; width: parent.width - self.x; height: parent.height;
+        accessible-label: Strings.sync-details + " · " + caption.text;
+        accessible-description: root.description;
+        activate => { root.details(self.focused); }
+        caption := Label {
+            x: 4px; width: parent.width - 23px; height: parent.height;
+            text: refresh.hovered || refresh.focused ? Strings.sync-now :
+                root.timer-text != "" ? root.timer-text : root.busy ? Strings.syncing :
+                root.status == "" ? Strings.sync-details : root.status;
+            font-size: root.tray ? 11px : 12px; horizontal-alignment: center;
+            color: parent.hovered || parent.focused ? Appearance.accent : Appearance.ink;
+        }
+        DropdownGlyph { x: parent.width - 17px; y: 10px; stroke: Appearance.muted; }
     }
-    Rectangle {
-        x: action.width + 9px; width: parent.width - self.x;
-        border-radius: 8px;
-        border-width: keys.has-focus ? 1px : 0px;
-        border-color: Appearance.accent;
-        background: hit.has-hover ? SurfaceColors.plate : transparent;
-        accessible-role: button; accessible-label: Strings.sync-details; accessible-description: root.description;
-        accessible-action-default => { root.details(true); }
-        Label {
-            x: 9px; width: parent.width - self.x - 22px;
-            text: Strings.sync-details; font-size: 13px;
-            color: hit.has-hover ? Appearance.accent : Appearance.muted;
-        }
-        DropdownGlyph {
-            x: parent.width - 18px; y: (parent.height - self.height) / 2;
-            stroke: hit.has-hover ? Appearance.accent : Appearance.muted;
-        }
-        keys := FocusScope {
-            key-pressed(event) => {
-                if event.text == Key.Return || event.text == " " { root.details(true); accept }
-                else { reject }
-            }
-        }
-        hit := TouchArea { mouse-cursor: pointer; clicked => { root.details(false); } }
+    if root.busy && root.progress >= 0 : Rectangle {
+        x: 4px; y: root.height - 3px; height: 2px; width: (root.width - 8px) * clamp(root.progress, 0, 1);
+        background: Appearance.bar;
     }
 }

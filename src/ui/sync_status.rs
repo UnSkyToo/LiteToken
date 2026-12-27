@@ -299,55 +299,64 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
     (view, Some(next))
 }
 
-pub(super) fn activity(
+// Keep a check timestamp separate from a warning or a failed local report read.
+pub(super) fn check_caption(sync: &SyncStatus) -> String {
+    if let SyncStatus::Finished(summary) = sync
+        && let Some(time) = Local.timestamp_opt(summary.checked_at, 0).single()
+    {
+        return t::checked_time(time.format("%H:%M"));
+    }
+    match sync {
+        SyncStatus::Failed | SyncStatus::ConfigError | SyncStatus::IncompatibleDatabase => {
+            t::sync_failed()
+        }
+        _ if sync.busy() => t::syncing(),
+        _ => t::checked_short(),
+    }
+    .to_owned()
+}
+
+pub(super) fn warning(ui: &super::Ui) -> String {
+    warning_text(&ui.sync, ui.settings_error, || {
+        crate::domain::Source::ALL
+            .into_iter()
+            .filter_map(|source| {
+                let stats = ui.backend.source_sync(source).1?;
+                super::sync_details::has_warning(&stats)
+                    .then(|| crate::domain::app_label(source.id()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
+// Only consult individual sources if the last check reported a problem.
+fn warning_text(
     sync: &SyncStatus,
     settings_error: Option<SettingsError>,
-    surface: &Surface,
+    affected_sources: impl FnOnce() -> String,
 ) -> String {
-    let syncing;
-    let status = match sync {
-        SyncStatus::IncompatibleDatabase => t::incompatible(),
-        SyncStatus::Failed => t::sync_failed(),
-        SyncStatus::ConfigError => t::settings_error(),
-        SyncStatus::Progress {
-            step: SyncStep::CodexLinks,
-            ..
-        } => t::folders_busy(),
-        SyncStatus::Progress {
-            step: SyncStep::Incremental,
-            ..
-        } => t::incremental_busy(),
-        SyncStatus::Progress { run, .. } if run.full => t::full_busy(),
-        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => {
-            syncing = format!("{}…", t::syncing());
-            &syncing
+    match sync {
+        SyncStatus::Failed => t::sync_kept().into(),
+        SyncStatus::ConfigError => t::settings_error().into(),
+        SyncStatus::IncompatibleDatabase => t::incompatible().into(),
+        SyncStatus::Finished(s) if s.io_errors != 0 || s.skipped != 0 || s.conflicts != 0 => {
+            let names = affected_sources();
+            let label = if !names.is_empty() {
+                &names
+            } else if s.io_errors > 0 {
+                t::logs_error()
+            } else if s.conflicts > 0 {
+                t::conflicts()
+            } else {
+                t::some_skipped()
+            };
+            join_parts(label, t::source_warning())
         }
-        _ if settings_error.is_some() => t::save_error(),
-        SyncStatus::Finished(summary) if summary.io_errors != 0 => t::logs_error(),
-        SyncStatus::Finished(summary) if summary.conflicts != 0 => t::conflicts(),
-        SyncStatus::Finished(summary) if summary.skipped != 0 => t::some_skipped(),
-        SyncStatus::Finished(summary) if !summary.found => t::sources_missing(),
-        SyncStatus::Finished(summary) if summary.files == 0 => t::no_logs(),
-        _ => "",
-    };
-    let read = if surface.failed() {
-        t::report_failure()
-    } else if surface.pending() {
-        t::reading()
-    } else {
-        ""
-    };
-    match (status, read) {
-        ("", "") if let SyncStatus::Finished(summary) = sync => Local
-            .timestamp_opt(summary.checked_at, 0)
-            .single()
-            .map_or_else(
-                || t::checked_short().into(),
-                |time| t::checked_time(time.format("%H:%M")),
-            ),
-        ("", read) => read.into(),
-        (status, "") => status.into(),
-        _ => format!("{status}\n{read}"),
+        SyncStatus::Finished(s) if !s.found => t::sources_missing().into(),
+        SyncStatus::Finished(s) if s.files == 0 => t::no_logs().into(),
+        _ if settings_error.is_some() => t::save_error().into(),
+        _ => String::new(),
     }
 }
 
@@ -550,11 +559,16 @@ mod tests {
         let failed = SyncStatus::Failed;
         assert!(!failed.busy());
         assert!(footer(&failed, None, &surface, None).contains("同步失败"));
-        assert_eq!(activity(&failed, None, &surface), "同步失败\n加载中…");
+        assert_eq!(check_caption(&failed), "同步失败");
+        assert!(empty_report(&surface, None, &failed, false, false).working);
+        assert!(warning_text(&failed, None, String::new).contains("已保留"));
         surface.load = crate::ui::ReportLoad::Failed;
         let text = footer(&failed, None, &surface, None);
         assert!(text.contains("同步失败") && text.contains("无法读取本地用量数据库"));
-        assert_eq!(activity(&failed, None, &surface), "同步失败\n报表读取失败");
+        let hint = empty_report(&surface, None, &failed, false, false);
+        assert_eq!(hint.title, t::report_failure());
+        assert_eq!(hint.action, ReportAction::Retry);
+        assert_eq!(check_caption(&failed), "同步失败");
     }
 
     #[test]
@@ -622,10 +636,12 @@ mod tests {
         });
         let text = footer(&status, None, &surface, None);
         assert!(text.contains("读取异常 3") && text.contains("跳过 4 条"));
-        assert_eq!(activity(&status, None, &surface), "日志读取异常");
+        assert!(warning_text(&status, None, String::new).contains("日志读取异常"));
+        let warning = warning_text(&status, None, || "Codex CLI".into());
+        assert!(warning.contains("Codex CLI") && warning.contains(t::source_warning()));
         assert!(text.contains("来源冲突 2 条"));
         let incompatible = SyncStatus::IncompatibleDatabase;
         assert!(footer(&incompatible, None, &surface, None).contains("匹配的 LiteToken 版本"));
-        assert!(activity(&incompatible, None, &surface).contains("用量库格式不兼容"));
+        assert!(warning_text(&incompatible, None, String::new).contains("用量库格式不兼容"));
     }
 }

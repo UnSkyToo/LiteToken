@@ -222,6 +222,8 @@ fn hook_controls(window: &Overview) {
         }
     });
     window.on_show_usage(usage_details::open);
+    window.on_pin_rank(super::pin_rank);
+
     window.on_drill_usage(usage_details::drill);
     window.on_drill_hour(usage_details::drill_hour);
     window.on_close_usage(usage_details::close);
@@ -233,6 +235,10 @@ fn hook_controls(window: &Overview) {
         }))
     });
     window.on_select_rank_row(|by_model, key| {
+        if with_ui(|ui| ui.main.pinned.is_some()) == Some(true) {
+            usage_details::drill_rank(by_model, key.to_string());
+            return;
+        }
         dispatch(if by_model {
             Action::ToggleRankModel(key.to_string())
         } else {
@@ -378,6 +384,7 @@ pub(super) fn close() {
         let dashboard = ui.dashboard.take()?;
         ui.main.surface = Surface::default();
         ui.main.report = None;
+        ui.main.clear_pin();
         ui.main.usage_details = usage_details::Details::default();
         ui.backend.cancel_report(Kind::Main);
         ui.analysis = None;
@@ -431,6 +438,31 @@ pub(super) fn refresh_sync_details() {
                 Some(SyncDetailsView {
                     open: true,
                     tool_index: details.tool_index as i32,
+                    tool_status: list(
+                        Source::ALL
+                            .into_iter()
+                            .map(|source| {
+                                ui.backend
+                                    .source_sync(source)
+                                    .1
+                                    .as_ref()
+                                    .map_or(t::never_checked(), sync_details::check_status)
+                                    .into()
+                            })
+                            .collect(),
+                    ),
+                    tool_warning: list(
+                        Source::ALL
+                            .into_iter()
+                            .map(|source| {
+                                ui.backend
+                                    .source_sync(source)
+                                    .1
+                                    .as_ref()
+                                    .is_some_and(sync_details::has_warning)
+                            })
+                            .collect(),
+                    ),
                     scope: text.scope.into(),
                     status: text.status.into(),
                     warning: text.warning,
@@ -463,7 +495,7 @@ pub(super) fn refresh_usage_details() {
         return;
     };
     window.set_usage_details(view);
-    if window.get_export_open() || window.get_storage_open() {
+    if window.get_storage_open() {
         refresh_data();
     }
 }
@@ -529,7 +561,7 @@ pub(super) fn refresh() {
     let changed = report_changed || old.metric != state.metric || old.calendar != state.calendar;
     window.set_data(state);
     window.set_usage_details(usage);
-    if window.get_export_open() || window.get_storage_open() {
+    if window.get_storage_open() {
         refresh_data();
     }
     if changed && motion_enabled {
@@ -592,7 +624,7 @@ fn snapshot(
             Range::All => 3,
             Range::Dates(..) => -1,
         },
-        range_caption: date_text(main.displayed_dates()).into(),
+        range_caption: date_text(main.picker_dates()).into(),
         source_index,
         model_index,
         sources: list(
@@ -615,6 +647,9 @@ fn snapshot(
             source_index != 0 || model_index != 0,
             main.range == Range::All,
         ),
+        activity: sync_status::check_caption(&ui.sync).into(),
+        sync_warning: sync_status::warning(ui).into(),
+        sync_failed: matches!(ui.sync, SyncStatus::Failed),
         busy: ui.sync.busy(),
         stale: main.surface.failed() && report.is_some_and(|r| r.totals.records > 0),
         pending: main.surface.pending(),
@@ -666,6 +701,20 @@ fn snapshot(
         fill_calendar(&mut state, main);
     } else {
         fill_plot(&mut state, main);
+    }
+    if let Some(pin) = &main.pinned {
+        let p = pin.period;
+        state.rank_scope = if let Some(hour) = p.hour {
+            hour_label(hour)
+        } else if p.start == p.end {
+            p.start.format("%m/%d").to_string()
+        } else {
+            format!("{} – {}", p.start.format("%m/%d"), p.end.format("%m/%d"))
+        }
+        .into();
+        state.rank_day = p.start.num_days_from_ce();
+        state.rank_pending = pin.request.is_some();
+        state.rank_failed = !state.rank_pending && pin.report.is_none();
     }
     fill_ranking(&mut state, main, rank_capacity);
     state.fees = fee_view(
@@ -949,6 +998,18 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
                     } else {
                         detail
                     };
+                    let pinned = main.pinned.as_ref().is_some_and(|p| {
+                        if state.hourly {
+                            p.period.hour == Some(offset as u32)
+                        } else {
+                            p.period.hour.is_none()
+                                && p.period.start >= bucket.start
+                                && p.period.end <= bucket.end
+                        }
+                    });
+                    if pinned {
+                        state.initial_index = offset as i32;
+                    }
                     return PlotBar {
                         unavailable: value.is_none(),
                         ratio: (value.unwrap_or(0) as f64 / scale.max(1) as f64) as f32,
@@ -957,7 +1018,9 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
                         detail: format!("{date} · {detail}").into(),
                         interval: date.into(),
                         amount: amount.into(),
-                        selected: peak > 0 && state.initial_index == offset as i32,
+                        selected: peak > 0
+                            && main.pinned.is_none()
+                            && state.initial_index == offset as i32,
                         start_day: bucket.start.num_days_from_ce(),
                         end_day: bucket.end.num_days_from_ce(),
                     };
@@ -1161,6 +1224,7 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                     note: note.into(),
                     primary: primary.into(),
                     secondary: secondary.into(),
+                    partial: missing > 0,
                     ratio: (value as f64 / peak as f64) as f32,
                 }
             })
@@ -1331,7 +1395,7 @@ mod tests {
         let result = clicked.clone();
         overview.on_select_rank_row(move |by_model, key| result.set(!by_model && key == "codex"));
         window.take_snapshot().unwrap();
-        let position = LogicalPosition::new(130., 345.);
+        let position = LogicalPosition::new(775., 265.);
         let button = PointerEventButton::Left;
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
@@ -1481,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn calendar_skips_blank_days_but_drills_into_free_and_unpriced_usage() {
+    fn calendar_skips_blank_days_but_pins_free_and_unpriced_usage() {
         use crate::domain::{Period, Report, Totals};
         use slint::Model;
         set_platform(Box::new(OffscreenPlatform)).unwrap();
@@ -1491,7 +1555,7 @@ mod tests {
         window.dispatch_event(WindowEvent::WindowActiveChanged(true));
         let drilled = Rc::new(Cell::new(None));
         let out = drilled.clone();
-        app.on_drill_usage(move |a, b| out.set(Some((a, b))));
+        app.on_pin_rank(move |a, b, _| out.set(Some((a, b))));
         let start = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(); // Monday
         let mut main = Main::new();
         main.apply_report(
@@ -1531,7 +1595,7 @@ mod tests {
             app.set_data(data.clone());
             window.take_snapshot().unwrap();
             for (n, x) in [78., 163., 248.].into_iter().enumerate() {
-                press(window, x, 440.);
+                press(window, x, 455.);
                 let day = start.num_days_from_ce() + n as i32;
                 assert_eq!(drilled.take(), (!pending && n != 1).then_some((day, day)));
             }
@@ -1552,7 +1616,7 @@ mod tests {
         window.dispatch_event(WindowEvent::WindowActiveChanged(true));
         let drilled = Rc::new(Cell::new(None));
         let out = drilled.clone();
-        app.on_drill_usage(move |a, b| out.set(Some((a, b))));
+        app.on_pin_rank(move |a, b, _| out.set(Some((a, b))));
 
         let start = NaiveDate::from_ymd_opt(2026, 10, 10).unwrap();
         let next = start.succ_opt().unwrap();
@@ -1781,6 +1845,8 @@ mod tests {
         let clicked = Rc::new(Cell::new(-1));
         let output = clicked.clone();
         app.on_drill_hour(move |h| output.set(h));
+        let output = clicked.clone();
+        app.on_pin_rank(move |_, _, hour| output.set(hour));
         capture_window(window, "today");
         window.set_size(PhysicalSize::new(
             app.get_initial_width() as u32,
@@ -1789,26 +1855,26 @@ mod tests {
         capture_window(window, "today-default");
         window.set_size(PhysicalSize::new(1120, 664));
         window.take_snapshot().unwrap();
-        press(window, 1045., 570.);
+        press(window, 618., 591.);
         assert_eq!(clicked.replace(-1), 11);
-        press(window, 785., 395.);
+        press(window, 375., 395.);
         assert_eq!(clicked.replace(-1), 11);
         window.dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(858., 398.),
+            position: LogicalPosition::new(447., 398.),
         });
         window.take_snapshot().unwrap();
         window.dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(1045., 570.),
+            position: LogicalPosition::new(618., 591.),
         });
         capture_window(window, "today-reading");
-        press(window, 1045., 570.);
+        press(window, 618., 591.);
         assert_eq!(clicked.replace(-1), 14);
-        press(window, 858., 403.);
+        press(window, 447., 403.);
         assert_eq!(clicked.replace(-1), 14);
         window.dispatch_event(WindowEvent::PointerExited);
         window.set_size(PhysicalSize::new(760, 520));
         capture_window(window, "today-split-small");
-        assert_eq!(app.get_rank_capacity().without_pager, 3);
+        assert_eq!(app.get_rank_capacity().without_pager, 4);
         window.set_size(PhysicalSize::new(680, 520));
         capture_window(window, "today-compact");
     }
@@ -2009,15 +2075,15 @@ mod tests {
         window.set_size(PhysicalSize::new(1120, 664));
         window.take_snapshot().unwrap();
         for (x, y, expected) in [
-            (110., 146., Some(Metric::Cost)),
-            (320., 146., Some(Metric::Records)),
-            (110., 236., Some(Metric::Tokens)),
-            (320., 236., Some(Metric::Cache)),
+            (425., 130., Some(Metric::Cost)),
+            (729., 130., Some(Metric::Records)),
+            (110., 130., Some(Metric::Tokens)),
+            (966., 130., Some(Metric::Cache)),
         ] {
             press(window, x, y);
             assert_eq!(metric.take(), expected);
         }
-        press(window, 1046., 632.);
+        press(window, 100., 643.);
         assert!(app.get_comparison_open());
         app.invoke_reset_analysis();
         let navigated = Rc::new(Cell::new(-1));
@@ -2067,7 +2133,7 @@ mod tests {
         capture_window(window, "calendar-narrow");
 
         let quick = tray.window();
-        quick.set_size(PhysicalSize::new(344, 460));
+        quick.set_size(PhysicalSize::new(344, 436));
         quick.dispatch_event(WindowEvent::WindowActiveChanged(true));
         let mut panel = slint_quick::report_view(&Quick {
             surface: Surface::default(),
@@ -2081,9 +2147,9 @@ mod tests {
         tray.set_data(panel);
         capture_window(quick, "tray");
         for (x, y, expected) in [
-            (80., 121., Metric::Cost),
-            (247., 121., Metric::Records),
-            (80., 204., Metric::Tokens),
+            (251., 121., Metric::Cost),
+            (70., 181., Metric::Records),
+            (80., 121., Metric::Tokens),
         ] {
             press(quick, x, y);
             assert_eq!(metric.take(), Some(expected));
@@ -2178,7 +2244,7 @@ mod tests {
         };
         app.set_data(data.clone());
         capture("overview");
-        click(418., 578.);
+        click(390., 590.);
         capture("comparison");
         assert!(app.get_comparison_open());
         let browsed = Rc::new(Cell::new(false));
@@ -2199,16 +2265,16 @@ mod tests {
             shared_scope: true,
             ..Default::default()
         });
-        app.set_settings_page(SettingsPage::Reports);
-        app.invoke_open_editor(true);
+        app.set_settings_page(SettingsPage::Storage);
+        app.invoke_open_editor(EditorKind::Settings);
         let export = Rc::new(Cell::new(None));
         let pressed = export.clone();
         app.on_data_action(move |kind| pressed.set(Some(kind)));
         capture("files");
-        click(844., 179.);
+        click(840., 425.);
         assert_eq!(export.get(), Some(DataAction::ExportSummary));
         escape();
-        assert!(!app.get_export_open());
+        assert!(!app.get_editor_open());
         let action = Rc::new(Cell::new(-1));
         let pressed = action.clone();
         app.on_analysis_action(move |index| pressed.set(index));
@@ -2306,10 +2372,10 @@ mod tests {
         action.set(0);
         click(422., 205.);
         assert_eq!(action.get(), -6);
-        click(334., 205.);
+        click(114., 492.);
         assert_eq!(action.get(), -2);
         action.set(0);
-        click(256., 205.);
+        click(28., 492.);
         assert_eq!(action.get(), -1);
         click(180., 252.);
         assert_eq!(action.get(), 10);
@@ -2318,7 +2384,7 @@ mod tests {
         dirs.analysis.coverage = "直接确认 45.0万  ·  按会话推断 10.0万  ·  按轮次推断 15.0万  ·  子代理启动目录推断 10.0万 Token".into();
         app.set_data(dirs.clone());
         capture("lineage");
-        click(165., 205.);
+        click(210., 205.);
         assert_eq!(action.get(), -3);
         dirs.analysis = AnalysisView {
             open: true,
@@ -2390,6 +2456,7 @@ mod tests {
         data.analysis.coverage = "直接确认 0  ·  按轮次推断 15.0万 Token".into();
         data.analysis.rows = list(vec![AnalysisLine {
             title: "核对导入结果".into(),
+            share: 1.,
             description: "Codex CLI · 10 条 · 首次 2026-12-10 11:35".into(),
             last_date: "2026-12-15".into(),
             last_time: "14:35:00".into(),
@@ -2448,7 +2515,7 @@ mod tests {
         let has_focus_ring = || {
             let pixels = window.take_snapshot().unwrap();
             // Sample the straight section of the sync button's focus ring.
-            let pixel = pixels.as_slice()[(8 * pixels.width() + 787) as usize];
+            let pixel = pixels.as_slice()[(8 * pixels.width() + 785) as usize];
             let accent = overview.global::<Appearance>().get_accent();
             (pixel.r, pixel.g, pixel.b) == (accent.red(), accent.green(), accent.blue())
         };
@@ -2457,14 +2524,14 @@ mod tests {
             assert_eq!(has_focus_ring(), focused);
         };
 
-        for (x, y) in [(776., 89.), (12., 80.)] {
-            click(793., 26.);
+        for (x, y) in [(898., 81.), (12., 80.)] {
+            click(785., 26.);
             assert!(overview.get_sync_details_view().open);
             window.take_snapshot().unwrap();
             click(x, y);
             assert_closed(false);
         }
-        click(793., 26.);
+        click(785., 26.);
         window.take_snapshot().unwrap();
         press(Key::Escape);
         assert_closed(false);
@@ -2484,7 +2551,7 @@ mod tests {
 
         press(Key::Return);
         window.take_snapshot().unwrap();
-        click(776., 89.);
+        click(898., 81.);
         assert_closed(false);
     }
 
@@ -2503,7 +2570,7 @@ mod tests {
             ..OverviewData::default()
         });
         let tray = QuickPanel::new().unwrap();
-        tray.window().set_size(PhysicalSize::new(344, 460));
+        tray.window().set_size(PhysicalSize::new(344, 436));
         tray.set_data(QuickData {
             bars: list(vec![QuickBar {
                 ratio: 0.7,
@@ -2536,8 +2603,8 @@ mod tests {
                 _ => bar,
             };
             for (window, x, y, expected) in [
-                (overview.window(), 682, 350, bar),
-                (tray.window(), 197, 356, tray_bar),
+                (overview.window(), 324, 370, bar),
+                (tray.window(), 197, 332, tray_bar),
             ] {
                 let pixels = window.take_snapshot().unwrap();
                 for (index, (r, g, b)) in [(0, canvas), (y * pixels.width() as usize + x, expected)]
@@ -2594,7 +2661,7 @@ mod tests {
             window.dispatch_event(WindowEvent::PointerPressed { position, button });
             window.dispatch_event(WindowEvent::PointerReleased { position, button });
         };
-        overview.invoke_open_editor(true);
+        overview.invoke_open_editor(EditorKind::Settings);
         window.take_snapshot().unwrap();
         capture_window(window, "settings");
         click(796., 190.);

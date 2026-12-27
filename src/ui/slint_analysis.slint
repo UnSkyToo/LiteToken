@@ -1,19 +1,20 @@
 import { Strings } from "strings.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import { DisplayText, Readout, Appearance, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
-import { ExportButton, PressTarget, Tab } from "slint_dashboard.slint";
+import { DisplayText, Readout, Appearance, Choice, CloseIcon, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { PressTarget, Tab } from "slint_dashboard.slint";
 import { CardCheckGlyph, ChevronGlyph, SortGlyph } from "slint_icons.slint";
 import { CompositionPanel, FeeView } from "slint_fees.slint";
 import { ComparisonPanel, ChangeMetric, ChangeView } from "slint_comparison.slint";
 import { Metric, UsageSummary } from "slint_usage_cards.slint";
 import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
+import { InlineCharge, RecordFeeView } from "slint_usage_details.slint";
 
 export enum AnalysisSection { browser, composition, comparison }
 export enum GroupSort { tokens, cost, recent }
 
 export struct AnalysisLine {
     title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
-    last-date: string, last-time: string, evidence: string, inferred: bool,
+    last-date: string, last-time: string, evidence: string, inferred: bool, share: float,
 }
 export struct AnalysisView {
     open: bool, filtered: bool, busy: bool, saving: bool, failed: bool, refreshing: bool, events: bool, directory: bool, sort: GroupSort,
@@ -120,6 +121,7 @@ component AnalysisCard inherits Rectangle {
 }
 
 component BrowserRow inherits PressTarget {
+    in property <bool> expanded;
     in property <bool> reviewing;
     in property <AnalysisLine> item;
     in property <GroupSort> sort;
@@ -130,7 +132,7 @@ component BrowserRow inherits PressTarget {
     in property <length> column-spacing;
     height: root.compact ? 50px : 55px;
     available: root.item.enabled;
-    background: root.down ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
+    background: root.expanded || root.down ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
         + " · " + root.item.tokens + (root.reviewing ? " · " : " " + Strings.tokens + " · ") + root.item.cost;
     accessible-description: root.item.evidence + " " + root.item.description
@@ -169,18 +171,36 @@ component BrowserRow inherits PressTarget {
                 text: root.item.last-date; height: 17px; horizontal-alignment: right; font-size: 11px;
             }
         }
-        for value[i] in [root.item.tokens, root.item.cost] : Label {
+        for value[i] in [root.item.tokens, root.item.cost] : Rectangle {
+            width: root.figure-width;
             property <bool> active: root.sorted && root.sort == (i == 1 ? GroupSort.cost : GroupSort.tokens);
-            text: value; width: root.figure-width; horizontal-alignment: right; font-family: "Segoe UI";
-            font-size: 13px; font-weight: self.active ? 600 : 400;
-            color: self.active ? Appearance.ink : Appearance.muted;
+            property <bool> chart: self.active && root.item.share > 0;
+            Label {
+                x: 0px; width: parent.width; y: (parent.height - self.height) / 2 - (parent.chart ? 4px : 0px);
+                height: 20px; text: value; horizontal-alignment: right; font-family: "Segoe UI";
+                font-size: 13px; font-weight: parent.active ? 600 : 400;
+                color: parent.active ? Appearance.ink : Appearance.muted;
+            }
+            if self.chart : Rectangle {
+                y: parent.height / 2 + 10px; height: 3px; border-radius: 1.5px;
+                background: SurfaceColors.grid;
+                Rectangle {
+                    x: 0px; width: max(1px, parent.width * root.item.share); border-radius: 1.5px;
+                    background: Appearance.bar;
+                }
+            }
         }
-        Label { text: root.item.enabled ? "›" : ""; color: Appearance.muted; font-size: 18px; width: 12px; horizontal-alignment: center; }
+        Label { text: root.expanded ? "⌃" : root.item.enabled ? "›" : ""; color: Appearance.muted; font-size: 18px; width: 12px; horizontal-alignment: center; }
     }
     Rule { x: 10px; width: parent.width - 20px; y: parent.height - 1px; }
 }
 
 export component AnalysisPanel inherits Rectangle {
+    in property <int> active-index: -1;
+    in property <RecordFeeView> fee;
+    callback open-record(int);
+    callback collapse();
+    callback full-fee();
     in property <bool> covered;
     changed covered => { if root.covered { root.show-scope = false; root.show-evidence = false; } else { keys.focus(); } }
     in property <AnalysisView> view;
@@ -231,7 +251,6 @@ export component AnalysisPanel inherits Rectangle {
     callback retry-report();
     callback view-unpriced();
     callback action(int);
-    callback export-report();
     callback save-name(string);
     callback verify-directory(string);
     private property <bool> editing;
@@ -273,6 +292,7 @@ export component AnalysisPanel inherits Rectangle {
             } else if event.text == Key.Escape {
                 if root.info-open { root.close-info(); }
                 else if root.editing || root.checking { root.leave-editor(); }
+                else if root.active-index >= 0 { root.collapse(); }
                 else if root.view.can-back { root.action(1); }
                 else { root.close(true); }
                 accept
@@ -294,18 +314,12 @@ export component AnalysisPanel inherits Rectangle {
                 if root.view.can-back : Label {
                     text: root.view.parent-title; horizontal-stretch: 1; font-size: DesktopStyle.title; font-weight: 600;
                 }
-                if !root.view.can-back : SegmentGroup {
-                    width: Appearance.english ? (root.from-comparison ? 158px : 344px) : root.from-comparison ? 126px : 246px;
+                if !root.view.can-back && !root.from-comparison : SegmentGroup {
+                    width: Appearance.english ? 272px : 186px;
                     Tab {
-                        text: Strings.sessions; width: Appearance.english ? 80px : 60px; primary: true;
-                        selected: root.browsing && !root.view.directory;
-                        activate => { root.browse(false); }
-                    }
-                    Tab {
-                        text: Strings.folders; width: Appearance.english ? 72px : 60px; primary: true;
-                        accessible-description: Strings.folder-hint;
-                        selected: root.browsing && root.view.directory;
-                        activate => { root.browse(true); }
+                        text: Strings.ranking; width: Appearance.english ? 80px : 60px; primary: true;
+                        selected: root.browsing;
+                        activate => { root.browse(root.view.directory); }
                     }
                     // A drilled group has a narrower scope than either report section.
                     if !root.from-comparison : Tab {
@@ -344,35 +358,31 @@ export component AnalysisPanel inherits Rectangle {
                     text: root.editing ? Strings.cancel : Strings.rename; width: 60px;
                     activate => { root.checking = false; root.editing = !root.editing; }
                 }
-                ExportButton {
-                    compact: root.compact || root.view.can-back;
-                    activate => { root.export-report(); }
-                }
                 CloseIcon {
                     width: 32px; accessible-label: Strings.back-to(root.from-comparison ? Strings.compare : Strings.overview);
                     pressed(keyboard) => { root.close(keyboard); }
                 }
             }
             if root.view.can-back : Caption { text: root.scope; height: 18px; }
-            // All four top-level sections use one strip. Never substitute the
-            // unfiltered overview while a scoped browser query is in flight.
+            // Keep the summary scoped to the rows being browsed.
             if !root.view.reviewing && !(root.height < 490px && (root.editing || root.checking)) : HorizontalLayout {
                 height: 84px; spacing: DesktopStyle.gutter;
                 for item in [
-                    { kind: Metric.cost, caption: Strings.est-cost, comparison: root.comparison.cost,
-                      value: root.summary.unpriced && root.summary.spent == "—" ? Strings.unpriced : root.summary.spent,
-                      note: root.browsing || (root.showing-parts && root.summary.unpriced) ? root.summary.price-note : "" },
-                    { kind: Metric.records, caption: Strings.total-records, comparison: root.comparison.records,
-                      value: root.summary.records,
-                      note: root.browsing ? root.view.group-note : "" },
                     { kind: Metric.tokens, caption: !root.comparing && root.summary.incomplete ? Strings.known-tokens : Strings.total-tokens, comparison: root.comparison.tokens,
                       value: root.browsing && root.view.token-value != "" ? root.view.token-value :
                           (!root.browsing || root.same-report) && root.fees.token-value != "" ? root.fees.token-value : root.summary.total + root.summary.total-unit,
                       note: root.browsing && root.view.share-note != "" ? Strings.attribution-coverage(root.view.share) :
-                          !root.showing-parts && root.summary.output != "" ? DisplayText.labelled(Strings.output-short, root.summary.output) : "" },
+                          root.showing-parts ? DisplayText.labelled(Strings.fresh-input, root.summary.input) : "" },
+                    { kind: Metric.cost, caption: Strings.est-cost, comparison: root.comparison.cost,
+                      value: root.summary.unpriced && root.summary.spent == "—" ? Strings.unpriced : root.summary.spent,
+                      note: root.summary.price-note },
+                    { kind: Metric.records, caption: Strings.total-records, comparison: root.comparison.records,
+                      value: root.summary.records,
+                      note: root.browsing ? root.view.group-note : root.showing-parts && root.fees.coverage != ""
+                            && root.fees.coverage != "—" ? Strings.price-coverage + root.fees.coverage : "" },
                     { kind: Metric.cache, caption: Strings.cache-rate, comparison: root.comparison.cache,
                       value: root.summary.cache-rate,
-                      note: root.showing-parts || root.summary.cache-records == "" ? "" : DisplayText.labelled(Strings.cache-samples, root.summary.cache-records) }
+                      note: DisplayText.labelled(Strings.cache-samples, root.summary.cache-records) }
                 ] : AnalysisCard {
                     width: (root.width - DesktopStyle.gutter * 3) / 4;
                     caption: item.kind == Metric.cost && (root.comparing ? item.comparison.unpriced :
@@ -472,12 +482,14 @@ export component AnalysisPanel inherits Rectangle {
                     TableHeading {
                         HorizontalLayout {
                             padding-left: 10px; padding-right: 30px; spacing: root.column-spacing;
-                            // In the narrow layout the active Folders tab already names this column.
-                            if !(Appearance.english && root.width < 760px && root.sorted
-                                && root.view.can-infer && root.view.review-button != "") : Caption {
-                                text: root.view.reviewing ? (root.view.deciding ? Strings.pending-sessions : Strings.candidate-folder) :
-                                    root.view.events ? Strings.models-newest : !root.view.directory ? Strings.sessions :
-                                    root.width < 700px ? Strings.folders : Strings.working-folder;
+                            if !root.view.can-back && !root.view.reviewing : SegmentGroup {
+                                width: Appearance.english ? 137px : 106px; height: 30px; cross-axis-self-alignment: center;
+                                Choice { text: Strings.sessions; selected: !root.view.directory; chosen => { root.browse(false); } }
+                                Choice { text: Strings.folders; accessible-description: Strings.folder-hint; selected: root.view.directory; chosen => { root.browse(true); } }
+                            }
+                            if root.view.can-back || root.view.reviewing : Caption {
+                                text: root.view.reviewing ? (root.view.deciding ? Strings.pending-sessions : Strings.candidate-folder)
+                                    : root.view.events ? Strings.models-newest : Strings.sessions;
                                 font-weight: 600; color: Appearance.ink;
                             }
                             if root.has-evidence && !root.editing && !root.checking : Tab {
@@ -492,15 +504,6 @@ export component AnalysisPanel inherits Rectangle {
                                 activate => { root.navigate(-3); }
                             }
                             Rectangle { horizontal-stretch: 1; }
-                            if root.view.can-infer : OptionCheck {
-                                text: Strings.include-inferred; checked: root.view.include-inferred;
-                                available: !root.blocked; toggled => { root.action(-1); }
-                            }
-                            if root.view.can-infer && root.view.review-button != "" : OptionCheck {
-                                text: Appearance.english || root.width < 700px ? Strings.subagent-inferred : Strings.subagent-hint;
-                                accessible-label: Strings.subagent-hint; checked: root.view.include-agents;
-                                available: !root.blocked && root.view.include-inferred; toggled => { root.action(-2); }
-                            }
                             if root.sorted : SortHeading {
                                 text: Strings.last-active; selected: root.view.sort == GroupSort.recent; width: root.activity-width;
                                 available: !root.blocked; activate => { root.navigate(-6); }
@@ -535,14 +538,22 @@ export component AnalysisPanel inherits Rectangle {
                             content-width: self.visible-width;
                             VerticalLayout {
                                 width: list.visible-width;
-                                for row[i] in root.view.rows : BrowserRow {
-                                    available: row.enabled && !root.blocked;
-                                    item: row; reviewing: root.view.reviewing; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
-                                    compact: root.compact; figure-width: root.figure-width; column-spacing: root.column-spacing;
-                                    activate => { root.navigate(10 + i); }
-                                    changed focused => {
-                                        if self.focused { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
+                                for row[i] in root.view.rows : entry := VerticalLayout {
+                                    property <bool> expanded: root.view.events && root.active-index == i;
+                                    changed height => {
+                                        if self.expanded { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
                                     }
+                                    BrowserRow {
+                                        available: row.enabled && !root.blocked;
+                                        item: row; reviewing: root.view.reviewing; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
+                                        compact: root.compact; figure-width: root.figure-width; column-spacing: root.column-spacing;
+                                        accessible-checkable: root.view.events; accessible-checked: entry.expanded; expanded: entry.expanded;
+                                        activate => { if root.view.events { root.open-record(i); } else { root.navigate(10 + i); } }
+                                        changed focused => {
+                                            if self.focused { list.content-y = clamp(list.content-y, -entry.y, max(-entry.y, list.visible-height - entry.y - self.height)); }
+                                        }
+                                    }
+                                    if entry.expanded : InlineCharge { fee: root.fee; full-fee => { root.full-fee(); } }
                                 }
                             }
                         }
@@ -554,6 +565,15 @@ export component AnalysisPanel inherits Rectangle {
                     }
                     if !root.view.deciding && !root.view.failed : HorizontalLayout {
                         height: 32px; spacing: 12px;
+                        if root.view.can-infer : OptionCheck {
+                            text: Strings.include-inferred; checked: root.view.include-inferred;
+                            available: !root.blocked; toggled => { root.action(-1); }
+                        }
+                        if root.view.can-infer && root.view.review-button != "" : OptionCheck {
+                            text: Appearance.english || root.width < 700px ? Strings.subagent-inferred : Strings.subagent-hint;
+                            accessible-label: Strings.subagent-hint; checked: root.view.include-agents;
+                            available: !root.blocked && root.view.include-inferred; toggled => { root.action(-2); }
+                        }
                         Pager {
                             horizontal-stretch: 1;
                             text: root.view.page; context: Strings.attribution;

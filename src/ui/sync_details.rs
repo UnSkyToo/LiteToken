@@ -31,7 +31,7 @@ pub(super) struct DetailsText {
     pub paths: String,
 }
 
-fn has_warning(stats: &SourceSync) -> bool {
+pub(super) fn has_warning(stats: &SourceSync) -> bool {
     stats.io_errors != 0 || stats.skipped != 0 || stats.conflicts != 0
 }
 
@@ -158,7 +158,7 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     })
 }
 
-fn check_status(recent: &SourceSync) -> &'static str {
+pub(super) fn check_status(recent: &SourceSync) -> &'static str {
     if recent.io_errors != 0 {
         t::logs_error()
     } else if recent.conflicts != 0 {

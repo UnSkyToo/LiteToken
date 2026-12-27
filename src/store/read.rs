@@ -171,6 +171,43 @@ impl ReportReader {
         )
     }
 
+    // The chart may represent a local hour (including both DST folds), a
+    // calendar day, or several whole buckets. Reuse the same usage scan as
+    // the detail summary; never group a page of individual records.
+    pub(crate) fn ranking(
+        &self,
+        query: &Query,
+        hour: Option<u32>,
+        review_luna: bool,
+        mut should_yield: impl FnMut() -> bool,
+    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let version = snapshot_version(&snapshot, review_luna)?;
+        let mut builder = ReportBuilder::new(review_luna);
+        let usage = rollups::Read::Usage {
+            review_luna,
+            by_hour: hour.is_some(),
+            unpriced_only: false,
+        };
+        if !usage.visit(
+            &snapshot,
+            query,
+            &Local,
+            &[],
+            &mut should_yield,
+            |date, timestamp, app, model, part, review| {
+                if hour.is_none() || detail_time(&Local, timestamp, query, hour).is_some() {
+                    builder.add(date, app, model, part, review);
+                }
+            },
+        )? || should_yield()
+        {
+            return Ok(None);
+        }
+        snapshot.commit()?;
+        Ok(Some((version, builder.finish(query.group, vec![], vec![]))))
+    }
+
     pub(crate) fn detail_summary(
         &self,
         query: &Query,

@@ -2,9 +2,9 @@ import { Strings } from "strings.slint";
 import { AboutSlint, LineEdit } from "std-widgets.slint";
 import { DisplayText, Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
-import { BackGlyph, CalculatorGlyph, DatabaseGlyph, DownloadGlyph, FolderGlyph, InfoGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
+import { BackGlyph, CalculatorGlyph, DatabaseGlyph, FolderGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
 import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
-import { DataAction, DataView, ExportSettings, StorageSettings } from "slint_data.slint";
+import { DataAction, DataView, StorageSettings } from "slint_data.slint";
 
 export struct SourceInputs {
     claude: string,
@@ -19,7 +19,6 @@ component PathField inherits HorizontalLayout {
     in property <string> kind: Strings.log-folder;
     in-out property <string> value <=> input.text;
     callback submit();
-    public function focus-input() { input.focus(); }
     spacing: 8px; height: 34px;
     Label { text: root.caption; width: 108px; font-size: 13px; font-weight: 500; }
     input := LineEdit {
@@ -30,15 +29,15 @@ component PathField inherits HorizontalLayout {
         placeholder-text: Strings.auto-detect + (Appearance.english ? " " : "") + root.kind;
         accepted(_) => { root.submit(); }
     }
-    if root.value != "" : ActionButton {
-        width: 58px; text: Strings.clear; quiet: true;
-        accessible-description: Strings.clear-hint;
-        accessible-label: root.caption + " · " + Strings.clear;
-        activate => { root.value = ""; input.focus(); }
+    ActionButton {
+        width: 87px; text: root.value == "" ? Strings.set-path : Strings.reset-path; quiet: true;
+        accessible-description: root.value == "" ? root.kind : Strings.clear-hint;
+        accessible-label: root.caption + " · " + self.text;
+        activate => { if root.value != "" { root.value = ""; } input.focus(); }
     }
 }
 
-export enum SettingsPage { appearance, sources, pricing, storage, reports, about }
+export enum SettingsPage { general, sources, pricing, storage, about }
 
 component SectionButton inherits PressTarget {
     in property <SettingsPage> page;
@@ -56,7 +55,7 @@ component SectionButton inherits PressTarget {
     border-radius: 9px;
     HorizontalLayout {
         padding-left: 12px; spacing: 10px;
-        if root.page == SettingsPage.appearance : MonitorGlyph {
+        if root.page == SettingsPage.general : MonitorGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
         if root.page == SettingsPage.sources : FolderGlyph {
@@ -66,12 +65,6 @@ component SectionButton inherits PressTarget {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
         if root.page == SettingsPage.storage : DatabaseGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink;
-        }
-        if root.page == SettingsPage.reports : DownloadGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink; width: 17px; height: 17px;
-        }
-        if root.page == SettingsPage.about : InfoGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
         Label { text: root.title; color: root.ink; font-size: 13px; font-weight: root.selected ? 600 : 400; horizontal-stretch: 1; }
@@ -156,7 +149,7 @@ component LeaveSettings inherits Rectangle {
     callback save();
     callback discard();
     callback stay();
-    private property <string> categories: (SettingsDraft.appearance-changed ? Strings.appearance : "")
+    private property <string> categories: (SettingsDraft.appearance-changed ? Strings.general : "")
         + (SettingsDraft.sources-changed ? (SettingsDraft.appearance-changed ? Strings.list-separator : "") + Strings.sources : "")
         + (SettingsDraft.review-changed ? (SettingsDraft.appearance-changed || SettingsDraft.sources-changed ? Strings.list-separator : "") + Strings.pricing : "");
     background: Appearance.scrim;
@@ -223,8 +216,7 @@ export component SettingsEditor inherits Rectangle {
     private property <bool> dirty: SettingsDraft.dirty;
     private property <string> status: root.saving ? ""
         : root.save-failed && (root.dirty || root.repair) ? Strings.save-failed
-        : root.dirty && root.page == SettingsPage.reports ? Strings.saved-export
-        : root.dirty && root.page == SettingsPage.storage ? Strings.saved-backup
+        : root.dirty && root.page == SettingsPage.storage ? Strings.saved-actions
         : root.dirty ? Strings.unsaved-changes : root.repair ? Strings.settings-error : "";
     background: Appearance.canvas;
     init => { keys.focus(); }
@@ -264,6 +256,7 @@ export component SettingsEditor inherits Rectangle {
                 Label { text: Strings.settings; font-size: DesktopStyle.title; font-weight: 600; }
                 Caption {
                     text: root.status; horizontal-stretch: 1; horizontal-alignment: right;
+                    wrap: word-wrap;
                     color: root.repair || (root.save-failed && root.dirty) ? Appearance.warning : root.dirty ? Appearance.accent : Appearance.muted;
                 }
                 if root.dirty || root.repair || root.saving : ActionButton {
@@ -278,9 +271,9 @@ export component SettingsEditor inherits Rectangle {
                 navigation := VerticalLayout {
                     width: root.nav-width;
                     spacing: 4px; alignment: start;
-                    for title[i] in [Strings.appearance, Strings.sources, Strings.pricing, Strings.storage, Strings.export-report, Strings.about] : SectionButton {
+                    for title[i] in [Strings.general, Strings.sources, Strings.pricing, Strings.storage] : SectionButton {
                         title: title;
-                        page: [SettingsPage.appearance, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage, SettingsPage.reports, SettingsPage.about][i];
+                        page: [SettingsPage.general, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage][i];
                         selected: root.page == self.page;
                         modified: i == 0 ? SettingsDraft.appearance-changed : i == 1 ? SettingsDraft.sources-changed
                             : i == 2 && SettingsDraft.review-changed;
@@ -291,26 +284,14 @@ export component SettingsEditor inherits Rectangle {
                     width: body.width - navigation.width - body.spacing;
                     VerticalLayout {
                         padding: 18px; spacing: 12px;
-                        Label {
+                        if root.page != SettingsPage.general && root.page != SettingsPage.storage : Label {
                             height: 24px; font-size: DesktopStyle.heading; font-weight: 600;
-                            text: root.page == SettingsPage.appearance ? Strings.appearance : root.page == SettingsPage.sources ? Strings.sources
-                                : root.page == SettingsPage.pricing ? Strings.pricing : root.page == SettingsPage.storage ? Strings.storage
-                                : root.page == SettingsPage.reports ? Strings.export-report : DisplayText.labelled(Strings.about, "LiteToken");
+                            text: root.page == SettingsPage.sources ? Strings.sources
+                                : root.page == SettingsPage.pricing ? Strings.pricing
+                                : DisplayText.labelled(Strings.about, "LiteToken");
                         }
-                        if root.page == SettingsPage.appearance : VerticalLayout {
-                            spacing: 16px; alignment: start;
-                            Caption { text: Strings.palette-hint; height: 22px; }
-                            HorizontalLayout {
-                                height: 106px; spacing: 10px;
-                                for name[i] in [Strings.neutral-blue, Strings.warm-indigo, Strings.classic-teal] : PaletteTile {
-                                    name: name; selected: SettingsDraft.theme == i;
-                                    tint: Appearance.dark ? [#93b0ff, #b8a3ee, #75bbc4][i] : [#3768dc, #7759c5, #14818b][i];
-                                    activate => {
-                                        if SettingsDraft.theme != i { SettingsDraft.theme = i; root.preview-theme(i); }
-                                    }
-                                }
-                            }
-                            Rule { }
+                        if root.page == SettingsPage.general : VerticalLayout {
+                            spacing: 13px; alignment: start;
                             HorizontalLayout {
                                 height: 36px; spacing: 12px;
                                 Label { text: Strings.language; font-weight: 600; horizontal-stretch: 1; }
@@ -325,6 +306,34 @@ export component SettingsEditor inherits Rectangle {
                                         text: Strings.english-name; selected: Appearance.english;
                                         chosen => { root.preview-language(true); }
                                     }
+                                }
+                            }
+                            Rule {}
+                            Caption { text: Strings.palette-hint; height: 22px; }
+                            HorizontalLayout {
+                                height: 106px; spacing: 10px;
+                                for name[i] in [Strings.neutral-blue, Strings.warm-indigo, Strings.classic-teal] : PaletteTile {
+                                    name: name; selected: SettingsDraft.theme == i;
+                                    tint: Appearance.dark ? [#93b0ff, #b8a3ee, #75bbc4][i] : [#3768dc, #7759c5, #14818b][i];
+                                    activate => {
+                                        if SettingsDraft.theme != i { SettingsDraft.theme = i; root.preview-theme(i); }
+                                    }
+                                }
+                            }
+                            Region {
+                                height: 90px; background: DesktopStyle.inset;
+                                VerticalLayout {
+                                    padding: 12px; spacing: 5px;
+                                    HorizontalLayout {
+                                        height: 30px; spacing: 10px;
+                                        Wordmark {}
+                                        Caption { text: Strings.version + root.version; horizontal-stretch: 1; }
+                                        ActionButton {
+                                            text: Strings.about + "  ›"; width: 82px; quiet: true;
+                                            activate => { root.page = SettingsPage.about; }
+                                        }
+                                    }
+                                    Caption { text: Strings.app-summary; wrap: word-wrap; vertical-stretch: 1; }
                                 }
                             }
                         }
@@ -374,11 +383,8 @@ export component SettingsEditor inherits Rectangle {
                             }
                         }
                         if root.page == SettingsPage.storage : StorageSettings {
-                            alignment: start; view: root.file-data;
-                            run(action) => { root.data-action(action); }
-                        }
-                        if root.page == SettingsPage.reports : ExportSettings {
-                            alignment: start; view: root.file-data;
+                            spacing: root.height < 596px ? 4px : 12px;
+                            view: root.file-data;
                             from-analysis: root.from-analysis;
                             run(action) => { root.data-action(action); }
                         }
@@ -397,6 +403,10 @@ export component SettingsEditor inherits Rectangle {
                             HorizontalLayout {
                                 height: 140px; alignment: start;
                                 AboutSlint { width: 220px; }
+                            }
+                            ActionButton {
+                                text: DisplayText.back-caption(Strings.general); width: 148px;
+                                activate => { root.page = SettingsPage.general; }
                             }
                         }
                         Rectangle { vertical-stretch: 1; }

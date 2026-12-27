@@ -1,13 +1,13 @@
 import { Strings } from "strings.slint";
 import { Appearance, DesktopStyle, Label } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, SummaryBand, SummaryValue } from "slint_surfaces.slint";
-import { CardCheckGlyph, InfoGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
+import { CardCheckGlyph, DownloadGlyph, InfoGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
 export enum DataAction { open-folder, export-summary, export-details, backup, restore, cancel-restore }
 
 export struct DataView {
     size: string, summary: string, details: string, message: string,
-    busy: bool, pending: bool, error: bool, export-notice: bool,
+    busy: bool, pending: bool, error: bool,
     report-failed: bool, details-failed: bool, shared-scope: bool,
 }
 
@@ -19,11 +19,11 @@ component DataLine inherits HorizontalLayout {
     in property <bool> enabled;
     callback invoked();
     spacing: 12px;
-    height: 62px;
+    height: root.shared-scope ? 36px : 54px;
     VerticalLayout {
         horizontal-stretch: 1; alignment: center; spacing: 2px;
         Label { text: root.title; font-weight: 600; font-size: 13px; height: 20px; }
-        if !root.shared-scope : Caption { text: root.subtitle; wrap: Appearance.english ? word-wrap : char-wrap; height: min(self.preferred-height, 36px); }
+        if !root.shared-scope : Caption { text: root.subtitle; wrap: Appearance.english ? word-wrap : char-wrap; height: min(self.preferred-height, 32px); }
     }
     ActionButton {
         width: 124px; height: 32px; cross-axis-self-alignment: center;
@@ -36,68 +36,37 @@ component DataLine inherits HorizontalLayout {
 
 component FileStatus inherits Rectangle {
     in property <DataView> view;
-    in property <bool> exporting;
-    property <bool> has-message: !root.view.busy && root.view.message != "" && root.view.export-notice == root.exporting;
+    property <bool> has-message: !root.view.busy && root.view.message != "";
     private property <bool> warning: root.has-message && root.view.error;
-    height: 54px; border-radius: DesktopStyle.corner;
+    height: 48px; border-radius: DesktopStyle.corner;
     background: DesktopStyle.inset;
-    if root.view.busy : SyncGlyph { x: 13px; y: 19px; stroke: Appearance.accent; }
-    if root.warning : WarningGlyph { x: 13px; y: 18px; stroke: Appearance.warning; }
-    if root.has-message && !root.warning : CardCheckGlyph { x: 14px; y: 20px; stroke: Appearance.accent; }
-    if !root.view.busy && !root.has-message : InfoGlyph { x: 13px; y: 18px; stroke: Appearance.muted; }
+    if root.view.busy : SyncGlyph { x: 13px; y: 16px; stroke: Appearance.accent; }
+    if root.warning : WarningGlyph { x: 13px; y: 15px; stroke: Appearance.warning; }
+    if root.has-message && !root.warning : CardCheckGlyph { x: 14px; y: 17px; stroke: Appearance.accent; }
+    if !root.view.busy && !root.has-message : InfoGlyph { x: 13px; y: 15px; stroke: Appearance.muted; }
     Caption {
         x: 39px; width: parent.width - self.x - 12px;
         text: root.view.busy ? Strings.job-running :
             root.has-message ? root.view.message : Strings.restore-hint;
         wrap: Appearance.english ? word-wrap : char-wrap;
+        accessible-label: self.text;
         color: root.warning ? Appearance.warning :
             root.view.busy || root.has-message ? Appearance.accent : Appearance.muted;
     }
 }
 
-export component ExportSettings inherits VerticalLayout {
+export component StorageSettings inherits VerticalLayout {
     in property <DataView> view;
     in property <bool> from-analysis;
     callback run(DataAction);
-    spacing: 10px;
-    if root.from-analysis : Caption {
-        height: self.preferred-height; wrap: word-wrap;
-        text: Strings.export-analysis;
-    }
-    if root.view.shared-scope : Label {
-        height: self.preferred-height; wrap: word-wrap; font-size: 13px;
-        text: root.view.summary;
-    }
-    DataLine {
-        title: Strings.daily-summary; shared-scope: root.view.shared-scope;
-        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
-            root.view.summary == "" ? Strings.export-wait(Strings.overview) : root.view.summary;
-        action: Strings.summary-csv; enabled: !root.view.busy && root.view.summary != "";
-        invoked => { root.run(DataAction.export-summary); }
-    }
-    Rule { }
-    DataLine {
-        title: Strings.matching-rows; shared-scope: root.view.shared-scope;
-        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
-            root.view.details-failed ? Strings.export-failure(Strings.details) :
-            root.view.details == "" ? Strings.export-wait(Strings.details) : root.view.details;
-        action: Strings.details-csv; enabled: !root.view.busy && root.view.details != "";
-        invoked => { root.run(DataAction.export-details); }
-    }
-    if root.view.busy || (root.view.export-notice && root.view.message != "") : FileStatus {
-        view: root.view; exporting: true;
-    }
-}
-
-export component StorageSettings inherits VerticalLayout {
-    in property <DataView> view;
-    callback run(DataAction);
-    spacing: 10px;
+    // Keep database actions in the same place while the report is updating.
+    vertical-stretch: 1;
+    alignment: start;
     SummaryBand {
-        height: 68px;
+        height: 62px;
         SummaryValue { background: DesktopStyle.inset; caption: Strings.local-database; value: root.view.size; }
         ActionButton {
-            text: Strings.open-folder; on-region: true; width: 110px; height: 32px; cross-axis-self-alignment: center;
+            text: Strings.open-folder; on-region: true; width: 124px; height: 32px; cross-axis-self-alignment: center;
             activate => { root.run(DataAction.open-folder); }
         }
     }
@@ -115,4 +84,37 @@ export component StorageSettings inherits VerticalLayout {
         enabled: !root.view.busy; invoked => { root.run(root.view.pending ? DataAction.cancel-restore : DataAction.restore); }
     }
     FileStatus { view: root.view; }
+    HorizontalLayout {
+        height: root.from-analysis && root.view.shared-scope ? 54px : 36px;
+        spacing: 8px;
+        DownloadGlyph { stroke: Appearance.muted; cross-axis-self-alignment: center; }
+        Label { text: Strings.export-report; font-size: DesktopStyle.heading; font-weight: 600; }
+        VerticalLayout {
+            horizontal-stretch: 1; alignment: center;
+            if root.view.shared-scope : Caption {
+                text: root.view.summary; horizontal-alignment: right;
+                wrap: char-wrap; height: min(self.preferred-height, 34px);
+            }
+            if root.from-analysis : Caption {
+                text: Strings.export-analysis; horizontal-alignment: right;
+                wrap: word-wrap; height: min(self.preferred-height, 34px);
+            }
+        }
+    }
+    DataLine {
+        title: Strings.daily-summary; shared-scope: root.view.shared-scope;
+        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
+            root.view.summary == "" ? Strings.export-wait(Strings.overview) : root.view.summary;
+        action: Strings.summary-csv; enabled: !root.view.busy && root.view.summary != "";
+        invoked => { root.run(DataAction.export-summary); }
+    }
+    Rule { }
+    DataLine {
+        title: Strings.matching-rows; shared-scope: root.view.shared-scope;
+        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
+            root.view.details-failed ? Strings.export-failure(Strings.details) :
+            root.view.details == "" ? Strings.export-wait(Strings.details) : root.view.details;
+        action: Strings.details-csv; enabled: !root.view.busy && root.view.details != "";
+        invoked => { root.run(DataAction.export-details); }
+    }
 }

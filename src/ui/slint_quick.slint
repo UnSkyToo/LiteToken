@@ -1,18 +1,18 @@
 import { Strings } from "strings.slint";
-import { AppIcon, PressTarget, SyncAction, ToolAction, ToolButton } from "slint_dashboard.slint";
+import { AppIcon, PressTarget, SyncButton, SettingsButton } from "slint_dashboard.slint";
 import { OpenWindowGlyph, PowerGlyph } from "slint_icons.slint";
-import { DisplayText, Appearance, Label, SurfaceColors } from "slint_controls.slint";
+import { Appearance, DisplayText, Label, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 import { ReportAction, ReportHint, Caption } from "slint_surfaces.slint";
 
 export struct QuickBar {
-    ratio: float, date: string, value: string, present: bool,
+    ratio: float, date: string, interval: string, value: string, present: bool, start-day: int, end-day: int,
 }
 
 export struct QuickData {
-    period: int, metric: Metric, activity: string, busy: bool, hint: ReportHint,
+    period: int, metric: Metric, activity: string, warning: string, stale: bool, busy: bool, hint: ReportHint,
     summary: UsageSummary,
-    empty: string, peak: string, middle: string, zero: string,
+    empty: string, peak-index: int, peak: string, middle: string, zero: string,
     hourly: bool, labels: [string], bars: [QuickBar],
 }
 
@@ -72,13 +72,17 @@ component TrayCommand inherits PressTarget {
 
 component TrayTrend inherits Rectangle {
     in property <QuickData> data;
-    in property <string> period-name;
-    in property <bool> header-shows-cause;
-    callback select-metric(Metric);
+
     in-out property <int> pinned: -1;
     private property <int> hovered: -1;
     private property <int> current: self.hovered >= 0 ? self.hovered : self.pinned;
-    private property <bool> tight: self.height < 140px;
+    private property <bool> show-reading: root.height >= 95px && root.data.empty == "" && root.n > 0;
+    private property <int> reading: root.inspecting ? root.current : root.data.peak-index;
+    private property <string> metric-name: root.metric == Metric.tokens ? Strings.tokens : root.metric == Metric.cost ? Strings.cost : Strings.records;
+    private property <bool> known: root.reading >= 0 && root.reading < root.n && root.data.bars[root.reading].present;
+    private property <string> value: root.known ?
+        DisplayText.pair(root.data.bars[root.reading].interval, root.data.bars[root.reading].value) : "";
+    private property <bool> tight: self.height < 144px;
     private property <int> n: self.data.bars.length;
     private property <bool> inspecting: self.current >= 0 && self.current < self.n && self.data.bars[self.current].present;
     private property <int> period: self.data.period;
@@ -95,32 +99,17 @@ component TrayTrend inherits Rectangle {
         }
     }
     background: SurfaceColors.plate; border-radius: 11px;
-    Label {
-        x: 12px; y: root.tight ? 6px : 10px; width: parent.width - switcher.width - 26px; height: 28px;
-        text: DisplayText.pair(Strings.trend, parent.width < 284px ? "" : root.period-name);
-        font-size: parent.width < 265px ? 12px : 13px; font-weight: 600;
-    }
-    switcher := TraySwitch {
-        x: parent.width - self.width - 12px; y: root.tight ? 6px : 10px;
-        width: parent.width < 284px && !Appearance.english ? 136px : 156px; height: 28px;
-        labels: [Strings.tokens, Strings.records, Strings.cost];
-        selected: root.metric == Metric.tokens ? 0 : root.metric == Metric.records ? 1 : 2;
-        choose(i) => { root.select-metric([Metric.tokens, Metric.records, Metric.cost][i]); }
-    }
     if root.data.empty != "" : VerticalLayout {
-        x: 8px; y: 36px; width: parent.width - 16px; height: parent.height - 43px;
+        x: 8px; y: 4px; width: parent.width - 16px; height: parent.height - 8px;
         alignment: center; spacing: 3px;
         Label {
             height: 18px; font-size: 12px; font-weight: 600; horizontal-alignment: center;
-            // Hovering Sync now can replace the header status. Keep the cause
-            // here whenever the header no longer shows it in full.
-            text: root.header-shows-cause ? Strings.path-hint :
-                root.data.hint.action == ReportAction.sources ? root.data.hint.title :
+            text: root.data.hint.action == ReportAction.sources ? root.data.hint.title :
                 root.data.hint.warning ? Strings.trend-error :
                 root.data.hint.title != "" ? root.data.hint.title : root.data.empty;
             color: root.data.hint.warning ? Appearance.warning : Appearance.ink;
         }
-        if !root.header-shows-cause && !root.data.hint.working && (root.height >= 98px || root.data.hint.action == ReportAction.sources) : Caption {
+        if !root.data.hint.working && (root.height >= 98px || root.data.hint.action == ReportAction.sources) : Caption {
             height: 17px; font-size: 11px; horizontal-alignment: center;
             text: root.data.hint.action == ReportAction.sources ? Strings.path-hint :
                 root.data.hint.action == ReportAction.retry ? Strings.reload-hint :
@@ -129,8 +118,18 @@ component TrayTrend inherits Rectangle {
                 Strings.sync-details-hint;
         }
     }
+    if root.show-reading : HorizontalLayout {
+        x: 10px; y: 4px; height: 23px; width: parent.width - 20px; spacing: 5px;
+        Label { text: Strings.chart-title(root.metric-name + (root.metric == Metric.tokens && !Appearance.english ? " " : ""), Strings.trend); font-size: 12px; font-weight: 600; }
+        Label {
+            horizontal-stretch: 1; horizontal-alignment: right; font-size: 11px;
+            text: !root.inspecting && root.value != "" && root.width >= 300px ?
+                DisplayText.labelled(Strings.peak-period,root.value) : root.value;
+            color: root.inspecting ? Appearance.accent : Appearance.muted;
+        }
+    }
     if root.data.empty == "" && root.n > 0 : plot := Rectangle {
-        x: 10px; y: root.tight ? 43px : 51px;
+        x: 10px; y: root.show-reading ? 37px : 14px;
         width: parent.width - 21px;
         height: parent.height - self.y - (root.tight ? 24px : 30px);
         for tick[i] in [root.data.peak, root.data.middle, root.data.zero] : Label {
@@ -144,8 +143,8 @@ component TrayTrend inherits Rectangle {
             x: 52px; width: parent.width - self.x;
             height: parent.height;
             accessible-role: slider;
-            accessible-label: switcher.labels[switcher.selected] + Strings.trend-keys;
-            accessible-value: root.inspecting ? root.data.bars[root.current].date + " " + root.data.bars[root.current].value : "";
+            accessible-label: root.metric-name + Strings.trend-keys;
+            accessible-value: root.known ? DisplayText.pair(root.data.bars[root.reading].date, root.data.bars[root.reading].value) : "";
             accessible-action-increment => { root.seek(1); }
             accessible-action-decrement => { root.seek(-1); }
             border-radius: 3px;
@@ -163,7 +162,6 @@ component TrayTrend inherits Rectangle {
                         accept
                     } else { reject }
                 }
-                focus-lost => { root.pinned = -1; }
             }
             for bar[i] in root.data.bars : col := Rectangle {
                 width: grid.width / max(1, root.n);
@@ -208,7 +206,7 @@ component TrayTrend inherits Rectangle {
             text: label; font-size: 11px; color: Appearance.muted;
             horizontal-alignment: center;
         }
-        if root.inspecting : tip := Rectangle {
+        if root.inspecting && (!root.show-reading || root.width < 285px) : tip := Rectangle {
             property <length> center-x: grid.x + grid.width * (root.current + 0.5) / max(1, root.n);
             width: min(plot.width, max(94px, max(when.preferred-width, amount.preferred-width) + 20px));
             height: 48px;
@@ -238,13 +236,13 @@ export component QuickPanel inherits Window {
     no-frame: true;
     always-on-top: true;
     preferred-width: 344px;
-    preferred-height: 460px;
+    preferred-height: 436px;
     min-width: 250px;
     min-height: 250px;
     default-font-family: "Microsoft YaHei UI";
     background: Appearance.canvas;
     in property <QuickData> data;
-    private property <bool> tight: self.height < 426px;
+    private property <bool> tight: self.height < 340px;
     private property <length> inset: self.width < 295px ? 8px : 14px;
     private property <length> gap: root.tight ? 6px : 10px;
     callback select-range(int);
@@ -252,36 +250,35 @@ export component QuickPanel inherits Window {
     callback settings();
     callback open-main();
     callback sync-now();
+    callback sync-details();
+    callback retry-report();
     callback quit();
 
     header := Rectangle {
         x: 0px; y: 0px; height: root.tight ? 38px : 48px;
         AppIcon {
+            visible: root.width >= 295px;
             x: root.inset + 2px; y: (parent.height - self.height) / 2;
             width: 20px;
         }
         Label {
-            x: root.inset + 29px; width: 86px;
-            text: "LiteToken"; font-family: "Segoe UI"; font-size: 16px; font-weight: 600;
+            x: root.inset + (root.width >= 295px ? 29px : 2px); width: 86px;
+            text: "LiteToken"; font-family: "Segoe UI"; font-size: root.tight || root.width < 295px ? 14px : 16px; font-weight: 600;
         }
-        settings := ToolButton {
+        settings := SettingsButton {
             x: parent.width - root.inset + 6px - self.width;
             y: (parent.height - self.height) / 2;
-            width: 32px; action: ToolAction.settings;
+            width: 32px;
             accessible-label: Strings.settings;
             activate => { root.settings(); }
         }
-        header-sync := SyncAction {
-            x: settings.x - self.width;
-            y: (parent.height - self.height) / 2;
-            width: min(132px, settings.x - root.inset - 98px);
-            tray: true;
-            text: (self.available && (self.hovered || self.focused)) || root.data.activity == "" ?
-                Strings.sync-now : root.data.activity;
-            available: !root.data.busy;
-            accessible-label: root.data.busy ? Strings.syncing : Strings.sync-now;
-            accessible-description: root.data.activity;
-            activate => { root.sync-now(); }
+        SyncButton {
+            x: settings.x - self.width; y: (parent.height - self.height) / 2;
+            width: min(155px, settings.x - root.inset - (root.width >= 295px ? 95px : 70px));
+            tray: true; status: root.data.activity; description: root.data.warning;
+            busy: root.data.busy;
+            sync-now => { root.sync-now(); }
+            details(keyboard) => { root.sync-details(); }
         }
     }
     dates := TraySwitch {
@@ -290,22 +287,35 @@ export component QuickPanel inherits Window {
         labels: [Strings.today, Strings.rolling-days("7"), Strings.rolling-days("30"), Strings.all]; selected: root.data.period;
         choose(i) => { root.select-range(i); }
     }
+    out property <int> pinned: -1;
+    private property <bool> issue: root.data.stale || root.data.warning != "";
+    if root.issue : PressTarget {
+        x: root.inset; width: parent.width - 2 * root.inset;
+        y: dates.y + dates.height + 5px; height: 32px;
+        background: Appearance.warning.with-alpha(0.08);
+        accessible-label: root.data.stale ? Strings.retry-read : root.data.warning + " · " + Strings.sync-details;
+        activate => { if root.data.stale { root.retry-report(); } else { root.sync-details(); } }
+        Label {
+            x: 6px; width: parent.width - 12px; font-size: 11px; color: Appearance.warning;
+            wrap: word-wrap;
+            text: (root.data.stale ? Strings.read-stale + " · " + Strings.retry : root.data.warning) + "  ›";
+        }
+    }
     metrics := UsageCards {
         x: root.inset; width: parent.width - 2 * self.x;
-        y: dates.y + dates.height + root.gap;
-        height: root.tight ? 133px : 153px;
-        tray: true; tight: root.tight; hide-trend: root.height < 350px;
+        y: dates.y + dates.height + root.gap + (root.issue ? 35px : 0px);
+        // Preserve space for a compact plot on small work areas.
+        property <length> room: commands.y - self.y;
+        height: self.room < 213px ? min(156px, self.room - 2px) : clamp(self.room - 76px, 138px, 156px);
+        tray: true;
         data: root.data.summary; metric: root.data.metric;
         select-metric(metric) => { root.select-metric(metric); }
     }
-    if root.height >= 350px : TrayTrend {
+    if commands.y - metrics.y - metrics.height >= 68px : TrayTrend {
         x: root.inset; width: parent.width - 2 * self.x;
         y: metrics.y + metrics.height + root.gap; height: commands.y - self.y - (root.tight ? 4px : 8px);
         data: root.data;
-        period-name: dates.labels[root.data.period];
-        header-shows-cause: root.data.hint.action == ReportAction.sources && !root.data.hint.warning
-            && header-sync.caption-fits && header-sync.text == root.data.hint.title;
-        select-metric(metric) => { root.select-metric(metric); }
+        pinned <=> root.pinned;
     }
     commands := HorizontalLayout {
         x: root.inset - 5px; width: parent.width - 2 * self.x;

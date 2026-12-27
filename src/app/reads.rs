@@ -14,6 +14,7 @@ use crate::store::analysis::Selection;
 enum Slot {
     Report(ReportTarget),
     Coverage,
+    Ranking,
     Analysis,
     UsagePage,
     UsageSummary,
@@ -24,6 +25,7 @@ enum ReadTarget {
     Labels(Slot, ReportVersion, Visible),
     Report(ReportTarget),
     Coverage,
+    Ranking(Option<u32>, ReportVersion),
     Analysis(crate::domain::ReportVersion, Selection),
     UsagePage(UsageOptions, UsagePosition),
     UsageSummary(UsageOptions, ReportVersion),
@@ -36,6 +38,7 @@ impl ReadTarget {
             Self::Labels(slot, ..) => *slot,
             Self::Report(target) => Slot::Report(*target),
             Self::Coverage => Slot::Coverage,
+            Self::Ranking(..) => Slot::Ranking,
             Self::Analysis(..) => Slot::Analysis,
             Self::UsagePage(..) => Slot::UsagePage,
             Self::UsageSummary(..) => Slot::UsageSummary,
@@ -71,6 +74,7 @@ impl ReadRequest {
             ReadTarget::Refresh => ("refresh", None),
             ReadTarget::Labels(..) => ("labels", None),
             ReadTarget::Coverage => ("coverage", None),
+            ReadTarget::Ranking(..) => ("ranking", None),
             ReadTarget::Analysis(_, s) if s.review => ("review", None),
             ReadTarget::Analysis(_, s) if s.session.is_some() => ("session_events", None),
             ReadTarget::Analysis(_, s) if s.dimension == Dimension::Directory => {
@@ -91,6 +95,12 @@ impl ReadRequest {
     ) -> rusqlite::Result<Option<Update>> {
         let request_id = self.id;
         Ok(match &self.target {
+            ReadTarget::Ranking(hour, expected) => reader
+                .ranking(&self.query, *hour, review_luna, should_yield)?
+                .map(|(version, report)| Update::Ranking {
+                    request_id,
+                    report: (version == *expected).then(|| Box::new(report)),
+                }),
             ReadTarget::Analysis(version, _) if version.review_luna != review_luna => {
                 Some(Update::Analysis {
                     request_id,
@@ -170,6 +180,10 @@ impl ReadRequest {
             },
             ReadTarget::Labels(..) => unreachable!(),
             ReadTarget::Refresh | ReadTarget::Report(_) => Update::ReportError { request_id },
+            ReadTarget::Ranking(..) => Update::Ranking {
+                request_id,
+                report: None,
+            },
             ReadTarget::Coverage => Update::Coverage {
                 request_id,
                 coverage: None,
@@ -232,6 +246,7 @@ impl ReadQueue {
             self.cancel(Slot::UsageSummary);
         }
         if matches!(request.target, ReadTarget::Report(ReportTarget::Main)) {
+            self.cancel(Slot::Ranking);
             self.cancel(Slot::UsagePage);
             self.cancel(Slot::Analysis);
         }
@@ -323,6 +338,20 @@ impl ReadQueue {
 }
 
 impl Backend {
+    pub fn request_ranking(
+        &self,
+        id: u64,
+        query: Query,
+        hour: Option<u32>,
+        version: ReportVersion,
+    ) {
+        self.request_read(ReadTarget::Ranking(hour, version), id, query);
+    }
+
+    pub fn cancel_ranking(&self) {
+        self.reports.lock().unwrap().cancel(Slot::Ranking);
+    }
+
     pub fn refresh_main(&self, request_id: u64, query: Query) {
         self.request_read(ReadTarget::Refresh, request_id, query);
     }
@@ -436,6 +465,7 @@ impl Backend {
         let mut queue = self.reports.lock().unwrap();
         queue.cancel(Slot::Report(target));
         if target == ReportTarget::Main {
+            queue.cancel(Slot::Ranking);
             queue.cancel(Slot::UsagePage);
             queue.cancel(Slot::UsageSummary);
             queue.cancel(Slot::Coverage);
@@ -593,6 +623,78 @@ mod tests {
 
     fn request(id: u64, target: ReadTarget) -> ReadRequest {
         ReadRequest::new(target, id, Query::default())
+    }
+
+    #[test]
+    fn pinned_rank_matches_the_local_hour_and_rejects_an_obsolete_snapshot() {
+        use chrono::{Local, TimeZone};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_NAME);
+        let mut store = Store::open(&path).unwrap();
+        let ten = Local
+            .with_ymd_and_hms(2026, 12, 19, 10, 1, 0)
+            .single()
+            .unwrap();
+        let sample = |key: &str, model: &str, offset, total| {
+            let mut record = event(Source::Codex, key, total);
+            record.timestamp = ten.timestamp() + offset;
+            record.model = Some(model.to_owned());
+            record
+        };
+        let rows = [
+            sample("a", "first", 0, 2),
+            sample("b", "second", 20, 7),
+            sample("c", "first", 1800, 3),
+            sample("d", "first", 3600, 19),
+            sample("e", "second", 86400, 41),
+        ];
+        store
+            .apply_batch("fixture", &Cursor::default(), &rows)
+            .unwrap();
+        let reader = ReportReader::open(&path).unwrap();
+        let day = Some(ten.date_naive());
+        let query = Query {
+            start: day,
+            end: day,
+            source: Some(Source::Codex.id().into()),
+            ..Default::default()
+        };
+        let overview = ReadRequest::new(ReadTarget::Report(ReportTarget::Main), 1, query.clone());
+        let Some(Update::Report {
+            version, report, ..
+        }) = overview.execute(&reader, false, || false).unwrap()
+        else {
+            panic!("missing report")
+        };
+        assert_eq!(report.totals.total, Some(31));
+        let rank = |hour, query| {
+            let read = ReadRequest::new(ReadTarget::Ranking(hour, version), 2, query);
+            let Some(Update::Ranking {
+                request_id: 2,
+                report,
+            }) = read.execute(&reader, false, || false).unwrap()
+            else {
+                panic!("missing ranking")
+            };
+            report
+        };
+        let subset = rank(Some(10), query.clone()).unwrap();
+        assert_eq!(subset.totals.total, Some(12));
+        assert_eq!(subset.models.len(), 2);
+        assert_eq!(subset.sources[0].totals.records, 3);
+        assert_eq!(
+            rank(None, query.clone()).unwrap().totals.total,
+            report.totals.total
+        );
+        let filtered = Query {
+            model: Some("first".into()),
+            ..query.clone()
+        };
+        assert_eq!(rank(Some(10), filtered).unwrap().totals.total, Some(5));
+        store
+            .apply_batch("more", &Cursor::default(), &[sample("f", "first", 60, 100)])
+            .unwrap();
+        assert!(rank(Some(10), query).is_none());
     }
 
     #[test]

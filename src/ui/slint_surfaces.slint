@@ -1,3 +1,5 @@
+import { ComboBox } from "std-widgets.slint";
+import { DropdownGlyph } from "slint_icons.slint";
 import { Strings } from "strings.slint";
 import { Readout, Appearance, DesktopStyle, Label, Panel, Region, SurfaceColors, CloseIcon } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
@@ -256,4 +258,58 @@ export component TableHeading inherits Region {
 export component Rule inherits Rectangle {
     background: DesktopStyle.line;
     height: 1px;
+}
+
+
+// Keep the standard combo's popup, keyboard navigation and accessible actions.
+export component FilterBox inherits Rectangle {
+    in property <[string]> model;
+    in property <string> label;
+    in-out property <int> current-index <=> picker.current-index;
+    in property <string> display;
+    in property <brush> backdrop: Appearance.canvas;
+    in property <bool> outlined;
+    private property <bool> keyboard-focus;
+    callback selected();
+    forward-focus: picker;
+    horizontal-stretch: 1;
+    // Tab is released on the new focus target. Keep the native picker in
+    // charge of navigation and don't mistake mouse focus for a selection.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-released(event) => {
+            if root.outlined && (event.text == Key.Tab || event.text == Key.Backtab) {
+                root.keyboard-focus = true;
+            }
+            reject
+        }
+        picker := ComboBox {
+            width: 100%; height: 100%;
+            model: root.model; accessible-label: root.label;
+            changed has-focus => { if !self.has-focus { root.keyboard-focus = false; } }
+            selected(_) => { root.selected(); }
+        }
+    }
+    Rectangle {
+        background: root.backdrop;
+        Rectangle {
+            border-radius: 9px;
+            border-width: root.outlined || picker.has-focus || Appearance.high-contrast ? 1px : 0px;
+            border-color: Appearance.accent;
+            background: SurfaceColors.plate;
+            Label {
+                x: 12px; width: parent.width - 42px; text: root.display == "" ? picker.current-value : root.display;
+                font-size: 13px; accessible-role: none;
+            }
+            DropdownGlyph {
+                x: parent.width - 23px; y: parent.height / 2 - 3px;
+                stroke: Appearance.muted;
+            }
+        }
+    }
+    if root.outlined && root.keyboard-focus && picker.has-focus : Rectangle {
+        x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px;
+        border-radius: 12px; border-width: 1px; border-color: Appearance.accent;
+    }
 }
