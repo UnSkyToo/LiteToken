@@ -294,3 +294,102 @@ fn ambiguous_or_skipped_cutoffs_hide_both_windows() {
         }
     }
 }
+
+#[test]
+fn exclusive_seconds_match_raw_and_hourly_membership_for_both_periods() {
+    let base = "2026-12-22T14:27:33".parse::<NaiveDateTime>().unwrap();
+    let t = base.and_utc().timestamp();
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut events = [
+        event("previous-before", t - 86401, 100, Some(0)),
+        event("previous-same", t - 86400, 100, Some(0)),
+        event("current-before", t - 1, 100, Some(0)),
+        event("current-same", t, 100, None),
+        event("current-next", t + 1, 100, Some(0)),
+    ];
+    events[3].tokens.cache_read = Some(100);
+    store
+        .apply_batch("seconds", &Cursor::default(), &events)
+        .unwrap();
+    for rolled in [false, true] {
+        if rolled {
+            store.refresh_rollups().unwrap();
+        }
+        for (millis, extra) in [(0, 0), (1, 1), (500, 1), (999, 1)] {
+            let now = base + chrono::Duration::milliseconds(millis);
+            let pair = report(&store, &query(now, 1), now, false)
+                .comparison
+                .unwrap();
+            assert_eq!(pair.status, Ready);
+            for (p, days) in [(&pair.current, 0), (&pair.previous, 1)] {
+                assert_eq!(p.end, now - Days::new(days));
+                assert_eq!(
+                    p.exclusive_end,
+                    Some(base - Days::new(days) + chrono::Duration::seconds(extra))
+                );
+                assert_eq!(p.totals.records, 1 + extra as u64);
+                assert_eq!(p.totals.cache_sample.input, 100 * (1 + extra as u128));
+                assert_eq!(p.totals.estimated_usd, Some(0));
+            }
+            assert_eq!(pair.current.totals.cache_sample.read, 100 * extra as u128);
+            assert_eq!(pair.current.totals.unestimated_records, extra as u64);
+            assert_eq!(pair.previous.totals.unestimated_records, 0);
+        }
+    }
+}
+
+#[test]
+fn exclusive_seconds_use_the_query_zone_at_year_end_and_for_a_full_day() {
+    let tz = FixedOffset::east_opt(5 * 3600 + 45 * 60).unwrap();
+    let now = "2026-12-31T23:59:59.500".parse::<NaiveDateTime>().unwrap();
+    let q = query(now, 1);
+    for at in [now, now + Days::new(1)] {
+        let pair = Windows::finish(Windows::new(&q, &tz, at), &tz);
+        let midnight = "2027-01-01T00:00:00".parse::<NaiveDateTime>().unwrap();
+        assert_eq!(pair.current.exclusive_end, Some(midnight));
+        assert_eq!(pair.previous.exclusive_end, Some(midnight - Days::new(1)));
+    }
+}
+
+#[test]
+fn fractional_second_crossing_the_spring_gap_uses_the_actual_next_second() {
+    // At 01:00 UTC the local clock advances from 01:59:59 to 03:00:00.
+    #[derive(Clone)]
+    struct Spring(NaiveDateTime);
+    impl TimeZone for Spring {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            unreachable!()
+        }
+        fn offset_from_local_date(&self, _: &NaiveDate) -> LocalResult<FixedOffset> {
+            unreachable!()
+        }
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+            unreachable!()
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            FixedOffset::east_opt(if *utc < self.0 { 3600 } else { 7200 }).unwrap()
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            let hour = chrono::Duration::hours(1);
+            if *local < self.0 + hour {
+                LocalResult::Single(FixedOffset::east_opt(3600).unwrap())
+            } else if *local < self.0 + hour * 2 {
+                LocalResult::None
+            } else {
+                LocalResult::Single(FixedOffset::east_opt(7200).unwrap())
+            }
+        }
+    }
+    let tz = Spring("2026-03-29T01:00:00".parse().unwrap());
+    let now = "2026-03-29T01:59:59.500".parse().unwrap();
+    let pair = Windows::finish(Windows::new(&query(now, 1), &tz, now), &tz);
+    assert_eq!(
+        pair.current.exclusive_end,
+        Some("2026-03-29T03:00:00".parse().unwrap())
+    );
+    assert_eq!(
+        pair.previous.exclusive_end,
+        Some("2026-03-28T02:00:00".parse().unwrap())
+    );
+}

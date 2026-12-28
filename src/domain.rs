@@ -334,7 +334,10 @@ pub struct PeriodComparison {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ComparisonPeriod {
     pub start: NaiveDateTime,
+    /// Requested wall time, retained for the calendar caption.
     pub end: NaiveDateTime,
+    /// First excluded event second in the query's local time zone.
+    pub exclusive_end: Option<NaiveDateTime>,
     pub totals: Totals,
     pub models: Vec<Breakdown>,
     pub sources: Vec<Breakdown>,

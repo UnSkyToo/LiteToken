@@ -12,8 +12,14 @@ use litetoken::i18n::t;
 use std::collections::BTreeMap;
 
 fn bounds(p: &ComparisonPeriod) -> String {
+    use chrono::DurationRound;
     let start = p.start.format("%Y-%m-%d %H:%M");
-    let end = p.end.format("%Y-%m-%d %H:%M:%S");
+    let cutoff = p.exclusive_end.unwrap_or_else(|| {
+        p.end
+            .duration_round_up(chrono::Duration::seconds(1))
+            .unwrap_or(p.end)
+    });
+    let end = cutoff.format("%Y-%m-%d %H:%M:%S");
     format!("{start}  –  {end}")
 }
 
@@ -292,6 +298,11 @@ fn metric_view(
         card_baseline: card_value(metric, old.filter(|_| show && b.records > 0)).into(),
         ..Default::default()
     };
+    // Without a pair the card is the only place displaying report cost.
+    // For real periods the footer already describes each side separately.
+    if !show && metric == Metric::Cost && shown.unestimated_records > 0 {
+        result.card_unestimated = format_count(Some(shown.unestimated_records)).into();
+    }
     if show && metric == Metric::Cost {
         let missing = |period: &str, totals: &Totals| {
             if totals.unestimated_records == 0 {
@@ -567,6 +578,86 @@ mod tests {
         p.end = day(2027, 1, 8).and_hms_opt(0, 0, 0).unwrap();
         assert_eq!(period_caption(&p, false), "01/01–01/07");
         assert!(bounds(&p).contains("2027-01-08 00:00"));
+    }
+
+    #[test]
+    fn whole_second_bounds_keep_the_requested_dates_in_the_caption() {
+        let mut p = ComparisonPeriod {
+            start: "2026-12-31T00:00:00".parse().unwrap(),
+            end: "2026-12-31T14:27:33".parse().unwrap(),
+            ..Default::default()
+        };
+        assert!(bounds(&p).ends_with("14:27:33"));
+        p.end += chrono::Duration::milliseconds(500);
+        assert!(bounds(&p).ends_with("14:27:34"));
+        p.end = "2026-12-31T23:59:59.500".parse().unwrap();
+        assert!(bounds(&p).ends_with("2027-01-01 00:00:00"));
+        assert_eq!(period_caption(&p, true), "2026/12/31");
+        p.end = "2026-03-29T01:59:59.500".parse().unwrap();
+        p.start = p.end.date().and_time(chrono::NaiveTime::MIN);
+        p.exclusive_end = Some("2026-03-29T03:00:00".parse().unwrap());
+        assert!(bounds(&p).ends_with("03:00:00"));
+    }
+
+    #[test]
+    fn fallback_card_and_period_footer_use_disjoint_cost_scopes() {
+        use litetoken::i18n::Language;
+        for language in [Language::SimplifiedChinese, Language::English] {
+            language.activate();
+            for status in [
+                ComparisonStatus::NotApplicable,
+                ComparisonStatus::AmbiguousTime,
+            ] {
+                let pair = PeriodComparison {
+                    status,
+                    ..Default::default()
+                };
+                for (amount, misses, expected) in [
+                    (0, 1, "1"),
+                    (0, 0, ""),
+                    (3 * crate::pricing::UNITS_PER_USD, 2, "2"),
+                ] {
+                    let shown = Totals {
+                        records: 5,
+                        recorded_cost_records: 5 - misses,
+                        unestimated_records: misses,
+                        estimated_usd: Some(amount),
+                        ..Default::default()
+                    };
+                    let result = metric_view(&pair, Metric::Cost, &problem(status), &shown);
+                    assert_eq!(result.card_value, crate::pricing::usd(Some(amount)));
+                    assert_eq!(result.card_unestimated, expected);
+                    assert_eq!(result.reason, problem(status));
+                    assert!(result.coverage.is_empty());
+                    assert!(
+                        metric_view(&pair, Metric::Tokens, &problem(status), &shown)
+                            .card_unestimated
+                            .is_empty()
+                    );
+                }
+            }
+            let period = |count| ComparisonPeriod {
+                totals: Totals {
+                    records: 5,
+                    estimated_usd: Some(0),
+                    unestimated_records: count,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let pair = PeriodComparison {
+                current: period(1),
+                previous: period(2),
+                status: ComparisonStatus::Ready,
+            };
+            let shown = period(4);
+            let result = metric_view(&pair, Metric::Cost, "", &shown.totals);
+            assert!(result.card_unestimated.is_empty());
+            assert!(result.coverage.contains(&t::unestimated_count("1")));
+            assert!(result.coverage.contains(&t::unestimated_count("2")));
+            assert!(!result.coverage.contains(&t::unestimated_count("4")));
+        }
+        Language::SimplifiedChinese.activate();
     }
 
     #[test]

@@ -12,7 +12,7 @@ export struct ChangeItem {
 
 export struct ChangeMetric {
     summary: string, value: string, baseline: string, reason: string, coverage: string,
-    card-value: string, card-baseline: string, relative: string, net: string,
+    card-value: string, card-baseline: string, card-unestimated: string, relative: string, net: string,
     inputs: string, previous-input: string, current-input: string, model-note: string, source-note: string,
     models: [ChangeItem], sources: [ChangeItem],
 }
@@ -133,15 +133,24 @@ export component ComparisonPanel inherits VerticalLayout {
     spacing: DesktopStyle.gutter;
 
     TableHeading {
-        HorizontalLayout {
+        full-title := Caption {
+            visible: false; font-weight: 600;
+            text: root.rate ? Strings.rate-change : Appearance.english ? Strings.drivers
+                : root.unit + (root.selected == Metric.tokens ? " " : "") + Strings.drivers;
+        }
+        header := HorizontalLayout {
             padding-left: 12px; padding-right: 38px; spacing: 8px;
             Caption {
-                text: root.compact ? (root.rate ? Strings.hit-rate : root.unit)
-                    : root.rate ? Strings.rate-change : Appearance.english ? Strings.drivers
-                    : root.unit + (root.selected == Metric.tokens ? " " : "") + Strings.drivers;
+                // Preserve the data columns and the two selectors. Only the
+                // heading changes when its translated text would be elided.
+                private property <length> room: root.width - header.padding-left - header.padding-right
+                    - 6 * header.spacing - selectors.width - root.bar-width - 3 * root.column-width;
+                text: root.compact || full-title.preferred-width + 2px > self.room
+                    ? (root.rate ? Strings.hit-rate : root.unit) : full-title.text;
+                accessible-role: text; accessible-label: full-title.text;
                 font-weight: 600; color: Appearance.ink;
             }
-            SegmentGroup {
+            selectors := SegmentGroup {
                 width: root.compact ? 90px : 104px; height: 30px; cross-axis-self-alignment: center;
                 background: DesktopStyle.inset;
                 Choice { text: Strings.model; selected: root.by-model; chosen => { root.by-model = true; } }

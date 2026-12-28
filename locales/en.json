@@ -333,7 +333,7 @@
     "line_items": "Item",
     "list_separator": ", ",
     "load_failed_for": "Can’t load {0}",
-    "local_cutoff": "Local system time, start included and end excluded. The previous period shifts back by the same number of calendar days. If today is included, both periods end at the same local time on their last day.",
+    "local_cutoff": "Local system time. The start is included. The end is the first whole second excluded. The previous period shifts back by the same number of calendar days. Ranges ending today align at the same local time.",
     "local_database": "Usage database",
     "low": "Lo",
     "model": "Model",

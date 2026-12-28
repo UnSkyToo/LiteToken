@@ -47,9 +47,11 @@ component AnalysisCard inherits Rectangle {
         : root.comparison.baseline != "" ? root.comparison.baseline : "—";
     private property <string> difference: !root.comparing ? "" : root.pending ? Strings.updating :
         !root.show-baseline ? "" : root.comparison.relative;
+    private property <string> unestimated: root.comparing ? root.comparison.card-unestimated : "";
     private property <string> description: root.comparing && root.show-baseline
         ? Strings.comparison-readout(root.caption, root.comparison.value, root.comparison.baseline, root.difference)
-        : Readout.join(Readout.join(root.caption, root.now), root.comparing ? "" : root.note);
+        : Readout.join(Readout.join(root.caption, root.now), !root.comparing ? root.note
+            : root.unestimated == "" ? "" : Strings.unestimated-count(root.unestimated));
     private property <bool> target-hovered;
     private property <bool> target-focused;
     private property <bool> inspect: root.hover-note != "" &&
@@ -104,7 +106,8 @@ component AnalysisCard inherits Rectangle {
     Caption {
         x: root.pad; y: root.compact && root.comparing ? 46px : 57px; height: 18px;
         width: root.compact || !root.comparing ? root.width - 2 * root.pad : change.x - root.pad - 4px;
-        text: root.comparing ? (root.show-baseline && root.old != "—" ? Strings.previous + " " + root.old : "")
+        text: root.unestimated != "" ? Strings.unestimated-short(root.unestimated)
+            : root.comparing ? (root.show-baseline && root.old != "—" ? Strings.previous + " " + root.old : "")
             : root.inspect ? root.hover-note : root.note;
         color: Appearance.muted;
         font-size: root.compact ? 11px : 12px;

@@ -950,6 +950,158 @@ fn english_comparison_keeps_the_period_order_and_the_largest_change_visible() {
 }
 
 #[test]
+fn comparison_card_keeps_report_price_explanation_without_periods() {
+    use crate::domain::{ComparisonStatus, PeriodComparison, Report};
+    use crate::ui::comparison::report_view;
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let mut main = Main::new();
+    main.range = Range::All;
+    for (language, tag) in [
+        (Language::SimplifiedChinese, "zh"),
+        (Language::English, "en"),
+    ] {
+        language.activate();
+        ui.global::<Appearance>()
+            .set_english(language == Language::English);
+        for (status, scope) in [
+            (ComparisonStatus::NotApplicable, "all"),
+            (ComparisonStatus::AmbiguousTime, "clock"),
+        ] {
+            let totals = Totals {
+                records: 5,
+                recorded_cost_records: 4,
+                unestimated_records: 1,
+                estimated_usd: Some(0),
+                total: Some(500),
+                cache_sample: crate::domain::CacheSample {
+                    records: 5,
+                    read: 100,
+                    input: 500,
+                },
+                ..Default::default()
+            };
+            let mut data = ui.get_data();
+            data.period = 3;
+            data.metric = Metric::Cost;
+            data.activity = t::checked_time("14:27").into();
+            data.range_caption = "2026-12-21 – 2026-12-22".into();
+            data.summary = usage_summary(Some(&totals));
+            main.apply_report(
+                Query::default(),
+                Box::new(Report {
+                    totals,
+                    comparison: Some(Box::new(PeriodComparison {
+                        status,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+                Default::default(),
+            );
+            data.comparison =
+                report_view(&main, &SyncStatus::Finished(Default::default()), |_| None);
+            assert_eq!(data.comparison.cost.card_unestimated, "1");
+            assert!(data.comparison.cost.coverage.is_empty());
+            ui.set_data(data.clone());
+            w.set_size(PhysicalSize::new(1000, 600));
+            w.take_snapshot().unwrap();
+            press(w, 130., 580.);
+            assert!(ui.get_comparison_open());
+            w.dispatch_event(WindowEvent::PointerExited);
+            for (width, height) in [(1000, 600), (680, 520)] {
+                w.set_size(PhysicalSize::new(width, height));
+                capture_window(w, &format!("price-{scope}-{tag}-{width}"));
+                let with = w.take_snapshot().unwrap();
+                let mut clean = data.clone();
+                clean.comparison.cost.card_unestimated = Default::default();
+                ui.set_data(clean);
+                let without = w.take_snapshot().unwrap();
+                // Only the cost card's previously empty subtitle changes.
+                let stride = width as usize;
+                let y = 139 * stride..174 * stride;
+                assert!(with.as_slice()[y.clone()] != without.as_slice()[y]);
+                assert!(with.as_slice()[180 * stride..] == without.as_slice()[180 * stride..]);
+                ui.set_data(data.clone());
+            }
+            escape(w);
+        }
+    }
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
+fn comparison_titles_fit_between_the_short_and_full_widths() {
+    // Compare the glyphs up to the gap before the selectors. Every width
+    // must render one of the two complete labels, never a clipped prefix.
+    fn title(w: &slint::Window) -> Vec<u32> {
+        let frame = w.take_snapshot().unwrap();
+        let mut result = Vec::new();
+        for x in 28..164 {
+            let column = (194..216).fold(0u32, |bits, y| {
+                let pixel = frame.as_slice()[y * frame.width() as usize + x];
+                (bits << 1) | u32::from(pixel.r < 160)
+            });
+            result.push(column);
+            if result.ends_with(&[0; 8]) {
+                break;
+            }
+        }
+        result
+    }
+    let ui = app(1000, 600);
+    let w = ui.window();
+    for (language, tag) in [
+        (Language::English, "en"),
+        (Language::SimplifiedChinese, "zh"),
+    ] {
+        language.activate();
+        ui.global::<Appearance>()
+            .set_english(language == Language::English);
+        let (main, _, partial) = comparison_sample();
+        for (metric, kind) in [
+            (Metric::Cache, "rate"),
+            (Metric::Cost, "cost"),
+            (Metric::Records, "records"),
+            (Metric::Tokens, "tokens"),
+        ] {
+            let mut data = ui.get_data();
+            data.metric = metric;
+            data.activity = t::checked_time("14:32").into();
+            data.summary = usage_summary(main.displayed_report().map(|r| &r.totals));
+            data.range_caption = "2026-12-17 – 2026-12-23".into();
+            data.comparison = partial.clone();
+            ui.set_data(data);
+            w.set_size(PhysicalSize::new(1000, 600));
+            w.take_snapshot().unwrap();
+            press(w, 130., 580.);
+            assert!(ui.get_comparison_open());
+            w.dispatch_event(WindowEvent::PointerExited);
+            let wide = title(w);
+            capture_window(w, &format!("title-{tag}-{kind}-1000"));
+            w.set_size(PhysicalSize::new(680, 520));
+            let narrow = title(w);
+            capture_window(w, &format!("title-{tag}-{kind}-680"));
+            assert!(wide.len() > narrow.len(), "{tag} {kind}");
+            for width in [820, 840, 842, 850, 860, 880, 900, 920, 940] {
+                w.set_size(PhysicalSize::new(width, 520));
+                let actual = title(w);
+                capture_window(w, &format!("title-{tag}-{kind}-{width}"));
+                assert!(
+                    actual == wide || actual == narrow,
+                    "{tag} {kind} {width}, glyph widths = {} / {} / {}",
+                    narrow.len(),
+                    actual.len(),
+                    wide.len()
+                );
+            }
+            escape(w);
+        }
+    }
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
 fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
     use slint::Model;
     let (_, ok, partial) = comparison_sample();

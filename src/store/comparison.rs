@@ -1,5 +1,5 @@
 //! Both periods share the overview's filtered event stream.
-use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 
 use crate::domain::{ComparisonPeriod, ComparisonStatus, GroupBy, PeriodComparison, Query, Totals};
 use crate::reporting::ReportBuilder;
@@ -44,7 +44,7 @@ impl Window {
         })
     }
 
-    fn finish(self) -> (ComparisonPeriod, bool) {
+    fn finish(self, tz: &impl TimeZone) -> (ComparisonPeriod, bool) {
         let report = self.usage.finish(GroupBy::Day, Vec::new(), Vec::new());
         let days = (self.end.date() - self.start.date()).num_days()
             + i64::from(self.end.time() != NaiveTime::MIN);
@@ -53,6 +53,12 @@ impl Window {
             ComparisonPeriod {
                 start: self.start,
                 end: self.end,
+                // Convert the actual comparison boundary back through the
+                // same zone. Advancing a wall clock can land in a DST gap.
+                exclusive_end: tz
+                    .timestamp_opt(self.until, 0)
+                    .single()
+                    .and_then(|t| t.naive_utc().checked_add_offset(t.offset().fix())),
                 totals: report.totals,
                 models: report.models,
                 sources: report.sources,
@@ -141,8 +147,8 @@ impl Windows {
                 };
             }
         }
-        let (previous, missing_previous) = pair.previous.finish();
-        let (current, missing_current) = pair.current.finish();
+        let (previous, missing_previous) = pair.previous.finish(tz);
+        let (current, missing_current) = pair.current.finish(tz);
         let status = if previous.totals.records == 0 {
             NoPrevious
         } else if current.totals.records == 0 {
