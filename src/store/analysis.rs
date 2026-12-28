@@ -6,8 +6,7 @@ use rusqlite::{Connection, ToSql};
 
 use super::{ReportReader, read};
 use crate::domain::{
-    PriceBasis, Query, ReportVersion, Source, Totals, UsageCursor, UsageDetail, UsageSession,
-    fingerprint,
+    Query, ReportVersion, Source, Totals, UsageCursor, UsageDetail, UsageSession, fingerprint,
 };
 use crate::pricing::PagePricing;
 use crate::reporting::{event_totals, merge_totals};
@@ -827,12 +826,7 @@ impl Scan<'_> {
             let model = row.get_ref(2)?.as_str_or_null()?;
             let (tokens, reported_read) = read::event_tokens(row, source)?;
             let price = pricing.price(source, model, tokens, read::recorded_cost(row)?);
-            let mut totals = event_totals(
-                tokens,
-                reported_read,
-                price.amount,
-                price.basis == PriceBasis::Recorded,
-            );
+            let totals = event_totals(tokens, reported_read, &price);
             let method = Inference::from_code(row.get(11)?);
             if let Some(source) = method {
                 merge_totals(&mut result.inferred, &totals);
@@ -855,9 +849,6 @@ impl Scan<'_> {
                 let index = result.group_count;
                 result.group_count += 1;
                 if index / PAGE_SIZE == selection.page {
-                    if !reported_read {
-                        totals.cache_read = None;
-                    }
                     if let Some(method) = method {
                         result.inferred_events.insert(result.events.len(), method);
                     }

@@ -113,6 +113,8 @@ pub(super) struct CodexState {
     missing_thread: bool,
     ambiguous_fork: bool,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_model: Option<String>,
     cumulative: Option<Tokens>,
     modern: Option<RecentResponse>,
     snapshot: Option<SnapshotCounters>,
@@ -182,6 +184,11 @@ struct SnapshotInfo<'a> {
 #[derive(Deserialize)]
 struct ModelSettings {
     model: Option<String>,
+}
+
+fn provider_default(payload: &LogPayload<'_>) -> Option<&'static str> {
+    let provider: &str = serde_json::from_str(payload.model_provider?.get()).ok()?;
+    crate::pricing::provider_default(provider)
 }
 
 #[derive(Deserialize)]
@@ -297,6 +304,7 @@ impl Parser {
                 state.needs_baseline = state.cumulative.is_none()
                     && (history_end.is_some_and(|end| end > 0)
                         || state.inherited_before.is_some_and(|end| end > 0));
+                state.fallback_model = provider_default(&payload).map(str::to_owned);
                 state.update_model(text(&payload.model));
                 let fork = state.fork();
                 let directory = thread.and_then(|thread| {
@@ -334,6 +342,9 @@ impl Parser {
                 if !state.is_inherited(row)
                     && text(&payload.thread_id).is_none_or(|id| state.thread.as_deref() == Some(id))
                 {
+                    if payload.model_provider.is_some() {
+                        state.fallback_model = provider_default(&payload).map(str::to_owned);
+                    }
                     state.update_model(text(&payload.model));
                 }
                 Ok(directory.map(|context| IngestRecord::CodexContext {
@@ -443,7 +454,7 @@ impl CodexState {
     }
 
     fn update_model(&mut self, model: Option<&str>) {
-        if let Some(model) = model {
+        if let Some(model) = model.filter(|name| !name.eq_ignore_ascii_case("unknown")) {
             self.model = Some(model.to_owned());
         }
     }
@@ -495,18 +506,24 @@ impl CodexState {
                 source: Source::Codex,
                 key,
                 timestamp: time.timestamp(),
-                model: text(&payload.model)
-                    .or_else(|| text(&row.model))
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        if self.thread.as_deref().is_some_and(|id| id != thread)
-                            || (self.is_inherited(row) && text(&payload.thread_id).is_none())
-                        {
-                            None
-                        } else {
-                            self.model.clone()
-                        }
-                    }),
+                model: {
+                    let local = self.thread.as_deref().is_none_or(|id| id == thread)
+                        && !(self.is_inherited(row) && text(&payload.thread_id).is_none());
+                    let name = text(&payload.model)
+                        .filter(|name| !name.eq_ignore_ascii_case("unknown"))
+                        .or_else(|| {
+                            text(&row.model).filter(|name| !name.eq_ignore_ascii_case("unknown"))
+                        })
+                        .or_else(|| local.then_some(self.model.as_deref()).flatten());
+                    let fallback = if payload.model_provider.is_some() {
+                        provider_default(payload)
+                    } else if self.thread.as_deref() == Some(thread) && !self.is_inherited(row) {
+                        self.fallback_model.as_deref()
+                    } else {
+                        None
+                    };
+                    crate::pricing::model_with_vendor(name, fallback)
+                },
                 tokens: usage,
                 recorded_cost: None,
                 revision: None,
@@ -647,7 +664,14 @@ impl CodexState {
             source: Source::Codex,
             key,
             timestamp: time.timestamp(),
-            model: self.model.clone(),
+            model: crate::pricing::model_with_vendor(
+                self.model.as_deref(),
+                if payload.model_provider.is_some() {
+                    provider_default(payload)
+                } else {
+                    self.fallback_model.as_deref()
+                },
+            ),
             tokens: usage,
             recorded_cost: None,
             revision: None,

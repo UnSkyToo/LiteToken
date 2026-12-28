@@ -6,8 +6,8 @@ use rusqlite::{Connection, OpenFlags, Row, ToSql};
 
 use super::{ReportReader, comparison::Windows, decode_count, details, rollups, schema};
 use crate::domain::{
-    PriceBasis, Query, Report, ReportVersion, Source, SourceCoverage, SourceCoverages, Tokens,
-    Totals, UsageOptions, UsagePage, UsagePosition, UsagePrice,
+    Query, Report, ReportVersion, Source, SourceCoverage, SourceCoverages, Tokens, Totals,
+    UsageOptions, UsagePage, UsagePosition, UsagePrice,
 };
 use crate::pricing::usage_price;
 use crate::reporting::{ReportBuilder, event_totals, merge_totals};
@@ -183,11 +183,10 @@ impl ReportReader {
     ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
         let snapshot = self.connection.unchecked_transaction()?;
         let version = snapshot_version(&snapshot, review_luna)?;
-        let mut builder = ReportBuilder::new(review_luna);
+        let mut builder = ReportBuilder::default();
         let usage = rollups::Read::Usage {
             review_luna,
             by_hour: hour.is_some(),
-            unpriced_only: false,
         };
         if !usage.visit(
             &snapshot,
@@ -253,7 +252,6 @@ pub(super) fn detail_summary_in_timezone(
     let usage = rollups::Read::Usage {
         review_luna,
         by_hour: options.local_hour.is_some(),
-        unpriced_only: options.unpriced_only,
     };
     if !usage.visit(
         &snapshot,
@@ -470,7 +468,7 @@ fn read_range(
     if (query.source.is_some() || query.model.is_some()) && should_yield() {
         return Ok(None);
     }
-    let mut result = ReportBuilder::new(codex_review_luna);
+    let mut result = ReportBuilder::default();
     let include = |date, timestamp, app: &str, model: &str, totals: &Totals, review| {
         if let Some(pair) = &mut windows {
             pair.add(date, timestamp, app, model, totals);
@@ -486,7 +484,6 @@ fn read_range(
     let usage = rollups::Read::Usage {
         review_luna: codex_review_luna,
         by_hour,
-        unpriced_only: false,
     };
     if !usage.visit(
         connection,
@@ -626,22 +623,12 @@ pub(super) fn event_usage(
     source: &str,
     model: Option<&str>,
     codex_review_luna: bool,
-) -> rusqlite::Result<(Totals, Tokens, UsagePrice)> {
-    let (mut tokens, reported_read) = event_tokens(row, source)?;
+) -> rusqlite::Result<(Totals, Option<u64>, UsagePrice)> {
+    let (tokens, reported_read) = event_tokens(row, source)?;
     let recorded = recorded_cost(row)?;
     let price = usage_price(source, model, tokens, recorded, codex_review_luna);
-    let totals = event_totals(
-        tokens,
-        reported_read,
-        price.amount,
-        price.basis == PriceBasis::Recorded,
-    );
-    // The aggregate and price use the source's arithmetic. Keep the event
-    // fields suitable for exporting the original observations separately.
-    if !reported_read {
-        tokens.cache_read = None;
-    }
-    Ok((totals, tokens, price))
+    let totals = event_totals(tokens, reported_read, &price);
+    Ok((totals, tokens.cache_write_extended, price))
 }
 
 fn available_names(

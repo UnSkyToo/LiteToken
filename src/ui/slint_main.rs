@@ -19,14 +19,14 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::app::{SettingsError, SyncStatus};
+use crate::app::SyncStatus;
 use crate::domain::{Source, Totals, app_label};
 use crate::pricing::{model_rates, rate_label, usd};
 
 use super::view::{
     FULL_RATE, TrendAxis, TrendBar, cache_hit_rate, date_text, empty_trend, format_count,
-    hour_label, join_parts, label_value, model_name, period_label, review_price_note, sample_count,
-    token_count, usage_summary,
+    hour_label, join_parts, label_value, model_name, period_label, sample_count, token_count,
+    usage_summary,
 };
 use super::win32::{
     WM_CLOSE_OVERVIEW, animations_enabled, dark, dpi, high_contrast, scale, set_title_theme,
@@ -172,9 +172,7 @@ fn hook_controls(window: &Overview) {
     });
     window.on_custom_range(|| dispatch(Action::CustomRange));
     window.on_select_range(|index| {
-        if let Some(&range) =
-            [Range::Today, Range::Week, Range::Month, Range::All].get(index as usize)
-        {
+        if let Some(&range) = Range::PRESETS.get(index as usize) {
             dispatch(Action::Range(range));
         }
     });
@@ -266,8 +264,7 @@ fn hook_controls(window: &Overview) {
     window.on_reload_usage_details(usage_details::reload);
     window.on_clear_usage_period(usage_details::clear_period);
     window.on_sort_usage(usage_details::set_sort);
-    window.on_filter_unpriced(usage_details::set_unpriced_only);
-    window.on_show_usage_summary(usage_details::show_summary);
+    window.on_retry_usage_summary(usage_details::retry_summary);
     window.on_open_record_fee(usage_details::show_record_fee);
     let weak = window.as_weak();
     window.window().on_close_requested(move || {
@@ -314,7 +311,7 @@ pub(super) fn show() -> Result<(), String> {
     });
     refresh_sync_feedback();
     if with_ui(|ui| std::mem::take(&mut ui.show_restore_once)) == Some(true) {
-        slint_dialogs::show_settings(SettingsPage::Storage);
+        slint_dialogs::show_settings(SettingsPage::Data);
     }
     if !attach_native_window(&window) {
         wait_for_native_window(window.as_weak(), 50);
@@ -435,34 +432,41 @@ pub(super) fn refresh_sync_details() {
             .and_then(|details| {
                 let text = sync_details::view(ui, details.tool_index)?;
                 let history = ui.backend.sync_history();
+                let recent = Source::ALL.map(|source| ui.backend.source_sync(source).1);
                 Some(SyncDetailsView {
                     open: true,
                     tool_index: details.tool_index as i32,
                     tool_status: list(
-                        Source::ALL
-                            .into_iter()
-                            .map(|source| {
-                                ui.backend
-                                    .source_sync(source)
-                                    .1
-                                    .as_ref()
-                                    .map_or(t::never_checked(), sync_details::check_status)
+                        recent
+                            .iter()
+                            .map(|row| {
+                                row.as_ref()
+                                    .map_or(t::source_unchecked(), sync_details::check_status)
+                                    .into()
+                            })
+                            .collect(),
+                    ),
+                    tool_success: list(
+                        recent
+                            .iter()
+                            .map(|row| {
+                                row.as_ref()
+                                    .map(sync_details::success_time)
+                                    .unwrap_or_default()
                                     .into()
                             })
                             .collect(),
                     ),
                     tool_warning: list(
-                        Source::ALL
-                            .into_iter()
-                            .map(|source| {
-                                ui.backend
-                                    .source_sync(source)
-                                    .1
-                                    .as_ref()
-                                    .is_some_and(sync_details::has_warning)
+                        recent
+                            .iter()
+                            .map(|row| {
+                                row.as_ref()
+                                    .is_some_and(|s| sync_details::has_warning(s) || !s.found)
                             })
                             .collect(),
                     ),
+                    recovery: text.recovery.into(),
                     scope: text.scope.into(),
                     status: text.status.into(),
                     warning: text.warning,
@@ -495,7 +499,7 @@ pub(super) fn refresh_usage_details() {
         return;
     };
     window.set_usage_details(view);
-    if window.get_storage_open() {
+    if window.get_data_settings_open() {
         refresh_data();
     }
 }
@@ -561,7 +565,7 @@ pub(super) fn refresh() {
     let changed = report_changed || old.metric != state.metric || old.calendar != state.calendar;
     window.set_data(state);
     window.set_usage_details(usage);
-    if window.get_storage_open() {
+    if window.get_data_settings_open() {
         refresh_data();
     }
     if changed && motion_enabled {
@@ -613,17 +617,10 @@ fn snapshot(
         main.model.as_deref(),
     );
     let mut state = OverviewData {
-        settings_failed: ui.settings_error.is_some(),
         config_error: matches!(ui.sync, SyncStatus::ConfigError),
         analysis: super::analysis::view(ui),
         comparison: super::comparison::view(ui),
-        period: match main.range {
-            Range::Today => 0,
-            Range::Week => 1,
-            Range::Month => 2,
-            Range::All => 3,
-            Range::Dates(..) => -1,
-        },
+        period: main.range.preset_index(),
         range_caption: date_text(main.picker_dates()).into(),
         source_index,
         model_index,
@@ -639,7 +636,7 @@ fn snapshot(
                 .map(|item| item.as_deref().map_or(t::all_models(), model_name).into())
                 .collect(),
         ),
-        status: sync_status::footer(&ui.sync, ui.settings_error, &main.surface, report).into(),
+        status: sync_status::footer(&ui.sync, &main.surface, report).into(),
         hint: sync_status::empty_report(
             &main.surface,
             report,
@@ -648,7 +645,7 @@ fn snapshot(
             main.range == Range::All,
         ),
         activity: sync_status::check_caption(&ui.sync).into(),
-        sync_warning: sync_status::warning(ui).into(),
+        sync_warning: sync_status::warning(ui, report).into(),
         sync_failed: matches!(ui.sync, SyncStatus::Failed),
         busy: ui.sync.busy(),
         stale: main.surface.failed() && report.is_some_and(|r| r.totals.records > 0),
@@ -717,18 +714,13 @@ fn snapshot(
         state.rank_failed = !state.rank_pending && pin.report.is_none();
     }
     fill_ranking(&mut state, main, rank_capacity);
-    state.fees = fee_view(
-        main,
-        &ui.sync,
-        ui.settings_error,
-        ui.backend.codex_review_luna(),
-    );
+    state.fees = fee_view(main, &ui.sync);
     (state, sources, models)
 }
 
 // Use the same raw counts as the overview. A partial or inconsistent
 // breakdown must not be drawn as a complete 100% bar.
-fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString, bool) {
+fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString) {
     let counts = [
         (t::fresh_input(), totals.fresh_input),
         (t::cache_read(), totals.cache_read),
@@ -757,8 +749,6 @@ fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString, bool)
         ""
     };
     let mut prefix = 0u64;
-    let mut rounded_sum = 0;
-    let mut tiny_share = false;
     let parts = counts
         .into_iter()
         .map(|(label, value)| {
@@ -772,9 +762,7 @@ fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString, bool)
                 && let Some(n) = value
             {
                 let tenths = (u128::from(n) * 1000 + u128::from(total) / 2) / u128::from(total);
-                rounded_sum += tenths;
                 part.share = if n > 0 && tenths == 0 {
-                    tiny_share = true;
                     "<0.1%".into()
                 } else {
                     format!("{}.{:01}%", tenths / 10, tenths % 10).into()
@@ -786,110 +774,49 @@ fn token_parts_view(totals: &Totals) -> (ModelRc<TokenPart>, SharedString, bool)
             part
         })
         .collect();
-    let show_rounding = note.is_empty() && (tiny_share || rounded_sum != 1000);
-    (list(parts), note.into(), show_rounding)
+    (list(parts), note.into())
 }
 
-fn fee_view(
-    main: &Main,
-    sync: &SyncStatus,
-    settings_error: Option<SettingsError>,
-    saved_luna: bool,
-) -> FeeView {
+fn fee_view(main: &Main, sync: &SyncStatus) -> FeeView {
     let Some(shown) = main.report.as_ref() else {
         return FeeView::default();
     };
     let report = &shown.data;
     let totals = &report.totals;
-    let cache = totals.cache_sample;
-    let count = totals.records;
-    let priced = totals.priced_records;
-    let unpriced = count.saturating_sub(priced);
-    let review_dates = report.fees.review_dates;
     let config_error = matches!(sync, SyncStatus::ConfigError);
     let stale = main.surface.failed();
     let error = if config_error {
         sync_status::settings_problem()
     } else if stale {
-        t::pricing_stale().to_owned()
-    } else if settings_error.is_some() {
-        t::save_error().to_owned()
+        t::read_stale().to_owned()
     } else {
         String::new()
     };
-    let review_range = |range: Option<(NaiveDate, NaiveDate)>| {
-        range.map_or_else(String::new, |(start, end)| {
-            date_text((Some(start), Some(end)))
-        })
-    };
-    let gaps: Vec<_> = report
-        .fees
-        .gaps
-        .iter()
-        .map(|gap| {
-            let unknown = if gap.model.is_empty() {
-                t::model_missing()
-            } else {
-                t::model_no_rate()
-            };
-            let reasons = [
-                (unknown, gap.reasons.unknown_model),
-                (t::tokens_missing(), gap.reasons.missing_counts),
-                (t::tokens_conflict(), gap.reasons.invalid_counts),
-                (t::rate_missing(), gap.reasons.missing_rate),
-            ];
-            let mut descriptions = vec![app_label(&gap.source).to_owned()];
-            for (label, count) in reasons {
-                if count != 0 {
-                    descriptions.push(t::reason_count(label, format_count(Some(count))));
-                }
-            }
-            FeeGapRow {
-                title: model_name(&gap.model).into(),
-                reason: descriptions.join(" · ").into(),
-                count: super::view::row_count(gap.reasons.count()).into(),
-            }
-        })
-        .collect();
-    let (parts, composition_note, show_rounding) = token_parts_view(totals);
+    let (parts, composition_note) = token_parts_view(totals);
+    let covered = report
+        .daily
+        .first()
+        .zip(report.daily.last())
+        .map(|(first, last)| (first.date, last.date));
+    let caption = |(start, end)| date_text((Some(start), Some(end)));
     FeeView {
         parts,
         composition_note,
-        show_rounding,
         token_value: super::view::analysis_tokens(totals.total).into(),
         available: true,
-        data_range: report
-            .daily
-            .first()
-            .zip(report.daily.last())
-            .map_or_else(String::new, |(start, end)| {
-                t::data_range(date_text((Some(start.date), Some(end.date))))
-            })
-            .into(),
-        coverage: if count == 0 {
-            "—".into()
-        } else {
-            format!("{:.1}%", priced as f64 * 100.0 / count as f64).into()
-        },
-        priced_fraction: if count == 0 {
-            0.0
-        } else {
-            (priced as f64 / count as f64).min(1.0) as f32
-        },
-        priced_note: t::priced_of(format_count(Some(priced)), format_count(Some(count))).into(),
-        cache_coverage: if totals.records > 0 && cache.records == totals.records {
-            super::view::row_count(cache.records)
-        } else {
-            t::valid_of(
-                format_count(Some(cache.records)),
-                format_count(Some(totals.records)),
-            )
-        }
-        .into(),
-        unpriced: format_count(Some(unpriced)).into(),
-        has_unpriced_details: unpriced > 0,
-        recorded: usd(report.fees.recorded_usd).into(),
-        reference: usd(report.fees.reference_usd).into(),
+        data_range: covered
+            .filter(|&(start, end)| (Some(start), Some(end)) != main.picker_dates())
+            .map_or_else(Default::default, |dates| {
+                t::data_range(caption(dates)).into()
+            }),
+        recorded: report
+            .fees
+            .recorded_usd
+            .map_or_else(Default::default, |v| usd(Some(v)).into()),
+        reference: report
+            .fees
+            .reference_usd
+            .map_or_else(Default::default, |v| usd(Some(v)).into()),
         review_amount: report
             .fees
             .review_usd
@@ -897,19 +824,12 @@ fn fee_view(
                 format!(
                     "{} · {}",
                     usd(Some(amount)),
-                    super::view::row_count(report.fees.review_priced_records)
+                    super::view::record_count(Some(report.fees.review_records))
                 )
             })
             .into(),
-        gaps: list(gaps),
-        review_range: review_range(review_dates).into(),
-        review_luna: if stale || config_error {
-            report.fees.review_luna
-        } else {
-            saved_luna
-        },
+        unestimated: usage_details::unestimated_note(totals).into(),
         review_enabled: !config_error && !stale,
-        review_updating: main.surface.pending() && report.fees.review_luna != saved_luna,
         error: error.into(),
     }
 }
@@ -924,7 +844,7 @@ fn fill_plot(state: &mut OverviewData, main: &Main) {
         state.plot_empty = if main.surface.failed() {
             t::report_failure()
         } else if main.surface.pending() && main.displayed_report().is_none() {
-            t::loading_usage()
+            t::reading()
         } else {
             reason
         }
@@ -1138,9 +1058,6 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
             .then_with(|| a.name.cmp(&b.name))
     });
     let (page, pages, page_size) = ranking_page(main, &capacity);
-    let review_luna = main
-        .displayed_report()
-        .is_some_and(|report| report.fees.review_luna);
     if pages > 1 {
         state.page = t::page_of(page + 1, pages).into();
         state.can_back = page > 0;
@@ -1166,7 +1083,6 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 } else {
                     app_label(&row.name)
                 };
-                let missing = row.totals.records.saturating_sub(row.totals.priced_records);
                 let usage = token_count(row.totals.total);
                 let sample = row.totals.cache_sample;
                 let note = if main.metric == Metric::Cache {
@@ -1178,23 +1094,19 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                             format_count(Some(sample.records)),
                         )
                     }
-                } else if missing > 0 && row.totals.priced_records > 0 {
-                    t::unpriced_count(format_count(Some(missing)))
                 } else if main.metric == Metric::Records {
                     format!("{usage} {}", t::tokens())
-                } else if main.rank == Rank::Sources || row.totals.estimated_usd.is_none() {
+                } else if main.rank == Rank::Sources {
                     super::view::record_count(Some(row.totals.records))
                 } else if row.totals.recorded_cost_records > 0 {
                     t::includes_logged().into()
-                } else if let Some(note) = review_price_note(row, review_luna) {
-                    note.into()
                 } else {
                     model_rates(&row.name).map_or_else(
                         || super::view::record_count(Some(row.totals.records)),
                         |rates| {
                             join_parts(
                                 &label_value(t::input_short(), rate_label(rates.input)),
-                                &label_value(t::output_short(), rate_label(rates.output)),
+                                &label_value(t::output(), rate_label(rates.output)),
                             )
                         },
                     )
@@ -1202,7 +1114,7 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                 let cost = row
                     .totals
                     .estimated_usd
-                    .map_or_else(|| t::unpriced().into(), |value| Metric::Cost.tick(value));
+                    .map_or_else(|| "—".into(), |value| Metric::Cost.tick(value));
                 let (primary, secondary) = match main.metric {
                     Metric::Tokens => (usage, cost),
                     Metric::Cost => (cost, usage),
@@ -1214,7 +1126,7 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                             String::new()
                         },
                     ),
-                    Metric::Records => (super::view::row_count(row.totals.records), cost),
+                    Metric::Records => (super::view::record_count(Some(row.totals.records)), cost),
                 };
                 let value = main.metric.value(&row.totals).unwrap_or(0);
                 RankingRow {
@@ -1224,7 +1136,6 @@ fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity
                     note: note.into(),
                     primary: primary.into(),
                     secondary: secondary.into(),
-                    partial: missing > 0,
                     ratio: (value as f64 / peak as f64) as f32,
                 }
             })
@@ -1276,7 +1187,6 @@ mod tests {
                 total: Some(tokens),
                 estimated_usd: amount,
                 records: 1,
-                priced_records: u64::from(amount.is_some()),
                 ..Default::default()
             },
         }
@@ -1329,7 +1239,7 @@ mod tests {
         assert_eq!(b.key, "B");
         assert_eq!(b.primary, "$8.00");
         assert_eq!(b.secondary, "10.0万");
-        assert_eq!(b.note, "3 条未计价");
+        assert_eq!(b.note, "4 条");
         assert_eq!(b.ratio, 1.0);
         main.rank_page = 1;
         assert!(!main.set_metric(Metric::Cost));
@@ -1340,7 +1250,7 @@ mod tests {
         assert_eq!(b.key, "B");
         assert_eq!(b.primary, "4 条");
         assert_eq!(b.secondary, "$8.00");
-        assert_eq!(b.note, "3 条未计价");
+        assert_eq!(b.note, "10.0万 Token");
         main.rank_page = 1;
         assert_eq!(first(&main).ratio, 0.25);
         assert!(main.set_metric(Metric::Tokens));
@@ -1371,7 +1281,7 @@ mod tests {
         assert_eq!(rows[0].primary, rows[1].primary);
         assert_eq!(rows[1].ratio, 0.5);
         assert_eq!(rows[3].primary, "$0.00");
-        assert_eq!(rows[4].primary, "未计价");
+        assert_eq!(rows[4].primary, "—");
         assert_eq!((rows[3].ratio, rows[4].ratio), (0.0, 0.0));
     }
 
@@ -1407,7 +1317,6 @@ mod tests {
         use crate::domain::{CacheSample, Report, Totals};
 
         let mut main = Main::new();
-        let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
         let report = Report {
             totals: Totals {
                 records: 5,
@@ -1423,16 +1332,13 @@ mod tests {
             ..Default::default()
         };
         main.apply_report(Query::default(), Box::new(report), Default::default());
-        let view = fee_view(&main, &sync, None, false);
         let summary = usage_summary(main.displayed_report().map(|report| &report.totals));
         assert_eq!(summary.cache_rate, "62.5%");
         assert_eq!(summary.cache_records, "2");
-        assert_eq!(view.cache_coverage, "有效 2 / 5 条");
+        assert_eq!(summary.records, "5");
         main.apply_report(Query::default(), Box::default(), Default::default());
-        let empty = fee_view(&main, &sync, None, false);
         let summary = usage_summary(main.displayed_report().map(|report| &report.totals));
         assert_eq!(summary.cache_rate, "—");
-        assert_eq!(empty.cache_coverage, "有效 0 / 0 条");
     }
 
     #[test]
@@ -1448,8 +1354,8 @@ mod tests {
             total: Some(100),
             ..Default::default()
         };
-        let (parts, note, rounding) = token_parts_view(&totals);
-        assert!(note.is_empty() && !rounding);
+        let (parts, note) = token_parts_view(&totals);
+        assert!(note.is_empty());
         let thirds = Totals {
             records: 1,
             total: Some(3),
@@ -1460,16 +1366,19 @@ mod tests {
             cache_write: Some(0),
             ..Default::default()
         };
-        assert!(token_parts_view(&thirds).2);
+        assert_eq!(
+            token_parts_view(&thirds).0.row_data(0).unwrap().share,
+            "33.3%"
+        );
         let shares: Vec<_> = parts.iter().map(|p| p.share.to_string()).collect();
         assert_eq!(shares, ["30.0%", "50.0%", "10.0%", "10.0%"]);
         assert_eq!(parts.row_data(1).unwrap().value, "50");
         totals.total = Some(101);
-        let (parts, note, _) = token_parts_view(&totals);
+        let (parts, note) = token_parts_view(&totals);
         assert!(!note.is_empty() && parts.iter().all(|p| p.share == "—"));
         totals.total = Some(100);
         totals.cache_read = None;
-        let (parts, note, _) = token_parts_view(&totals);
+        let (parts, note) = token_parts_view(&totals);
         assert!(!note.is_empty());
         assert_eq!(parts.row_data(1).unwrap().value, "—");
         totals.cache_read = Some(0);
@@ -1484,43 +1393,35 @@ mod tests {
     }
 
     #[test]
-    fn fee_coverage_reconciles_with_individual_gaps() {
-        use crate::domain::{FeeDetails, FeeGap, Report, Totals, UnpricedCounts};
+    fn composition_omits_duplicate_dates_and_preserves_small_shares() {
+        use crate::domain::{Period, Report};
         use slint::Model;
-
+        let date = super::super::today();
+        let totals = Totals {
+            total: Some(10000),
+            input: Some(9999),
+            fresh_input: Some(9998),
+            output: Some(1),
+            cache_read: Some(1),
+            cache_write: Some(0),
+            records: 1,
+            estimated_usd: Some(0),
+            ..Default::default()
+        };
         let mut main = Main::new();
-        let reasons = UnpricedCounts {
-            missing_counts: 1,
-            ..Default::default()
-        };
+        main.range = Range::Today;
         let report = Report {
-            totals: Totals {
-                records: 3,
-                priced_records: 2,
-                estimated_usd: Some(0),
-                unpriced: reasons.clone(),
-                ..Default::default()
-            },
-            fees: FeeDetails {
-                gaps: vec![FeeGap {
-                    source: "codex".into(),
-                    model: "gpt-5".into(),
-                    reasons,
-                }],
-                ..Default::default()
-            },
+            daily: vec![Period {
+                date,
+                totals: totals.clone(),
+            }],
+            totals,
             ..Default::default()
         };
-        main.apply_report(Query::default(), Box::new(report), Default::default());
-        let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
-        let view = fee_view(&main, &sync, None, false);
-        assert_eq!(view.coverage, "66.7%");
-        assert_eq!(view.priced_note, "已计价 2 / 3 条");
-        assert_eq!(view.priced_fraction, 2. / 3.);
-        assert_eq!(view.unpriced, "1");
-        assert!(view.has_unpriced_details);
-        assert_eq!(view.gaps.row_count(), 1);
-        assert_eq!(view.gaps.row_data(0).unwrap().count, "1 条");
+        main.apply_report(main.query(), Box::new(report), Default::default());
+        let view = fee_view(&main, &SyncStatus::Finished(Default::default()));
+        assert!(view.data_range.is_empty());
+        assert_eq!(view.parts.row_data(1).unwrap().share, "<0.1%");
     }
 
     #[test]
@@ -1530,22 +1431,23 @@ mod tests {
         previous.totals.estimated_usd = Some(crate::pricing::UNITS_PER_USD);
         previous.fees.reference_usd = previous.totals.estimated_usd;
         main.apply_report(Query::default(), Box::new(previous), Default::default());
-        let broken = fee_view(&main, &SyncStatus::ConfigError, None, true);
-        assert!(broken.available && !broken.review_enabled && !broken.review_luna);
+        let broken = fee_view(&main, &SyncStatus::ConfigError);
+        assert!(broken.available && !broken.review_enabled);
         assert_eq!(broken.error.as_str(), sync_status::settings_problem());
         let sync = SyncStatus::Finished(crate::app::SyncSummary::default());
         main.surface.load = crate::ui::ReportLoad::Pending(1);
-        let updating = fee_view(&main, &sync, None, true);
-        assert!(updating.review_updating && updating.review_luna);
+        let updating = fee_view(&main, &sync);
+        assert!(updating.review_enabled);
+        assert_eq!(updating.reference, broken.reference);
         main.surface.load = crate::ui::ReportLoad::Failed;
-        let failed = fee_view(&main, &sync, None, true);
-        assert!(!failed.review_luna && !failed.review_enabled && !failed.review_updating);
+        let failed = fee_view(&main, &sync);
+        assert!(!failed.review_enabled);
         assert_eq!(failed.reference, broken.reference);
         assert!(failed.error.as_str().contains("上次结果"));
     }
 
     #[test]
-    fn calendar_skips_blank_days_but_pins_free_and_unpriced_usage() {
+    fn calendar_skips_blank_days_but_pins_zero_cost_usage() {
         use crate::domain::{Period, Report, Totals};
         use slint::Model;
         set_platform(Box::new(OffscreenPlatform)).unwrap();
@@ -1565,14 +1467,13 @@ mod tests {
                 ..Default::default()
             },
             Box::new(Report {
-                daily: [(0, Some(0)), (2, None)]
+                daily: [(0, Some(0)), (2, Some(0))]
                     .into_iter()
                     .map(|(n, cost)| Period {
                         date: start + Days::new(n),
                         totals: Totals {
                             records: 1,
                             estimated_usd: cost,
-                            priced_records: u64::from(cost.is_some()),
                             ..Default::default()
                         },
                     })
@@ -1654,7 +1555,7 @@ mod tests {
 
         for (metric, value, peak) in [
             (Metric::Tokens, "8 Token", "8"),
-            (Metric::Records, "8 条记录", "8"),
+            (Metric::Records, "8 条", "8"),
             (Metric::Cost, "$8.00", "$8.00"),
         ] {
             main.metric = metric;
@@ -1768,7 +1669,6 @@ mod tests {
         let totals = Totals {
             total: Some(309_513_000),
             records: 1377,
-            priced_records: 1377,
             fresh_input: Some(7_412_000),
             output: Some(466_000),
             input: Some(309_047_000),
@@ -1824,7 +1724,7 @@ mod tests {
                 sync_tool: 2,
                 tokens: ChangeMetric {
                     summary: "暂无法比较".into(),
-                    reason: "OpenCode · 同步跳过 53 条记录".into(),
+                    reason: "OpenCode · 同步跳过 53 条".into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1911,7 +1811,6 @@ mod tests {
             totals: Totals {
                 total: Some(1_248_000),
                 records: 28,
-                priced_records: 28,
                 estimated_usd: Some(1280 * UNITS_PER_USD / 100),
                 input: Some(1_060_600),
                 fresh_input: Some(362_300),
@@ -1940,7 +1839,6 @@ mod tests {
             .map(|(model, tokens, cents, count)| {
                 let mut row = ranked(model, tokens * 1000, Some(cents * UNITS_PER_USD / 100));
                 row.totals.records = count;
-                row.totals.priced_records = count;
                 row
             })
             .to_vec(),
@@ -1991,12 +1889,7 @@ mod tests {
             },
             ..Default::default()
         };
-        data.fees = fee_view(
-            &main,
-            &SyncStatus::Finished(Default::default()),
-            None,
-            false,
-        );
+        data.fees = fee_view(&main, &SyncStatus::Finished(Default::default()));
         fill_plot(&mut data, &main);
         fill_ranking(&mut data, &main, app.get_rank_capacity());
         app.set_data(data.clone());
@@ -2090,7 +1983,7 @@ mod tests {
         let target = navigated.clone();
         app.on_analysis_action(move |action| target.set(action));
         let target = navigated.clone();
-        app.on_show_usage(move |only| target.set(if only { 2 } else { 1 }));
+        app.on_show_usage(move || target.set(1));
         press(window, 117., 24.);
         assert_eq!(navigated.get(), 0);
         press(window, 184., 24.);
@@ -2110,7 +2003,7 @@ mod tests {
         fill_calendar(&mut records, &main);
         assert_eq!(
             records.days.row_data(17).unwrap().detail,
-            "2026-12-18 · 7 条记录"
+            "2026-12-18 · 7 条"
         );
         app.set_data(records);
         capture_window(window, "dashboard-records");
@@ -2122,7 +2015,6 @@ mod tests {
         data.comparison.tokens.reason = "部分日期没有记录，无法确认数据覆盖".into();
         data.comparison.tokens.summary = "暂无法比较".into();
         data.metric = Metric::Cost;
-        data.comparison.cost.reason = "部分记录未计价，仅列已计价小计".into();
         data.comparison.cost.summary = "暂无法比较".into();
         data.calendar = true;
         data.unit = "USD".into();
@@ -2197,7 +2089,6 @@ mod tests {
             net: "+$6.00".into(),
             value: "$12.00".into(),
             baseline: "$6.00".into(),
-            coverage: "计价覆盖  本期 120/120 条  ·  上期 100/100 条".into(),
             models: list(vec![
                 entry,
                 ChangeItem {
@@ -2218,7 +2109,6 @@ mod tests {
                 total_unit: "万".into(),
                 spent: "$12.00".into(),
                 records: "120".into(),
-                price_note: "按 API 参考价估算".into(),
                 cache_records: "110".into(),
                 cache_rate: "75.0%".into(),
                 input: "23.0万".into(),
@@ -2230,7 +2120,7 @@ mod tests {
             range_caption: "2026-12-09  —  2026-12-15".into(),
             by_model: true,
             comparison: ChangeView {
-                scope: "全部工具  ·  全部模型".into(),
+                scope: Default::default(),
                 current: "2026-12-09 00:00  –  2026-12-15 14:00".into(),
                 previous: "2026-12-02 00:00  –  2026-12-08 14:00".into(),
                 tokens: ChangeMetric {
@@ -2260,18 +2150,21 @@ mod tests {
         assert!(!app.get_comparison_open());
         app.set_file_data(DataView {
             size: "12.45 MiB".into(),
-            summary: "近 7 天 · 全部工具 · 全部模型".into(),
-            details: "近 7 天 · 全部工具 · 全部模型".into(),
+            period: "近 7 天".into(),
+            report_status: ExportStatus::Ready,
+            details_status: ExportStatus::Ready,
+            summary: Default::default(),
+            details: Default::default(),
             shared_scope: true,
             ..Default::default()
         });
-        app.set_settings_page(SettingsPage::Storage);
+        app.set_settings_page(SettingsPage::Data);
         app.invoke_open_editor(EditorKind::Settings);
         let export = Rc::new(Cell::new(None));
         let pressed = export.clone();
         app.on_data_action(move |kind| pressed.set(Some(kind)));
         capture("files");
-        click(840., 425.);
+        click(306., 556.);
         assert_eq!(export.get(), Some(DataAction::ExportSummary));
         escape();
         assert!(!app.get_editor_open());
@@ -2280,12 +2173,12 @@ mod tests {
         app.on_analysis_action(move |index| pressed.set(index));
         data.analysis = AnalysisView {
             open: true,
-            scope: "2026-12-09 — 2026-12-15 · 全部工具 · 全部模型".into(),
+            scope: "2026-12-09 — 2026-12-15".into(),
             summary: UsageSummary {
                 total: "100.0万".into(), spent: "$12.00".into(), records: "70".into(),
-                price_note: "按 API 参考价估算".into(), cache_rate: "85.7%".into(), cache_records: "70".into(), ..Default::default()
+                cache_rate: "85.7%".into(), cache_records: "70".into(), ..Default::default()
             },
-            group_note: "7 个会话分组".into(),
+            group_note: "7 个会话".into(),
             share: "72.0%".into(),
             share_note: "72.0万 / 100.0万".into(),
             rows: list(
@@ -2297,7 +2190,8 @@ mod tests {
                             _ => format!("会话 · 12ab34c{i}").into(),
                         },
                         short_id: if i <= 3 { format!("12ab34c{i}").into() } else { Default::default() },
-                        description: "Claude Code · 10 条 · 首次 2026-12-10 11:35".into(),
+                        description: "Claude Code · 10 条".into(),
+                        first_seen: t::first_seen("2026-12-10 11:35").into(),
                         last_date: "2026-12-15".into(),
                         last_time: format!("14:35:0{}", 7 - i).into(),
                         tokens: "10.0万".into(),
@@ -2323,7 +2217,7 @@ mod tests {
         let long = r"C:\开发工作区\桌面应用\内部工具\统计与计费\带有空格的 Windows 路径\历史数据\导入测试\示例项目\客户端";
         let mut dirs = data.clone();
         dirs.analysis.directory = true;
-        dirs.analysis.group_note = "6 个目录分组".into();
+        dirs.analysis.group_note = "6 个目录".into();
         dirs.analysis.summary.records = "60".into();
         dirs.analysis.summary.cache_records = "60".into();
         dirs.analysis.can_infer = true;
@@ -2356,7 +2250,8 @@ mod tests {
                     _ => "直接确认",
                 }
                 .into(),
-                description: "Codex CLI · 10 条 · 首次 2026-12-10 11:35".into(),
+                description: "Codex CLI · 10 条".into(),
+                first_seen: t::first_seen("2026-12-10 11:35").into(),
                 last_date: "2026-12-15".into(),
                 last_time: "14:35:00".into(),
                 tokens: ["40.0万", "20.0万", "15.0万", "10.0万", "5.0万", "10.0万"][i].into(),
@@ -2450,14 +2345,15 @@ mod tests {
         data.analysis.summary.spent = "$1.80".into();
         data.analysis.summary.records = "10".into();
         data.analysis.summary.cache_records = "10".into();
-        data.analysis.group_note = "1 个会话分组".into();
+        data.analysis.group_note = "1 个会话".into();
         data.analysis.share = "".into();
         data.analysis.share_note = "".into();
         data.analysis.coverage = "直接确认 0  ·  按轮次推断 15.0万 Token".into();
         data.analysis.rows = list(vec![AnalysisLine {
             title: "核对导入结果".into(),
             share: 1.,
-            description: "Codex CLI · 10 条 · 首次 2026-12-10 11:35".into(),
+            description: "Codex CLI · 10 条".into(),
+            first_seen: t::first_seen("2026-12-10 11:35").into(),
             last_date: "2026-12-15".into(),
             last_time: "14:35:00".into(),
             tokens: "15.0万".into(),

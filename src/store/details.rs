@@ -2,8 +2,8 @@ use chrono::TimeZone;
 use rusqlite::{Connection, OptionalExtension, ToSql};
 
 use crate::domain::{
-    PriceBasis, Query, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition,
-    UsageSession, UsageSort,
+    Query, UsageCursor, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSession,
+    UsageSort,
 };
 use crate::pricing::PagePricing;
 use crate::reporting::event_totals;
@@ -20,10 +20,6 @@ mod benchmarks;
 mod tests;
 
 pub(super) const PAGE_SIZE: usize = 12;
-// Without usable price bounds, walking an index can do a random table
-// lookup for every rejected row. Keep seeking while matches are frequent.
-const UNPRICED_PROBE: usize = 8192;
-
 #[cfg(test)]
 pub(super) fn page(
     connection: &Connection,
@@ -111,11 +107,10 @@ fn read_page(
     let mut rows = Vec::<UsageDetail>::with_capacity(PAGE_SIZE + 1);
     let mut pricing = PagePricing::new(codex_review_luna);
     let mut scanned = 0usize;
-    let mut last_match = 0;
-    let mut hours = if (options.sort == UsageSort::Cost || options.unpriced_only)
+    let mut hours = if options.sort == UsageSort::Cost
         && !matches!(scans, [Scan::SmallSourceModel] | [Scan::SmallTimeRange])
     {
-        price_hours(connection, bounds, codex_review_luna, options, reverse)?
+        price_hours(connection, bounds, codex_review_luna, reverse)?
     } else {
         None
     };
@@ -125,9 +120,7 @@ fn read_page(
             statement.query(rusqlite::params![
                 bounds.0.div_euclid(3600),
                 bounds.1.div_euclid(3600),
-                cursor
-                    .filter(|_| options.sort == UsageSort::Cost)
-                    .map(|c| rollups::cost_key(c.value)),
+                cursor.and_then(|c| c.value).map(u128::to_be_bytes),
             ])
         })
         .transpose()?;
@@ -139,13 +132,9 @@ fn read_page(
                 return Ok(None);
             }
             let hour: i64 = range.get(0)?;
-            // Token values have no time or price ordering. Every candidate
-            // hour must compete, on both sides of the keyset cursor.
-            if options.sort != UsageSort::Tokens
-                && let Some(last) = rows.get(PAGE_SIZE)
-            {
+            if let Some(last) = rows.get(PAGE_SIZE) {
                 let edge = range.get_ref(1)?.as_blob()?;
-                let limit = rollups::cost_key(last.cursor.value);
+                let limit = last.price.amount.to_be_bytes();
                 let cutoff = (limit.as_slice(), last.cursor.timestamp.div_euclid(3600));
                 // Hours are disjoint. An equal price in a worse hour
                 // cannot win on the timestamp, source or event key.
@@ -169,30 +158,17 @@ fn read_page(
             if scanned.is_multiple_of(128) && should_yield() {
                 return Ok(None);
             }
-            if options.unpriced_only && !scan.ranked() && scanned - last_match > UNPRICED_PROBE {
-                // Restart the bounded top-k on this transaction. ranked_index
-                // applies the original keyset cursor, including NULLs and ties.
-                rows.clear();
-                scans = [Scan::Ranked].iter();
-                continue 'page;
-            }
             if projected && row.get::<_, Option<bool>>(11)? != Some(true) {
                 continue;
             }
             let recorded = recorded_cost(row)?;
-            if options.unpriced_only && recorded.is_some() {
-                continue;
-            }
             let source = row.get_ref(1)?.as_str()?;
             let model = row.get_ref(2)?.as_str_or_null()?;
             let (tokens, reported_read) = event_tokens(row, source)?;
             let price = pricing.price(source, model, tokens, recorded);
-            if options.unpriced_only && price.amount.is_ok() {
-                continue;
-            }
             let value = match options.sort {
                 UsageSort::Time => None,
-                UsageSort::Cost => price.amount.ok(),
+                UsageSort::Cost => Some(price.amount),
                 UsageSort::Tokens => tokens.total.map(u128::from),
             };
             // Avoid even reading long event keys when the value alone rules
@@ -220,17 +196,7 @@ fn read_page(
             if detail_time(timezone, timestamp, query, options.local_hour).is_none() {
                 continue;
             }
-            let mut totals = event_totals(
-                tokens,
-                reported_read,
-                price.amount,
-                price.basis == PriceBasis::Recorded,
-            );
-            // Keep the effective counts for the fee breakdown, but show an
-            // omitted read as unknown just as in the per-event CSV.
-            if !reported_read {
-                totals.cache_read = None;
-            }
+            let totals = event_totals(tokens, reported_read, &price);
             let record = UsageDetail {
                 session: None,
                 cursor: UsageCursor {
@@ -247,7 +213,6 @@ fn read_page(
             };
             rows.truncate(PAGE_SIZE);
             rows.insert(insert_at, record);
-            last_match = scanned;
             if !scan.ranked() && rows.len() > PAGE_SIZE {
                 break 'page;
             }
@@ -296,7 +261,6 @@ fn price_hours(
     db: &Connection,
     bounds: (i64, i64),
     luna: bool,
-    options: UsageOptions,
     reverse: bool,
 ) -> rusqlite::Result<Option<rusqlite::CachedStatement<'_>>> {
     if !rollups::current(db)?
@@ -313,39 +277,22 @@ fn price_hours(
     } else {
         ("low", "high")
     };
-    let unpriced = options.unpriced_only;
-    // For dense gaps, prefer seeking directly on the Token index.
-    if options.sort == UsageSort::Tokens
-        && db
-            .prepare_cached(&format!(
-                "SELECT 1 FROM report_price_ranges WHERE hour BETWEEN ?1 AND ?2
-          AND {low}=x'' LIMIT 1 OFFSET 256"
-            ))?
-            .exists([bounds.0.div_euclid(3600), bounds.1.div_euclid(3600)])?
-    {
-        return Ok(None);
-    }
     let (edge, condition, order) = if reverse {
         (low, format!("{high}>=?3"), "ASC")
     } else {
         (high, format!("{low}<=?3"), "DESC")
     };
-    let (edge, filter) = if unpriced {
-        ("x''", format!(" AND {low}=x''"))
-    } else {
-        (edge, String::new())
-    };
     // Dirty hours are a disjoint part of the same scan. An unbounded
     // edge forces them to compete even if a correction moved a record
     // into a new hour or the previous maximum was much lower.
-    let unknown_edge = if unpriced || reverse {
+    let unknown_edge = if reverse {
         "x''"
     } else {
         "x'ffffffffffffffffffffffffffffffff'"
     };
     db.prepare_cached(&format!(
         "SELECT hour, {edge} AS edge FROM report_price_ranges
-         WHERE hour BETWEEN ?1 AND ?2 AND (?3 IS NULL OR {condition}){filter}
+         WHERE hour BETWEEN ?1 AND ?2 AND (?3 IS NULL OR {condition})
          AND hour NOT IN (SELECT hour FROM report_dirty)
          UNION ALL SELECT hour, {unknown_edge} AS edge FROM report_dirty
          WHERE hour BETWEEN ?1 AND ?2
@@ -400,10 +347,7 @@ fn page_scans(
     use Scan::*;
     if options.sort == UsageSort::Tokens || query.model.is_some() || query.source.is_some() {
         match small_range(connection, query, bounds)? {
-            Some(SmallTimeRange)
-                if options.sort == UsageSort::Tokens
-                    || (options.sort == UsageSort::Cost && !options.unpriced_only) =>
-            {
+            Some(SmallTimeRange) if options.sort != UsageSort::Time => {
                 return Ok(&[SmallTimeRange]);
             }
             Some(SmallSourceModel) => return Ok(&[SmallSourceModel]),
@@ -412,7 +356,6 @@ fn page_scans(
     }
     match options.sort {
         UsageSort::Time => return Ok(&[Time]),
-        UsageSort::Cost if options.unpriced_only => return Ok(&[Time]),
         UsageSort::Cost => return Ok(&[Ranked]),
         UsageSort::Tokens => {}
     }

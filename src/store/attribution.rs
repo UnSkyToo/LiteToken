@@ -275,7 +275,7 @@ mod tests {
                 (raw.records, raw.input, raw.total, raw.cache_read),
                 (1, None, None, None)
             );
-            assert_eq!((raw.cache_sample.records, raw.priced_records), (0, 0));
+            assert_eq!((raw.cache_sample.records, raw.estimated_usd), (0, Some(0)));
             store.refresh_rollups().unwrap();
             assert_eq!(store.report(&Default::default()).unwrap().totals, raw);
             let mut fragment = claude("partial", "s1", A, 0);

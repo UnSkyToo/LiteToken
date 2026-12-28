@@ -20,9 +20,7 @@ use chrono::{Days, Local, NaiveDate};
 use slint::{Timer, TimerMode};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::app::{
-    Backend, ReportTarget as Kind, SettingsError, SyncMode, SyncRun, SyncStatus, Theme, Update,
-};
+use crate::app::{Backend, ReportTarget as Kind, SyncMode, SyncRun, SyncStatus, Theme, Update};
 use crate::domain::{Breakdown, GroupBy, Query, Report, ReportVersion};
 use litetoken::i18n::{Language, t};
 
@@ -49,6 +47,15 @@ fn today() -> NaiveDate {
 }
 
 impl Range {
+    const PRESETS: [Self; 4] = [Self::Today, Self::Week, Self::Month, Self::All];
+
+    fn preset_index(self) -> i32 {
+        Self::PRESETS
+            .iter()
+            .position(|&range| range == self)
+            .map_or(-1, |index| index as i32)
+    }
+
     fn bounds(self) -> DateBounds {
         let end = today();
         match self {
@@ -404,7 +411,6 @@ struct Ui {
     report_cache_timer: Timer,
     sync_details: Option<sync_details::Details>,
     sync: SyncStatus,
-    settings_error: Option<SettingsError>,
     next_request: u64,
     main: Main,
     quick: Quick,
@@ -419,6 +425,7 @@ impl Ui {
             data: data::State {
                 active: false,
                 notice: backend.restore_status().cloned(),
+                export_range: Range::Week,
             },
             show_restore_once: backend.restore_status().is_some(),
             backend,
@@ -440,7 +447,6 @@ impl Ui {
                 started: Instant::now(),
                 previous: None,
             }),
-            settings_error: None,
             next_request: 0,
             main: Main::new(),
             quick: Quick {
@@ -980,16 +986,16 @@ fn drain_updates() {
                         litetoken::diagnostics::cache_released();
                         released = true;
                     }
-                    Update::CodexReviewPricingChanged => {
-                        ui.settings_error = None;
-                        refresh = true;
-                    }
-                    Update::SettingsFinished { request_id, saved } => {
+                    Update::SettingsFinished {
+                        request_id,
+                        saved,
+                        pricing_changed,
+                    } => {
+                        refresh |= pricing_changed;
                         if ui.settings_write == SettingsWrite::Saving(request_id) {
                             settings_saved = Some((saved, ui.backend.language()));
                             if saved {
                                 ui.settings_write = SettingsWrite::Idle;
-                                ui.settings_error = None;
                                 refresh_labels(ui, false);
                             } else {
                                 // The editor stays open and owns the retry message.
@@ -998,11 +1004,6 @@ fn drain_updates() {
                             main_changed = true;
                             quick_changed = true;
                         }
-                    }
-                    Update::SettingsError(error) => {
-                        ui.settings_error = Some(error);
-                        main_changed = true;
-                        quick_changed = true;
                     }
                 }
             }

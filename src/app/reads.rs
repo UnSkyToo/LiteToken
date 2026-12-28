@@ -431,10 +431,6 @@ impl Backend {
         );
     }
 
-    pub fn cancel_usage_summary(&self) {
-        self.reports.lock().unwrap().cancel(Slot::UsageSummary);
-    }
-
     pub fn request_coverage(
         &self,
         request_id: u64,

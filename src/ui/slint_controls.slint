@@ -13,6 +13,7 @@ struct PaletteColors {
 // Compose independent captions and formatted values, never sentence fragments.
 // The language catalog controls word order for actions and compound headings.
 export global DisplayText {
+    out property <[string]> date-presets: [Strings.today, Strings.rolling-days("7"), Strings.rolling-days("30"), Strings.all];
     pure public function pair(first: string, second: string) -> string {
         return first == "" ? second : second == "" ? first : first + " · " + second;
     }
@@ -22,12 +23,17 @@ export global DisplayText {
     pure public function back-caption(destination: string) -> string {
         return Strings.english ? destination : Strings.back-to(destination);
     }
+    out property <string> source-settings: Strings.settings + " › " + Strings.data;
     out property <string> cost-usd: DisplayText.pair(Strings.cost, "USD");
     out property <string> codex-review: DisplayText.labelled("Codex", Strings.review);
 }
 
 // Omit empty clauses without leaving punctuation in the accessible name.
 export global Readout {
+    pure public function disclosure(subject: string, expanded: bool) -> string {
+        return expanded ? Strings.collapse-check(subject) : Strings.expand-check(subject);
+    }
+    out property <string> source-settings: Strings.readout-pair(Strings.settings, Strings.data);
     pure public function join(first: string, second: string) -> string {
         return first == "" ? second : second == "" ? first : Strings.readout-pair(first, second);
     }

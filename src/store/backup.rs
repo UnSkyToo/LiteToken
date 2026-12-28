@@ -60,7 +60,15 @@ fn standalone(path: &Path) -> Result<(), String> {
 fn publish(file: TempPath, destination: &Path) -> Result<(), String> {
     standalone(destination)?;
     file.persist_noclobber(destination)
-        .map_err(|e| io_error(e.error))
+        .map_err(|e| match e.error.kind() {
+            // Some Windows path errors mask a collision. Never retry with overwrite.
+            kind if kind == io::ErrorKind::AlreadyExists
+                || destination.symlink_metadata().is_ok() =>
+            {
+                t::exists(destination.display())
+            }
+            _ => io_error(e.error),
+        })
 }
 
 // Opening without SQLITE_OPEN_URI prevents a filename from supplying SQLite flags.
@@ -167,7 +175,7 @@ fn validate(db: &Connection) -> Result<(), String> {
             row.get_ref(0)
                 .map_err(db_error)?
                 .as_str()
-                .map_err(|_| t::invalid_cursor())?,
+                .map_err(|_| t::bad_cursor())?,
             &cursor,
         ) {
             return Err(t::bad_cursor().into());
@@ -462,7 +470,7 @@ fn checksum(path: &Path) -> Result<u64, String> {
     // copy orphaned by interruption between publishing the file and request.
     digest.write(
         file_id(reader.get_ref())
-            .ok_or(t::restore_file_id())?
+            .ok_or(t::file_id_error())?
             .as_bytes(),
     );
     loop {
@@ -486,7 +494,7 @@ pub fn stage_restore(live_db: &Path, source: &Path) -> Result<(), String> {
     if live_db.try_exists().map_err(io_error)? {
         let identity = |path: &Path| {
             file_id(&File::open(path).map_err(io_error)?)
-                .ok_or_else(|| t::database_file_id().to_owned())
+                .ok_or_else(|| t::file_id_error().to_owned())
         };
         if identity(live_db)? == identity(source)? {
             return Err(t::restore_live().into());
@@ -551,7 +559,7 @@ fn take_pending(live_db: &Path) -> Result<Option<TempPath>, String> {
     fs::remove_file(request).map_err(io_error)?;
     let path = staged(live_db, hash);
     if !path.symlink_metadata().map_err(io_error)?.is_file() || checksum(&path)? != hash {
-        return Err(t::restore_changed().into());
+        return Err(t::restore_invalid().into());
     }
     TempPath::try_from_path(path).map(Some).map_err(io_error)
 }

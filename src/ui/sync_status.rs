@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{Local, TimeZone};
 
 use super::{
-    Report, SettingsError, Surface, SyncStatus,
+    DateBounds, Report, Surface, SyncStatus,
     slint_main::{ReportAction, ReportHint, SyncFeedback},
     view::{date_text, format_count, join_parts, label_value},
 };
@@ -51,43 +51,47 @@ pub(super) fn empty_report(
         SyncStatus::ConfigError => {
             warning(t::settings_error(), t::settings_help(), Action::Sources)
         }
-        _ if surface.failed() => warning(t::report_failure(), t::usage_help(), Action::Retry),
-        _ if surface.pending() => working(t::loading_usage(), ""),
-        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => working(t::checking(), ""),
-        SyncStatus::Failed => warning(
-            t::incomplete_sync(),
-            t::incomplete_sync_help(),
-            Action::SyncDetails,
-        ),
-        _ if report.is_none() => working(t::loading_usage(), ""),
+        _ if surface.failed() => warning(t::report_failure(), "", Action::Retry),
+        _ if surface.pending() => working(t::reading(), ""),
+        SyncStatus::Searching(_) | SyncStatus::Progress { .. } => working(t::search_logs(), ""),
+        SyncStatus::Failed => warning(t::sync_failed(), t::sync_kept(), Action::SyncDetails),
+        _ if report.is_none() => working(t::reading(), ""),
         SyncStatus::Finished(s) if s.io_errors > 0 || s.skipped > 0 || s.conflicts > 0 => {
-            warning(t::empty_range(), t::recent_issues(), Action::SyncDetails)
+            warning(t::empty_range(), t::source_warning(), Action::SyncDetails)
         }
-        _ if filtered => info(t::no_matches(), "", Action::ClearFilters),
-        SyncStatus::Finished(s) if !s.found => {
-            info(t::sources_missing(), t::path_hint(), Action::Sources)
-        }
-        SyncStatus::Finished(s) if s.files == 0 => {
-            info(t::no_logs(), t::logs_help(), Action::Sources)
-        }
+        _ if filtered => info(t::no_records(), "", Action::ClearFilters),
+        SyncStatus::Finished(s) if !s.found => info(t::sources_missing(), "", Action::Sources),
+        SyncStatus::Finished(s) if s.files == 0 => info(t::no_logs(), "", Action::Sources),
         _ if !all_dates => info(t::empty_range(), "", Action::AllDates),
-        _ => info(t::empty_usage(), "", Action::SyncDetails),
+        _ => info(t::no_records(), "", Action::SyncDetails),
     }
 }
 
-pub(super) fn footer(
-    sync: &SyncStatus,
-    settings_error: Option<SettingsError>,
-    surface: &Surface,
-    report: Option<&Report>,
-) -> String {
+// A failed first check has no previous result to describe. The two
+// windows can independently have a retained report or an empty scope.
+pub(super) fn failure_title(report: Option<&Report>) -> &'static str {
+    if report.is_some_and(|r| r.totals.records > 0) {
+        t::sync_stale()
+    } else {
+        t::sync_failed()
+    }
+}
+
+pub(super) fn coverage_dates(report: &Report) -> Option<DateBounds> {
+    Some((
+        Some(report.daily.first()?.date),
+        Some(report.daily.last()?.date),
+    ))
+}
+
+pub(super) fn footer(sync: &SyncStatus, surface: &Surface, report: Option<&Report>) -> String {
     let mut text = match sync {
         SyncStatus::IncompatibleDatabase => {
             format!("{} · {}", t::incompatible(), t::unsupported_help())
         }
         // Active scan text is delivered separately from report snapshots.
         SyncStatus::Searching(_) | SyncStatus::Progress { .. } => String::new(),
-        SyncStatus::Failed => t::sync_failed_help().to_owned(),
+        SyncStatus::Failed => join_parts(failure_title(report), t::sync_kept()),
         SyncStatus::ConfigError => settings_problem(),
         SyncStatus::Finished(summary) => {
             let mut text = Local
@@ -125,35 +129,25 @@ pub(super) fn footer(
                 append(&t::source_conflicts(summary.conflicts));
             }
             if let Some(report) = report {
-                if let Some((first, last)) = report.daily.first().zip(report.daily.last()) {
-                    let range = date_text((Some(first.date), Some(last.date)));
-                    append(&t::data_range(range));
+                if let Some(dates) = coverage_dates(report) {
+                    append(&t::data_range(date_text(dates)));
                 } else if summary.files > 0 && !surface.failed() && !surface.pending() {
-                    append(t::no_matches());
+                    append(t::no_records());
                 }
                 if report.totals.incomplete {
-                    append(t::sync_missing_counts());
+                    append(t::incomplete_counts());
                 }
             }
             text
         }
     };
-    let prepend = |text: &mut String, note: &str| {
-        if !text.is_empty() {
-            text.insert_str(0, " · ");
-        }
-        text.insert_str(0, note);
-    };
-    if settings_error.is_some() {
-        prepend(&mut text, t::save_error());
-    }
     if surface.failed() && !matches!(sync, SyncStatus::IncompatibleDatabase) {
-        prepend(&mut text, t::database_error());
+        text = join_parts(t::database_error(), &text);
     } else if surface.pending() && report.is_none() {
         if !text.is_empty() {
             text.push_str(" · ");
         }
-        text.push_str(t::loading_usage());
+        text.push_str(t::reading());
     }
     text
 }
@@ -178,8 +172,8 @@ fn elapsed_text(duration: Duration) -> String {
 
 fn reading_label(step: SyncStep, view: &mut SyncFeedback) -> String {
     match step {
-        SyncStep::Incremental => t::sync_latest().into(),
-        SyncStep::Verifying => t::verify_history().into(),
+        SyncStep::Incremental => t::incremental_sync().into(),
+        SyncStep::Verifying => t::full_check().into(),
         SyncStep::Reading {
             source,
             files,
@@ -232,12 +226,10 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
                     t::sources_missing()
                 } else if summary.files == 0 {
                     t::no_logs()
+                } else if done.run.full {
+                    t::full_check()
                 } else {
-                    if done.run.full {
-                        t::full_done()
-                    } else {
-                        t::sync_done()
-                    }
+                    t::incremental_sync()
                 }
                 .into();
             view.detail = t::sync_result(done.changes, elapsed_text(duration)).into();
@@ -256,20 +248,16 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
                 ..
             }
         );
+    let kind = if verifying {
+        t::full_label()
+    } else {
+        t::incremental_label()
+    };
     view.button = if elapsed < AUTO_DELAY {
-        if verifying {
-            t::full_busy().into()
-        } else {
-            t::incremental_busy().into()
-        }
+        format!("{kind}…").into()
     } else if elapsed.as_secs() >= 3600 {
         t::elapsed(&time).into()
     } else {
-        let kind = if verifying {
-            t::full_label()
-        } else {
-            t::incremental_label()
-        };
         format!("{kind} {time}").into()
     };
     if let Some(previous) = run.previous {
@@ -311,19 +299,21 @@ pub(super) fn check_caption(sync: &SyncStatus) -> String {
             t::sync_failed()
         }
         _ if sync.busy() => t::syncing(),
-        _ => t::checked_short(),
+        _ => t::checked(),
     }
     .to_owned()
 }
 
-pub(super) fn warning(ui: &super::Ui) -> String {
-    warning_text(&ui.sync, ui.settings_error, || {
+pub(super) fn warning(ui: &super::Ui, report: Option<&Report>) -> String {
+    if matches!(ui.sync, SyncStatus::Failed) && report.is_some_and(|r| r.totals.records > 0) {
+        return t::sync_stale().to_owned();
+    }
+    warning_text(&ui.sync, || {
         crate::domain::Source::ALL
             .into_iter()
             .filter_map(|source| {
                 let stats = ui.backend.source_sync(source).1?;
-                super::sync_details::has_warning(&stats)
-                    .then(|| crate::domain::app_label(source.id()))
+                super::sync_details::has_warning(&stats).then(|| source.label())
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -331,11 +321,7 @@ pub(super) fn warning(ui: &super::Ui) -> String {
 }
 
 // Only consult individual sources if the last check reported a problem.
-fn warning_text(
-    sync: &SyncStatus,
-    settings_error: Option<SettingsError>,
-    affected_sources: impl FnOnce() -> String,
-) -> String {
+fn warning_text(sync: &SyncStatus, affected_sources: impl FnOnce() -> String) -> String {
     match sync {
         SyncStatus::Failed => t::sync_kept().into(),
         SyncStatus::ConfigError => t::settings_error().into(),
@@ -355,7 +341,6 @@ fn warning_text(
         }
         SyncStatus::Finished(s) if !s.found => t::sources_missing().into(),
         SyncStatus::Finished(s) if s.files == 0 => t::no_logs().into(),
-        _ if settings_error.is_some() => t::save_error().into(),
         _ => String::new(),
     }
 }
@@ -419,8 +404,8 @@ mod tests {
         for (language, with_total, without_total) in [
             (
                 Language::SimplifiedChinese,
-                "Codex CLI · 第 3 / 1,240 个文件",
-                "Codex CLI · 第 3 个文件",
+                "Codex CLI · 文件 3 / 1,240",
+                "Codex CLI · 文件 3",
             ),
             (
                 Language::English,
@@ -474,7 +459,7 @@ mod tests {
         };
         let (view, delay) = feedback(&active(4, Some(4)), started + Duration::from_millis(4850));
         assert_eq!(view.button, "全量 4 秒");
-        assert_eq!(view.hint, "上次手动全量校验用时 7 秒");
+        assert_eq!(view.hint, "上次手动全量校验 7 秒");
         assert_eq!(view.detail, "已更新 15 条");
         assert_eq!(delay, Some(Duration::from_millis(150)));
         assert!(view.has_total);
@@ -536,8 +521,8 @@ mod tests {
         );
         assert_eq!(delay, Some(RECEIPT));
         assert!(
-            footer(&finished, None, &Surface::default(), None)
-                .contains("手动 · 全量校验 · 更新 2 条 · 用时 不足 1 秒")
+            footer(&finished, &Surface::default(), None)
+                .contains("手动 · 全量校验 · 更新 2 条 · 不足 1 秒")
         );
         let (view, delay) = feedback(&finished, now + RECEIPT);
         assert!(!view.show && delay.is_none());
@@ -558,13 +543,13 @@ mod tests {
         };
         let failed = SyncStatus::Failed;
         assert!(!failed.busy());
-        assert!(footer(&failed, None, &surface, None).contains("同步失败"));
+        assert!(footer(&failed, &surface, None).contains("同步失败"));
         assert_eq!(check_caption(&failed), "同步失败");
         assert!(empty_report(&surface, None, &failed, false, false).working);
-        assert!(warning_text(&failed, None, String::new).contains("已保留"));
+        assert_eq!(warning_text(&failed, String::new), t::sync_kept());
         surface.load = crate::ui::ReportLoad::Failed;
-        let text = footer(&failed, None, &surface, None);
-        assert!(text.contains("同步失败") && text.contains("无法读取本地用量数据库"));
+        let text = footer(&failed, &surface, None);
+        assert!(text.contains("同步失败") && text.contains("用量库读取失败"));
         let hint = empty_report(&surface, None, &failed, false, false);
         assert_eq!(hint.title, t::report_failure());
         assert_eq!(hint.action, ReportAction::Retry);
@@ -581,17 +566,17 @@ mod tests {
                 Language::SimplifiedChinese,
                 "3 秒",
                 "3.2 秒",
-                "原数据库已保留",
+                "原库已保留",
                 "重新保存",
-                "上次检查结果",
+                "上次结果",
             ),
             (
                 Language::English,
                 "3 s",
                 "3.2 s",
-                "original database",
-                "save settings",
-                "last check",
+                "Original kept",
+                "save again",
+                "previous results",
             ),
         ] {
             language.activate();
@@ -601,23 +586,18 @@ mod tests {
                 elapsed_ms: 3200,
             }));
             assert!(history.ends_with(decimal));
-            let message = |state| footer(&state, None, &surface, None);
+            let message = |state| footer(&state, &surface, None);
             let db = message(SyncStatus::IncompatibleDatabase);
             assert!(db.contains(preserved) && db.contains(t::incompatible()));
             let config = message(SyncStatus::ConfigError);
             assert!(config.contains(saved) && config.contains(t::settings_error()));
-            assert!(message(SyncStatus::Failed).contains(old_result));
-            for err in [SettingsError::Pricing, SettingsError::Save] {
-                assert!(
-                    footer(
-                        &SyncStatus::Finished(SyncSummary::default()),
-                        Some(err),
-                        &surface,
-                        None
-                    )
-                    .contains(t::save_error())
-                );
-            }
+            let first = message(SyncStatus::Failed);
+            assert!(first.contains(t::sync_kept()) && !first.contains(old_result));
+            let mut report = Report::default();
+            assert_eq!(failure_title(Some(&report)), t::sync_failed());
+            report.totals.records = 1;
+            let retained = footer(&SyncStatus::Failed, &surface, Some(&report));
+            assert!(retained.contains(t::sync_kept()) && retained.contains(old_result));
         }
         Language::SimplifiedChinese.activate();
     }
@@ -634,14 +614,14 @@ mod tests {
             io_errors: 3,
             conflicts: 2,
         });
-        let text = footer(&status, None, &surface, None);
+        let text = footer(&status, &surface, None);
         assert!(text.contains("读取异常 3") && text.contains("跳过 4 条"));
-        assert!(warning_text(&status, None, String::new).contains("日志读取异常"));
-        let warning = warning_text(&status, None, || "Codex CLI".into());
+        assert!(warning_text(&status, String::new).contains("日志读取异常"));
+        let warning = warning_text(&status, || "Codex CLI".into());
         assert!(warning.contains("Codex CLI") && warning.contains(t::source_warning()));
         assert!(text.contains("来源冲突 2 条"));
         let incompatible = SyncStatus::IncompatibleDatabase;
-        assert!(footer(&incompatible, None, &surface, None).contains("匹配的 LiteToken 版本"));
-        assert!(warning_text(&incompatible, None, String::new).contains("用量库格式不兼容"));
+        assert!(footer(&incompatible, &surface, None).contains("匹配的 LiteToken 版本"));
+        assert!(warning_text(&incompatible, String::new).contains("用量库格式不兼容"));
     }
 }

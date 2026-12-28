@@ -90,7 +90,6 @@ fn query_latency() {
                         UsageOptions {
                             local_hour: None,
                             sort,
-                            unpriced_only: false,
                         },
                         &UsagePosition::First,
                         false,

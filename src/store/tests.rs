@@ -3,11 +3,9 @@ use chrono::{FixedOffset, Utc};
 use super::read::coverage_in_timezone;
 use super::*;
 use crate::domain::{
-    GroupBy, Period, Source, SourceCoverage, Tokens, Totals, UnpricedCounts, UsageOptions,
-    UsagePosition, UsageSort,
+    GroupBy, Period, Source, SourceCoverage, Tokens, Totals, UsageOptions, UsagePosition, UsageSort,
 };
 use crate::pricing::CODEX_AUTO_REVIEW_MODEL;
-use crate::pricing::PriceError;
 use crate::reporting::{merge_totals, period_buckets};
 use chrono::NaiveDate;
 use std::collections::BTreeSet;
@@ -276,7 +274,7 @@ fn usage_pages_keep_their_order_across_timestamp_ties_and_reject_stale_cursors()
 }
 
 #[test]
-fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
+fn usage_ranking_pages_keep_exact_values_ties_and_fallback_zeroes() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let timestamp = time(date(2026, 12, 1), 16, 0, 0);
     let mut events = Vec::new();
@@ -317,7 +315,12 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
     let mut missing = event(Source::OpenCode, "missing-total", timestamp, None, 1);
     missing.tokens = Tokens::default();
     events.push(missing);
-    expected.push((Source::OpenCode.id(), "missing-total".to_owned(), None, 0));
+    expected.push((
+        Source::OpenCode.id(),
+        "missing-total".to_owned(),
+        Some(0),
+        0,
+    ));
     store
         .apply_batch("fixture", &Cursor::default(), &events)
         .unwrap();
@@ -330,21 +333,19 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
         ..Query::default()
     };
     for sort in [UsageSort::Cost, UsageSort::Tokens] {
-        for unpriced_only in [false, true] {
+        {
             let options = UsageOptions {
                 local_hour: None,
                 sort,
-                unpriced_only,
             };
             let read = |position: &UsagePosition| {
                 details::page(&store.connection, &query, &zone, options, position, false).unwrap()
             };
             let mut want: Vec<_> = expected
                 .iter()
-                .filter(|(_, _, cost, _)| !unpriced_only || cost.is_none())
                 .map(|(source, key, cost, count)| {
                     let value = if sort == UsageSort::Cost {
-                        *cost
+                        Some(cost.unwrap_or_default())
                     } else {
                         (*count != 0).then_some(*count)
                     };
@@ -401,18 +402,25 @@ fn usage_ranking_pages_keep_exact_values_ties_and_unpriced_rows() {
         UsageOptions {
             local_hour: None,
             sort: UsageSort::Time,
-            unpriced_only: true,
         },
         &UsagePosition::First,
         false,
     )
     .unwrap();
     assert!(!only_open_code.has_next);
-    assert_eq!(only_open_code.rows.len(), 4);
+    assert_eq!(
+        only_open_code
+            .rows
+            .iter()
+            .filter(|r| r.price.amount == 0)
+            .count(),
+        8
+    );
+    assert_eq!(only_open_code.rows.len(), 11);
     assert!(only_open_code.rows.iter().all(|row| {
         row.cursor.source == Source::OpenCode.id()
             && row.model == "unknown"
-            && row.price.amount == Err(PriceError::UnknownModel)
+            && row.totals.estimated_usd == Some(row.price.amount)
     }));
 }
 
@@ -588,10 +596,8 @@ fn replays_refine_a_stable_event_and_the_cursor_survives_reopen() {
             cache_read: Some(2),
             cache_write: None,
             records: 2,
-            unpriced: UnpricedCounts {
-                unknown_model: 2,
-                ..UnpricedCounts::default()
-            },
+            unestimated_records: 1,
+            estimated_usd: Some(3_120_000),
             incomplete: false,
             ..Totals::default()
         }
@@ -738,10 +744,8 @@ fn unknown_counts_and_models_remain_queryable_with_observed_zeroes() {
             cache_read: Some(0),
             cache_write: None,
             records: 2,
-            unpriced: UnpricedCounts {
-                unknown_model: 2,
-                ..UnpricedCounts::default()
-            },
+            unestimated_records: 2,
+            estimated_usd: Some(0),
             incomplete: true,
             ..Totals::default()
         }
@@ -766,7 +770,7 @@ fn unknown_counts_and_models_remain_queryable_with_observed_zeroes() {
 }
 
 #[test]
-fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
+fn estimates_cached_logs_by_date_source_and_model_with_zero_fallback() {
     use crate::pricing::usd;
 
     let directory = tempfile::tempdir().unwrap();
@@ -818,7 +822,7 @@ fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
     let report = store.report_in_timezone(&query, &Utc).unwrap();
     assert_eq!(store.cursor("persisted").unwrap(), Some(cursor));
     assert_eq!(report.totals.records, 3);
-    assert_eq!(report.totals.priced_records, 2);
+    assert_eq!(report.totals.records, 3);
     assert_eq!(usd(report.totals.estimated_usd), "$4.86");
     assert_eq!(usd(report.daily[0].totals.estimated_usd), "$0.75");
     assert_eq!(usd(report.daily[1].totals.estimated_usd), "$4.11");
@@ -826,13 +830,13 @@ fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
         report.series[0].totals.estimated_usd,
         report.totals.estimated_usd
     );
-    let unpriced = report
+    let fallback = report
         .models
         .iter()
         .find(|model| model.name == "custom-model")
         .unwrap();
-    assert_eq!(unpriced.totals.estimated_usd, None);
-    assert_eq!(unpriced.totals.priced_records, 0);
+    assert_eq!(fallback.totals.estimated_usd, Some(0));
+    assert_eq!(fallback.totals.records, 1);
 
     let codex = store
         .report_in_timezone(
@@ -843,12 +847,11 @@ fn estimates_cached_logs_by_date_source_and_model_and_tracks_missing_prices() {
             &Utc,
         )
         .unwrap();
-    assert_eq!(codex.totals.priced_records, 1);
     assert_eq!(usd(codex.totals.estimated_usd), "$0.75");
 }
 
 #[test]
-fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
+fn fallback_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     use crate::pricing::UNITS_PER_USD;
 
     let first = date(2026, 12, 1);
@@ -902,30 +905,14 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
     };
     let all = Query::default();
     let original = report(&all, false);
-    assert_eq!(original.totals.priced_records, 4);
+    assert_eq!(original.totals.records, 5);
     assert_eq!(original.fees.review_usd, Some(0));
-    assert_eq!(original.fees.review_priced_records, 2);
-    assert!(!original.fees.review_luna);
-    assert_eq!(original.fees.gaps[0].source, "opencode");
-    assert_eq!(original.fees.gaps[0].reasons.count(), 1);
-    assert_eq!(original.fees.review_dates, Some((first, next)));
+    assert_eq!(original.fees.review_records, 2);
 
     let updated = report(&all, true);
     assert_eq!(updated.totals.records, 5);
-    assert_eq!(updated.totals.priced_records, 4);
-    assert_eq!(updated.fees.review_priced_records, 2);
-    assert!(updated.fees.review_luna);
+    assert_eq!(updated.fees.review_records, 2);
     assert_eq!(updated.fees.review_usd, Some(484_000_000_000));
-    assert_eq!(updated.fees.gaps.len(), 1);
-    assert_eq!(
-        updated
-            .fees
-            .gaps
-            .iter()
-            .map(|gap| gap.reasons.count())
-            .sum::<u64>(),
-        1
-    );
     assert_eq!(updated.fees.recorded_usd, Some(2 * UNITS_PER_USD));
     assert_eq!(updated.fees.reference_usd, Some(3 * UNITS_PER_USD));
     assert_eq!(
@@ -970,12 +957,12 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
         .unwrap();
     assert_eq!(logged.totals.estimated_usd, Some(2 * UNITS_PER_USD));
     assert_eq!(logged.totals.recorded_cost_records, 1);
-    let unpriced = page
+    let fallback = page
         .rows
         .iter()
         .find(|row| row.cursor.event_key == "other-tool")
         .unwrap();
-    assert_eq!(unpriced.totals.estimated_usd, None);
+    assert_eq!(fallback.totals.estimated_usd, Some(0));
 
     let filtered = report(
         &Query {
@@ -987,8 +974,7 @@ fn fee_gaps_and_subtotals_follow_the_filter_and_codex_review_pricing() {
         true,
     );
     assert_eq!(filtered.totals.records, 2);
-    assert!(filtered.fees.gaps.is_empty());
-    assert_eq!(filtered.fees.review_priced_records, 1);
+    assert_eq!(filtered.fees.review_records, 1);
     assert_eq!(filtered.fees.review_usd, Some(200_000_000_000));
     assert_eq!(filtered.fees.recorded_usd, Some(2 * UNITS_PER_USD));
     assert_eq!(report(&all, false), original);

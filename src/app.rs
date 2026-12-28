@@ -95,18 +95,11 @@ pub enum Update {
     },
     Sync(SyncStatus),
     ReportCacheReleased,
-    CodexReviewPricingChanged,
     SettingsFinished {
         request_id: u64,
         saved: bool,
+        pricing_changed: bool,
     },
-    SettingsError(SettingsError),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsError {
-    Save,
-    Pricing,
 }
 
 #[derive(Clone)]
@@ -252,21 +245,12 @@ impl Backend {
         self.settings.lock().unwrap().sync.history
     }
 
-    pub fn set_paths(&self, paths: SourcePaths) {
-        self.preferences.set_settings(paths, None, None);
-    }
-
     pub fn language(&self) -> Language {
         self.settings.lock().unwrap().preferences.language
     }
 
     pub fn theme(&self) -> Theme {
         self.settings.lock().unwrap().preferences.theme
-    }
-
-    pub fn set_settings(&self, paths: SourcePaths, theme: Theme, request_id: u64) {
-        self.preferences
-            .set_settings(paths, Some((request_id, theme)), None);
     }
 
     pub fn save_desktop_settings(
@@ -277,19 +261,12 @@ impl Backend {
         review_luna: bool,
         request_id: u64,
     ) {
-        self.preferences.set_settings(
-            paths,
-            Some((request_id, theme)),
-            Some((language, review_luna)),
-        );
+        self.preferences
+            .set_settings(paths, theme, language, review_luna, request_id);
     }
 
     pub fn codex_review_luna(&self) -> bool {
         self.settings.lock().unwrap().preferences.codex_review_luna
-    }
-
-    pub fn set_codex_review_luna(&self, enabled: bool) {
-        self.preferences.set_pricing(enabled);
     }
 
     /// Stop reporting an explicitly discarded draft at shutdown. No disk writes.
@@ -347,7 +324,7 @@ impl UpdateSender {
     fn publish(&self, update: Update) {
         #[cfg(feature = "diagnostics")]
         match &update {
-            Update::SettingsFinished { saved: false, .. } | Update::SettingsError(_) => {
+            Update::SettingsFinished { saved: false, .. } => {
                 crate::diagnostics::fault("settings_save")
             }
             Update::LabelSaved(false) => crate::diagnostics::fault("label_save"),

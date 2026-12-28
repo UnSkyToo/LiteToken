@@ -516,3 +516,21 @@ fn format_one_restore_rebuilds_both_projections_without_changing_input() {
     assert_eq!(writer.refresh_rollups().unwrap(), 0);
     check(&live, 123);
 }
+
+#[test]
+fn backup_collision_before_and_after_copy_keeps_the_target_and_full_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("live.db");
+    drop(fixture(&db, 45));
+    let folder = dir.path().join("合成 备份");
+    fs::create_dir_all(&folder).unwrap();
+    let dest = folder.join(format!("{}protected.sqlite3", "完整 路径".repeat(44)));
+    available(&dest).unwrap();
+    let file = snapshot(&db, &folder, Snapshot::Backup).unwrap();
+    fs::write(&dest, b"keep").unwrap();
+    let message = t::exists(dest.display());
+    assert!(message.contains(dest.to_str().unwrap()));
+    assert_eq!(publish(file, &dest).unwrap_err(), message);
+    assert_eq!(create(&db, &dest).unwrap_err(), message);
+    assert_eq!(fs::read(&dest).unwrap(), b"keep");
+}

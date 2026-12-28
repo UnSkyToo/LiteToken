@@ -55,11 +55,13 @@ impl State {
         if self.version.is_some_and(|old| old != version)
             || self.dates.is_some_and(|old| old != dates)
         {
+            if self.selection.page != 0 {
+                self.message = t::scope_reset().into();
+            }
             self.selection.page = 0;
             for previous in &mut self.parents {
                 previous.page = 0;
             }
-            self.message = t::scope_reset().into();
         }
         self.version = Some(version);
         self.dates = Some(dates);
@@ -235,7 +237,7 @@ pub(super) fn label(value: slint::SharedString) {
             return;
         };
         state.message = match ui.backend.set_analysis_label(key.to_owned(), &value) {
-            Ok(()) => t::saving_name().into(),
+            Ok(()) => t::saving().into(),
             Err(message) => message,
         };
     });
@@ -415,7 +417,7 @@ pub(super) fn action(code: i32) {
     if let Some(fee) = fee
         && let Some(window) = slint_main::main_window()
     {
-        window.invoke_show_record_fee(fee);
+        window.invoke_show_record_fee(code - 10, fee);
     } else {
         slint_main::refresh();
     }
@@ -494,11 +496,7 @@ fn display_title(
 }
 
 fn amount(t: &Totals) -> String {
-    match t.estimated_usd {
-        None => t::unpriced().to_owned(),
-        value if t.priced_records < t.records => format!("{} *", usd(value)),
-        value => usd(value),
-    }
+    usd(t.estimated_usd)
 }
 
 fn coverage(known: &Totals, total: &Totals) -> (String, String) {
@@ -566,15 +564,23 @@ fn directory_summary(result: &Analysis, cost: bool) -> (String, String) {
     (line, extra)
 }
 
-fn method_name(method: Inference) -> &'static str {
+fn evidence_source(method: Inference) -> &'static str {
     match method {
-        Inference::Session => t::by_session(),
-        Inference::Turn => t::by_turn(),
-        Inference::Agent => t::by_agent(),
-        Inference::History => t::by_history(),
-        Inference::Agreement => t::by_agreement(),
-        Inference::Manual => t::manual_match(),
-        Inference::Workspace => t::by_workspace(),
+        Inference::Session => t::session(),
+        Inference::Turn => t::turn(),
+        Inference::Agent => t::agent(),
+        Inference::History => t::history(),
+        Inference::Agreement => t::agreement(),
+        Inference::Manual => t::confirmed(),
+        Inference::Workspace => t::workspace(),
+    }
+}
+
+fn method_name(method: Inference) -> String {
+    if method == Inference::Manual {
+        t::confirmed().into()
+    } else {
+        t::inferred(evidence_source(method))
     }
 }
 
@@ -589,17 +595,9 @@ fn evidence_label(scoped: bool, records: u64, counts: [u64; Inference::ALL.len()
             continue;
         }
         if n == records {
-            return method_name(method).into();
+            return method_name(method);
         }
-        let label = match method {
-            Inference::Session => t::sessions(),
-            Inference::Turn => t::turn(),
-            Inference::Agent => t::agent(),
-            Inference::History => t::history(),
-            Inference::Agreement => t::agreement(),
-            Inference::Manual => t::manual_match(),
-            Inference::Workspace => t::workspace(),
-        };
+        let label = evidence_source(method);
         parts.push(format!("{label} {n}"));
     }
     if parts.is_empty() {
@@ -625,7 +623,11 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
             .map(String::as_str)
             .unwrap_or("")
             .into();
-        view.review_title = t::review_clues(review.records, review.children).into();
+        view.review_title = join_parts(
+            &t::record_count(&review.records.to_string()),
+            &t::subagent_count(review.children),
+        )
+        .into();
         view.decision = if review.confirmed {
             t::undo_match()
         } else if !view.directory_path.is_empty() {
@@ -664,7 +666,7 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
                         &t::date_range(when(Some(r.first)), when(Some(r.last))),
                     )
                     .into(),
-                    tokens: t::row_count(&r.records.to_string()).into(),
+                    tokens: t::record_count(&r.records.to_string()).into(),
                     cost: t::subagent_count(r.children).into(),
                     evidence: if r.confirmed {
                         t::confirmed()
@@ -685,8 +687,7 @@ fn review_view(mut view: AnalysisView, state: &State, data: &Analysis) -> Analys
     view
 }
 
-// A page may start well below the largest group. Keep a stable denominator
-// across pages, and leave groups with no priced amount without a cost bar.
+// Use the total across all pages so bars keep the same scale when paging.
 fn group_share(totals: &Totals, matched: &Totals, sort: Sort) -> f32 {
     let metric = match sort {
         Sort::Recent => return 0.,
@@ -782,11 +783,9 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
             q.source.as_deref(),
             state.result.as_ref().map(|r| r.pending_reviews),
         );
-        view.scope = format!(
-            "{}  ·  {}  ·  {}",
-            date_text((q.start, q.end)),
-            q.source.as_deref().map_or(t::all_tools(), app_label),
-            q.model.as_deref().map_or(t::all_models(), model_name)
+        view.scope = join_parts(
+            &date_text((q.start, q.end)),
+            &super::view::filter_caption(q.source.as_deref(), q.model.as_deref()),
         )
         .into();
     }
@@ -837,14 +836,19 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
     let Some(result) = &state.result else {
         return view;
     };
-    view.page = if result.page == 0 && !result.has_next {
+    // The summary already shows the number of groups. Events and review
+    // lists have a separate scope and still need their own count.
+    let count = if events || choice.review {
         t::item_count(result.group_count)
     } else {
-        t::page_items(
-            result.page + 1,
-            result.group_count.div_ceil(PAGE_SIZE).max(1),
-            result.group_count,
-        )
+        String::new()
+    };
+    view.page = if result.page == 0 && !result.has_next {
+        count
+    } else {
+        let page = result.page + 1;
+        let pages = result.group_count.div_ceil(PAGE_SIZE).max(1);
+        join_parts(&t::page_of(page, pages), &count)
     }
     .into();
     view.can_next = result.has_next;
@@ -870,7 +874,7 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                         .inferred_events
                         .get(&index)
                         .copied()
-                        .map_or(t::direct(), method_name)
+                        .map_or_else(|| t::direct().to_owned(), method_name)
                         .into()
                 } else {
                     Default::default()
@@ -896,10 +900,10 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
             .map(|item| {
                 let source = item.source.as_deref().map_or(t::multi_tool(), app_label);
                 let (last_date, last_time) = last_activity(item.last, today);
-                let mut description = t::tool_rows(source, item.totals.records);
-                if item.first != item.last {
-                    description.push_str(&t::first_seen(when(item.first)));
-                }
+                let description = join_parts(
+                    source,
+                    &super::view::record_count(Some(item.totals.records)),
+                );
                 let (name, short) = title(&item.key, choice.dimension, ui, state);
                 AnalysisLine {
                     title: name.into(),
@@ -912,6 +916,10 @@ pub(super) fn view(ui: &Ui) -> AnalysisView {
                     .into(),
                     inferred: item.inferred_records != 0,
                     description: description.into(),
+                    first_seen: item
+                        .first
+                        .map_or_else(String::new, |stamp| t::first_seen(when(Some(stamp))))
+                        .into(),
                     last_date: last_date.into(),
                     last_time: last_time.into(),
                     tokens: analysis_tokens(item.totals.total).into(),
@@ -1063,7 +1071,6 @@ mod tests {
         let mut data = Analysis {
             matched: Totals {
                 records: 90,
-                priced_records: 81,
                 total: Some(1_248_000),
                 estimated_usd: Some(12_800_000_000_000),
                 cache_sample: crate::domain::CacheSample {
@@ -1089,9 +1096,8 @@ mod tests {
         fill_cards(&mut view, &data, false);
         assert_eq!(view.token_value, "124.80万");
         assert_eq!(view.summary.records, "90");
-        assert_eq!(view.group_note, "60 个目录分组");
+        assert_eq!(view.group_note, "60 个目录");
         assert_eq!(view.summary.spent, "$12.80");
-        assert!(view.summary.unpriced && view.summary.price_note.contains("9 条未计价"));
         assert_eq!(view.summary.cache_rate, "28.5%");
         assert_eq!(view.summary.cache_records, "17");
         assert_eq!(view.share, "75.0%");

@@ -102,7 +102,7 @@ impl SyncRequests {
     ) -> Result<(), String> {
         let mut pending = self.pending.lock().unwrap();
         if pending.review.is_some() {
-            return Err(t::review_busy().into());
+            return Err(t::job_busy().into());
         }
         pending.review = Some((version, review));
         if matches!(

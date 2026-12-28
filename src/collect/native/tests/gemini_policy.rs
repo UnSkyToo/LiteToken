@@ -93,8 +93,8 @@ fn equal_stamps_and_model_recovery_commute_across_files_and_restarts() {
                 let result = report(&store, SOURCE);
                 assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
                 assert_eq!(
-                    (result.totals.records, result.totals.priced_records),
-                    (1, 1)
+                    (result.totals.records, result.totals.estimated_usd.is_some()),
+                    (1, true)
                 );
                 if stamp == 2 {
                     assert_eq!(result.totals.total, Some(20));

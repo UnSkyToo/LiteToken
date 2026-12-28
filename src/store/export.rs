@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 
 use super::{ReportReader, read};
 use crate::{
-    domain::{PriceBasis, Query, ReportVersion, Totals, UsageOptions},
+    domain::{ExportKind, PriceBasis, Query, ReportVersion, Totals, UsagePrice},
     pricing::UNITS_PER_USD,
     reporting::merge_totals,
 };
@@ -20,33 +20,13 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// None exports daily totals. Some exports every matching detail, optionally
-/// restricted to unpriced records. Returns data rows, excluding the header.
+/// Both exports cover complete local dates, independently of page sorting or drill-down hours.
 pub fn csv(
     live_db: &Path,
     destination: &Path,
     query: &Query,
     expected: ReportVersion,
-    unpriced_only: Option<bool>,
-) -> Result<u64, String> {
-    csv_with_options(
-        live_db,
-        destination,
-        query,
-        expected,
-        unpriced_only.map(|unpriced_only| UsageOptions {
-            unpriced_only,
-            ..Default::default()
-        }),
-    )
-}
-
-pub(crate) fn csv_with_options(
-    live_db: &Path,
-    destination: &Path,
-    query: &Query,
-    expected: ReportVersion,
-    options: Option<UsageOptions>,
+    kind: ExportKind,
 ) -> Result<u64, String> {
     if !destination
         .extension()
@@ -60,32 +40,25 @@ pub(crate) fn csv_with_options(
     // Avoid an expensive scan for a known collision. persist_noclobber also
     // guards against a file created while the query is running.
     match destination.symlink_metadata() {
-        Ok(_) => return Err(t::export_exists().into()),
+        Ok(_) => return Err(t::exists(destination.display())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err(t::export_write_error().into()),
     }
-    let reader = ReportReader::open(live_db).map_err(|_| t::export_read_error())?;
+    let reader = ReportReader::open(live_db).map_err(|_| t::database_error())?;
     let tx = reader
         .connection
         .unchecked_transaction()
-        .map_err(|_| t::export_read_error())?;
+        .map_err(|_| t::database_error())?;
     check_version(&tx, expected)?;
     let directory = destination.parent().ok_or(t::export_write_error())?;
     let mut file = NamedTempFile::new_in(directory).map_err(|_| t::export_write_error())?;
     let count = {
         let mut writer = BufWriter::new(file.as_file_mut());
-        let count = stream(
-            &tx,
-            query,
-            expected.review_luna,
-            options,
-            &Local,
-            &mut writer,
-        )?;
+        let count = stream(&tx, query, expected.review_luna, kind, &Local, &mut writer)?;
         writer.flush().map_err(|_| t::export_write_error())?;
         count
     };
-    tx.commit().map_err(|_| t::export_read_error())?;
+    tx.commit().map_err(|_| t::database_error())?;
     file.as_file()
         .sync_all()
         .map_err(|_| t::export_write_error())?;
@@ -101,18 +74,23 @@ fn publish(
 ) -> Result<(), String> {
     // Reopen by path after releasing the pinned snapshot. This also catches
     // database replacement, which the original connection might never see.
-    let latest = ReportReader::open(live_db).map_err(|_| t::export_read_error())?;
+    let latest = ReportReader::open(live_db).map_err(|_| t::database_error())?;
     check_version(&latest.connection, expected)?;
     file.persist_noclobber(destination)
         .map_err(|e| match e.error.kind() {
-            io::ErrorKind::AlreadyExists => t::export_exists(),
-            _ => t::export_write_error(),
+            // Some Windows path errors mask a collision. Never retry with overwrite.
+            kind if kind == io::ErrorKind::AlreadyExists
+                || destination.symlink_metadata().is_ok() =>
+            {
+                t::exists(destination.display())
+            }
+            _ => t::export_write_error().to_owned(),
         })?;
     Ok(())
 }
 
 fn check_version(db: &Connection, expected: ReportVersion) -> Result<(), String> {
-    if read::snapshot_version(db, expected.review_luna).map_err(|_| t::export_read_error())?
+    if read::snapshot_version(db, expected.review_luna).map_err(|_| t::database_error())?
         != expected
     {
         return Err(t::export_stale().into());
@@ -128,14 +106,12 @@ fn stream(
     db: &Connection,
     query: &Query,
     review_luna: bool,
-    options: Option<UsageOptions>,
+    kind: ExportKind,
     timezone: &impl TimeZone,
     writer: &mut impl Write,
 ) -> Result<u64, String> {
     let mut output = Csv::new(writer, query).map_err(|_| t::export_write_error())?;
     let mut days = BTreeMap::<NaiveDate, Groups>::new();
-    let details = options.is_some();
-    let options = options.unwrap_or_default();
     // Stream raw events for both modes. Hourly projections omit extended
     // writes and cannot identify the exact offset of each event.
     let mut sql = format!(
@@ -145,34 +121,26 @@ fn stream(
     let bounds = read::timestamp_bounds(query);
     let args = read::filter_events(&mut sql, query, &bounds);
     sql.push_str(" ORDER BY timestamp DESC, source DESC, event_key DESC");
-    let mut statement = db.prepare(&sql).map_err(|_| t::export_read_error())?;
+    let mut statement = db.prepare(&sql).map_err(|_| t::database_error())?;
     let mut rows = statement
         .query(args.as_slice())
-        .map_err(|_| t::export_read_error())?;
-    while let Some(row) = rows.next().map_err(|_| t::export_read_error())? {
-        let timestamp = row.get(0).map_err(|_| t::export_read_error())?;
-        let Some((date, offset)) =
-            read::detail_time(timezone, timestamp, query, options.local_hour)
-        else {
+        .map_err(|_| t::database_error())?;
+    while let Some(row) = rows.next().map_err(|_| t::database_error())? {
+        let timestamp = row.get(0).map_err(|_| t::database_error())?;
+        let Some((date, offset)) = read::detail_time(timezone, timestamp, query, None) else {
             continue;
         };
-        let (source, model) = event_names(row).map_err(|_| t::export_read_error())?;
-        let (mut totals, tokens, price) = read::event_usage(row, source, model, review_luna)
-            .map_err(|_| t::export_read_error())?;
-        // Native pricing may treat an omitted read as free of cache hits.
-        // Keep the observed field separate from that pricing convention.
-        totals.cache_read = tokens.cache_read;
-        if options.unpriced_only && price.amount.is_ok() {
-            continue;
-        }
+        let (source, model) = event_names(row).map_err(|_| t::database_error())?;
+        let (totals, extended, price) =
+            read::event_usage(row, source, model, review_luna).map_err(|_| t::database_error())?;
         let model = model.unwrap_or_default();
-        if details {
+        if kind == ExportKind::Details {
             let mut entry = Entry::default();
-            entry.add(&totals, tokens.cache_write_extended, price.basis, offset);
+            entry.add(&totals, extended, price, offset);
             let time = offset
                 .timestamp_opt(timestamp, 0)
                 .single()
-                .ok_or(t::export_read_error())?
+                .ok_or(t::database_error())?
                 .time();
             output
                 .row(date, Some(time), source, model, &entry)
@@ -194,7 +162,7 @@ fn stream(
                 .or_default()
                 .entry((source.to_owned(), model.to_owned()))
                 .or_default()
-                .add(&totals, tokens.cache_write_extended, price.basis, offset);
+                .add(&totals, extended, price, offset);
         }
     }
     for (day, groups) in days.into_iter().rev() {
@@ -223,7 +191,7 @@ impl Entry {
         &mut self,
         item: &Totals,
         extended: Option<u64>,
-        basis: PriceBasis,
+        price: UsagePrice,
         offset: FixedOffset,
     ) {
         merge_totals(&mut self.totals, item);
@@ -233,15 +201,13 @@ impl Entry {
             self.totals.incomplete |= sum.is_none();
             self.extended = Some(sum.unwrap_or(u64::MAX));
         }
-        if let Some(amount) = item.estimated_usd {
-            let subtotal = match basis {
-                PriceBasis::Recorded => &mut self.recorded,
-                PriceBasis::Reference => &mut self.reference,
-                PriceBasis::ReviewZero => &mut self.review_zero,
-                PriceBasis::ReviewLuna => &mut self.review_luna,
-            };
-            *subtotal = Some(subtotal.unwrap_or_default().saturating_add(amount));
-        }
+        let subtotal = match price.basis {
+            PriceBasis::Recorded => &mut self.recorded,
+            PriceBasis::Reference => &mut self.reference,
+            PriceBasis::ReviewZero => &mut self.review_zero,
+            PriceBasis::ReviewLuna => &mut self.review_luna,
+        };
+        *subtotal = Some(subtotal.unwrap_or_default().saturating_add(price.amount));
     }
 }
 
@@ -327,18 +293,7 @@ impl<'a, W: Write> Csv<'a, W> {
                 write!(w, "{}.{:012}", value / UNITS_PER_USD, value % UNITS_PER_USD)?;
             }
         }
-        let missing = &t.unpriced;
-        write!(
-            w,
-            ",{},{},{},{},{},{},{}",
-            t.records.saturating_sub(t.priced_records),
-            missing.unknown_model,
-            missing.missing_counts,
-            missing.invalid_counts,
-            missing.missing_rate,
-            u8::from(t.incomplete),
-            u8::from(t.priced_records < t.records || t.estimated_usd.is_none())
-        )?;
+        write!(w, ",{}", u8::from(t.incomplete))?;
         let sample = t.cache_sample;
         if sample.records == 0 {
             write!(w, ",,,0\r\n")?;

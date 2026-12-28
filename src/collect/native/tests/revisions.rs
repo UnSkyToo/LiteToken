@@ -238,7 +238,7 @@ fn late_model_switch_never_advances_a_verified_antigravity_steps_revision() {
         if id != "other" {
             assert_eq!(after, before);
         } else {
-            assert_eq!(after.priced_records, 2);
+            assert_eq!(after.records, 2);
         }
         let conn = Connection::open(&db).unwrap();
         for (key, revision) in [("step:1:s:2", 2), ("step:5:other:2", 1)] {
@@ -281,7 +281,7 @@ fn gemini_mixed_envelopes_cannot_revise_usage_or_manufacture_cache_misses() {
         let mut store = Store::open(&db).unwrap();
         collect(Source::Gemini, &path, &mut store);
         let t = report(&store, Source::Gemini).totals;
-        assert_eq!((t.records, t.priced_records), (1, 1));
+        assert_eq!((t.records, t.estimated_usd.is_some()), (1, true));
         assert_eq!(
             (t.total, t.cache_read, t.cache_sample.records),
             if index == 3 {

@@ -55,20 +55,55 @@ fn objects(db: &Connection) -> rusqlite::Result<BTreeSet<SchemaObject>> {
     )?.query_map([], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect()
 }
 
-// Use the same definitions as new databases. Even during development the
-// version can stay at 1 while the table layout changes. Never adopt a partial
-// schema, and do not create missing tables on top of existing data.
-pub(super) fn require_layout(db: &Connection) -> rusqlite::Result<()> {
+fn expected_layout() -> rusqlite::Result<&'static BTreeSet<SchemaObject>> {
     static EXPECTED: OnceLock<BTreeSet<SchemaObject>> = OnceLock::new();
     if EXPECTED.get().is_none() {
         let template = Connection::open_in_memory()?;
         create(&template)?;
         let _ = EXPECTED.set(objects(&template)?);
     }
-    if EXPECTED.get() != Some(&objects(db)?) {
+    Ok(EXPECTED.get().expect("initialized schema template"))
+}
+
+pub(super) fn require_layout(db: &Connection) -> rusqlite::Result<()> {
+    if expected_layout()? != &objects(db)? {
         return Err(incompatible());
     }
     Ok(())
+}
+
+// Only the local writer can discard extra columns in disposable projections.
+// Missing objects, changed keys and any other structural changes remain errors.
+fn needs_setup(db: &Connection) -> rusqlite::Result<bool> {
+    if is_new(db)? {
+        return Ok(true);
+    }
+    let expected = expected_layout()?;
+    let actual = objects(db)?;
+    if expected == &actual {
+        return Ok(false);
+    }
+    if expected.len() != actual.len() {
+        return Err(incompatible());
+    }
+    for ((kind, name, columns), (ty, table, found)) in expected.iter().zip(&actual) {
+        if kind != ty || name != table {
+            return Err(incompatible());
+        }
+        if columns == found {
+            continue;
+        }
+        let mut available = found.split(',');
+        if kind != "table"
+            || !matches!(name.as_str(), "report_hourly" | "report_overview")
+            || !columns
+                .split(',')
+                .all(|column| available.any(|c| c == column))
+        {
+            return Err(incompatible());
+        }
+    }
+    Ok(true)
 }
 
 fn create(db: &Connection) -> rusqlite::Result<()> {
@@ -84,23 +119,25 @@ fn create(db: &Connection) -> rusqlite::Result<()> {
 }
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
-    // Reject incompatible files before changing journal mode. Recheck an
-    // empty file under the writer lock in case another opener initialized it.
-    let fresh = {
+    // Check before changing journal mode, then recheck under the writer lock.
+    let setup = {
         let snapshot = db.transaction()?;
-        let fresh = is_new(&snapshot)?;
-        if !fresh {
-            require_layout(&snapshot)?;
-        }
+        let setup = needs_setup(&snapshot)?;
         snapshot.commit()?;
-        fresh
+        setup
     };
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-    if fresh {
+    if setup {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if is_new(&tx)? {
             create(&tx)?;
-        } else {
+        } else if needs_setup(&tx)? {
+            // Readers fall back to usage_events until refresh_rollups publishes
+            // the new summaries. Keep report identity, events and cursors intact.
+            tx.execute_batch(
+                "DROP TABLE report_hourly; DROP TABLE report_overview; DELETE FROM report_policy;",
+            )?;
+            tx.execute_batch(include_str!("report_version.sql"))?;
             require_layout(&tx)?;
         }
         tx.commit()?;

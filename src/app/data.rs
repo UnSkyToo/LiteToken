@@ -1,6 +1,6 @@
 //! User-initiated file operations run separately from both report and import work.
 use super::{Backend, DATABASE_NAME, Update};
-use crate::domain::{Query, ReportVersion, UsageOptions};
+use crate::domain::{ExportKind, Query, ReportVersion};
 use crate::i18n::t;
 use crate::store::{backup, export};
 use std::{
@@ -20,7 +20,7 @@ pub enum DataJob {
         destination: PathBuf,
         query: Query,
         version: ReportVersion,
-        options: Option<UsageOptions>,
+        kind: ExportKind,
     },
 }
 
@@ -121,9 +121,10 @@ impl Backend {
                             destination,
                             query,
                             version,
-                            options,
-                        } => export::csv_with_options(&db, &destination, &query, version, options)
-                            .map(|rows| t::exported(rows, destination.display())),
+                            kind,
+                        } => export::csv(&db, &destination, &query, version, kind).map(|rows| {
+                            t::exported(t::export_rows(&rows.to_string()), destination.display())
+                        }),
                     };
                     updates.publish(Update::DataFinished(result));
                 })

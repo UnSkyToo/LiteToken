@@ -60,12 +60,21 @@ pub(super) fn hook_controls(window: &Overview) {
             );
         });
     });
+    window.on_select_export_range(|index| {
+        if let Some(&range) = Range::PRESETS.get(index as usize) {
+            super::data::select_range(range);
+        }
+    });
     let weak = window.as_weak();
     window.on_apply_date_range(move |start, end| {
         let Some(window) = weak.upgrade() else {
             return;
         };
         match date_range(start.as_str(), end.as_str()) {
+            Ok(range) if window.get_export_dates_open() => {
+                super::data::select_range(range);
+                window.invoke_close_editor();
+            }
             Ok(range) => {
                 window.invoke_close_editor();
                 handle_action(Kind::Main, Action::Range(range));

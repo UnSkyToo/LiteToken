@@ -452,7 +452,7 @@ fn missing_core_token_counts_stay_unknown_and_logged_amounts_are_kept() {
             (None, Some(10), None)
         );
         assert!(totals.incomplete);
-        assert_eq!(totals.estimated_usd, cost);
+        assert_eq!(totals.estimated_usd, Some(cost.unwrap_or_default()));
     }
 }
 
@@ -517,7 +517,17 @@ fn antigravity_switches_are_scoped_to_their_session_across_appends() {
         assert_eq!(summary.models.len(), 3);
         assert_eq!(summary.totals.total, Some(36));
         assert_eq!(summary.totals.estimated_usd, Some(56_800_000));
-        assert_eq!(summary.totals.unpriced.unknown_model, 1);
+        assert_eq!(summary.totals.records, 3);
+        assert_eq!(
+            summary
+                .models
+                .iter()
+                .find(|m| m.name.is_empty())
+                .unwrap()
+                .totals
+                .estimated_usd,
+            Some(0)
+        );
         assert_eq!(collect(Source::Antigravity, &path, &mut store).changes, 0);
     }
 }
@@ -1135,7 +1145,7 @@ fn gemini_missing_model_has_the_same_price_in_full_incremental_and_checkpoint_im
         let result = report(&store, Source::Gemini);
         assert_eq!(result.totals.total, Some(20));
         assert_eq!(result.models[0].name, "gemini-2.5-flash-lite");
-        assert_eq!(result.totals.priced_records, 1);
+        assert!(result.totals.estimated_usd.is_some());
         assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
         let current = root.path().join("session-current.jsonl");
         write_at(&current, &format!("{}\n", gemini_message("shared", 40)), 3);
@@ -1479,7 +1489,14 @@ fn csv_preserves_cache_absence_and_reconciles_effective_samples() {
         .unwrap();
     assert_eq!(report.totals.cache_sample.input, 110);
     let csv = d.path().join("out.csv");
-    crate::store::export::csv(&usage, &csv, &q, version, Some(false)).unwrap();
+    crate::store::export::csv(
+        &usage,
+        &csv,
+        &q,
+        version,
+        crate::domain::ExportKind::Details,
+    )
+    .unwrap();
     let body = std::fs::read_to_string(csv).unwrap();
     let mut cells = std::collections::BTreeMap::new();
     for line in body.lines().skip(1) {
@@ -1494,7 +1511,8 @@ fn csv_preserves_cache_absence_and_reconciles_effective_samples() {
     );
     let path = d.path().join("汇总 导出.csv");
     assert_eq!(
-        crate::store::export::csv(&usage, &path, &q, version, None).unwrap(),
+        crate::store::export::csv(&usage, &path, &q, version, crate::domain::ExportKind::Daily)
+            .unwrap(),
         1
     );
     let summary = std::fs::read_to_string(path).unwrap();
@@ -1507,7 +1525,7 @@ fn csv_preserves_cache_absence_and_reconciles_effective_samples() {
     // The raw aggregate contains 1,010 input tokens but only 110 have a
     // measured read count. Both known hits and explicit misses contribute.
     assert_eq!(columns[9], "1010");
-    assert_eq!(&columns[28..], &["110", "50", "2"]);
+    assert_eq!(&columns[22..], &["110", "50", "2"]);
     assert_eq!(report.totals.cache_sample.read, 50);
     assert_eq!(report.totals.cache_sample.records, 2);
 }

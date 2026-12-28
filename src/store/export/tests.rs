@@ -46,7 +46,7 @@ fn export_translates_labels_without_changing_columns_or_model_names() {
         language.activate();
         let path = work.path().join(filename);
         assert_eq!(
-            csv(&db, &path, &Query::default(), version, Some(false)).unwrap(),
+            csv(&db, &path, &Query::default(), version, ExportKind::Details).unwrap(),
             1
         );
         fs::read_to_string(path).unwrap()
@@ -54,7 +54,19 @@ fn export_translates_labels_without_changing_columns_or_model_names() {
     let english = export(Language::English, "English.csv");
     let chinese = export(Language::SimplifiedChinese, "简体中文.csv");
     assert!(english.starts_with("\u{feff}Range start,Range end,Type,"));
-    assert_eq!(english.lines().next().unwrap().split(',').count(), 31);
+    for (csv, tail) in [
+        (
+            &english,
+            "Incomplete usage,Sample input,Sample cache read,Sample records",
+        ),
+        (
+            &chinese,
+            "用量不完整,缓存样本输入,缓存样本读取,缓存样本记录数",
+        ),
+    ] {
+        assert!(csv.lines().next().unwrap().ends_with(tail));
+        assert!(csv.lines().all(|line| line.split(',').count() == 25));
+    }
     let row = |s: &str| {
         s.lines()
             .nth(1)
@@ -80,6 +92,8 @@ fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
     events[1].model = Some(" \t=中文,\"引号\"\r\n下一行".into());
     events[2].recorded_cost = None;
     events[2].model = None;
+    events[4].recorded_cost = None;
+    events[4].model = Some("unlisted".into());
     events[3].tokens = Tokens::default();
     events[3].recorded_cost = Some(u128::MAX);
     events[27].tokens.input = Some(99);
@@ -89,7 +103,10 @@ fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
         source: Some("codex".into()),
         ..Query::default()
     };
-    assert_eq!(csv(&db, &dest, &query, expected, Some(false)).unwrap(), 27);
+    assert_eq!(
+        csv(&db, &dest, &query, expected, ExportKind::Details).unwrap(),
+        27
+    );
     let result = fs::read_to_string(&dest).unwrap();
     assert!(result.starts_with("\u{feff}范围开始,范围结束"));
     assert!(
@@ -102,20 +119,33 @@ fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
     assert!(!result.contains("private"));
     assert!(result.contains("\"' \t=中文,\"\"引号\"\"\r\n下一行\""));
     assert!(result.contains("340282366920938463463374607.431768211455"));
-    assert!(csv(&db, &dest, &query, expected, None).is_err());
+    let zero: Vec<_> = result
+        .lines()
+        .find(|line| line.split(',').nth(7) == Some("\"\""))
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(zero[16], "0.000000000000");
+    assert_eq!(zero[18], "0.000000000000");
+    assert_eq!(&zero[21..], &["0", "10", "3", "1"]);
+    assert!(csv(&db, &dest, &query, expected, ExportKind::Daily).is_err());
     assert_eq!(fs::read_to_string(dest).unwrap(), result);
-    let dest = work.path().join("未计价.csv");
-    assert_eq!(csv(&db, &dest, &query, expected, Some(true)).unwrap(), 1);
-    let output = fs::read_to_string(dest).unwrap();
-    let cols: Vec<_> = output.lines().nth(1).unwrap().split(',').collect();
+    let cols: Vec<_> = result
+        .lines()
+        .find(|r| r.contains("unlisted"))
+        .unwrap()
+        .split(',')
+        .collect();
     assert_eq!(
         cols.len(),
-        output.lines().next().unwrap().split(',').count()
+        result.lines().next().unwrap().split(',').count()
     );
-    assert_eq!(cols[7], "\"\"");
-    assert_eq!(&cols[16..21], &[""; 5]);
-    assert_eq!(&cols[21..28], &["1", "1", "0", "0", "0", "0", "1"]);
-    assert_eq!(&cols[28..], &["10", "3", "1"]);
+    assert_eq!(cols[7], "\"unlisted\"");
+    assert_eq!(
+        &cols[16..21],
+        &["0.000000000000", "", "0.000000000000", "", ""]
+    );
+    assert_eq!(&cols[21..], &["0", "10", "3", "1"]);
 }
 
 #[test]
@@ -138,8 +168,8 @@ fn escape_formula_prefixes_even_after_whitespace_or_byte_order_mark() {
 }
 
 #[test]
-fn hourly_export_matches_local_pages_in_a_fractional_time_zone() {
-    use crate::domain::{UsagePosition, UsageSort};
+fn export_includes_the_whole_day_even_when_detail_pages_filter_an_hour() {
+    use crate::domain::{UsageOptions, UsagePosition, UsageSort};
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let zone = FixedOffset::west_opt(3 * 3600 + 1800).unwrap();
     let start = zone.with_ymd_and_hms(2024, 2, 29, 23, 0, 0).unwrap();
@@ -161,7 +191,6 @@ fn hourly_export_matches_local_pages_in_a_fractional_time_zone() {
         let options = UsageOptions {
             local_hour: Some(23),
             sort,
-            unpriced_only: false,
         };
         let page = |position| {
             crate::store::details::page(&store.connection, &q, &zone, options, &position, false)
@@ -189,30 +218,28 @@ fn hourly_export_matches_local_pages_in_a_fractional_time_zone() {
                 .map(|e| e.timestamp)
                 .collect::<Vec<_>>()
         );
-        let mut buf = Vec::new();
-        assert_eq!(
-            stream(&store.connection, &q, false, Some(options), &zone, &mut buf).unwrap(),
-            15
-        );
-        let csv = String::from_utf8(buf).unwrap();
-        assert!(csv.lines().skip(1).all(|r| r.contains(",23:")));
-        let only = UsageOptions {
-            unpriced_only: true,
-            ..options
-        };
-        assert_eq!(
-            stream(
-                &store.connection,
-                &q,
-                false,
-                Some(only),
-                &zone,
-                &mut Vec::new()
-            )
-            .unwrap(),
-            0
-        );
     }
+    let mut buf = Vec::new();
+    assert_eq!(
+        stream(
+            &store.connection,
+            &q,
+            false,
+            ExportKind::Details,
+            &zone,
+            &mut buf
+        )
+        .unwrap(),
+        16
+    );
+    let csv = String::from_utf8(buf).unwrap();
+    let times: Vec<_> = csv
+        .lines()
+        .skip(1)
+        .map(|r| r.split(',').nth(4).unwrap())
+        .collect();
+    assert!(times[..15].iter().all(|t| t.starts_with("23:")));
+    assert_eq!(times[15], "22:59:59");
 }
 
 #[test]
@@ -237,13 +264,22 @@ fn summary_uses_local_day_boundaries_and_expected_review_policy() {
     for luna in [false, true] {
         let mut buf = Vec::new();
         assert_eq!(
-            stream(&store.connection, &query, luna, None, &zone, &mut buf).unwrap(),
+            stream(
+                &store.connection,
+                &query,
+                luna,
+                ExportKind::Daily,
+                &zone,
+                &mut buf
+            )
+            .unwrap(),
             1
         );
         let result = String::from_utf8(buf).unwrap();
         let line = result.lines().nth(1).unwrap();
         assert!(line.starts_with("2024-03-01,2024-03-01,本地汇总,2024-03-01,,UTC+05:45,"));
         let cols: Vec<_> = line.split(',').collect();
+        assert_eq!(cols.len(), 25);
         assert_eq!(&cols[8..16], &["2", "20", "10", "4", "24", "6", "4", "2"]);
         // 5 fresh, 2 output, 3 cached, 1 standard and 1 extended write.
         let fee = if luna { 4_210_000 } else { 0 };
@@ -262,7 +298,7 @@ fn summary_uses_local_day_boundaries_and_expected_review_policy() {
             &store.connection,
             &Query::default(),
             false,
-            None,
+            ExportKind::Daily,
             &zone,
             &mut buf
         )
@@ -272,7 +308,7 @@ fn summary_uses_local_day_boundaries_and_expected_review_policy() {
 }
 
 #[test]
-fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
+fn mixed_prices_keep_zero_fallback_distinct_from_incomplete_tokens() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let mut events = [event(1), event(2), event(3)];
     for event in &mut events {
@@ -290,7 +326,15 @@ fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
     };
     let mut buf = Vec::new();
     assert_eq!(
-        stream(&store.connection, &query, false, None, &Utc, &mut buf).unwrap(),
+        stream(
+            &store.connection,
+            &query,
+            false,
+            ExportKind::Daily,
+            &Utc,
+            &mut buf
+        )
+        .unwrap(),
         1
     );
     let output = String::from_utf8(buf).unwrap();
@@ -300,15 +344,14 @@ fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
         &cols[16..19],
         &["0.000105250000", "0.000000000000", "0.000105250000"]
     );
-    assert_eq!(&cols[21..28], &["1", "0", "1", "0", "0", "1", "1"]);
-    assert_eq!(&cols[28..], &["20", "6", "2"]);
+    assert_eq!(&cols[21..], &["1", "20", "6", "2"]);
     let mut buf = Vec::new();
     assert_eq!(
         stream(
             &store.connection,
             &query,
             false,
-            Some(UsageOptions::default()),
+            ExportKind::Details,
             &Utc,
             &mut buf
         )
@@ -321,7 +364,10 @@ fn mixed_prices_keep_missing_values_distinct_from_free_usage() {
         .skip(1)
         .map(|line| line.split(',').nth(16).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(amounts, ["", "0.000105250000", "0.000000000000"]);
+    assert_eq!(
+        amounts,
+        ["0.000000000000", "0.000105250000", "0.000000000000"]
+    );
 }
 
 #[test]
@@ -340,15 +386,7 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
     let path = file.path().to_owned();
     let query = Query::default();
     assert_eq!(
-        stream(
-            &tx,
-            &query,
-            false,
-            Some(UsageOptions::default()),
-            &Utc,
-            &mut file
-        )
-        .unwrap(),
+        stream(&tx, &query, false, ExportKind::Details, &Utc, &mut file).unwrap(),
         1
     );
     tx.commit().unwrap();
@@ -358,7 +396,7 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
     );
     assert!(!path.exists());
     assert_eq!(
-        csv(&db, &dest, &query, expected, None).unwrap_err(),
+        csv(&db, &dest, &query, expected, ExportKind::Daily).unwrap_err(),
         t::export_stale()
     );
     let current = read::snapshot_version(&store.connection, false).unwrap();
@@ -367,12 +405,78 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
         ..current
     };
     assert_eq!(
-        csv(&db, &dest, &query, other, None).unwrap_err(),
+        csv(&db, &dest, &query, other, ExportKind::Daily).unwrap_err(),
         t::export_stale()
     );
     assert!(!dest.exists());
     for file in ["backup.db", "live.db", "live.db:extra.csv", "live.db-wal"] {
-        assert!(csv(&db, &work.path().join(file), &query, current, None).is_err());
+        assert!(
+            csv(
+                &db,
+                &work.path().join(file),
+                &query,
+                current,
+                ExportKind::Daily
+            )
+            .is_err()
+        );
     }
-    assert_eq!(csv(&db, &dest, &query, current, Some(false)).unwrap(), 2);
+    assert_eq!(
+        csv(&db, &dest, &query, current, ExportKind::Details).unwrap(),
+        2
+    );
+}
+
+#[test]
+fn export_counts_and_both_collision_checks_preserve_the_entire_path() {
+    use crate::i18n::Language;
+    let work = tempdir().unwrap();
+    let db = work.path().join("live.db");
+    let store = Store::open(&db).unwrap();
+    let version = read::snapshot_version(&store.connection, false).unwrap();
+    let dir = work
+        .path()
+        .join("合成 导出".repeat(26))
+        .join("费用 详情".repeat(26));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("long name.csv");
+    std::fs::write(&dest, b"keep").unwrap();
+    for language in [Language::English, Language::SimplifiedChinese] {
+        language.activate();
+        for (n, english) in [("0", "0 rows"), ("1", "1 row"), ("11", "11 rows")] {
+            let saved = t::exported(t::export_rows(n), dest.display());
+            if language == Language::English {
+                assert_eq!(saved, format!("Saved {english} to {}", dest.display()));
+            } else {
+                assert_eq!(saved, format!("已导出 {n} 行至 {}", dest.display()));
+            }
+        }
+        let short = work
+            .path()
+            .join(format!("{}.csv", language == Language::English));
+        for dest in [&dest, &short] {
+            let message = t::exists(dest.display());
+            assert!(message.contains(dest.to_str().unwrap()));
+            let mut file = NamedTempFile::new_in(dest.parent().unwrap()).unwrap();
+            stream(
+                &store.connection,
+                &Query::default(),
+                false,
+                ExportKind::Details,
+                &Utc,
+                &mut file,
+            )
+            .unwrap();
+            if dest == &short {
+                std::fs::write(dest, b"keep").unwrap();
+            }
+            assert_eq!(publish(file, &db, dest, version).unwrap_err(), message);
+            assert_eq!(
+                csv(&db, dest, &Query::default(), version, ExportKind::Details).unwrap_err(),
+                message
+            );
+            assert_eq!(std::fs::read(dest).unwrap(), b"keep");
+        }
+    }
+    Language::SimplifiedChinese.activate();
 }

@@ -315,7 +315,7 @@ fn console_fees_keep_explicit_zero_and_provider_prices_without_duplicates() {
     let report = store.report(&Query::default()).unwrap();
     assert_eq!(report.totals.records, 2);
     assert_eq!(report.totals.total, Some(24));
-    assert_eq!(report.totals.priced_records, 2);
+    assert_eq!(report.totals.records, 2);
     assert_eq!(report.totals.recorded_cost_records, 1);
     // 10 uncached inputs at $4/M and 2 outputs at $20/M.
     assert_eq!(report.totals.estimated_usd, Some(80_000_000));

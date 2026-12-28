@@ -166,9 +166,9 @@ impl Scan<'_> {
         };
         let shift = rollups::PART_SHIFT;
         sql.push_str(&format!(
-            "SELECT h.hour,h.source,h.model,h.basis,h.records,h.priced,h.input_tokens,
+            "SELECT h.hour,h.source,h.model,h.basis,h.records,h.input_tokens,
                 h.fresh_input,h.output_tokens,h.total_tokens,h.cache_read,h.cache_write,h.cost_units,
-                h.unknown_model,h.missing_counts,h.invalid_counts,h.missing_rate,h.incomplete,
+                h.incomplete,
                 o.first,o.last,o.session_key,o.directory_key,o.mixed_session,o.mixed_directory,
                 o.linked=0 OR o.linked=o.events,{sole}
              FROM (SELECT *,basis >> {shift} AS part FROM report_hourly) h
@@ -192,7 +192,7 @@ impl Scan<'_> {
             // An oversized hour has just this sentinel, with no tool or
             // owner. Reuse the other hours as for a dirty-hour correction.
             // Global Codex inference already required complete_owners above.
-            if row.get::<_, Option<bool>>(24)? != Some(true) {
+            if row.get::<_, Option<bool>>(19)? != Some(true) {
                 if row.get::<_, i64>(3)? == rollups::RAW && raw.len() < MAX_RANGES {
                     raw.insert(hour);
                     continue;
@@ -219,15 +219,15 @@ impl Scan<'_> {
                     continue;
                 }
             }
-            let inferred = row.get_ref(25)?.as_str_or_null()?;
-            let directory = row.get_ref(21)?.as_str_or_null()?.or(inferred);
+            let inferred = row.get_ref(20)?.as_str_or_null()?;
+            let directory = row.get_ref(16)?.as_str_or_null()?.or(inferred);
             if need_directory {
                 // Mixed sessions may map to different workspaces even if
                 // the entire partition has no directly recorded directory.
-                if row.get::<_, bool>(23)?
+                if row.get::<_, bool>(18)?
                     || (self.workspace
                         && matches!(source, "gemini" | "agy")
-                        && row.get::<_, bool>(22)?)
+                        && row.get::<_, bool>(17)?)
                 {
                     return Ok(Outcome::Events);
                 }
@@ -242,10 +242,10 @@ impl Scan<'_> {
             }
             let key = if by_directory {
                 directory
-            } else if row.get::<_, bool>(22)? {
+            } else if row.get::<_, bool>(17)? {
                 return Ok(Outcome::Events);
             } else {
-                row.get_ref(20)?.as_str_or_null()?
+                row.get_ref(15)?.as_str_or_null()?
             };
             let Some((totals, _)) = rollups::hour_usage(row, self.version.review_luna)? else {
                 continue;
@@ -264,12 +264,12 @@ impl Scan<'_> {
                 merge_totals(&mut result.direct, &totals);
             }
             let entry = groups.entry(db, &mut result.rows, key, source)?;
-            entry.include(source, row.get(18)?, &totals);
+            entry.include(source, row.get(13)?, &totals);
             if inferred.is_some() {
                 entry.inferred_records += totals.records;
                 entry.inference_counts[method as usize] += totals.records;
             }
-            let last = row.get(19)?;
+            let last = row.get(14)?;
             entry.last = Some(entry.last.unwrap_or(last).max(last));
         }
         Ok(Outcome::Complete(raw))

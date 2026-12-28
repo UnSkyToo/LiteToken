@@ -243,7 +243,7 @@ fn directory_coverage_and_split_session_reconcile_to_global_totals() {
     assert_eq!(result.matched.total, Some(950));
     assert_eq!(result.identified.total, Some(850));
     assert_eq!(result.matched.estimated_usd, Some(9));
-    assert_eq!(result.matched.unpriced.count(), 1);
+    assert_eq!(result.matched.records, 4);
     assert_eq!(
         result
             .rows
@@ -463,8 +463,9 @@ fn review_policy_exact_cost_and_time_ties_across_pages() {
         "INSERT INTO usage_events(source,event_key,timestamp,recorded_cost_units) VALUES
          ('codex','a',1,'18446744073709551616'),('codex','b',1,'18446744073709551617'),
          ('codex','z',1,NULL);
+         UPDATE usage_events SET model='unlisted' WHERE event_key='z';
          INSERT INTO event_attribution(source,event_key,session_key)
-         SELECT source,event_key,CASE WHEN model IS NULL THEN event_key ELSE 'review' END
+         SELECT source,event_key,CASE WHEN model='codex-auto-review' THEN 'review' ELSE event_key END
          FROM usage_events;",
     )
     .unwrap();
@@ -489,7 +490,7 @@ fn review_policy_exact_cost_and_time_ties_across_pages() {
         );
         let session = &list.rows[2];
         assert_eq!(session.totals.estimated_usd.unwrap() > 0, review);
-        assert_eq!(list.rows[3].totals.estimated_usd, None);
+        assert_eq!(list.rows[3].totals.estimated_usd, Some(0));
         let mut expected: Vec<_> = (1..=10).map(|n| format!("{n:02}")).collect();
         for page in [0, 1] {
             let selection = Selection {
@@ -503,7 +504,7 @@ fn review_policy_exact_cost_and_time_ties_across_pages() {
             assert_eq!(details.events.len(), if page == 0 { 7 } else { 3 });
             for event in details.events {
                 assert_eq!(event.cursor.event_key, expected.pop().unwrap());
-                assert_eq!(event.price.amount.unwrap() > 0, review);
+                assert_eq!(event.price.amount > 0, review);
                 assert_eq!(event.cursor.version.review_luna, review);
             }
         }
@@ -1261,8 +1262,8 @@ fn spilled_pages_reuse_exact_ranks_and_drop_cancelled_or_revised_snapshots() {
     let reader = ReportReader::open(&path).unwrap();
     let db = &writer.connection;
     db.execute("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?1)
-        INSERT INTO usage_events(source,event_key,timestamp,total_tokens,recorded_cost_units)
-        SELECT 'codex',printf('%05d',i),i,CASE WHEN i%7<>0 THEN i%3 END,
+        INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
+        SELECT 'codex',printf('%05d',i),i,'unlisted',CASE WHEN i%7<>0 THEN i%3 END,
           CASE WHEN i%2=1 THEN '340282366920938463463374607431768211455' WHEN i%4=0 THEN '0' END FROM ids",
         [(MAX_GROUPS+1) as i64]).unwrap();
     db.execute_batch("INSERT INTO event_attribution SELECT source,event_key,event_key,NULL FROM usage_events;
@@ -1294,8 +1295,8 @@ fn spilled_pages_reuse_exact_ranks_and_drop_cancelled_or_revised_snapshots() {
     for (page, key) in [
         (1, "00015"),
         (877, "12279"),
-        (1024, "04096"),
-        (1755, "12274"),
+        (1024, "02048"),
+        (1755, "12282"),
     ] {
         let mut polls = 0;
         let data = reader

@@ -2,7 +2,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 mod price;
-pub use price::{PriceBasis, PriceError, Rates, UsagePrice};
+pub use price::{PriceBasis, Rates, UsagePrice, ZeroReason};
 
 /// Stable, source-scoped identifiers. No raw directory is retained. This
 /// is pseudonymization, not encryption of a predictable directory name.
@@ -175,9 +175,14 @@ pub enum UsageSort {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct UsageOptions {
     pub sort: UsageSort,
-    pub unpriced_only: bool,
     /// Local wall-clock hour (0..=23) for a drill-down, including both folds.
     pub local_hour: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportKind {
+    Daily,
+    Details,
 }
 
 /// Opaque identity of the committed usage and pricing policy used for a read.
@@ -261,50 +266,17 @@ pub struct Totals {
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
     pub estimated_usd: Option<u128>,
-    pub priced_records: u64,
     pub recorded_cost_records: u64,
-    pub unpriced: UnpricedCounts,
+    #[serde(default)]
+    pub unestimated_records: u64,
     pub records: u64,
     pub incomplete: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, Eq, PartialEq)]
-pub struct UnpricedCounts {
-    pub unknown_model: u64,
-    pub missing_counts: u64,
-    pub invalid_counts: u64,
-    pub missing_rate: u64,
-}
-
-impl UnpricedCounts {
-    pub fn count(&self) -> u64 {
-        self.unknown_model
-            .saturating_add(self.missing_counts)
-            .saturating_add(self.invalid_counts)
-            .saturating_add(self.missing_rate)
-    }
-
-    pub(crate) fn merge(&mut self, other: &Self) {
-        self.unknown_model = self.unknown_model.saturating_add(other.unknown_model);
-        self.missing_counts = self.missing_counts.saturating_add(other.missing_counts);
-        self.invalid_counts = self.invalid_counts.saturating_add(other.invalid_counts);
-        self.missing_rate = self.missing_rate.saturating_add(other.missing_rate);
-    }
-}
-
 pub fn app_label(app: &str) -> &str {
-    match app {
-        "claude" => "Claude Code",
-        "codex" => "Codex CLI",
-        "opencode" => "OpenCode",
-        "gemini" => "Gemini CLI",
-        "grokbuild" => "Grok Build",
-        "openclaw" => "OpenClaw",
-        "agy" => "Antigravity",
-        "hermes" => "Hermes",
-        "pi" => "Pi",
-        "minimax" => "MiniMax Code",
-        _ => app,
+    match Source::ALL.into_iter().find(|source| source.id() == app) {
+        Some(source) => source.label(),
+        None => app,
     }
 }
 
@@ -332,17 +304,7 @@ pub struct FeeDetails {
     pub recorded_usd: Option<u128>,
     pub reference_usd: Option<u128>,
     pub review_usd: Option<u128>,
-    pub review_priced_records: u64,
-    pub review_luna: bool,
-    pub review_dates: Option<(NaiveDate, NaiveDate)>,
-    pub gaps: Vec<FeeGap>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FeeGap {
-    pub source: String,
-    pub model: String,
-    pub reasons: UnpricedCounts,
+    pub review_records: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

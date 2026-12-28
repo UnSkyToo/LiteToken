@@ -1,7 +1,7 @@
 import { Strings } from "strings.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Metric } from "slint_usage_cards.slint";
-import { Readout, Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { Readout, DisplayText, Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { Caption, Rule, StatusPane, TableHeading } from "slint_surfaces.slint";
 import { PressTarget, SyncFeedback, Tab } from "slint_dashboard.slint";
 
@@ -11,8 +11,9 @@ export struct ChangeItem {
 }
 
 export struct ChangeMetric {
-    unpriced: bool, pricing-issue: bool, summary: string, value: string, baseline: string, reason: string, coverage: string,
+    summary: string, value: string, baseline: string, reason: string, coverage: string,
     card-value: string, card-baseline: string, relative: string, net: string,
+    inputs: string, previous-input: string, current-input: string, model-note: string, source-note: string,
     models: [ChangeItem], sources: [ChangeItem],
 }
 
@@ -38,9 +39,11 @@ export component CompareLink inherits PressTarget {
     private property <bool> reason-only: root.metric.reason != "" && (root.sync-issue || root.metric.summary == "");
     private property <bool> comparable: root.has-result && root.metric.reason == "";
     private property <bool> has-change: root.comparable && root.rows.length > 0;
+    private property <string> action-name: !root.available ? "" : root.feedback.show || !root.has-result ? Strings.compare
+        : !root.comparable ? Strings.reason-link : root.compact || root.rate ? Strings.compare : Strings.drivers;
     available: root.has-result || !root.pending;
     accessible-label: Readout.join(Readout.join(summary.text,
-        detail.text + (delta.text == "" ? "" : " " + delta.text)), link.text);
+        detail.text + (delta.text == "" ? "" : " " + delta.text)), root.action-name);
     accessible-description: root.feedback.show ? root.feedback.description : root.description;
     background: root.hovered && !Appearance.high-contrast ? Appearance.soft : transparent;
 
@@ -57,9 +60,9 @@ export component CompareLink inherits PressTarget {
         padding-left: 9px; padding-right: 9px; spacing: root.width < 750px ? 10px : 16px;
         summary := Label {
             text: root.feedback.show ? root.feedback.title : root.reason-only ? root.metric.reason
-                : root.has-result ? (root.partial && root.comparable ? Strings.imported-only : "") + root.title
+                : root.has-result ? (root.partial && root.comparable ? Strings.imported-only + " · " : "") + root.title
                     + (root.comparable ? Strings.vs-previous : "  ") + root.metric.summary
-                : root.pending ? Strings.loading-usage : Strings.no-comparison;
+                : root.pending ? Strings.reading : Strings.no-comparison;
             color: root.feedback.show || root.comparable ? Appearance.ink : Appearance.muted;
             font-size: 12px; font-weight: 500;
             min-width: root.scanning ? min(root.width * 0.36, 252px) : 0px;
@@ -73,7 +76,8 @@ export component CompareLink inherits PressTarget {
             horizontal-stretch: 0; min-width: root.scanning ? min(root.width * 0.17, 128px) : 0px;
             text: root.feedback.show ? root.feedback.detail : root.reason-only ? "" : root.has-change ? (root.compact ? "" :
                     Strings.largest-change(root.by-model ? Strings.model : Strings.tool) + "  ") + root.rows[0].title
-                : root.comparable ? (root.rate ? Strings.no-rate-changes : Strings.all-flat) : root.metric.reason;
+                : !root.comparable ? root.metric.reason : !root.rate ? Strings.unchanged
+                : root.by-model ? root.metric.model-note : root.metric.source-note;
             font-size: 12px; color: Appearance.muted;
         }
         delta := Label {
@@ -85,8 +89,7 @@ export component CompareLink inherits PressTarget {
         Rectangle { horizontal-stretch: 1; }
         link := Label {
             min-width: self.preferred-width;
-            text: !root.available ? "" : root.feedback.show || !root.has-result ? Strings.compare-link + "  ›"
-                : !root.comparable ? Strings.reason-link : root.compact || root.rate ? Strings.compare-link + "  ›" : Strings.drivers-link;
+            text: root.action-name == "" ? "" : root.action-name + "  ›";
             font-size: 12px; color: Appearance.accent; font-weight: 500;
         }
     }
@@ -115,8 +118,6 @@ export component ComparisonPanel inherits VerticalLayout {
     in-out property <bool> by-model;
     callback browse(bool, string, bool);
     callback sync-details();
-    callback period-details();
-    callback pricing();
     private property <bool> compact: self.width < 810px;
     private property <bool> rate: root.selected == Metric.cache;
     private property <ChangeMetric> metric: root.rate ? root.view.cache : root.selected == Metric.cost ? root.view.cost
@@ -135,7 +136,7 @@ export component ComparisonPanel inherits VerticalLayout {
         HorizontalLayout {
             padding-left: 12px; padding-right: 38px; spacing: 8px;
             Caption {
-                text: root.compact ? (root.rate ? Strings.hit-rate-short : root.unit)
+                text: root.compact ? (root.rate ? Strings.hit-rate : root.unit)
                     : root.rate ? Strings.rate-change : Appearance.english ? Strings.drivers
                     : root.unit + (root.selected == Metric.tokens ? " " : "") + Strings.drivers;
                 font-weight: 600; color: Appearance.ink;
@@ -174,7 +175,7 @@ export component ComparisonPanel inherits VerticalLayout {
                         x: 0px; y: 0px; height: line.expanded ? 42px : (root.compact ? 38px : 44px);
                         accessible-label: row.title + " · " + Strings.previous + " " + row.previous
                             + " · " + Strings.current + " " + row.current + " · " + Strings.change + " " + row.change;
-                        accessible-description: line.expanded ? Strings.collapse-check : Strings.expand-check;
+                        accessible-description: Readout.disclosure(Strings.change, line.expanded);
                         accessible-checkable: true; accessible-checked: line.expanded;
                         activate => { root.expanded-key = line.expanded ? "" : line.identity; }
                         changed focused => {
@@ -211,7 +212,6 @@ export component ComparisonPanel inherits VerticalLayout {
                         }
                         if row.can-browse : Tab {
                             text: Strings.current-analysis; height: 30px; emphasis: true;
-                            accessible-description: Strings.current-hint;
                             activate => { root.browse(root.by-model, row.key, root.selected == Metric.cost); }
                         }
                     }
@@ -224,24 +224,23 @@ export component ComparisonPanel inherits VerticalLayout {
         vertical-stretch: 1;
         StatusPane {
             on-region: true; working: root.pending;
-            warning: !root.pending && (root.view.sync-issue || root.metric.pricing-issue);
-            title: root.pending ? Strings.report-updating + "…" :
+            warning: !root.pending && root.view.sync-issue;
+            title: root.pending ? Strings.updating + "…" :
                 !root.comparable ? (root.metric.reason == "" ? Strings.no-comparison : Strings.cannot-compare) :
-                root.rate ? Strings.no-rate-changes : Strings.all-flat;
-            detail: root.pending ? "" : !root.comparable ? root.metric.reason :
-                root.rate ? Strings.rate-comparison-hint : "";
-            action: !self.warning ? "" : root.view.sync-issue ? Strings.sync-details : Strings.pricing;
-            activate => { if root.view.sync-issue { root.sync-details(); } else { root.pricing(); } }
+                !root.rate ? Strings.unchanged : root.by-model ? root.metric.model-note : root.metric.source-note;
+            detail: root.pending ? "" : !root.comparable ? root.metric.reason : root.rate ? Strings.rate-groups : "";
+            action: self.warning ? Strings.sync-details : "";
+            activate => { root.sync-details(); }
         }
     }
     if root.comparable || (root.view.current != "" && root.metric.value != "") : Region {
         height: 34px;
         HorizontalLayout {
             padding-left: 12px; padding-right: 38px; spacing: 8px;
-            Label { text: root.rate ? Strings.overall-rate : root.metric.unpriced ? Strings.priced-subtotal : Strings.total; font-weight: 600; font-size: 13px; horizontal-stretch: 1; }
+            Label { text: root.rate ? Strings.overall-rate : Strings.total; font-weight: 600; font-size: 13px; horizontal-stretch: 1; }
             Caption {
                 width: root.bar-width; font-size: 11px; horizontal-alignment: center;
-                text: !root.comparable ? Strings.previous + " / " + Strings.current : root.rate ? Strings.sample-pair : Strings.sort-change;
+                text: !root.comparable ? Strings.previous + " / " + Strings.current : "";
             }
             for amount[i] in [root.metric.baseline, root.metric.value, root.comparable ? root.metric.net : "—"] : Rectangle {
                 width: root.column-width;
@@ -255,22 +254,23 @@ export component ComparisonPanel inherits VerticalLayout {
             }
         }
     }
-    HorizontalLayout {
+    if root.view.partial != "" || root.metric.coverage != "" : HorizontalLayout {
         height: 32px; spacing: 10px;
         Caption {
-            text: root.metric.coverage;
-            font-size: root.compact ? 11px : 12px;
+            property <string> denominators: root.metric.current-input == "" ? "" :
+                Strings.valid-inputs(root.metric.previous-input, root.metric.current-input);
+            text: root.metric.coverage + (self.denominators == "" ? "" : (root.width < 940px || root.view.partial != "" ? "\n" : "       ") + self.denominators);
+            accessible-role: text;
+            accessible-label: Readout.join(root.metric.coverage, root.metric.inputs);
+            font-size: root.compact || root.view.partial != "" ? 11px : 12px;
             horizontal-stretch: 1;
+            wrap: word-wrap;
         }
         if root.view.partial != "" : Tab {
             width: root.compact ? 154px : min(380px, root.width - 340px);
-            text: root.compact ? Strings.imported-link : Strings.imported-comparison + root.view.partial + "  ›";
-            emphasis: true; accessible-description: root.view.partial + Strings.sync-suffix;
+            text: DisplayText.pair(Strings.imported-only, root.compact ? "" : root.view.partial) + "  ›";
+            emphasis: true; accessible-description: DisplayText.pair(root.view.partial, Strings.sync-details);
             activate => { root.sync-details(); }
-        }
-        if root.view.partial == "" && root.view.current != "" : Tab {
-            width: 116px; text: Strings.alignment-link;
-            activate => { root.period-details(); }
         }
     }
 }

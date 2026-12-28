@@ -4,7 +4,7 @@ use litetoken::i18n::t;
 use crate::domain::{
     Query, Totals, UsageDetail, UsageOptions, UsagePage, UsagePosition, UsageSort, app_label,
 };
-use crate::pricing::{PriceBasis, PriceError, UNITS_PER_USD, rate_label};
+use crate::pricing::{PriceBasis, UNITS_PER_USD, rate_label};
 
 use super::slint_main::{
     self, FilterSummaryView, RecordCounts, RecordFeePart, RecordFeeView, UsageDetailView,
@@ -21,10 +21,8 @@ pub(super) struct Details {
     group: Option<(bool, String)>,
     options: UsageOptions,
     page: UsagePage,
-    // Same snapshot as the page, before its optional pricing filter.
-    scope: Option<Box<Totals>>,
+    // Full selection on the same snapshot as the current page.
     summary_result: Option<Box<Totals>>,
-    summary_open: bool,
     summary_failed: bool,
     summary_request: Option<u64>,
     labels_id: Option<u64>,
@@ -41,18 +39,11 @@ impl Details {
         self.open && self.failed
     }
 
-    pub(super) fn export(&self, report: &Query) -> Option<(Query, UsageOptions)> {
+    pub(super) fn selected_query(&self, report: &Query) -> Option<Query> {
         if self.open && (self.pending.is_some() || self.waiting_for_sync || self.failed) {
             return None;
         }
-        Some((
-            self.query(report),
-            if self.open {
-                self.options
-            } else {
-                UsageOptions::default()
-            },
-        ))
+        Some(self.query(report))
     }
 
     fn open_at(&mut self, period: Option<(NaiveDate, NaiveDate)>) {
@@ -75,10 +66,11 @@ impl Details {
         // Page cursors are only meaningful for the report that supplied them.
         self.pending = None;
         self.close_summary();
-        self.scope = None;
         self.labels_id = None;
         self.receipt = Default::default();
-        self.restarted |= self.number > 1;
+        if self.number != 0 {
+            self.restarted = self.number > 1;
+        }
         self.waiting_for_sync = false;
         self.page = UsagePage::default();
         self.number = 0;
@@ -94,7 +86,6 @@ impl Details {
         }
         self.cancel();
         self.waiting_for_sync = busy;
-        self.restarted = true;
         true
     }
 
@@ -112,10 +103,12 @@ impl Details {
         if number == 1 || self.summary_request.is_some() || self.summary_failed {
             self.close_summary();
         }
-        self.summary_open = false;
-        // A sort, period or pricing filter can supersede an in-flight page.
+        // A sort or period change can supersede an in-flight page.
         // Do not display the previous rows under the new headings.
         if number == 1 {
+            if self.number > 0 {
+                self.restarted = self.number > 1;
+            }
             self.page = UsagePage::default();
             self.number = 0;
         }
@@ -128,14 +121,12 @@ impl Details {
     fn close_summary(&mut self) {
         self.summary_request = None;
         self.summary_result = None;
-        self.summary_open = false;
         self.summary_failed = false;
     }
 
     // Keep the totals rather than formatted labels across language previews.
     fn summary(&self) -> FilterSummaryView {
         FilterSummaryView {
-            open: self.summary_open,
             failed: self.summary_failed,
             pending: self.summary_request.is_some(),
             ..self
@@ -146,21 +137,11 @@ impl Details {
         }
     }
 
-    // Resolve the common case from the existing report. A partially priced
-    // scope cannot supply an unpriced Token sum by subtracting row counts.
     fn begin_summary(&mut self, id: u64) -> bool {
-        self.close_summary();
-        self.summary_open = true;
-        if let Some(scope) = self.scope.as_deref() {
-            if !self.options.unpriced_only || scope.priced_records == 0 {
-                self.summary_result = Some(Box::new(scope.clone()));
-                return false;
-            }
-            if scope.priced_records == scope.records {
-                self.summary_result = Some(Box::default());
-                return false;
-            }
+        if self.summary_result.is_some() || self.summary_request.is_some() {
+            return false;
         }
+        self.summary_failed = false;
         self.summary_request = Some(id);
         true
     }
@@ -266,12 +247,8 @@ pub(super) fn first_page() {
     request(UsagePosition::First, 1);
 }
 
-pub(super) fn open(unpriced_only: bool) {
-    with_ui(|ui| {
-        let details = &mut ui.main.usage_details;
-        details.open_at(None);
-        details.options.unpriced_only = unpriced_only;
-    });
+pub(super) fn open() {
+    with_ui(|ui| ui.main.usage_details.open_at(None));
     first_page();
 }
 
@@ -289,7 +266,6 @@ pub(super) fn drill_rank(model: bool, key: String) {
         let period = pin.period;
         main.usage_details.open_at(Some((period.start, period.end)));
         main.usage_details.options.local_hour = period.hour;
-        main.usage_details.options.unpriced_only = false;
         main.usage_details.group = Some((model, key));
         true
     }) == Some(true);
@@ -336,7 +312,6 @@ pub(super) fn drill(start: i32, end: i32) {
             return None;
         }
         ui.main.usage_details.open_at(Some((start, end)));
-        ui.main.usage_details.options.unpriced_only = false;
         Some(())
     })
     .flatten()
@@ -361,7 +336,6 @@ pub(super) fn drill_hour(hour: i32) {
         }
         main.usage_details.open_at(Some((day, day)));
         main.usage_details.options.local_hour = Some(hour as u32);
-        main.usage_details.options.unpriced_only = false;
         Some(())
     })
     .flatten();
@@ -395,11 +369,6 @@ pub(super) fn set_sort(index: i32) {
     }
 }
 
-pub(super) fn set_unpriced_only(enabled: bool) {
-    with_ui(|ui| ui.main.usage_details.options.unpriced_only = enabled);
-    first_page();
-}
-
 pub(super) fn step(direction: i32) {
     if let Some((position, number)) = with_ui(|ui| ui.main.usage_details.step(direction)).flatten()
     {
@@ -428,9 +397,7 @@ fn request(position: UsagePosition, number: usize) {
             }
             details.begin(id, number);
             if number == 1 {
-                // Also supplies the unpriced count in the filter bar. This
-                // combines in-memory date buckets only, never a database read.
-                details.scope = if let Some((model, key)) = &details.group {
+                details.summary_result = if let Some((model, key)) = &details.group {
                     if let Some(rank) = ui.main.pinned.as_ref().and_then(|p| p.report.as_ref()) {
                         let list = if *model { &rank.models } else { &rank.sources };
                         Some(Box::new(
@@ -456,17 +423,17 @@ fn request(position: UsagePosition, number: usize) {
                 position,
             );
             // The strip always refers to the entire matching scope, never to
-            // the visible page. Only mixed-price or uncached scopes need SQL.
-            ui.next_request = ui.next_request.wrapping_add(1);
-            if details.summary_result.is_none() && details.begin_summary(ui.next_request) {
+            // the visible page. Only uncached scopes need SQL.
+            let summary_id = ui.next_request.wrapping_add(1);
+            if details.begin_summary(summary_id) {
+                ui.next_request = summary_id;
                 ui.backend.request_usage_summary(
-                    ui.next_request,
+                    summary_id,
                     details.query(&report.query),
                     details.options,
                     report.version,
                 );
             }
-            details.summary_open = false;
         }
         true
     });
@@ -475,50 +442,44 @@ fn request(position: UsagePosition, number: usize) {
     }
 }
 
-pub(super) fn show_summary(open: bool) {
+pub(super) fn retry_summary() {
     with_ui(|ui| {
         let details = &mut ui.main.usage_details;
-        if !open {
-            details.summary_open = false;
-            return;
-        }
-        if details.summary_request.is_some() || details.summary_result.is_some() {
-            details.summary_open = true;
+        if !details.summary_failed {
             return;
         }
         let Some(shown) = &ui.main.report else { return };
         if !details.open || details.number == 0 || ui.main.surface.load != ReportLoad::Idle {
             return;
         }
-        let Some((query, options)) = details.export(&shown.query) else {
+        let Some(query) = details.selected_query(&shown.query) else {
             return;
         };
-        ui.next_request = ui.next_request.wrapping_add(1);
-        if details.begin_summary(ui.next_request) {
+        let id = ui.next_request.wrapping_add(1);
+        if details.begin_summary(id) {
+            ui.next_request = id;
             ui.backend
-                .request_usage_summary(ui.next_request, query, options, shown.version);
+                .request_usage_summary(id, query, details.options, shown.version);
         }
     });
     slint_main::refresh_usage_details();
 }
 
+pub(super) fn unestimated_note(totals: &Totals) -> String {
+    match totals.unestimated_records {
+        0 => String::new(),
+        n => t::unestimated_count(&format_count(Some(n))),
+    }
+}
+
 pub(super) fn summary_view(totals: &Totals) -> FilterSummaryView {
     let count = format_count(Some(totals.records));
     let sample = totals.cache_sample;
-    let price_note = if totals.records == 0 {
-        t::no_matches().into()
-    } else if totals.priced_records == 0 {
-        t::none_priced().into()
-    } else {
-        t::priced_of(format_count(Some(totals.priced_records)), &count)
-    };
     FilterSummaryView {
-        open: true,
         cost: totals
             .estimated_usd
             .map_or_else(|| "—".to_owned(), exact_cost)
             .into(),
-        partial: totals.priced_records < totals.records,
         records: count.into(),
         tokens: format_count(if totals.records == 0 {
             Some(0)
@@ -527,10 +488,10 @@ pub(super) fn summary_view(totals: &Totals) -> FilterSummaryView {
         })
         .into(),
         incomplete: totals.incomplete,
+        unestimated: unestimated_note(totals).into(),
         rate: cache_hit_rate(sample)
             .unwrap_or_else(|| "—".to_owned())
             .into(),
-        price_note: price_note.into(),
         sample_note: label_value(t::cache_samples(), format_count(Some(sample.records))).into(),
         ..Default::default()
     }
@@ -609,13 +570,11 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
                         model: model_name(&record.model).into(),
                         session: session_name(record, &alias).into(),
                         total: detail_count(totals.total).into(),
-                        cost: detail_cost(totals.estimated_usd).into(),
+                        cost: detail_cost(record.price.amount).into(),
                         counts: record_counts(totals),
-                        cost_source: match (record.price.amount, record.price.basis) {
-                            (Err(_), _) => "",
-                            (Ok(_), PriceBasis::Recorded) => t::logged_cost(),
-                            (Ok(_), PriceBasis::ReviewZero) => t::zero_estimate(),
-                            (Ok(_), _) => t::estimate(),
+                        cost_source: match record.price.basis {
+                            PriceBasis::Recorded => t::logged_cost(),
+                            _ => t::estimate(),
                         }
                         .into(),
                     }
@@ -623,29 +582,23 @@ fn details_view(main: &Main, alias: impl Fn(&str) -> Option<String>) -> UsageDet
                 .collect(),
         ),
         scope: period_text(dates, details.options.local_hour).into(),
+        summary_covers_page: details
+            .summary_result
+            .as_ref()
+            .is_some_and(|totals| totals.records == details.page.rows.len() as u64),
         summary: if main.surface.load == ReportLoad::Idle {
             details.summary()
         } else {
             Default::default()
         },
-        unpriced_count: details
-            .scope
-            .as_ref()
-            .map(|t| format_count(Some(t.records.saturating_sub(t.priced_records))).into())
-            .unwrap_or_default(),
-        filters: format!(
-            "{} · {}",
-            source.map_or(t::all_tools(), app_label),
-            model.map_or(t::all_models(), model_name),
-        )
-        .into(),
+        filters: super::view::filter_caption(source, model).into(),
         has_period: details.period.is_some(),
+        grouped: details.grouped(),
         sort: match details.options.sort {
             UsageSort::Time => 0,
             UsageSort::Cost => 1,
             UsageSort::Tokens => 2,
         },
-        unpriced_only: details.options.unpriced_only,
         page: t::page_number(details.number.max(1)).into(),
         pending: details.pending.is_some()
             || details.waiting_for_sync
@@ -681,7 +634,7 @@ pub(super) fn show_record_fee(index: i32) {
     if let Some(view) = view
         && let Some(window) = slint_main::main_window()
     {
-        window.invoke_show_record_fee(view);
+        window.invoke_show_record_fee(index, view);
     }
 }
 
@@ -696,22 +649,22 @@ pub(super) fn record_fee(
             time.format("%Y-%m-%d %H:%M:%S").to_string()
         });
     let price = record.price;
-    let note = match price.amount {
-        Err(PriceError::UnknownModel) => t::unknown_price(),
-        Err(PriceError::MissingCounts) => t::missing_tokens(),
-        Err(PriceError::InvalidCounts) => t::invalid_counts(),
-        Err(PriceError::MissingRate) => t::missing_rate(),
-        Ok(_) => match price.basis {
-            PriceBasis::Recorded => t::logged_cost(),
-            PriceBasis::ReviewZero => t::free_review(),
-            PriceBasis::ReviewLuna => t::luna_review(),
-            PriceBasis::Reference => t::api_estimate(),
-        },
+    use crate::domain::ZeroReason;
+    let source = match price.basis {
+        PriceBasis::Recorded => t::logged_cost(),
+        PriceBasis::Reference => t::api_estimate(),
+        PriceBasis::ReviewZero => t::zero_policy(),
+        PriceBasis::ReviewLuna => t::luna_estimate(),
+    };
+    let note = match price.zero_reason() {
+        Some(ZeroReason::Logged) => t::zero_logged().to_owned(),
+        Some(ZeroReason::Quoted) => super::view::join_parts(source, t::zero_quoted()),
+        Some(ZeroReason::EstimateFailed) => super::view::join_parts(source, t::zero_failed()),
+        _ => source.to_owned(),
     };
     let mut parts = Vec::new();
-    if price.amount.is_ok()
-        && let Some(rates) = price.rates
-        && let Ok(components) = rates.components(record.tokens)
+    if let Some(rates) = price.rates
+        && let Some(components) = rates.components(record.tokens)
     {
         for (index, (label, (count, rate))) in [
             t::fresh_input(),
@@ -741,14 +694,16 @@ pub(super) fn record_fee(
         }
     }
     RecordFeeView {
-        counts: record_counts(&record.totals),
+        counts: RecordCounts {
+            input: format_count(record.totals.fresh_input).into(),
+            output: format_count(record.totals.output).into(),
+            cache_read: format_count(record.totals.cache_read).into(),
+            cache_write: format_count(record.totals.cache_write).into(),
+        },
         model: model_name(&record.model).into(),
         session: session_name(record, alias).into(),
         context: format!("{} · {date_time}", app_label(&record.cursor.source)).into(),
-        total: price
-            .amount
-            .map_or_else(|_| t::unpriced().to_owned(), exact_cost)
-            .into(),
+        total: exact_cost(price.amount).into(),
         note: note.into(),
         parts: list(parts),
     }
@@ -761,12 +716,9 @@ pub(super) fn exact_cost(amount: u128) -> String {
     format!("${whole}.{}", &fraction[..digits])
 }
 
-fn detail_cost(amount: Option<u128>) -> String {
+fn detail_cost(amount: u128) -> String {
     const PRECISION: u128 = 10_000;
     const UNITS: u128 = UNITS_PER_USD / PRECISION;
-    let Some(amount) = amount else {
-        return t::unpriced().to_owned();
-    };
     if amount > 0 && amount < UNITS {
         return "<$0.0001".to_owned();
     }
@@ -788,9 +740,8 @@ mod tests {
         let mut d = Details::default();
         d.open_at(None);
         d.number = 2;
-        d.scope = Some(Box::new(Totals {
+        d.summary_result = Some(Box::new(Totals {
             records: 18,
-            priced_records: 15,
             estimated_usd: Some(456_600_000_000),
             total: Some(682_139),
             cache_sample: CacheSample {
@@ -805,28 +756,29 @@ mod tests {
         assert_eq!(d.summary().records, "18");
         assert_eq!(d.summary().tokens, "682,139");
         assert_eq!(d.summary().cost, "$0.4566");
-        assert!(d.summary().partial);
-        assert_eq!(d.summary().price_note, "已计价 15 / 18 条");
         assert_eq!(d.summary().rate, "62.5%");
-        d.options.unpriced_only = true;
+        d.summary_result = None;
         assert!(d.begin_summary(2));
-        let unpriced = Totals {
-            records: 3,
-            total: Some(24_334),
-            incomplete: true,
-            ..Default::default()
-        };
-        assert!(d.apply_summary(2, Some(&unpriced)));
+        assert!(d.apply_summary(
+            2,
+            Some(&Totals {
+                records: 3,
+                total: Some(24_334),
+                estimated_usd: Some(0),
+                incomplete: true,
+                ..Default::default()
+            })
+        ));
         assert_eq!(d.summary().records, "3");
-        assert_eq!(d.summary().cost, "—");
+        assert_eq!(d.summary().cost, "$0.00");
         assert_eq!(d.summary().rate, "—");
         assert!(d.summary().incomplete);
-        d.scope = Some(Box::new(unpriced));
+        d.summary_result = Some(Box::default());
         assert!(!d.begin_summary(3));
-        assert_eq!(d.summary().price_note, "全部未计价");
-        d.scope = Some(Box::new(Totals {
+        assert_eq!(d.summary().records, "0");
+        assert_eq!(d.summary().cost, "—");
+        d.summary_result = Some(Box::new(Totals {
             records: 1,
-            priced_records: 1,
             estimated_usd: Some(0),
             cache_sample: CacheSample {
                 input: 50,
@@ -836,10 +788,7 @@ mod tests {
             ..Default::default()
         }));
         assert!(!d.begin_summary(4));
-        assert_eq!(d.summary().records, "0");
-        assert_eq!(d.summary().price_note, "没有匹配记录");
-        d.options.unpriced_only = false;
-        assert!(!d.begin_summary(5));
+        assert_eq!(d.summary().records, "1");
         assert_eq!(d.summary().cost, "$0.00");
         assert_eq!(d.summary().rate, "0.0%");
     }
@@ -849,18 +798,19 @@ mod tests {
         let mut d = Details::default();
         d.open_at(None);
         assert!(d.begin_summary(2));
+        assert!(!d.begin_summary(3));
         d.close_summary();
         assert!(!d.apply_summary(2, Some(&Totals::default())));
         assert!(d.begin_summary(3));
         d.begin(4, 1);
-        assert!(!d.summary().open && !d.apply_summary(3, None));
+        assert!(d.summary().records.is_empty() && !d.apply_summary(3, None));
         d.apply(4, Some(UsagePage::default()));
         assert!(d.begin_summary(5));
         assert!(d.apply_summary(5, None) && d.summary().failed && !d.failed);
         assert!(d.begin_summary(6));
         assert!(!d.invalidate(5, true));
         assert!(d.invalidate(6, true));
-        assert!(!d.summary().open && d.waiting_for_sync);
+        assert!(d.summary().records.is_empty() && d.waiting_for_sync);
         assert!(!d.apply_summary(6, Some(&Totals::default())));
     }
 
@@ -900,6 +850,68 @@ mod tests {
     }
 
     #[test]
+    fn review_charges_explain_the_rule_and_distinguish_failed_quotes() {
+        use crate::domain::{Tokens, UsageCursor, UsagePrice};
+        use crate::pricing::{CODEX_AUTO_REVIEW_LUNA_MODEL, CODEX_AUTO_REVIEW_MODEL, model_rates};
+        use slint::Model;
+        let tokens = Tokens {
+            input: Some(1_000_000),
+            cache_read: Some(0),
+            output: Some(0),
+            total: Some(1_000_000),
+            ..Default::default()
+        };
+        let rates = model_rates(CODEX_AUTO_REVIEW_LUNA_MODEL).unwrap();
+        for (basis, amount, rates, short, exact) in [
+            (PriceBasis::ReviewZero, 0, None, "$0.0000", "$0.00"),
+            (
+                PriceBasis::ReviewLuna,
+                200_000_000_000,
+                Some(rates),
+                "$0.2000",
+                "$0.20",
+            ),
+            (PriceBasis::Reference, 0, None, "$0.0000", "$0.00"),
+        ] {
+            let mut main = Main::new();
+            main.usage_details.open_at(None);
+            main.usage_details.page.rows.push(UsageDetail {
+                cursor: UsageCursor {
+                    source: "codex".into(),
+                    event_key: "review".into(),
+                    timestamp: 1_781_000_000,
+                    version: Default::default(),
+                    value: None,
+                },
+                session: None,
+                model: CODEX_AUTO_REVIEW_MODEL.into(),
+                totals: Totals {
+                    estimated_usd: Some(amount),
+                    total: tokens.total,
+                    ..Default::default()
+                },
+                tokens,
+                price: UsagePrice {
+                    basis,
+                    amount,
+                    rates,
+                },
+            });
+            let row = view(&main).rows.row_data(0).unwrap();
+            let fee = record_fee(&main.usage_details.page.rows[0], |_| None);
+            assert_eq!(row.cost, short);
+            assert_eq!(fee.total, exact);
+            assert_eq!(row.cost_source, t::estimate());
+            match basis {
+                PriceBasis::ReviewZero => assert_eq!(fee.note, t::zero_policy()),
+                PriceBasis::ReviewLuna => assert_eq!(fee.note, t::luna_estimate()),
+                _ => assert!(fee.note.contains(t::zero_failed())),
+            }
+            assert_eq!(fee.parts.row_count() > 0, rates.is_some());
+        }
+    }
+
+    #[test]
     fn opencode_row_and_fee_share_alias_title_and_short_id_fallback() {
         use crate::domain::{UsageCursor, UsagePrice, UsageSession};
         use slint::Model;
@@ -929,7 +941,7 @@ mod tests {
             tokens: Default::default(),
             price: UsagePrice {
                 basis: PriceBasis::Recorded,
-                amount: Ok(0),
+                amount: 0,
                 rates: None,
             },
         });
@@ -944,6 +956,7 @@ mod tests {
             let fee = record_fee(&main.usage_details.page.rows[0], lookup);
             assert_eq!(row.session.as_str(), expected);
             assert_eq!(fee.session, row.session);
+            assert_eq!(fee.note, t::zero_logged());
             assert_eq!(row.counts, fee.counts);
             assert_eq!(row.counts.input, "13,464");
             assert_eq!(row.counts.output, "2,700");
@@ -988,20 +1001,36 @@ mod tests {
         details.number = 2;
         details.page.has_previous = true;
         details.begin(11, 3);
-        details.options.unpriced_only = true;
         details.begin(12, 1);
         assert!(!details.page.has_previous);
         assert!(!details.apply(11, None));
-        assert!(details.export(&Query::default()).is_none());
+        assert!(details.selected_query(&Query::default()).is_none());
         assert!(details.apply(12, Some(UsagePage::default())));
         assert_eq!(
-            details.export(&Query::default()),
-            Some((Query::default(), details.options))
+            details.selected_query(&Query::default()),
+            Some(Query::default())
         );
     }
 
     #[test]
-    fn rank_drill_restricts_detail_export_without_overwriting_the_parent_filters() {
+    fn csv_overrides_a_pinned_hour_without_changing_the_live_detail_summary() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let mut main = Main::new();
+        main.apply_report(Query::default(), Box::default(), Default::default());
+        main.usage_details.open_at(Some((day, day)));
+        main.usage_details.options.local_hour = Some(10);
+        main.usage_details.group = Some((true, "synthetic".into()));
+        let (query, _) =
+            crate::ui::data::file_query(&main, crate::domain::ExportKind::Details, (None, None))
+                .unwrap();
+        assert_eq!((query.start, query.end), (None, None));
+        assert_eq!(query.model.as_deref(), Some("synthetic"));
+        assert_eq!(main.usage_details.options.local_hour, Some(10));
+        assert_eq!(main.usage_details.period, Some((day, day)));
+    }
+
+    #[test]
+    fn rank_drill_restricts_the_live_detail_summary_without_overwriting_the_parent_filters() {
         let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
         let parent = Query {
             source: Some("codex".into()),
@@ -1011,16 +1040,13 @@ mod tests {
         details.open_at(Some((day, day)));
         details.options.local_hour = Some(10);
         details.group = Some((true, "synthetic".into()));
-        let (scope, options) = details.export(&parent).unwrap();
+        let scope = details.selected_query(&parent).unwrap();
         assert_eq!(scope.source, parent.source);
         assert_eq!(scope.model.as_deref(), Some("synthetic"));
-        assert_eq!(options.local_hour, Some(10));
+        assert_eq!(details.options.local_hour, Some(10));
         assert_eq!((scope.start, scope.end), (Some(day), Some(day)));
         details.clear_period();
-        assert_eq!(
-            details.export(&parent),
-            Some((parent.clone(), UsageOptions::default()))
-        );
+        assert_eq!(details.selected_query(&parent), Some(parent.clone()));
         details.group = Some((false, "claude".into()));
         assert_eq!(
             details.query(&Query::default()).source.as_deref(),
@@ -1039,14 +1065,14 @@ mod tests {
         details.options.local_hour = Some(23);
         details.options.sort = UsageSort::Cost;
         details.cancel();
-        let (export, options) = details.export(&q).unwrap();
-        assert_eq!(options.local_hour, Some(23));
+        let selected = details.selected_query(&q).unwrap();
+        assert_eq!(details.options.local_hour, Some(23));
         assert_eq!(
-            period_text((export.start, export.end), options.local_hour),
+            period_text((selected.start, selected.end), details.options.local_hour),
             "2026-12-23  23:00 – 24:00"
         );
         details.clear_period();
-        assert_eq!(details.export(&q).unwrap().1.local_hour, None);
+        assert_eq!(details.options.local_hour, None);
         details.options.local_hour = Some(1);
         details.leave();
         assert_eq!(details.options.sort, UsageSort::Cost);
@@ -1072,7 +1098,16 @@ mod tests {
         assert!(main.usage_details.apply(8, Some(UsagePage::default())));
         let refreshed = view(&main);
         assert!(refreshed.has_period && !refreshed.pending);
-        assert!(refreshed.notice.as_str().contains("第 1 页"));
+        assert!(refreshed.notice.is_empty(), "page two never arrived");
+        main.usage_details.number = 2;
+        main.usage_details.pending = Some((9, 3));
+        assert!(main.usage_details.invalidate(9, false));
+        main.usage_details.begin(10, 1);
+        main.usage_details.apply(10, Some(UsagePage::default()));
+        assert_eq!(view(&main).notice, t::scope_reset());
+        main.usage_details.begin(11, 1);
+        main.usage_details.apply(11, Some(UsagePage::default()));
+        assert!(view(&main).notice.is_empty());
         main.usage_details.leave();
         assert!(!main.usage_details.invalidate(8, false));
     }

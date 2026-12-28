@@ -88,7 +88,7 @@ fn cutoffs_split_both_hours_and_leave_the_overview_intact() {
     assert_eq!(pair.previous.totals.total, Some(800_000));
     assert_eq!(pair.previous.totals.estimated_usd, Some(8 * UNITS_PER_USD));
     assert_eq!(pair.current.totals.estimated_usd, Some(10 * UNITS_PER_USD));
-    assert_eq!(pair.current.totals.unpriced.count(), 3);
+    assert_eq!(pair.current.totals.records, 4);
     assert_eq!(pair.current.models.len(), 2);
     assert_eq!(pair.current.sources.len(), 2);
     let filtered = Query {

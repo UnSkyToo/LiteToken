@@ -74,8 +74,8 @@ impl Groups {
             let mut save = |entry: Entry| -> Result<()> {
                 Self::count(&entry, result);
                 let (kind, name) = key(&entry.key);
-                let amount = super::super::rollups::cost_key(entry.totals.estimated_usd);
-                let tokens = super::super::rollups::cost_key(entry.totals.total.map(u128::from));
+                let amount = entry.totals.estimated_usd.map(u128::to_be_bytes);
+                let tokens = entry.totals.total.map(u64::to_be_bytes);
                 insert.execute(params![
                     kind,
                     name,

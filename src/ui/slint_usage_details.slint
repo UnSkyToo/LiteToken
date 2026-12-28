@@ -3,7 +3,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Readout, DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
 import { PressTarget } from "slint_dashboard.slint";
 import { ChevronGlyph } from "slint_icons.slint";
-import { FilterBox, ActionButton, Caption, OptionCheck, Pager, Rule, Sheet, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
+import { FilterBox, ActionButton, Caption, Pager, Rule, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
 
 export struct RecordCounts {
     input: string, output: string, cache-read: string, cache-write: string,
@@ -15,14 +15,14 @@ export struct UsageDetailView {
 }
 
 export struct FilterSummaryView {
-    open: bool, pending: bool, failed: bool, partial: bool, incomplete: bool,
-    cost: string, tokens: string, records: string, rate: string, price-note: string, sample-note: string,
+    pending: bool, failed: bool, incomplete: bool,
+    cost: string, tokens: string, records: string, rate: string, sample-note: string, unestimated: string,
 }
 
 export struct UsageDetailsView {
-    summary: FilterSummaryView, unpriced-count: string,
-    open: bool, rows: [UsageDetailView], page: string, scope: string, filters: string, has-period: bool,
-    sort: int, unpriced-only: bool, pending: bool, failed: bool, has-sessions: bool,
+    summary: FilterSummaryView, summary-covers-page: bool,
+    open: bool, rows: [UsageDetailView], page: string, scope: string, filters: string, has-period: bool, grouped: bool,
+    sort: int, pending: bool, failed: bool, has-sessions: bool,
     can-previous: bool, can-next: bool, notice: string,
 }
 
@@ -59,7 +59,7 @@ component DetailLine inherits HorizontalLayout {
     in property <bool> heading;
     in property <bool> has-sessions;
     in property <bool> expanded;
-    private property <bool> stacked: self.width < 836px;
+    out property <bool> stacked: self.width < 836px;
     private property <bool> combined: self.width < 950px;
     in property <int> sort;
     in property <bool> available;
@@ -117,15 +117,8 @@ component DetailLine inherits HorizontalLayout {
         width: root.stacked ? 86px : 106px; text: DisplayText.cost-usd; selected: root.sort == 1;
         available: root.available; activate => { root.sort-by(1); }
     }
-    if !root.heading : VerticalLayout {
-        width: root.stacked ? 86px : 106px; alignment: center;
-        NumberCell {
-            height: 18px; text: root.record.cost; strong: true;
-            color: root.record.cost == Strings.unpriced ? Appearance.warning : Appearance.ink;
-        }
-        if root.record.cost-source != "" : Caption {
-            height: 16px; horizontal-alignment: right; font-size: 11px; text: root.record.cost-source;
-        }
+    if !root.heading : NumberCell {
+        width: root.stacked ? 86px : 106px; text: root.record.cost; strong: true;
     }
     if !root.heading : ChevronGlyph { width: 12px; up: root.expanded; cross-axis-self-alignment: center; stroke: Appearance.muted; }
     if root.heading : Rectangle { width: 12px; }
@@ -143,101 +136,63 @@ export struct RecordFeeView {
 component RecordFeeLine inherits HorizontalLayout {
     in property <RecordFeePart> part;
     in property <bool> heading;
-    height: root.heading ? 30px : 32px;
+    min-height: root.heading ? 26px : 27px;
+    vertical-stretch: 0;
+    accessible-role: text;
+    accessible-label: root.heading ? root.part.label : root.part.label + " · " + root.part.count + " " + Strings.tokens + " · "
+        + DisplayText.labelled(Strings.rates-usd, root.part.rate) + " · " + DisplayText.labelled(Strings.subtotal,root.part.subtotal);
     spacing: 10px; padding-left: 10px; padding-right: 10px;
     Label {
         text: root.part.label; horizontal-stretch: 1; font-size: root.heading ? 12px : 13px;
         color: root.heading ? Appearance.muted : Appearance.ink;
     }
-    NumberCell { text: root.part.count; heading: root.heading; width: 106px; }
+    NumberCell { text: root.part.count; heading: root.heading; width: 106px; wrap: char-wrap; }
     NumberCell { text: root.part.rate; heading: root.heading; width: 158px; }
-    NumberCell { text: root.part.subtotal; heading: root.heading; width: 137px; strong: !root.heading; }
+    NumberCell { text: root.part.subtotal; heading: root.heading; width: 137px; strong: !root.heading; wrap: char-wrap; }
 }
 
-export component RecordFeePanel inherits Sheet {
-    in property <RecordFeeView> data;
-    title: Strings.record-cost; subtitle: root.data.context;
-    height: 214px + (root.data.session == "" ? 0px : 50px)
-        + (root.data.parts.length > 0 ? 40px + root.data.parts.length * 32px : 0px);
-    if root.data.session != "" : Label {
-        height: 40px; text: root.data.session; wrap: char-wrap;
-        accessible-label: Strings.session + " · " + root.data.session;
-        color: Appearance.ink; font-size: 14px; font-weight: 600;
-    }
-    Label {
-        height: 30px; text: root.data.model;
-        font-size: 14px; font-weight: 600; wrap: char-wrap;
-    }
-    Region {
-        height: 82px;
-        VerticalLayout {
-            padding-left: 14px; padding-right: 14px; alignment: center; spacing: 3px;
-            Label {
-                text: root.data.total; height: 30px; font-size: 22px; font-weight: 600;
-                color: root.data.total == Strings.unpriced ? Appearance.warning : Appearance.ink;
-            }
-            Caption { height: 19px; text: root.data.note; }
-        }
-    }
-    if root.data.parts.length > 0 : VerticalLayout {
-        TableHeading {
-            height: 30px;
-            RecordFeeLine {
-                heading: true;
-                part: { label: Strings.line-items, count: Strings.tokens, rate: Strings.rates-usd, subtotal: Strings.subtotal };
-            }
-        }
-        for line in root.data.parts : RecordFeeLine { part: line; }
-    }
-}
-
+// The same single disclosure is used by the table and session drill-down.
+// The enclosing list scrolls even for long, unbroken session names.
 export component InlineCharge inherits Rectangle {
     in property <RecordFeeView> fee;
-    callback full-fee();
-    private property <bool> rates;
     background: DesktopStyle.inset;
-    height: 102px + (root.rates ? 32px * root.fee.parts.length + 32px : 0px);
-    VerticalLayout {
-        padding-left: 14px; padding-right: 14px; padding-top: 6px;
-        alignment: start; spacing: 0px;
+    height: body.preferred-height;
+    accessible-role: groupbox;
+    accessible-label: DisplayText.labelled(Strings.record-cost,root.fee.total);
+    accessible-description: Readout.join(root.fee.note,Readout.join(root.fee.context,Readout.join(root.fee.model,root.fee.session)));
+    body := VerticalLayout {
+        width: root.width; padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 7px;
+        alignment: start; spacing: 3px;
         HorizontalLayout {
-            height: 34px; spacing: 9px;
-            PressTarget {
-                width: min(parent.width * 0.36, amount.preferred-width + 12px);
-                accessible-label: Strings.record-cost-label + root.fee.total;
-                accessible-description: root.fee.session;
-                activate => { root.full-fee(); }
-                amount := Label {
-                    x: 4px; text: root.fee.total + "  ›"; font-size: 14px; font-weight: 600;
-                    color: root.fee.total == Strings.unpriced ? Appearance.warning : Appearance.accent;
-                }
+            height: max(24px, note.preferred-height); spacing: 12px;
+            Label {
+                text: root.fee.total; font-size: 15px; font-weight: 600; min-width: self.preferred-width;
+                color: Appearance.accent; accessible-label: DisplayText.labelled(Strings.record-cost,root.fee.total);
             }
-            Caption { text: root.fee.note; horizontal-stretch: 1; wrap: word-wrap; }
-            if root.fee.parts.length > 0 : ActionButton {
-                text: Strings.rates-link + (root.rates ? "  ⌃" : "  ⌄");
-                width: Appearance.english ? 150px : 110px; quiet: true;
-                accessible-checkable: true; accessible-checked: root.rates;
-                activate => { root.rates = !root.rates; }
-            }
+            note := Caption { text: root.fee.note; color: Appearance.ink; horizontal-stretch: 1; wrap: word-wrap; }
         }
-        Rule {}
+        Caption {
+            text: DisplayText.pair(root.fee.context,root.fee.model);
+            wrap: char-wrap; height: self.preferred-height;
+        }
+        if root.fee.session != "" : Label {
+            text: DisplayText.labelled(Strings.session,root.fee.session);
+            wrap: char-wrap; height: self.preferred-height; font-size: 13px;
+        }
         HorizontalLayout {
-            height: 54px; spacing: 10px;
+            min-height: 23px; spacing: 8px;
             for detail in [
                 {label: Strings.fresh-input, value: root.fee.counts.input},
+                {label: Strings.output, value: root.fee.counts.output},
                 {label: Strings.cache-read, value: root.fee.counts.cache-read},
-                {label: Strings.cache-write, value: root.fee.counts.cache-write},
-                {label: Strings.output, value: root.fee.counts.output}
-            ] : VerticalLayout {
-                alignment: center; horizontal-stretch: 1;
-                Caption { height: 17px; text: detail.label; }
-                Label {
-                    height: 20px; text: detail.value; font-weight: 600; font-size: 13px;
-                    accessible-label: DisplayText.labelled(detail.label,detail.value);
-                }
+                {label: Strings.cache-write, value: root.fee.counts.cache-write}
+            ] : Caption {
+                text: DisplayText.labelled(detail.label,detail.value); horizontal-stretch: 1; wrap: word-wrap;
+                accessible-label: self.text;
             }
         }
-        if root.rates : VerticalLayout {
+        if root.fee.parts.length > 0 : VerticalLayout {
+            Rule {}
             RecordFeeLine {
                 heading: true;
                 part: { label: Strings.line-items, count: Strings.tokens, rate: Strings.rates-usd, subtotal: Strings.subtotal };
@@ -248,11 +203,9 @@ export component InlineCharge inherits Rectangle {
 }
 
 export component UsageDetailsPanel inherits Rectangle {
-    in property <bool> from-composition;
     in property <bool> covered;
     changed covered => {
         if !root.covered { keys.focus(); }
-        else if root.data.summary.open { root.show-summary(false); }
     }
     in property <UsageDetailsView> data;
     in property <bool> report-pending;
@@ -260,13 +213,8 @@ export component UsageDetailsPanel inherits Rectangle {
     callback retry();
     callback clear-period();
     callback select-sort(int);
-    callback filter-unpriced(bool);
-    callback show-summary(bool);
-    private property <bool> summary-open: root.data.summary.open && !root.covered && !root.loading && !root.data.failed;
-    function close-summary(keyboard: bool) {
-        root.show-summary(false);
-        if keyboard { summary-link.regain-focus(); }
-    }
+    callback retry-summary();
+    private property <string> clear-caption: root.data.grouped ? Strings.clear-group-period : Strings.clear-interval;
     callback open-record(int);
     callback back();
     in property <int> period;
@@ -278,7 +226,6 @@ export component UsageDetailsPanel inherits Rectangle {
     in property <int> active-index: -1;
     in property <RecordFeeView> fee;
     callback collapse();
-    callback full-fee();
     callback select-range(int);
     callback select-source(int);
     callback select-model(int);
@@ -290,17 +237,21 @@ export component UsageDetailsPanel inherits Rectangle {
         model-filter.current-index = root.model-index;
     }
     private property <bool> loading: root.report-pending || root.data.pending;
-    private property <string> position: root.data.page + "/" + root.data.scope + "/" + root.data.sort + (root.data.unpriced-only ? "/unpriced" : "");
+    // Removing the last focused row must not strand Escape outside the panel.
+    private property <bool> empty: root.data.rows.length == 0;
+    changed empty => { if root.empty && !root.covered { keys.focus(); } }
+    private property <string> position: root.data.page + "/" + root.data.scope + "/" + root.data.sort;
     changed position => { rows.content-y = 0px; }
     init => { keys.focus(); }
     keys := FocusScope {
         key-pressed(event) => {
-            if event.text == Key.Escape {
-                if root.active-index >= 0 { root.collapse(); }
-                else if root.summary-open { root.close-summary(true); } else { root.back(); }
+            if root.active-index >= 0 && (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                rows.content-y = clamp(rows.content-y + (event.text == Key.DownArrow ? -38px : 38px),
+                    min(0px, rows.visible-height - rows.content-height), 0px);
                 accept
-            } else if root.summary-open && root.data.summary.failed && event.text == Key.Return {
-                root.show-summary(true);
+            } else if event.text == Key.Escape {
+                if root.active-index >= 0 { root.collapse(); }
+                else { root.back(); }
                 accept
             } else { reject }
         }
@@ -317,78 +268,68 @@ export component UsageDetailsPanel inherits Rectangle {
                 }
                 source-filter := FilterBox {
                     width: 116px; model: root.sources; current-index: root.source-index;
-                    label: Strings.tool-filter; selected => { root.select-source(self.current-index); }
+                    label: Strings.tool; selected => { root.select-source(self.current-index); }
                 }
                 model-filter := FilterBox {
                     width: root.width < 820px ? 162px : 194px;
                     model: root.models; current-index: root.model-index;
-                    label: Strings.model-filter; selected => { root.select-model(self.current-index); }
+                    label: Strings.model; selected => { root.select-model(self.current-index); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                OptionCheck {
-                    width: 181px;
-                    text: Strings.only-unpriced + (root.data.unpriced-count == "" ? "" : " (" + root.data.unpriced-count + ")");
-                    checked: root.data.unpriced-only;
-                    available: !root.report-pending;
-                    toggled(on) => { root.filter-unpriced(on); }
-                }
             }
-            if root.from-composition || root.data.has-period : HorizontalLayout {
+            if root.data.has-period : HorizontalLayout {
                 height: 29px; spacing: 9px;
                 ActionButton {
-                    text: "‹  " + DisplayText.back-caption(root.from-composition ? Strings.breakdown : Strings.overview);
+                    text: "‹  " + DisplayText.back-caption(Strings.overview);
                     width: 116px; quiet: true;
                     activate => { root.back(); }
                 }
-                Caption { text: root.data.scope + " · " + root.data.filters; horizontal-stretch: 1; }
-                if root.data.has-period : ActionButton {
-                    text: Strings.clear-interval; width: 110px; quiet: true;
+                Caption { text: DisplayText.pair(root.data.scope,root.data.filters); horizontal-stretch: 1; }
+                ActionButton {
+                    text: root.clear-caption; width: root.data.grouped ? (Appearance.english ? 228px : 148px) : 110px; quiet: true;
                     available: !root.report-pending;
                     activate => { root.clear-period(); }
                 }
             }
-            summary-link := PressTarget {
-                height: 29px; available: !root.loading && !root.data.failed;
-                accessible-label: Strings.filter-summary; accessible-description: Readout.join(Strings.totals-hint, summary-text.text);
-                accessible-checkable: true; accessible-checked: root.summary-open;
-                activate => { if root.active-index >= 0 {root.collapse();} root.show-summary(!root.summary-open); }
-                summary-text := Label {
-                    x: 4px; width: root.width - 128px; height: parent.height;
-                    font-size: 12px; color: root.totals.failed ? Appearance.warning : Appearance.ink;
-                    text: root.ready ? Strings.match-total + "  " + Strings.row-count(root.totals.records)
-                        + "     " + DisplayText.labelled(root.totals.incomplete ? Strings.known-tokens : Strings.total-tokens, root.totals.tokens)
-                        + "     " + (root.totals.cost == "—" ? root.totals.price-note : DisplayText.labelled(root.totals.partial ? Strings.priced-subtotal : Strings.est-cost, root.totals.cost))
-                        : root.totals.failed ? Strings.load-failed-for(Strings.filter-summary)
-                        : root.totals.pending ? Strings.summary-loading : "";
+            band := Rectangle {
+                private property <string> amounts: Strings.total + "  " + Strings.record-count(root.totals.records)
+                    + "     " + DisplayText.labelled(root.totals.incomplete ? Strings.known-tokens : Strings.total-tokens, root.totals.tokens)
+                    + "     " + DisplayText.labelled(Strings.est-cost, root.totals.cost);
+                private property <string> cache: DisplayText.pair(DisplayText.labelled(Strings.cache-rate,root.totals.rate),root.totals.sample-note);
+                private property <bool> stacked: root.width < 840px || root.totals.unestimated != "" || measure.preferred-width > self.width - 8px;
+                measure := Label { visible: false; font-size: 12px; text: parent.amounts + "     " + parent.cache; }
+                height: self.stacked ? 44px : 29px;
+                accessible-role: groupbox;
+                accessible-label: Strings.filter-summary;
+                accessible-description: root.ready ? Readout.join(Readout.join(self.amounts, self.cache), root.totals.unestimated) : status.text;
+                line := Label {
+                    x: 4px; y: 0px; width: parent.width - 8px; height: parent.stacked ? 22px : parent.height;
+                    font-size: 12px; visible: root.ready;
+                    text: parent.amounts + (parent.stacked ? "" : "     " + parent.cache);
                 }
-                if self.available : Caption {
-                    x: parent.width - 123px; width: 100px; horizontal-alignment: right; color: Appearance.accent;
-                    text: Strings.filter-summary;
+                if root.ready && self.stacked : HorizontalLayout {
+                    y: 22px; height: 22px; padding-left: 4px; spacing: 12px;
+                    Caption { text: band.cache; color: Appearance.ink; }
+                    if root.totals.unestimated != "" : Caption { text: root.totals.unestimated; color: Appearance.warning; }
+                    Rectangle { horizontal-stretch: 1; }
                 }
-                if self.available : ChevronGlyph { x: parent.width - 17px; y: 12px; up: root.summary-open; stroke: Appearance.accent; }
-            }
-            if root.summary-open : Region {
-                height: root.totals.incomplete ? 55px : 34px;
-                VerticalLayout {
-                    padding-left: 10px; padding-right: 10px; alignment: center;
-                    HorizontalLayout {
-                        spacing: 10px; height: 30px;
-                        Caption {
-                            horizontal-stretch: 1; color: root.totals.failed || root.totals.partial ? Appearance.warning : Appearance.muted;
-                            text: root.ready ? root.totals.price-note : root.totals.failed ? Strings.load-failed-for(Strings.filter-summary) : Strings.summary-loading;
-                        }
-                        if root.ready : Caption { text: DisplayText.labelled(Strings.cache-rate,root.totals.rate); }
-                        if root.ready : Caption { text: root.totals.sample-note; }
-                        if root.totals.failed : ActionButton {
-                            text: Strings.retry; width: 90px; activate => { root.show-summary(true); }
-                        }
-                    }
-                    if root.totals.incomplete : Caption { text: Strings.incomplete-counts; height: 19px; color: Appearance.warning; }
+                status := Caption {
+                    visible: !root.ready;
+                    x: 4px; width: parent.width - 140px; height: parent.height;
+                    text: root.totals.failed ? Strings.load-failed-for(Strings.filter-summary)
+                        : root.totals.pending || root.loading ? DisplayText.pair(Strings.filter-summary,Strings.reading) : "";
+                    color: root.totals.failed ? Appearance.warning : Appearance.muted;
+                }
+                if root.totals.failed : ActionButton {
+                    x: parent.width - 116px; width: 116px; height: 28px; y: (parent.height - self.height) / 2;
+                    text: Strings.retry-summary; available: !root.loading && !root.data.failed;
+                    accessible-description: Strings.load-failed-for(Strings.filter-summary);
+                    activate => { root.retry-summary(); }
                 }
             }
             TableHeading {
-                height: rows.visible-width < 836px ? 42px : 34px;
-                DetailLine {
+                height: columns.stacked ? 42px : 34px;
+                columns := DetailLine {
                     x: 0px; width: rows.visible-width;
                     heading: true; has-sessions: root.data.has-sessions; sort: root.data.sort; available: !root.report-pending;
                     sort-by(index) => { root.select-sort(index); }
@@ -403,23 +344,35 @@ export component UsageDetailsPanel inherits Rectangle {
                         width: rows.visible-width;
                         for item[index] in root.data.rows : entry := VerticalLayout {
                             property <bool> expanded: root.active-index == index;
+                            property <length> saved-y;
+                            changed expanded => {
+                                if !self.expanded && root.active-index < 0 && trigger.available {
+                                    trigger.regain-focus();
+                                    rows.content-y = self.saved-y;
+                                }
+                            }
                             changed height => {
                                 if self.expanded { rows.content-y = clamp(rows.content-y, -self.y, max(-self.y, rows.visible-height - self.y - self.height)); }
                             }
                             spacing: 0px;
-                            PressTarget {
-                                height: rows.visible-width < 836px ? 48px : 42px;
+                            trigger := PressTarget {
+                                height: columns.stacked ? 48px : 42px;
                                 available: !root.loading && !root.data.failed;
-                                background: entry.expanded || self.down ? Appearance.selection : self.hovered ? SurfaceColors.hover : transparent;
+                                background: (entry.expanded || self.down) && !Appearance.high-contrast ? Appearance.selection : self.hovered ? SurfaceColors.hover : transparent;
                                 accessible-checkable: true; accessible-checked: entry.expanded;
-                                accessible-label: Strings.record-cost-label + item.time + " · " + item.model;
-                                accessible-description: item.date + " · " + item.tool + " · " + item.session + " · "
-                                    + item.total + " " + Strings.tokens + " · " + item.cost + " " + item.cost-source
+                                accessible-label: Readout.join(Readout.disclosure(Strings.record-cost, entry.expanded),
+                                    DisplayText.pair(item.time, item.model));
+                                accessible-description: DisplayText.pair(DisplayText.pair(item.date, item.tool), item.session)
+                                    + " · " + item.total + " " + Strings.tokens + " · " + DisplayText.pair(item.cost, item.cost-source)
                                     + " · " + DisplayText.labelled(Strings.fresh-input, item.counts.input)
                                     + " · " + DisplayText.labelled(Strings.output, item.counts.output)
                                     + " · " + DisplayText.labelled(Strings.cache-read, item.counts.cache-read)
                                     + " · " + DisplayText.labelled(Strings.cache-write, item.counts.cache-write);
-                                activate => { if root.summary-open { root.close-summary(false); } root.open-record(index); }
+                                activate => {
+                                    if !entry.expanded { entry.saved-y = rows.content-y; }
+                                    self.regain-focus();
+                                    root.open-record(index);
+                                }
                                 changed focused => {
                                     if self.focused { rows.content-y = clamp(rows.content-y, -entry.y, max(-entry.y, rows.visible-height - entry.y - self.height)); }
                                 }
@@ -428,7 +381,6 @@ export component UsageDetailsPanel inherits Rectangle {
                             }
                             if entry.expanded : InlineCharge {
                                 fee: root.fee;
-                                full-fee => { root.full-fee(); }
                             }
                         }
                     }
@@ -438,14 +390,11 @@ export component UsageDetailsPanel inherits Rectangle {
                         title-context: root.loading && root.data.notice == "" ? Strings.details : "";
                         title: root.loading ? (root.data.notice != "" ? root.data.notice : Strings.reading) :
                             root.data.failed ? Strings.load-failed-for(Strings.details) :
-                            root.data.unpriced-only ? Strings.no-unpriced : Strings.empty-range;
-                        detail: root.loading || root.data.failed || root.data.unpriced-only || root.data.has-period
-                            ? "" : Strings.adjust-scope;
-                        action: root.loading ? "" : root.data.failed ? Strings.retry :
-                            root.data.unpriced-only ? Strings.all-prices : root.data.has-period ? Strings.clear-interval : "";
+                            Strings.empty-range;
+                        action: root.loading ? "" : root.data.failed ? Strings.retry-details :
+                            root.data.has-period ? root.clear-caption : "";
                         activate => {
                             if root.data.failed { root.retry(); }
-                            else if root.data.unpriced-only { root.filter-unpriced(false); }
                             else if root.data.has-period { root.clear-period(); }
                         }
                     }
@@ -455,7 +404,7 @@ export component UsageDetailsPanel inherits Rectangle {
                 height: 32px;
                 if root.data.failed && !root.loading && root.data.rows.length > 0 : HorizontalLayout {
                     Caption { color: Appearance.warning; horizontal-stretch: 1; text: Strings.read-stale; }
-                    ActionButton { text: Strings.retry; width: 90px; accessible-description: Strings.load-failed-for(Strings.details); activate => { root.retry(); } }
+                    ActionButton { text: Strings.retry-details; width: 110px; accessible-description: Strings.load-failed-for(Strings.details); activate => { root.retry(); } }
                 }
                 HorizontalLayout {
                     // Keep the footer slot, but show the page and its actions together.
@@ -463,9 +412,11 @@ export component UsageDetailsPanel inherits Rectangle {
                     spacing: 10px;
                     Caption {
                         width: Appearance.english ? 162px : 146px;
-                        private property <string> count: Strings.row-count("" + root.data.rows.length);
+                        private property <string> count: Strings.record-count("" + root.data.rows.length);
+                        // Keep the footer and navigation stable while the totals load.
                         text: root.data.can-previous || root.data.can-next
-                            ? root.data.page + "  ·  " + self.count : Strings.this-page(self.count);
+                            ? root.data.page + "  ·  " + self.count
+                            : root.ready && root.data.summary-covers-page ? "" : Strings.this-page(self.count);
                     }
                     Pager {
                         horizontal-stretch: 1; context: Strings.details;

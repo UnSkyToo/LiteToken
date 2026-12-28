@@ -147,6 +147,7 @@ export component StatusPane inherits Rectangle {
     in property <string> title-context;
     in property <string> detail;
     in property <string> action;
+    in property <string> action-label: root.action;
     in property <bool> warning;
     in property <bool> working;
     in property <bool> on-region;
@@ -181,7 +182,7 @@ export component StatusPane inherits Rectangle {
     if root.action != "" : ActionButton {
         height: 30px; width: min(parent.width - 16px, max(96px, self.preferred-width));
         x: (parent.width - self.width) / 2; y: root.title-y + 34px + root.extra;
-        text: root.action; on-region: root.on-region;
+        text: root.action; accessible-label: root.action-label; on-region: root.on-region;
         accessible-description: root.title;
         activate => { root.activate(); }
     }
@@ -217,36 +218,6 @@ export component Pager inherits HorizontalLayout {
         available: root.can-next && !root.busy;
         activate => { root.step(1); }
     }
-}
-
-export component SummaryValue inherits Region {
-    in property <string> caption;
-    in property <string> value;
-    in property <string> note;
-    in property <bool> emphasize;
-    in property <bool> warn;
-    min-width: 90px; preferred-width: 140px; horizontal-stretch: 1;
-    border-radius: DesktopStyle.corner;
-    VerticalLayout {
-        padding-left: 14px; padding-right: 14px;
-        padding-top: 8px; padding-bottom: 8px;
-        spacing: 2px;
-        alignment: start;
-        Label { text: root.caption; height: 18px; color: root.emphasize ? Appearance.ink : Appearance.muted;
-            font-size: 12px; font-weight: root.emphasize ? 600 : 400; }
-        Label {
-            text: root.value; height: 28px; font-family: "Segoe UI"; font-size: 20px; font-weight: 600;
-            color: root.warn ? Appearance.warning : Appearance.ink;
-        }
-        if root.note != "" : Label {
-            text: root.note; font-size: 12px; height: 17px;
-            color: root.warn ? Appearance.warning : Appearance.muted;
-        }
-    }
-}
-
-export component SummaryBand inherits HorizontalLayout {
-    spacing: DesktopStyle.gutter;
 }
 
 export component TableHeading inherits Region {

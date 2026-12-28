@@ -6,7 +6,7 @@ import { CardCheckGlyph } from "slint_icons.slint";
 export enum Metric { tokens, records, cost, cache }
 
 export struct UsageSummary {
-    total: string, total-unit: string, records: string, spent: string, price-note: string, unpriced: bool, incomplete: bool,
+    total: string, total-unit: string, records: string, spent: string, unestimated: string, incomplete: bool,
     input: string, output: string, cache-read: string, cache-write: string, cache-rate: string, cache-records: string,
 }
 
@@ -21,8 +21,6 @@ component UsageCard inherits Rectangle {
     in property <bool> selected;
     in property <bool> primary;
     in property <bool> tray;
-    in property <bool> warning;
-    in property <bool> link;
     in property <bool> show-help;
     out property <bool> showing-help: show-help && (target.focused || (target.hovered && ready));
     private property <bool> ready;
@@ -33,7 +31,6 @@ component UsageCard inherits Rectangle {
         triggered => { root.ready = true; }
     }
     callback choose();
-    callback follow();
     private property <string> detail: DisplayText.pair(root.note,root.second-note);
     private property <bool> small: root.tray || root.width < 185px;
     private property <bool> short: root.height < 70px;
@@ -55,7 +52,7 @@ component UsageCard inherits Rectangle {
     target := PressTarget {
         visible: root.selectable;
         available: root.selectable;
-        width: root.width; height: root.height - (root.link ? 24px : 0px);
+        width: root.width; height: root.height;
         accessible-label: root.caption + " · " + root.amount + root.unit;
         accessible-description: root.description + Strings.select-metric;
         accessible-checkable: true; accessible-checked: root.selected;
@@ -85,11 +82,6 @@ component UsageCard inherits Rectangle {
         width: root.unit == "" ? 0px : self.preferred-width + 3px;
         height: value.height; text: root.unit; font-size: root.short ? 12px : root.tray ? 15px : 18px;
     }
-    if root.link : PressTarget {
-        x: 4px; y: root.height - 24px; height: 23px; width: root.width - 8px;
-        accessible-label: root.note;
-        activate => { root.follow(); }
-    }
     note-measure := Label {
         visible: false; text: root.detail;
         font-size: root.small ? 11px : 12px;
@@ -99,8 +91,8 @@ component UsageCard inherits Rectangle {
         visible: root.height >= 52px;
         x: root.pad; y: value.y + value.height; height: root.note-height;
         width: parent.width - self.x - 3px;
-        text: root.stacked ? root.note + "\n" + root.second-note : root.detail + (root.link ? "  ›" : "");
-        color: root.warning ? Appearance.warning : root.link ? Appearance.accent : Appearance.muted;
+        text: root.stacked ? root.note + "\n" + root.second-note : root.detail;
+        color: Appearance.muted;
         font-size: note-measure.font-size; letter-spacing: note-measure.letter-spacing;
     }
 }
@@ -112,7 +104,6 @@ export component UsageCards inherits Rectangle {
     in property <bool> single-row;
     in property <length> gap: 8px;
     callback select-metric(Metric);
-    callback unpriced();
     private property <length> space: root.width - root.gap * (root.single-row ? 3 : 1);
     private property <length> left: root.single-row ? root.space * 0.28 : root.space / 2;
     private property <length> right: root.single-row ? root.space * 0.22 : root.space / 2;
@@ -120,7 +111,7 @@ export component UsageCards inherits Rectangle {
     private property <length> next: root.single-row ? 2 * (root.left + root.gap) : 0px;
     private property <length> lower: root.single-row ? 0px : root.upper + root.gap;
     private property <bool> populated: root.data.records != "" && root.data.records != "—" && root.data.records != "0";
-    private property <string> input-note: DisplayText.pair(DisplayText.labelled(Strings.fresh-input, root.data.input), DisplayText.labelled(Strings.output-short, root.data.output));
+    private property <string> input-note: DisplayText.pair(DisplayText.labelled(Strings.fresh-input, root.data.input), DisplayText.labelled(Strings.output, root.data.output));
     private property <string> cache-note: DisplayText.pair(DisplayText.labelled(Strings.write-short,root.data.cache-write),DisplayText.labelled(Strings.read-short,root.data.cache-read));
     private property <string> samples: DisplayText.labelled(Strings.cache-samples, root.data.cache-records);
     out property <string> help: cost.showing-help ? cost.description : cache.showing-help ? cache.description : "";
@@ -135,27 +126,24 @@ export component UsageCards inherits Rectangle {
         selected: root.metric == Metric.tokens;
         description: root.input-note;
         note: root.populated ? DisplayText.labelled(root.tray ? Strings.input-short : Strings.fresh-input, root.data.input) : "";
-        second-note: root.populated ? DisplayText.labelled(Strings.output-short, root.data.output) : "";
+        second-note: root.populated ? DisplayText.labelled(Strings.output, root.data.output) : "";
         choose => { root.select-metric(Metric.tokens); }
     }
     cost := UsageCard {
         x: root.left + root.gap; y: 0px; width: root.left; height: root.upper;
         tray: root.tray; primary: true; show-help: !root.tray && root.populated;
-        caption: root.data.unpriced && root.data.spent != "—" ? Strings.priced-usd : Strings.est-cost;
+        caption: Strings.est-cost;
         selected: root.metric == Metric.cost;
-        amount: root.data.unpriced && root.data.spent == "—" ? Strings.unpriced : root.data.spent;
-        note: root.data.unpriced && root.data.spent == "—" ? Strings.record-count(root.data.records) : root.data.price-note;
-        link: !root.tray && root.data.unpriced;
-        description: DisplayText.pair(root.data.price-note,Strings.cost-explanation);
-        warning: root.data.unpriced;
+        amount: root.data.spent;
+        note: root.data.unestimated == "" ? "" : Strings.unestimated-short(root.data.unestimated);
+        description: DisplayText.pair(Strings.cost-explanation,root.data.unestimated == "" ? "" : Strings.unestimated-count(root.data.unestimated));
         choose => { root.select-metric(Metric.cost); }
-        follow => { root.unpriced(); }
     }
     records := UsageCard {
         tray: root.tray; x: root.next; y: root.lower; width: root.right; height: root.upper;
         caption: Strings.total-records; amount: root.data.records; description: root.samples;
         selected: root.metric == Metric.records;
-        note: !root.populated ? "" : root.tray ? root.samples : root.samples + " / " + root.data.records;
+        note: root.populated && root.data.cache-records != root.data.records && root.data.cache-rate != "—" ? root.samples : "";
         choose => { root.select-metric(Metric.records); }
     }
     cache := UsageCard {

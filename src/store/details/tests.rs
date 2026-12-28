@@ -9,23 +9,20 @@ use crate::store::{ReportReader, Store, read::event_usage};
 const TOKENS: UsageOptions = UsageOptions {
     local_hour: None,
     sort: UsageSort::Tokens,
-    unpriced_only: false,
 };
 
 const COST: UsageOptions = UsageOptions {
     local_hour: None,
     sort: UsageSort::Cost,
-    unpriced_only: false,
 };
 
 #[test]
-fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
+fn detail_summary_matches_every_page_for_mixed_hours_and_fallback_charges() {
     use crate::domain::Totals;
     use crate::store::read::detail_summary_in_timezone;
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     for i in 0..30 {
-        // One hourly group contains both priced usage and usage with a
-        // reported total but missing output. Both have valid cache samples.
+        // Half the events omit output. All report totals and valid cache samples.
         store.connection.execute(
             "INSERT INTO usage_events(source,event_key,timestamp,model,input_tokens,output_tokens,
              cache_read_tokens,total_tokens) VALUES('codex',?,?,'gpt-5.4',?,?,?,?)",
@@ -43,16 +40,12 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
     ).unwrap();
     let verify = |db: &Connection| {
         let q = Query::default();
-        let unpriced = UsageOptions {
-            unpriced_only: true,
-            ..COST
-        };
-        let (_, total) = detail_summary_in_timezone(db, &q, unpriced, &Utc, false, || false)
+        let (_, total) = detail_summary_in_timezone(db, &q, COST, &Utc, false, || false)
             .unwrap()
             .unwrap();
         assert_eq!(
             (total.records, total.total, total.estimated_usd),
-            (17, Some(2571), None)
+            (34, Some(5041), Some(4_650_000_000))
         );
         assert_eq!(
             (
@@ -60,7 +53,7 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
                 total.cache_sample.read,
                 total.cache_sample.input
             ),
-            (16, 600, 1900)
+            (33, 1200, 4200)
         );
         assert!(total.incomplete);
         let (_, hour) = detail_summary_in_timezone(
@@ -68,7 +61,7 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
             &q,
             UsageOptions {
                 local_hour: Some(0),
-                ..unpriced
+                ..COST
             },
             &Utc,
             false,
@@ -76,7 +69,7 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!((hour.records, hour.total), (15, Some(1650)));
+        assert_eq!((hour.records, hour.total), (31, Some(3710)));
         let first = NaiveDate::from_ymd_opt(1970, 1, 1);
         for query in [
             Query::default(),
@@ -108,12 +101,8 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
                 let zone = FixedOffset::east_opt(offset).unwrap();
                 for luna in [false, true] {
                     for sort in [UsageSort::Time, UsageSort::Tokens, UsageSort::Cost] {
-                        for unpriced_only in [false, true] {
-                            let options = UsageOptions {
-                                sort,
-                                local_hour,
-                                unpriced_only,
-                            };
+                        {
+                            let options = UsageOptions { sort, local_hour };
                             let (version, summary) = detail_summary_in_timezone(
                                 db,
                                 &query,
@@ -144,7 +133,7 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
             }
         }
         assert!(
-            detail_summary_in_timezone(db, &q, unpriced, &Utc, false, || true)
+            detail_summary_in_timezone(db, &q, COST, &Utc, false, || true)
                 .unwrap()
                 .is_none()
         );
@@ -155,7 +144,7 @@ fn detail_summary_matches_every_page_for_mixed_hours_and_pricing_filters() {
         store
             .connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM report_overview WHERE priced>0 AND priced<records)",
+                "SELECT count(*) > 0 AND count(cost_units) = count(*) FROM report_overview WHERE basis <> -1",
                 [],
                 |r| r.get::<_, bool>(0)
             )
@@ -219,7 +208,7 @@ fn model_only_probes_seek_across_tools_for_named_empty_and_missing_models() {
 }
 
 #[test]
-fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policies() {
+fn exact_cost_ranks_match_full_sort_with_zeroes_under_both_review_policies() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let db = &store.connection;
     for i in 0..96u64 {
@@ -268,7 +257,7 @@ fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policie
                 let (_, _, price) =
                     event_usage(r, &source, r.get_ref(2)?.as_str_or_null()?, review)?;
                 Ok(UsageCursor {
-                    value: price.amount.ok(),
+                    value: Some(price.amount),
                     timestamp: r.get(0)?,
                     source,
                     event_key: r.get(10)?,
@@ -279,14 +268,8 @@ fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policie
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         expected.sort_unstable_by(|a, b| b.cmp(a));
-        for unpriced_only in [false, true] {
-            if unpriced_only {
-                expected.retain(|r| r.value.is_none());
-            }
-            let options = UsageOptions {
-                unpriced_only,
-                ..COST
-            };
+        {
+            let options = COST;
             let read = |pos| page(db, &Query::default(), &Utc, options, &pos, review).unwrap();
             let mut result = read(UsagePosition::First);
             for (index, chunk) in expected.chunks(PAGE_SIZE).enumerate() {
@@ -295,7 +278,7 @@ fn exact_cost_ranks_match_full_sort_and_unpriced_pages_under_both_review_policie
                     result
                         .rows
                         .iter()
-                        .all(|r| r.price.amount.ok() == r.cursor.value)
+                        .all(|r| Some(r.price.amount) == r.cursor.value)
                 );
                 assert_eq!(result.has_previous, index > 0);
                 assert_eq!(result.has_next, (index + 1) * PAGE_SIZE < expected.len());
@@ -348,19 +331,13 @@ fn hourly_cost_bounds_match_exact_cursor_pages_through_moves_and_policy_switches
             },
         ] {
             for luna in [false, true] {
-                for (sort, unpriced_only) in [
-                    (UsageSort::Cost, false),
-                    (UsageSort::Cost, true),
-                    (UsageSort::Time, true),
-                    (UsageSort::Tokens, true),
-                ] {
+                for sort in [UsageSort::Cost, UsageSort::Time, UsageSort::Tokens] {
                     let read = |pos| {
                         page(
                             db,
                             &q,
                             &tz,
                             UsageOptions {
-                                unpriced_only,
                                 local_hour: None,
                                 sort,
                             },
@@ -598,25 +575,22 @@ fn token_queries_seek_into_deep_ties_without_sorting_or_scanning_the_prefix() {
 }
 
 #[test]
-fn indexed_token_scan_yields_while_skipping_priced_rows_or_absent_models() {
+fn indexed_token_scan_yields_for_zero_cost_and_absent_models() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let db = &store.connection;
     db.execute_batch(
         "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM ids WHERE id < 260)
-         INSERT INTO usage_events (source, event_key, timestamp, total_tokens, recorded_cost_units)
-         SELECT 'opencode', id, 1, id, CASE WHEN id > 1 THEN '1' END FROM ids;",
+         INSERT INTO usage_events (source, event_key, timestamp, model, total_tokens, recorded_cost_units)
+         SELECT 'opencode', id, 1, 'unlisted', id, CASE WHEN id > 1 THEN '1' END FROM ids;",
     )
     .unwrap();
     let query = Query {
         source: Some("opencode".into()),
-        model: Some(String::new()),
+        model: Some("unlisted".into()),
         ..Query::default()
     };
-    let options = UsageOptions {
-        unpriced_only: true,
-        ..TOKENS
-    };
-    for model in ["", "absent"] {
+    let options = TOKENS;
+    for model in ["unlisted", "absent"] {
         let filtered = Query {
             model: Some(model.into()),
             ..query.clone()
@@ -638,22 +612,20 @@ fn indexed_token_scan_yields_while_skipping_priced_rows_or_absent_models() {
         assert!(yielded.is_none());
     }
     let result = page(db, &query, &Utc, options, &UsagePosition::First, false).unwrap();
-    assert_eq!(result.rows.len(), 1);
-    assert_eq!(result.rows[0].cursor.event_key, "1");
+    assert_eq!(result.rows.len(), PAGE_SIZE);
+    assert_eq!(result.rows[0].cursor.event_key, "260");
 }
 
 #[test]
-fn sparse_unpriced_pages_keep_ties_nulls_and_both_cursors_after_a_long_gap() {
+fn sparse_zero_cost_pages_keep_ties_and_null_tokens_across_a_long_gap() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let db = &store.connection;
-    // Twelve unpriced rows on the high side, then a long priced gap,
-    // followed by known zeros and unknown totals. The extra row needed
-    // to decide whether there is another page is beyond the probe.
+    // Interleave a large second model with zero-cost rows and missing totals.
     db.execute(
         "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?1)
          INSERT INTO usage_events(source,event_key,timestamp,total_tokens,recorded_cost_units)
          SELECT 'opencode', printf('paid-%d',i), 2, ?2, '1' FROM ids",
-        params![UNPRICED_PROBE as i64 + 10, encode_count(Some(50))],
+        params![8202_i64, encode_count(Some(50))],
     )
     .unwrap();
     let mut expected = Vec::new();
@@ -665,26 +637,25 @@ fn sparse_unpriced_pages_keep_ties_nulls_and_both_cursors_after_a_long_gap() {
             _ => None,
         };
         db.execute(
-            "INSERT INTO usage_events(source,event_key,timestamp,total_tokens) VALUES('opencode',?1,1,?2)",
+            "INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens) VALUES('opencode',?1,1,'unlisted',?2)",
             params![key, encode_count(total)],
         ).unwrap();
         expected.push((total.map(u128::from), key));
     }
-    let query = Query::default();
+    let query = Query {
+        model: Some("unlisted".into()),
+        ..Default::default()
+    };
     for sort in [UsageSort::Tokens, UsageSort::Time, UsageSort::Cost] {
         let mut expected = expected.clone();
         if sort != UsageSort::Tokens {
-            // All unpriced costs tie, so cost and time both fall back to the event key.
+            // All zero costs tie, so cost and time both fall back to the event key.
             for (value, _) in &mut expected {
-                *value = None;
+                *value = (sort == UsageSort::Cost).then_some(0);
             }
         }
         expected.sort_unstable_by(|a, b| b.cmp(a));
-        let options = UsageOptions {
-            unpriced_only: true,
-            sort,
-            ..TOKENS
-        };
+        let options = UsageOptions { sort, ..TOKENS };
         let read = |pos| page(db, &query, &Utc, options, &pos, false).unwrap();
         let mut current = read(UsagePosition::First);
         for (n, chunk) in expected.chunks(PAGE_SIZE).enumerate() {
@@ -724,7 +695,7 @@ fn sparse_unpriced_pages_keep_ties_nulls_and_both_cursors_after_a_long_gap() {
                 false,
                 || {
                     checkpoints += 1;
-                    checkpoints > UNPRICED_PROBE / 128 + 3
+                    checkpoints > 1
                 }
             )
             .unwrap()
@@ -824,7 +795,6 @@ fn cross_page_corrections_require_a_new_report_and_preserve_all_24_events() {
                 UsageOptions {
                     local_hour: None,
                     sort,
-                    unpriced_only: false,
                 },
                 &position,
                 pricing,

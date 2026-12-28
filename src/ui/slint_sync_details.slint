@@ -1,13 +1,14 @@
 import { Strings } from "strings.slint";
 import { TextEdit, ScrollView } from "std-widgets.slint";
-import { DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
+import { Readout, DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
+import { CardCheckGlyph } from "slint_icons.slint";
 import { PressTarget } from "slint_dashboard.slint";
 import { ActionButton, Caption, Sheet } from "slint_surfaces.slint";
 
 export struct SyncDetailsView {
     open: bool,
     tool-index: int,
-    tool-status: [string], tool-warning: [bool],
+    tool-status: [string], tool-warning: [bool], tool-success: [string], recovery: string,
     scope: string,
     status: string,
     warning: bool,
@@ -71,7 +72,10 @@ export component SyncDetailsPanel inherits Sheet {
                 Label { text: entry.value; font-size: 12px; font-weight: 600; }
             }
         }
-        Caption { text: Strings.sync-hint; height: 24px; }
+        Caption {
+            height: 24px;
+            text: sync-action.hovered || sync-action.focused ? Strings.sync-hint : "";
+        }
     }
     if !root.history : Region {
         vertical-stretch: 1;
@@ -91,13 +95,15 @@ export component SyncDetailsPanel inherits Sheet {
                         height: 37px;
                         property <bool> current: root.expanded && root.view.tool-index == index;
                         property <bool> warning: root.view.tool-warning[index];
+                        property <string> success: root.view.tool-success[index];
                         changed focused => {
                             if self.focused {
                                 scroller.content-y = clamp(scroller.content-y, -group.y,
                                     max(-group.y, scroller.visible-height - group.y - self.height));
                             }
                         }
-                        accessible-label: tool + " · " + root.view.tool-status[index];
+                        accessible-label: Readout.join(tool,Readout.join(root.view.tool-status[index],self.success));
+                        accessible-description: self.current ? Readout.join(root.view.counts,root.view.recovery) : "";
                         accessible-checkable: true; accessible-checked: self.current;
                         activate => {
                             let hide = self.current;
@@ -109,19 +115,40 @@ export component SyncDetailsPanel inherits Sheet {
                             padding-left: 12px; padding-right: 12px; spacing: 10px;
                             Label { text: tool; font-size: 13px; font-weight: entry.current ? 600 : 400;
                                 horizontal-stretch: 1; color: entry.current ? Appearance.accent : Appearance.ink; }
-                            Caption { text: root.view.tool-status[index]; color: entry.warning ? Appearance.warning : Appearance.muted; }
+                            if entry.success != "" : CardCheckGlyph {
+                                cross-axis-self-alignment: center; stroke: Appearance.high-contrast ? Appearance.ink : Appearance.accent;
+                            }
+                            Caption { text: entry.success != "" ? entry.success : root.view.tool-status[index];
+                                color: entry.warning ? Appearance.warning : Appearance.muted; }
                             Label { text: entry.current ? "−" : "+"; color: Appearance.muted; }
                         }
                     }
-                    if root.expanded && root.view.tool-index == index : Rectangle {
-                        height: root.show-path ? 230px : 154px;
+                    if root.expanded && root.view.tool-index == index : source-info := Rectangle {
+                        property <string> extra: DisplayText.pair(
+                            root.view.status == root.view.tool-status[index] ? "" : root.view.status, root.view.counts);
+                        height: (root.show-path ? 230px : 154px) - (self.extra == "" ? 37px : 0px)
+                            + (root.view.recovery != "" ? 52px : 0px) - (root.view.checked == "" ? 25px : 0px);
                         background: DesktopStyle.inset; border-radius: 8px;
                         VerticalLayout {
                             padding-left: 12px; padding-right: 12px; padding-top: 6px; alignment: start;
-                            Caption {
+                            if source-info.extra != "" : Caption {
                                 height: 37px; wrap: word-wrap;
-                                text: root.view.status + (root.view.counts == "" ? "" : " · " + root.view.counts);
+                                text: source-info.extra;
                                 color: root.view.warning ? Appearance.warning : Appearance.muted;
+                            }
+                            if root.view.recovery != "" : HorizontalLayout {
+                                height: 52px; spacing: 4px;
+                                Caption {
+                                    text: root.view.recovery; horizontal-stretch: 1; wrap: word-wrap;
+                                    color: Appearance.ink;
+                                }
+                                ActionButton {
+                                    text: Strings.sources + "  ›"; quiet: true; width: Appearance.english ? 110px : 84px;
+                                    height: 30px; cross-axis-self-alignment: center;
+                                    accessible-label: Readout.join(tool,Readout.source-settings);
+                                    accessible-description: root.view.recovery;
+                                    activate => { root.sources(); }
+                                }
                             }
                             if root.view.checked != "" : DetailLine { caption: Strings.last-check; value: root.view.checked; }
                             DetailLine { caption: Strings.last-success; value: root.view.last-success; }
@@ -165,11 +192,16 @@ export component SyncDetailsPanel inherits Sheet {
             activate => { root.history = !root.history; }
         }
         Rectangle { horizontal-stretch: 1; }
-        ActionButton { text: Strings.source-settings; width: Appearance.english ? 132px : 110px; activate => { root.sources(); } }
-        ActionButton {
-            text: !root.busy ? Strings.sync-now : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
+        if !root.expanded || root.history || root.view.recovery == "" : ActionButton {
+            text: Strings.sources;
+            accessible-label: Readout.source-settings;
+            width: Appearance.english ? 142px : 116px;
+            activate => { root.sources(); }
+        }
+        sync-action := ActionButton {
+            text: !root.busy ? (root.expanded && !root.history && root.view.warning ? Strings.retry-sync : Strings.sync-now) : root.timer-text != "" ? root.timer-text : Strings.syncing + "…";
             accessible-description: Strings.sync-hint;
-            width: 113px; available: !root.busy; primary: true;
+            width: Appearance.english ? 132px : 113px; available: !root.busy; primary: true;
             activate => { root.sync-now(); }
         }
     }

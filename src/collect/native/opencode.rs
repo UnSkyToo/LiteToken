@@ -889,19 +889,22 @@ impl Message<'_> {
             value.time.completed.unwrap_or(millis).saturating_mul(1_000)
         };
         let identity = value.model.and_then(model_identifier);
-        let mut model = value
+        let name = value
             .model_id
-            .clone()
-            .or_else(|| identity.as_ref().map(|model| model.id.clone()))
-            .filter(|value| usable_model(value).is_some());
+            .as_deref()
+            .and_then(usable_model)
+            .or_else(|| identity.as_ref().and_then(|model| usable_model(&model.id)));
         let provider = value.provider_id.as_deref().or_else(|| {
             let nested = identity.as_ref()?;
-            (model.as_ref() == Some(&nested.id))
+            (name == usable_model(&nested.id))
                 .then_some(nested.provider_id.as_deref())
                 .flatten()
         });
-        // Only retain the provider prefix where it distinguishes a
-        // Console-specific reference price from an unpriced vendor ID.
+        let mut model = crate::pricing::model_with_vendor(
+            name,
+            provider.and_then(crate::pricing::provider_default),
+        );
+        // Console-specific IDs use a separate, exact price table.
         if provider == Some("opencode")
             && let Some(id) = model.as_mut()
             && crate::pricing::opencode_console_rates(id).is_some()
@@ -957,6 +960,7 @@ impl Message<'_> {
 
 #[derive(Deserialize)]
 struct Identity {
+    #[serde(default)]
     id: String,
     #[serde(rename = "providerID", alias = "providerId")]
     provider_id: Option<String>,
@@ -1070,6 +1074,46 @@ fn cost_units(raw: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_open_code_models_use_only_an_explicit_vendor() {
+        let parse = |provider: Option<&str>, model: serde_json::Value, name: Option<&str>| {
+            let body = serde_json::json!({
+                "role":"assistant","providerID":provider,"modelID":name,"model":model,
+                "time":{"created":1000,"completed":2000},
+                "tokens":{"input":100,"output":10},"cost":1
+            })
+            .to_string();
+            let message: Message<'_> = serde_json::from_str(&body).unwrap();
+            message
+                .event(None, "test-session", "test-message", 1000, 2000, true)
+                .unwrap()
+                .unwrap()
+        };
+        let inferred = parse(Some("openai"), serde_json::Value::Null, None);
+        assert_eq!(inferred.model.as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(inferred.recorded_cost, Some(1_000_000_000_000));
+        let named = parse(Some("openai"), serde_json::Value::Null, Some("explicit-id"));
+        assert_eq!(named.key, inferred.key);
+        assert_eq!(named.model.as_deref(), Some("openai/explicit-id"));
+        assert_eq!(
+            parse(Some("openai"), serde_json::Value::Null, Some("gpt-5.4"))
+                .model
+                .as_deref(),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            parse(None, serde_json::json!({"providerID":"google"}), None)
+                .model
+                .as_deref(),
+            Some("gemini-3.5-flash-lite")
+        );
+        assert!(
+            parse(Some("gateway"), serde_json::Value::Null, None)
+                .model
+                .is_none()
+        );
+    }
 
     #[test]
     fn keeps_zero_only_for_documented_free_opencode_routes() {

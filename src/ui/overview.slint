@@ -9,17 +9,17 @@ import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 export { Metric, UsageSummary }
 import { ChangeItem, ChangeMetric, ChangeView, CompareLink } from "slint_comparison.slint";
 export { ChangeItem, ChangeMetric, ChangeView }
-import { DataAction, DataView } from "slint_data.slint";
-export { DataAction, DataView }
+import { DataAction, DataView, ExportStatus } from "slint_data.slint";
+export { DataAction, DataView, ExportStatus }
 import { AnalysisPanel, AnalysisLine, AnalysisSection, AnalysisView, GroupSort } from "slint_analysis.slint";
 export { AnalysisLine, AnalysisView, GroupSort }
 import { DateCalendar, DateEditor, SettingsDraft, SettingsEditor, SettingsPage, SourceInputs } from "slint_dialogs.slint";
 import { FeeView } from "slint_fees.slint";
 import { SyncDetailsPanel, SyncDetailsView } from "slint_sync_details.slint";
-import { RecordFeePanel, RecordFeeView, UsageDetailsPanel, UsageDetailsView } from "slint_usage_details.slint";
+import { RecordFeeView, UsageDetailsPanel, UsageDetailsView } from "slint_usage_details.slint";
 export { Appearance, SettingsPage, SystemPalette }
 export { DateCalendar, DateChoice, SourceInputs, StartupError } from "slint_dialogs.slint";
-export { FeeGapRow, FeeView, TokenPart } from "slint_fees.slint";
+export { FeeView, TokenPart } from "slint_fees.slint";
 export { QuickBar, QuickData, QuickPanel } from "slint_quick.slint";
 export { SyncFeedback } from "slint_dashboard.slint";
 export { SyncDetailsView } from "slint_sync_details.slint";
@@ -32,11 +32,11 @@ export struct PlotBar {
 export enum EditorKind { dates, settings }
 export struct RankingCapacity { with-pager: int, without-pager: int }
 export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, has-records: bool, day: int }
-export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float, selected: bool, partial: bool }
+export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float, selected: bool }
 export struct OverviewData {
     period: int, range-caption: string, source-index: int, model-index: int,
     sources: [string], models: [string], summary: UsageSummary,
-    pending: bool, busy: bool, status: string, hint: ReportHint, stale: bool, settings-failed: bool, config-error: bool,
+    pending: bool, busy: bool, status: string, hint: ReportHint, stale: bool, config-error: bool,
     metric: Metric, calendar: bool, group: int, unit: string,
     has-hours: bool, hourly: bool, today-note: string, peak-label: string,
     bars: [PlotBar], initial-index: int, axis-labels: [string], check-label: string, check-minute: int,
@@ -65,7 +65,7 @@ component ReadingValue inherits Rectangle {
 component TrendReading inherits PressTarget {
     in property <PlotBar> bar;
     in property <string> metric;
-    accessible-label: Strings.view-details-label + " · " + bar.detail;
+    accessible-label: Strings.details + " · " + bar.detail;
     background: root.hovered ? SurfaceColors.thumb : DesktopStyle.inset;
     border-radius: 9px;
     border-width: root.focused || Appearance.high-contrast ? 1px : 0px;
@@ -84,7 +84,7 @@ component TrendReading inherits PressTarget {
             title: root.metric; value: root.bar.amount;
         }
         Label {
-            width: 68px; text: Strings.view-details;
+            width: 68px; text: Strings.details + "  ›";
             font-size: 13px; font-weight: 500; horizontal-alignment: right;
             color: root.available ? Appearance.accent : Appearance.muted;
         }
@@ -149,12 +149,16 @@ export component Overview inherits OverviewWindow {
         // Restoring every original value also clears a rejected draft's notice.
         if !root.settings-dirty { root.save-failed = false; }
     }
-    private property <bool> repair-settings: root.data.config-error && root.settings-page == SettingsPage.sources;
+    private property <bool> repair-settings: root.data.config-error && root.settings-page == SettingsPage.data;
     private property <EditorKind> editor-kind;
     private property <bool> settings-open: root.editor-open && root.editor-kind == EditorKind.settings;
-    out property <bool> storage-open: root.settings-open && root.settings-page == SettingsPage.storage;
+    out property <bool> data-settings-open: root.settings-open && root.settings-page == SettingsPage.data;
+    out property <bool> export-dates-open;
+    private property <string> export-start;
+    private property <string> export-end;
+    callback select-export-range(int);
 
-    changed storage-open => { if root.storage-open { root.load-data(); } }
+    changed data-settings-open => { if root.data-settings-open { root.load-data(); } }
     in property <string> start-date;
     in property <string> end-date;
     in-out property <string> date-error;
@@ -167,9 +171,9 @@ export component Overview inherits OverviewWindow {
     property <bool> stacked: root.width < 760px;
     private property <bool> alert: root.data.stale || (root.data.sync-warning != "" && (!root.empty-report || !root.overview-open));
     private property <length> body-y: toolbar.height + (root.alert ? 42px : 0px);
-    // Missing prices or cache samples alone do not make the report empty.
+    // Missing cache samples alone do not make the report empty.
     out property <bool> empty-report: root.data.summary.records == "0" && root.data.hint.title != ""
-        && root.data.ranks.length == 0 && !root.data.summary.unpriced;
+        && root.data.ranks.length == 0;
     out property <bool> show-comparison: !root.empty-report || root.sync-feedback.show
         || root.footer-comparison.sync-issue || root.footer-comparison.partial != ""
         || (root.empty-report && root.footer-comparison.records.baseline != "" && root.footer-comparison.records.baseline != "—");
@@ -223,10 +227,9 @@ export component Overview inherits OverviewWindow {
         if reopen {
             if root.details-open { root.open-record-fee(index); }
             else { root.analysis-action(10 + index); }
-            if root.record-fee-open { root.inline-row = index; }
         }
     }
-    out property <bool> record-fee-open: false;
+    out property <bool> record-fee-open: root.inline-row >= 0;
     // Progress and label refreshes keep the rows. A new snapshot clears
     // them before reloading, invalidating the old event's fee breakdown.
     private property <bool> fee-source-ready: root.details-open ? root.usage-details.rows.length > 0 && !root.usage-details.pending && !root.usage-details.failed
@@ -263,7 +266,7 @@ export component Overview inherits OverviewWindow {
     callback calendar-step(int);
 
     callback pin-rank(int,int,int);
-    callback show-usage(bool);
+    callback show-usage();
     callback drill-usage(int, int);
     callback drill-hour(int);
     callback close-usage();
@@ -274,8 +277,7 @@ export component Overview inherits OverviewWindow {
     callback reload-usage-details();
     callback clear-usage-period();
     callback sort-usage(int);
-    callback filter-unpriced(bool);
-    callback show-usage-summary(bool);
+    callback retry-usage-summary();
     callback open-record-fee(int);
     callback rank-capacity-changed();
     function reset-inspection() {
@@ -341,7 +343,10 @@ export component Overview inherits OverviewWindow {
     // Back, Escape and the native close request all enter the same guard.
     public function close-editor() {
         if root.saving-settings { return; }
-        if root.settings-dirty {
+        if root.export-dates-open {
+            root.export-dates-open = false;
+            root.date-error = "";
+        } else if root.settings-dirty {
             root.confirming-settings = !root.confirming-settings;
         } else {
             root.finish-editor(false);
@@ -362,14 +367,13 @@ export component Overview inherits OverviewWindow {
         if saved { root.finish-editor(true); } else { root.save-failed = true; }
     }
 
-    public function show-record-fee(data: RecordFeeView) {
+    public function show-record-fee(index: int, data: RecordFeeView) {
         root.record-fee = data;
-        root.record-fee-open = true;
+        root.inline-row = index;
     }
 
     public function close-record-fee() {
         root.inline-row = -1;
-        root.record-fee-open = false;
         root.record-fee = { model: "", context: "", session: "", total: "", note: "", parts: [], counts: { input: "", output: "", cache-read: "", cache-write: "" } };
     }
 
@@ -378,7 +382,6 @@ export component Overview inherits OverviewWindow {
         if root.editor-open { root.close-editor(); }
         else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
-        else if root.details-open && root.usage-details.summary.open { root.show-usage-summary(false); }
         else { return false; }
         return true;
     }
@@ -438,13 +441,10 @@ export component Overview inherits OverviewWindow {
                 }
                 Tab {
                     text: Strings.analysis; primary: true; width: Appearance.english ? 80px : 66px;
-                    accessible-description: Strings.analysis-hint;
                     selected: root.analysis-open && !root.details-open;
                     available: !root.data.pending || root.analysis-open;
                     activate => {
-                        if root.details-open && root.composition-open {
-                            root.close-usage();
-                        } else if !root.analysis-open {
+                        if !root.analysis-open {
                             if root.overview-open { root.overview-position = scroll.content-y; }
                             if root.details-open { root.close-usage(); }
                             root.analysis-action(0);
@@ -457,7 +457,7 @@ export component Overview inherits OverviewWindow {
                         if !root.details-open {
                             if root.overview-open { root.overview-position = scroll.content-y; }
                             root.go-home();
-                            root.show-usage(false);
+                            root.show-usage();
                         }
                     }
                 }
@@ -474,8 +474,6 @@ export component Overview inherits OverviewWindow {
                 }
                 SettingsButton {
                     text: Strings.settings; width: Appearance.english ? 84px : 68px;
-                    warning: root.data.settings-failed;
-                    accessible-label: root.data.settings-failed ? Strings.save-error : Strings.settings;
                     activate => { root.settings(SettingsPage.general); }
                 }
             }
@@ -493,7 +491,7 @@ export component Overview inherits OverviewWindow {
                 accessible-label: self.text; wrap: word-wrap;
             }
             if root.data.stale || root.data.sync-failed : Tab {
-                width: Appearance.english ? 124px : 108px; text: root.data.stale ? Strings.retry-read : Strings.retry-sync;
+                width: Appearance.english ? 129px : 108px; text: root.data.stale ? Strings.retry-report : Strings.retry-sync;
                 activate => { if root.data.stale { root.retry-report(); } else { root.sync-now(); } }
             }
             Tab { width: 110px; text: Strings.sync-details + "  ›"; activate => { root.open-sync-details(self.focused); } }
@@ -517,7 +515,7 @@ export component Overview inherits OverviewWindow {
                 dates := SegmentGroup {
                     x: 0px; y: 0px; height: 32px;
                     width: root.stacked ? 240px : 264px;
-                    for label[index] in [Strings.today, Strings.rolling-days("7"), Strings.rolling-days("30"), Strings.all] : Choice {
+                    for label[index] in DisplayText.date-presets : Choice {
                         text: label;
                         selected: root.data.period == index;
                         chosen => { root.select-range(index); }
@@ -533,7 +531,7 @@ export component Overview inherits OverviewWindow {
                     property <color> ink: root.data.stale ? Appearance.warning :
                         self.custom || self.hovered || self.focused || root.data.pending ? Appearance.accent : Appearance.muted;
                     accessible-label: Readout.join(Strings.select(Strings.time-filter), root.data.range-caption);
-                    accessible-description: self.custom ? Strings.custom-dates : Strings.time-filter;
+                    accessible-description: self.custom ? Strings.custom-dates : "";
                     border-radius: 8px;
                     border-width: self.focused || Appearance.high-contrast || self.custom ? 1px : 0px;
                     border-color: self.focused ? Appearance.accent : self.custom ? Appearance.bar : Appearance.border;
@@ -558,13 +556,13 @@ export component Overview inherits OverviewWindow {
                     source-filter := FilterBox {
                         width: root.narrow ? 110px : 120px;
                         model: root.data.sources;
-                        label: Strings.tool-filter;
+                        label: Strings.tool;
                         selected() => { root.select-source(self.current-index); }
                     }
                     model-filter := FilterBox {
                         width: filter-controls.width - source-filter.width - filter-controls.spacing;
                         model: root.data.models;
-                        label: Strings.model-filter;
+                        label: Strings.model;
                         selected() => { root.select-model(self.current-index); }
                     }
                 }
@@ -580,7 +578,6 @@ export component Overview inherits OverviewWindow {
                     width: parent.width;
                     data: root.data.summary; metric: root.data.metric; gap: root.gap;
                     select-metric(metric) => { root.select-metric(metric); }
-                    unpriced => { root.overview-position = scroll.content-y; root.show-usage(true); }
                 }
                 comparison := CompareLink {
                     x: 0px; width: parent.width; height: 30px;
@@ -604,7 +601,7 @@ export component Overview inherits OverviewWindow {
                     property <bool> compact: self.width < 480px;
                     graph-title := Label {
                         x: 16px; y: 10px; height: 30px; width: self.preferred-width;
-                        property <string> metric: root.cache ? Strings.hit-rate-short : root.cost ? Strings.cost : root.records ? Strings.records : Strings.usage;
+                        property <string> metric: root.cache ? Strings.cache-rate : root.cost ? Strings.cost : root.records ? Strings.records : Strings.usage;
                         text: Appearance.english && graph.compact ? self.metric :
                             Strings.chart-title(self.metric, root.data.calendar ? Strings.calendar : Strings.trend);
                         font-size: DesktopStyle.heading; font-weight: 600;
@@ -660,25 +657,21 @@ export component Overview inherits OverviewWindow {
                                 on-region: true;
                                 working: root.data.hint.working; warning: root.data.hint.warning;
                                 title: self.scoped ? root.data.hint.title : root.data.plot-empty;
-                                detail: self.scoped ? root.data.hint.detail :
-                                    root.cache ? Strings.cache-scope :
-                                    root.cost ? Strings.unpriced-scope : "";
-                                action: root.data.hint.action == ReportAction.sources ? Strings.source-settings :
-                                    root.data.hint.action == ReportAction.retry ? Strings.retry :
+                                detail: self.scoped ? root.data.hint.detail : "";
+                                action-label: root.data.hint.action == ReportAction.sources ? Readout.source-settings : self.action;
+                                action: root.data.hint.action == ReportAction.sources ? DisplayText.source-settings :
+                                    root.data.hint.action == ReportAction.retry ? Strings.retry-report :
                                     root.data.hint.action == ReportAction.sync-details ? Strings.sync-details :
                                     root.data.hint.action == ReportAction.all-dates ? Strings.view-all-dates :
                                     root.data.hint.action == ReportAction.clear-filters ? Strings.clear-filters :
-                                    self.scoped ? "" : root.cost ? Strings.view-costs : root.cache ? Strings.view-counts : "";
+                                    !self.scoped && root.cache ? Strings.view-counts : "";
                                 activate => {
-                                    if root.data.hint.action == ReportAction.sources { root.settings(SettingsPage.sources); }
+                                    if root.data.hint.action == ReportAction.sources { root.settings(SettingsPage.data); }
                                     else if root.data.hint.action == ReportAction.retry { root.retry-report(); }
                                     else if root.data.hint.action == ReportAction.sync-details { root.open-sync-details(false); }
                                     else if root.data.hint.action == ReportAction.all-dates { root.select-range(3); }
                                     else if root.data.hint.action == ReportAction.clear-filters { root.select-source(0); }
-                                    else if root.cost {
-                                        root.overview-position = scroll.content-y;
-                                        root.section = AnalysisSection.composition;
-                                    } else if root.cache { root.select-metric(Metric.records); }
+                                    else if root.cache { root.select-metric(Metric.records); }
                                 }
                             }
                             if root.data.plot-empty == "" && !root.empty-report : Rectangle {
@@ -845,7 +838,8 @@ export component Overview inherits OverviewWindow {
                             if root.data.rank-scope != "" : ActionButton {
                                 x: parent.width - self.width; y: 0px;
                                 width: 130px; height: 29px; quiet: true;
-                                text: Strings.view-details;
+                                text: Strings.details + "  ›";
+                                accessible-label: Strings.details;
                                 accessible-description: root.data.rank-scope;
                                 available: !root.data.pending && !root.data.stale;
                                 activate => {
@@ -949,15 +943,9 @@ export component Overview inherits OverviewWindow {
                         accessible-label: Strings.clear-pin + " · " + root.data.rank-scope;
                         activate => { root.pin-rank(0,0,-1); }
                     }
-                    if root.data.rank-scope == "" : Label {
-                        x: 130px; y: 10px; width: parent.width - self.x - 14px; height: 30px;
-                        text: root.data.period == 0 ? Strings.today : root.data.period == 1 ? Strings.rolling-days("7")
-                            : root.data.period == 2 ? Strings.rolling-days("30") : root.data.period == 3 ? Strings.all : root.data.range-caption;
-                        color: Appearance.muted; font-size: 12px; horizontal-alignment: right;
-                    }
                     Caption {
                         x: 16px; y: 42px; height: 19px; width: parent.width - 32px;
-                        text: root.cache ? Strings.weighted-rate :
+                        text: root.cache ? DisplayText.pair(Strings.cache-rate,Strings.sorted-desc) :
                             root.data.by-model && !root.records ? Strings.rates-usd : DisplayText.pair(root.metric-name, Strings.sorted-desc);
                         font-size: 11.5px;
                     }
@@ -970,12 +958,12 @@ export component Overview inherits OverviewWindow {
                         if root.data.rank-failed && !root.data.pending && !root.data.stale : StatusPane {
                             on-region: true; warning: true;
                             title: Strings.load-failed-for(Strings.ranking);
-                            action: Strings.retry;
+                            action: Strings.retry-report;
                             activate => { root.retry-report(); }
                         }
                         if root.data.ranks.length == 0 && (!root.data.rank-failed || root.data.pending || root.data.stale) : Caption {
                             horizontal-alignment: center;
-                            text: root.data.rank-pending || root.data.hint.working || root.data.pending ? Strings.reading : Strings.no-ranking;
+                            text: root.data.rank-pending || root.data.hint.working || root.data.pending ? Strings.reading : Strings.no-records;
                             accessible-role: text;
                             accessible-label: Readout.join(root.metric-name, self.text);
                         }
@@ -992,8 +980,8 @@ export component Overview inherits OverviewWindow {
                             background: entry.has-hover || rank-focus.has-focus ? SurfaceColors.hover : transparent;
                             accessible-role: button;
                             accessible-enabled: rank-focus.enabled;
-                            accessible-label: root.data.rank-scope != "" ? Readout.join(Strings.view-details-label, row.title) : row.selected ? Strings.unfilter-model + row.title :
-                                Readout.join(root.data.by-model ? Strings.model-filter : Strings.tool-filter, row.title);
+                            accessible-label: root.data.rank-scope != "" ? Readout.join(Strings.details, row.title) : row.selected ? Strings.unfilter-model + row.title :
+                                Readout.join(Strings.select(root.data.by-model ? Strings.model : Strings.tool), row.title);
                             accessible-description: Readout.join(
                                 root.cache ? Readout.join(DisplayText.labelled(Strings.cache-rate, row.primary), row.secondary)
                                 : root.cost ? Strings.ranked-cost(row.primary, row.secondary)
@@ -1005,9 +993,9 @@ export component Overview inherits OverviewWindow {
                                 text: row.title; font-size: 13px; font-weight: 600;
                                 color: row.selected || entry.has-hover || rank-focus.has-focus ? Appearance.accent : Appearance.ink;
                             }
-                            Label { x: parent.width - 94px; y: parent.row-pad; width: 90px; height: 20px; text: row.primary; color: root.cost && row.primary == Strings.unpriced ? Appearance.warning : Appearance.ink; font-family: "Segoe UI"; font-size: 13px; font-weight: 600; horizontal-alignment: right; }
-                            Label { x: 4px; y: parent.note-y; width: parent.width - 101px; height: 17px; text: row.note; font-size: 11px; color: row.partial && row.secondary != Strings.unpriced && !root.cache ? Appearance.warning : Appearance.muted; }
-                            Label { x: parent.width - 94px; y: parent.note-y; width: 90px; height: 17px; text: row.secondary; font-family: "Segoe UI"; font-size: 12px; color: row.secondary == Strings.unpriced ? Appearance.warning : Appearance.muted; horizontal-alignment: right; }
+                            Label { x: parent.width - 94px; y: parent.row-pad; width: 90px; height: 20px; text: row.primary; font-family: "Segoe UI"; font-size: 13px; font-weight: 600; horizontal-alignment: right; }
+                            Label { x: 4px; y: parent.note-y; width: parent.width - 101px; height: 17px; text: row.note; font-size: 11px; color: Appearance.muted; }
+                            Label { x: parent.width - 94px; y: parent.note-y; width: 90px; height: 17px; text: row.secondary; font-family: "Segoe UI"; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
                             Rectangle {
                                 x: 4px;
                                 y: parent.note-y + 21px;
@@ -1045,8 +1033,8 @@ export component Overview inherits OverviewWindow {
                         height: 30px;
                         spacing: 5px;
                         Label { text: root.data.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; horizontal-alignment: right; }
-                        ActionButton { text: "‹"; on-region: true; accessible-label: Strings.rank-prev; available: root.data.can-back; width: 30px; activate => { root.page-step(-1); } }
-                        ActionButton { text: "›"; on-region: true; accessible-label: Strings.rank-next; available: root.data.can-forward; width: 30px; activate => { root.page-step(1); } }
+                        ActionButton { text: "‹"; on-region: true; accessible-label: Readout.join(Strings.ranking, Strings.prev-page); available: root.data.can-back; width: 30px; activate => { root.page-step(-1); } }
+                        ActionButton { text: "›"; on-region: true; accessible-label: Readout.join(Strings.ranking, Strings.next-page); available: root.data.can-forward; width: 30px; activate => { root.page-step(1); } }
                     }
                 }
             }
@@ -1057,8 +1045,7 @@ export component Overview inherits OverviewWindow {
         x: root.margin; y: root.body-y + content.padding-top;
         width: parent.width - 2 * root.margin; height: scroll.height - content.padding-top - root.bottom-margin;
         back => { root.close-usage(); }
-        from-composition: root.composition-open;
-        covered: (root.record-fee-open && root.inline-row < 0) || root.editor-open || root.sync-details-view.open;
+        covered: root.editor-open || root.sync-details-view.open;
         data: root.usage-details;
         period: root.data.period; range-caption: root.data.range-caption;
         sources: root.data.sources; models: root.data.models;
@@ -1069,14 +1056,12 @@ export component Overview inherits OverviewWindow {
         active-index: root.inline-row;
         fee: root.record-fee;
         collapse => { root.close-record-fee(); }
-        full-fee => { root.inline-row = -1; }
         report-pending: root.data.pending;
         page-step(direction) => { root.usage-page-step(direction); }
         retry => { root.reload-usage-details(); }
         clear-period => { root.clear-usage-period(); }
         select-sort(index) => { root.sort-usage(index); }
-        filter-unpriced(enabled) => { root.filter-unpriced(enabled); }
-        show-summary(open) => { root.show-usage-summary(open); }
+        retry-summary => { root.retry-usage-summary(); }
         open-record(index) => { root.toggle-fee(index); }
     }
 
@@ -1113,6 +1098,12 @@ export component Overview inherits OverviewWindow {
         compare-model: root.data.by-model;
         browse-change(model, key, cost) => { root.browse-change(model, key, cost); }
         sync-details => { root.open-sync-details(false); }
+        edit-filters => {
+            root.go-home();
+            root.overview-position = 0px;
+            scroll.content-y = 0px;
+            date-link.regain-focus();
+        }
         close(keyboard) => {
             if root.data.analysis.filtered {
                 root.analysis-action(2);
@@ -1122,14 +1113,12 @@ export component Overview inherits OverviewWindow {
                 if restore-summary && root.show-comparison { comparison.regain-focus(); }
             }
         }
-        pricing => { root.settings(SettingsPage.pricing); }
+        pricing => { root.settings(SettingsPage.data); }
         retry-report => { root.retry-report(); }
-        view-unpriced => { root.show-usage(true); }
-        covered: (root.record-fee-open && root.inline-row < 0) || root.editor-open || root.sync-details-view.open;
+        covered: root.editor-open || root.sync-details-view.open;
         active-index: root.inline-row;
         fee: root.record-fee;
         collapse => { root.close-record-fee(); }
-        full-fee => { root.inline-row = -1; }
         open-record(index) => { root.toggle-fee(index); }
         action(i) => { root.analysis-action(i); }
         save-name(value) => { root.name-group(value); }
@@ -1148,23 +1137,11 @@ export component Overview inherits OverviewWindow {
             summary: root.sync-summary; busy: root.data.busy;
             timer-text: root.sync-feedback.button;
             progress: root.sync-feedback.has-total ? root.sync-feedback.progress : -1;
-            sources => { root.settings(SettingsPage.sources); }
+            sources => { root.settings(SettingsPage.data); }
             sync-now => { root.sync-now(); }
             tools: root.sync-tools;
             close(from-keyboard) => { root.dismiss-sync-details(from-keyboard); }
             select-tool(index) => { root.select-sync-tool(index); }
-        }
-    }
-
-    if root.record-fee-open && root.inline-row < 0 : Rectangle {
-        background: Appearance.scrim;
-        TouchArea { clicked => { root.close-record-fee(); } }
-        RecordFeePanel {
-            width: min(parent.width - 32px, 640px);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            data: root.record-fee;
-            close => { root.close-record-fee(); }
         }
     }
 
@@ -1184,12 +1161,19 @@ export component Overview inherits OverviewWindow {
                 review-note: root.data.fees.error;
                 version: root.app-version;
                 file-data: root.file-data;
-                from-analysis: root.analysis-open && !root.details-open;
+                from-analysis: root.analysis-open && !root.details-open && (root.data.analysis.can-back || root.data.analysis.filtered);
                 page <=> root.settings-page;
                 return-to: root.sync-details-view.open ? Strings.sync-details : root.details-open ? Strings.details
                     : root.composition-open ? Strings.breakdown : root.comparison-open ? Strings.compare : root.analysis-open ? Strings.analysis : Strings.overview;
                 repair: root.repair-settings;
                 confirming: root.confirming-settings;
+                editing-dates: root.export-dates-open;
+                choose-dates => {
+                    root.export-start = root.file-data.start;
+                    root.export-end = root.file-data.end;
+                    root.date-error = "";
+                    root.export-dates-open = true;
+                }
                 saving: root.saving-settings;
                 save-failed: root.save-failed;
                 data-action(action) => { root.data-action(action); }
@@ -1199,13 +1183,24 @@ export component Overview inherits OverviewWindow {
                 preview-language(english) => { root.set-language(english); }
                 save => { root.submit-settings(); }
             }
-            if root.editor-open && root.editor-kind == EditorKind.dates : DateEditor {
+            if root.export-dates-open : Rectangle {
+                background: Appearance.scrim;
+                TouchArea { clicked => { root.close-editor(); } }
+            }
+            if root.editor-open && (root.editor-kind == EditorKind.dates || root.export-dates-open) : DateEditor {
                 width: min(parent.width - 32px, 530px);
                 height: self.panel-height;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                initial-start: root.start-date;
-                initial-end: root.end-date;
+                title: Strings.custom-dates;
+                initial-start: root.export-dates-open ? root.export-start : root.start-date;
+                initial-end: root.export-dates-open ? root.export-end : root.end-date;
+                preset(index) => {
+                    // Closing the main popup can end this handler immediately.
+                    if root.export-dates-open { root.select-export-range(index); }
+                    else { root.select-range(index); }
+                    root.close-editor();
+                }
                 error <=> root.date-error;
                 calendar: root.editor-calendar;
                 close => { root.close-editor(); }

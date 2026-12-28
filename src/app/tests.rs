@@ -21,7 +21,8 @@ fn language_defaults_and_persists_without_changing_sources_or_syncing() {
         receive(&backend),
         Update::SettingsFinished {
             request_id: 1,
-            saved: true
+            saved: true,
+            pricing_changed: false
         }
     ));
     backend.flush_preferences().unwrap();
@@ -50,7 +51,8 @@ fn language_defaults_and_persists_without_changing_sources_or_syncing() {
         receive(&backend),
         Update::SettingsFinished {
             request_id: 2,
-            saved: true
+            saved: true,
+            pricing_changed: false
         }
     ));
     let (saved, error) = load_preferences(dir.path());
@@ -88,10 +90,10 @@ fn theme_settings_keep_paths_and_apply_without_syncing_them() {
     .enumerate()
     {
         let id = index as u64 + 1;
-        backend.set_settings(paths.clone(), theme, id);
+        backend.save_desktop_settings(paths.clone(), theme, backend.language(), true, id);
         assert!(matches!(
             backend.updates.recv_timeout(Duration::from_secs(3)),
-            Ok(Update::SettingsFinished { request_id, saved: true }) if request_id == id
+            Ok(Update::SettingsFinished { request_id, saved: true, pricing_changed: false }) if request_id == id
         ));
         assert_eq!(backend.settings(), (paths.clone(), theme));
         let (saved, error) = load_preferences(directory.path());
@@ -139,13 +141,6 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
         backend.updates.recv_timeout(interval * 3),
         Err(RecvTimeoutError::Timeout)
     ));
-    backend.set_codex_review_luna(true);
-    assert!(matches!(
-        receive(&backend),
-        Update::Sync(SyncStatus::ConfigError)
-    ));
-    assert!(!backend.codex_review_luna());
-    assert!(backend.flush_preferences().is_err());
     assert_eq!(fs::read(&settings).unwrap(), malformed);
 
     let absent = directory
@@ -160,12 +155,19 @@ fn automatic_sync_preserves_unreadable_settings_until_explicit_recovery() {
         gemini: absent.clone(),
         antigravity: absent,
     };
-    backend.set_settings(paths.clone(), Theme::ClassicTeal, 42);
+    backend.save_desktop_settings(
+        paths.clone(),
+        Theme::ClassicTeal,
+        backend.language(),
+        false,
+        42,
+    );
     assert!(matches!(
         backend.updates.recv_timeout(Duration::from_secs(3)),
         Ok(Update::SettingsFinished {
             request_id: 42,
-            saved: true
+            saved: true,
+            pricing_changed: false
         })
     ));
     assert_eq!(load_preferences(directory.path()).0.paths, paths);
@@ -224,7 +226,7 @@ fn broken_diagnostics_do_not_reset_preferences_on_sync() {
             .unwrap()
         {
             Update::Sync(SyncStatus::Finished(_)) => break,
-            Update::SettingsError(error) => panic!("{error:?}"),
+            Update::SettingsFinished { saved: false, .. } => panic!("settings save failed"),
             Update::Sync(SyncStatus::Failed) => panic!("sync failed"),
             _ => {}
         }
@@ -301,7 +303,7 @@ fn periodic_sync_imports_complete_appends_without_a_window() {
                     assert_eq!(backend.source_sync(Source::Claude).1.unwrap().files, 1);
                     return summary.completion.unwrap().run;
                 }
-                Update::SettingsError(error) => panic!("{error:?}"),
+                Update::SettingsFinished { saved: false, .. } => panic!("settings save failed"),
                 Update::Sync(SyncStatus::Failed) => panic!("sync failed"),
                 _ => {}
             }
@@ -474,9 +476,14 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
         }
     }
 
-    // A real SQLite write lock must not hold up either preference command.
-    backend.set_settings(backend.paths(), Theme::ClassicTeal, 7);
-    backend.set_codex_review_luna(true);
+    // A real SQLite write lock must not hold up a settings save.
+    backend.save_desktop_settings(
+        backend.paths(),
+        Theme::ClassicTeal,
+        backend.language(),
+        true,
+        7,
+    );
     backend.flush_preferences().unwrap();
     let (saved, error) = load_preferences(database.parent().unwrap());
     assert!(!error);
@@ -842,7 +849,7 @@ fn opencode_labels_follow_the_visible_page_and_stay_out_of_exports() {
         &csv,
         &query,
         version,
-        Some(false),
+        crate::domain::ExportKind::Details,
     )
     .unwrap();
     assert!(!fs::read_to_string(csv).unwrap().contains("名称"));
@@ -965,7 +972,7 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
             destination: csv.clone(),
             query: q.clone(),
             version,
-            options: Some(Default::default()),
+            kind: crate::domain::ExportKind::Details,
         })
         .unwrap();
     let Update::DataFinished(result) = receive(&backend) else {
@@ -977,11 +984,21 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
     assert!(!text.contains("测试 路径"));
     assert!(!text.contains("归属测试标题"));
     assert!(!settings.contains("归属测试标题"));
-    backend.set_codex_review_luna(true);
+    backend.save_desktop_settings(
+        backend.paths(),
+        backend.theme(),
+        backend.language(),
+        true,
+        4,
+    );
     backend.flush_preferences().unwrap();
     assert!(matches!(
         receive(&backend),
-        Update::CodexReviewPricingChanged
+        Update::SettingsFinished {
+            request_id: 4,
+            saved: true,
+            pricing_changed: true
+        }
     ));
     backend.request_analysis(5, q, version, selection);
     let Update::Analysis {
@@ -1590,12 +1607,19 @@ fn changed_paths_discard_in_flight_diagnostics_and_trigger_a_fresh_scan() {
     let mut paths = backend.paths();
     paths.claude = directory.path().join("新 日志.jsonl").display().to_string();
     fs::write(&paths.claude, "").unwrap();
-    backend.set_settings(paths.clone(), Theme::WarmIndigo, 20);
+    backend.save_desktop_settings(
+        paths.clone(),
+        Theme::WarmIndigo,
+        backend.language(),
+        false,
+        20,
+    );
     assert!(matches!(
         receive(&backend),
         Update::SettingsFinished {
             request_id: 20,
-            saved: true
+            saved: true,
+            pricing_changed: false
         }
     ));
     assert!(backend.source_sync(Source::Claude).1.is_none());
@@ -1616,9 +1640,20 @@ fn closing_during_a_blocked_scan_drains_preference_changes_in_order() {
         receive(&backend),
         Update::Sync(SyncStatus::Searching(_))
     ));
-    backend.set_settings(backend.paths(), Theme::WarmIndigo, 7);
-    backend.set_codex_review_luna(true);
-    backend.set_settings(backend.paths(), Theme::ClassicTeal, 8);
+    backend.save_desktop_settings(
+        backend.paths(),
+        Theme::WarmIndigo,
+        backend.language(),
+        false,
+        7,
+    );
+    backend.save_desktop_settings(
+        backend.paths(),
+        Theme::ClassicTeal,
+        backend.language(),
+        true,
+        8,
+    );
     drop(backend);
     let (saved, error) = load_preferences(directory.path());
     assert!(!error);
@@ -1631,15 +1666,28 @@ fn closing_during_a_blocked_scan_drains_preference_changes_in_order() {
 fn explicit_flush_reports_a_timeout_and_drop_does_not_wait_twice() {
     let (_directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
     let step = step_worker(&backend, "litetoken-preferences");
-    backend.set_settings(backend.paths(), Theme::WarmIndigo, 7);
+    backend.save_desktop_settings(
+        backend.paths(),
+        Theme::WarmIndigo,
+        backend.language(),
+        false,
+        7,
+    );
     assert!(matches!(
         receive(&backend),
         Update::SettingsFinished {
             request_id: 7,
-            saved: true
+            saved: true,
+            pricing_changed: false
         }
     ));
-    backend.set_codex_review_luna(true);
+    backend.save_desktop_settings(
+        backend.paths(),
+        backend.theme(),
+        backend.language(),
+        true,
+        8,
+    );
     assert!(backend.flush_preferences().is_err());
     assert!(!backend.codex_review_luna());
     let start = Instant::now();
@@ -1664,7 +1712,8 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
         receive(&backend),
         Update::SettingsFinished {
             request_id: 31,
-            saved: false
+            saved: false,
+            pricing_changed: false
         }
     ));
     assert_eq!(backend.settings(), (before.clone(), Theme::NeutralBlue));
@@ -1684,12 +1733,9 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
         receive(&backend),
         Update::SettingsFinished {
             request_id: 32,
-            saved: true
+            saved: true,
+            pricing_changed: true
         }
-    ));
-    assert!(matches!(
-        receive(&backend),
-        Update::CodexReviewPricingChanged
     ));
     backend.flush_preferences().unwrap();
     let (saved, error) = load_preferences(directory.path());
@@ -1703,7 +1749,8 @@ fn desktop_settings_change_pricing_and_appearance_in_one_write() {
         receive(&backend),
         Update::SettingsFinished {
             request_id: 33,
-            saved: true
+            saved: true,
+            pricing_changed: false
         }
     ));
     assert!(matches!(
@@ -1732,7 +1779,7 @@ fn discarding_a_rejected_desktop_draft_only_acknowledges_that_save() {
         );
         assert!(matches!(
             receive(&backend),
-            Update::SettingsFinished {request_id,saved:false} if request_id == id
+            Update::SettingsFinished {request_id,saved:false,pricing_changed:false} if request_id == id
         ));
     };
     fail_save(41);
@@ -1742,11 +1789,10 @@ fn discarding_a_rejected_desktop_draft_only_acknowledges_that_save() {
     backend.discard_failed_draft(42);
     backend.flush_preferences().unwrap();
     fail_save(43);
-    backend.set_codex_review_luna(true);
-    assert!(matches!(
-        receive(&backend),
-        Update::SettingsError(SettingsError::Pricing)
-    ));
+    backend
+        .set_analysis_label("session:codex".into(), "sample")
+        .unwrap();
+    assert!(matches!(receive(&backend), Update::LabelSaved(false)));
     backend.discard_failed_draft(43);
     assert!(backend.flush_preferences().is_err());
     assert_eq!(fs::read(&settings).unwrap(), initial);
@@ -1756,39 +1802,53 @@ fn discarding_a_rejected_desktop_draft_only_acknowledges_that_save() {
 }
 
 #[test]
-fn failed_preference_writes_keep_the_previous_snapshot_until_retried() {
+fn price_only_save_retries_the_draft_and_refreshes_without_importing() {
     let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
     let blocker = tempfile::Builder::new()
         .prefix("settings.json.tmp")
         .rand_bytes(0)
         .tempdir_in(directory.path())
         .unwrap();
-    backend.set_settings(backend.paths(), Theme::ClassicTeal, 5);
-    backend.set_codex_review_luna(true);
+    let save = |id| {
+        backend.save_desktop_settings(
+            backend.paths(),
+            backend.theme(),
+            backend.language(),
+            true,
+            id,
+        )
+    };
+    save(5);
     assert!(matches!(
         receive(&backend),
         Update::SettingsFinished {
             request_id: 5,
-            saved: false
+            saved: false,
+            pricing_changed: false
         }
-    ));
-    assert!(matches!(
-        receive(&backend),
-        Update::SettingsError(SettingsError::Pricing)
     ));
     assert!(backend.flush_preferences().is_err());
     assert_eq!(backend.theme(), Theme::NeutralBlue);
     assert!(!backend.codex_review_luna());
     blocker.close().unwrap();
-    backend.set_codex_review_luna(true);
-    assert!(backend.flush_preferences().is_err());
-    assert!(backend.codex_review_luna());
-    backend.set_settings(backend.paths(), Theme::ClassicTeal, 6);
+    save(6);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            request_id: 6,
+            saved: true,
+            pricing_changed: true
+        }
+    ));
     backend.flush_preferences().unwrap();
+    assert!(matches!(
+        backend.updates.recv_timeout(Duration::from_millis(100)),
+        Err(RecvTimeoutError::Timeout)
+    ));
     let (saved, error) = load_preferences(directory.path());
     assert!(!error);
     assert!(saved.codex_review_luna);
-    assert_eq!(saved.theme, Theme::ClassicTeal);
+    assert_eq!(saved.theme, Theme::NeutralBlue);
 }
 
 #[test]

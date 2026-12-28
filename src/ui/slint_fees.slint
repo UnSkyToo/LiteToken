@@ -1,23 +1,17 @@
 import { Strings } from "strings.slint";
 import { ScrollView } from "std-widgets.slint";
-import { DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
+import { DisplayText, Appearance, DesktopStyle, Label, Region } from "slint_controls.slint";
 import { ActionButton, Caption, Rule, StatusPane, TableHeading } from "slint_surfaces.slint";
 
 export struct TokenPart {
     label: string, value: string, share: string, start: float, fraction: float,
 }
 
-export struct FeeGapRow {
-    title: string, reason: string, count: string,
-}
-
 export struct FeeView {
-    available: bool, token-value: string, parts: [TokenPart], composition-note: string, show-rounding: bool,
-    data-range: string, coverage: string, priced-fraction: float, priced-note: string,
-    cache-coverage: string, unpriced: string, has-unpriced-details: bool,
+    available: bool, token-value: string, parts: [TokenPart], composition-note: string,
+    data-range: string, unestimated: string,
     recorded: string, reference: string, review-amount: string,
-    gaps: [FeeGapRow], review-range: string, review-luna: bool,
-    review-enabled: bool, review-updating: bool, error: string,
+    review-enabled: bool, error: string,
 }
 
 component FeeLine inherits HorizontalLayout {
@@ -68,7 +62,6 @@ component TokenComposition inherits Region {
             }
         }
         Rectangle { vertical-stretch: 1; }
-        FeeLine { title: Strings.cache-samples; value: root.data.cache-coverage; }
     }
 }
 
@@ -78,22 +71,7 @@ component CostComposition inherits Region {
     in property <bool> pending;
     VerticalLayout {
         padding: root.pad; spacing: 6px;
-        HorizontalLayout {
-            height: 21px; spacing: 6px;
-            Label { text: Strings.cost-sources; font-size: 13px; font-weight: 600; horizontal-stretch: 1; }
-            if root.pending : Caption {
-                text: root.data.review-updating ? Strings.updating-cost : Strings.report-updating + "…";
-            }
-            Caption { text: root.data.priced-note; horizontal-alignment: right; }
-        }
-        Rectangle {
-            height: 4px; border-radius: 2px; background: SurfaceColors.grid;
-            Rectangle {
-                x: 0px; height: parent.height;
-                width: parent.width * root.data.priced-fraction;
-                border-radius: 2px; background: Appearance.bar;
-            }
-        }
+        if root.pending : Caption { text: Strings.updating + "…"; height: 21px; }
         scroll := ScrollView {
             content-width: self.visible-width; vertical-stretch: 1;
             VerticalLayout {
@@ -101,31 +79,18 @@ component CostComposition inherits Region {
                 if root.data.error != "" : Caption {
                     text: root.data.error; color: Appearance.warning; wrap: word-wrap; height: self.preferred-height;
                 }
-                FeeLine { title: Strings.logged-cost; value: root.data.recorded; }
-                FeeLine { title: Strings.api-estimate; value: root.data.reference; }
+                if root.data.recorded != "" : FeeLine { title: Strings.logged-cost; value: root.data.recorded; }
+                if root.data.reference != "" : FeeLine { title: Strings.api-estimate; value: root.data.reference; }
                 if root.data.review-amount != "" : FeeLine {
-                    title: (root.width < 380px ? Strings.review : DisplayText.codex-review)
-                        + (root.data.review-luna ? " · GPT-5.6 Luna" : Strings.free-default);
+                    title: root.width < 380px ? Strings.review : DisplayText.codex-review;
                     value: root.data.review-amount;
                 }
-                if root.data.review-range != "" : Caption {
-                    text: Strings.review-records + root.data.review-range; height: self.preferred-height; wrap: word-wrap;
+                if root.data.unestimated != "" : Caption {
+                    text: root.data.unestimated; color: Appearance.warning;
+                    height: self.preferred-height; wrap: word-wrap; accessible-role: text;
                 }
                 if root.data.data-range != "" : Caption {
                     text: root.data.data-range; height: self.preferred-height; wrap: word-wrap;
-                }
-                if root.data.gaps.length > 0 : Rule { }
-                if root.data.gaps.length > 0 : Label {
-                    text: Strings.price-gaps; font-size: 13px; font-weight: 600; height: 22px;
-                }
-                for gap in root.data.gaps : VerticalLayout {
-                    spacing: 3px;
-                    HorizontalLayout {
-                        height: 20px; spacing: 12px;
-                        Label { text: gap.title; font-size: 13px; font-weight: 500; horizontal-stretch: 1; }
-                        Label { text: gap.count; font-size: 12px; color: Appearance.warning; }
-                    }
-                    Caption { text: gap.reason; wrap: word-wrap; height: self.preferred-height; }
                 }
             }
         }
@@ -137,7 +102,6 @@ export component CompositionPanel inherits VerticalLayout {
     in property <bool> pending;
     callback pricing();
     callback retry();
-    callback view-unpriced();
     private property <length> pad: 12px;
     private property <length> column-width: (root.width - DesktopStyle.gutter) / 2;
     spacing: DesktopStyle.gutter;
@@ -148,16 +112,15 @@ export component CompositionPanel inherits VerticalLayout {
             HorizontalLayout {
                 padding-left: root.pad; padding-right: root.pad; spacing: 6px;
                 Caption { text: Strings.token-mix; font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
-                if root.data.show-rounding : Caption { text: Strings.rounded-shares; }
             }
         }
         TableHeading {
             width: root.column-width;
             HorizontalLayout {
                 padding-left: root.pad; padding-right: 4px;
-                Caption { text: Strings.chart-title(Strings.cost, Strings.breakdown); font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
+                Caption { text: Strings.cost-sources; font-weight: 600; color: Appearance.ink; horizontal-stretch: 1; }
                 ActionButton {
-                    text: Strings.pricing + "  ›"; width: 94px; height: 28px;
+                    text: Strings.price-settings + "  ›"; height: 28px;
                     cross-axis-self-alignment: center; on-region: true;
                     activate => { root.pricing(); }
                 }
@@ -165,23 +128,14 @@ export component CompositionPanel inherits VerticalLayout {
         }
     }
     if !root.data.available : StatusPane {
-        title: root.pending ? Strings.loading-usage : Strings.load-failed-for(Strings.breakdown);
+        title: root.pending ? Strings.reading : Strings.load-failed-for(Strings.breakdown);
         vertical-stretch: 1; working: root.pending; warning: !root.pending;
-        action: root.pending ? "" : Strings.retry;
+        action: root.pending ? "" : Strings.retry-report;
         activate => { root.retry(); }
     }
     if root.data.available : HorizontalLayout {
         vertical-stretch: 1; spacing: DesktopStyle.gutter;
         TokenComposition { width: root.column-width; data: root.data; pad: root.pad; }
         CostComposition { width: root.column-width; data: root.data; pad: root.pad; pending: root.pending; }
-    }
-    HorizontalLayout {
-        height: 32px; spacing: 10px;
-        Caption { text: Strings.cache-help; horizontal-stretch: 1; wrap: word-wrap; }
-        if root.data.available : Caption { text: Strings.billing-hint; }
-        if root.data.has-unpriced-details : ActionButton {
-            text: Strings.unpriced-link; width: 138px; primary: true;
-            available: !root.pending; activate => { root.view-unpriced(); }
-        }
     }
 }

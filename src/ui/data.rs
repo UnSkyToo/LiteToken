@@ -1,13 +1,13 @@
 //! The picker runs without borrowing UI state. Native modal message loops can
 //! dispatch a report completion while the user is choosing a destination.
 use super::{
-    Ui,
-    slint_main::{self, DataAction, DataView},
-    usage_details::period_text,
+    DateBounds, Main, Range, Ui,
+    slint_main::{self, DataAction, DataView, ExportStatus},
+    view::date_text,
     with_ui,
 };
 use crate::app::DataJob;
-use crate::domain::{Query, ReportVersion, UsageOptions, app_label};
+use crate::domain::{ExportKind, Query, ReportVersion};
 use litetoken::i18n::t;
 use std::{
     ffi::OsString,
@@ -20,10 +20,10 @@ use windows_sys::Win32::{
     UI::{Controls::Dialogs::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 
-#[derive(Default)]
 pub(super) struct State {
     pub active: bool,
     pub notice: Option<Result<String, String>>,
+    pub export_range: Range,
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -38,11 +38,11 @@ fn picker(owner: HWND, export: bool, open: bool) -> Result<Option<PathBuf>, Stri
         t::backup_filter()
     });
     let title = wide(if open {
-        t::select_restore()
+        t::restore_backup()
     } else if export {
-        t::export_to()
+        t::export_report()
     } else {
-        t::backup_database()
+        t::new_backup()
     });
     let default_extension = wide(extension);
     let mut name = vec![0u16; 32768];
@@ -102,66 +102,88 @@ fn picker(owner: HWND, export: bool, open: bool) -> Result<Option<PathBuf>, Stri
     Ok(Some(file))
 }
 
-fn export_query(ui: &Ui, details: bool) -> Option<(Query, ReportVersion, Option<UsageOptions>)> {
-    if ui.main.surface.failed() || ui.main.surface.pending() {
+pub(super) fn select_range(range: Range) {
+    with_ui(|ui| ui.data.export_range = range);
+    slint_main::refresh_data();
+}
+
+// Both files use the export panel's dates. A drill-down may narrow a tool or
+// model, but its hour must not silently recur on every exported day.
+pub(super) fn file_query(
+    main: &Main,
+    kind: ExportKind,
+    dates: DateBounds,
+) -> Option<(Query, ReportVersion)> {
+    if main.surface.failed() || main.surface.pending() {
         return None;
     }
-    let report = ui.main.report.as_ref()?;
-    if details {
-        let (q, options) = ui.main.usage_details.export(&report.query)?;
-        Some((q, report.version, Some(options)))
+    let report = main.report.as_ref()?;
+    let mut query = match kind {
+        ExportKind::Details => main.usage_details.selected_query(&report.query)?,
+        ExportKind::Daily => report.query.clone(),
+    };
+    (query.start, query.end) = dates;
+    Some((query, report.version))
+}
+
+fn export_query(ui: &Ui, action: DataAction) -> Option<(Query, ReportVersion, ExportKind)> {
+    let kind = match action {
+        DataAction::ExportSummary => ExportKind::Daily,
+        DataAction::ExportDetails => ExportKind::Details,
+        _ => return None,
+    };
+    let (query, version) = file_query(&ui.main, kind, ui.data.export_range.bounds())?;
+    Some((query, version, kind))
+}
+
+// Presentation labels do not define the actual selection.
+fn export_filters(query: &Query, shared: bool) -> String {
+    let filters = super::view::filter_caption(query.source.as_deref(), query.model.as_deref());
+    if !shared && filters.is_empty() {
+        t::all().into()
     } else {
-        Some((report.query.clone(), report.version, None))
+        filters
     }
 }
 
-// Scope is defined by actual filters, never by possibly identical display names.
-// CSV details always use time order, independently of the visible table sort.
-fn same_scope(summary: &Query, details: &Query, options: UsageOptions) -> bool {
-    summary == details && !options.unpriced_only && options.local_hour.is_none()
+fn export_status(failed: bool, ready: bool) -> ExportStatus {
+    if failed {
+        ExportStatus::Failed
+    } else if ready {
+        ExportStatus::Ready
+    } else {
+        ExportStatus::Loading
+    }
 }
 
 pub(super) fn view(ui: &Ui) -> DataView {
-    let scope = |query: &Query, hour: Option<u32>| {
-        format!(
-            "{} · {} · {}",
-            period_text((query.start, query.end), hour),
-            query.source.as_deref().map_or(t::all_tools(), app_label),
-            query
-                .model
-                .as_deref()
-                .map_or(t::all_models(), super::view::model_name)
-        )
+    let dates = ui.data.export_range.bounds();
+    let summary = file_query(&ui.main, ExportKind::Daily, dates);
+    let details = file_query(&ui.main, ExportKind::Details, dates);
+    let (start, end) = if dates.0.is_some() {
+        dates
+    } else {
+        Range::Week.bounds()
     };
-    let summary = export_query(ui, false);
-    let details = export_query(ui, true);
+    let shared_scope = summary.is_some() && summary == details;
     let mut view = DataView {
+        period: date_text(dates).into(),
+        start: start.map(|d| d.to_string()).unwrap_or_default().into(),
+        end: end.map(|d| d.to_string()).unwrap_or_default().into(),
         size: format!("{:.2} MiB", ui.backend.database_bytes() as f64 / 1048576.0).into(),
         pending: ui.backend.restore_pending(),
         busy: ui.data.active,
-        report_failed: ui.main.surface.failed(),
-        details_failed: ui.main.usage_details.export_failed(),
-        shared_scope: summary.as_ref().zip(details.as_ref()).is_some_and(
-            |((a, av, _), (b, bv, options))| {
-                av == bv && same_scope(a, b, options.unwrap_or_default())
-            },
-        ),
+        report_status: export_status(ui.main.surface.failed(), summary.is_some()),
+        details_status: export_status(ui.main.usage_details.export_failed(), details.is_some()),
+        shared_scope,
         summary: summary
             .as_ref()
-            .map(|(q, _, _)| scope(q, None))
+            .map(|(q, _)| export_filters(q, shared_scope))
             .unwrap_or_default()
             .into(),
         details: details
             .as_ref()
-            .map(|(q, _, options)| {
-                let options = options.unwrap_or_default();
-                let mut s = scope(q, options.local_hour);
-                if options.unpriced_only {
-                    s.push_str(" · ");
-                    s.push_str(t::only_unpriced());
-                }
-                s
-            })
+            .map(|(q, _)| export_filters(q, shared_scope))
             .unwrap_or_default()
             .into(),
         ..Default::default()
@@ -180,7 +202,7 @@ pub(super) fn action(kind: DataAction) {
         (
             ui.main.surface.hwnd,
             ui.backend.data_directory().to_owned(),
-            export_query(ui, kind == DataAction::ExportDetails),
+            export_query(ui, kind),
         )
     }) else {
         return;
@@ -208,20 +230,19 @@ pub(super) fn action(kind: DataAction) {
                 Ok(None)
             }
             DataAction::ExportSummary | DataAction::ExportDetails => {
-                let (query, version, options) = export.ok_or(t::wait_report())?;
+                let request = export.ok_or(t::wait_report())?;
                 let Some(destination) = picker(owner, true, false)? else {
                     return Ok(None);
                 };
-                if with_ui(|ui| export_query(ui, kind == DataAction::ExportDetails))
-                    != Some(Some((query.clone(), version, options)))
-                {
+                if with_ui(|ui| export_query(ui, kind)).flatten().as_ref() != Some(&request) {
                     return Err(t::export_stale().into());
                 }
+                let (query, version, kind) = request;
                 Ok(Some(DataJob::Export {
                     destination,
                     query,
                     version,
-                    options,
+                    kind,
                 }))
             }
             DataAction::Backup => Ok(picker(owner, false, false)?.map(DataJob::Backup)),
@@ -263,27 +284,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn export_scope_checks_filters_and_hours_not_the_table_sort_or_labels() {
-        let summary = Query {
+    fn file_dates_are_independent_of_the_overview_and_preserve_tool_and_model() {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 21);
+        let query = Query {
+            start: day,
+            end: day,
             source: Some("codex".into()),
+            model: Some("custom · model".into()),
             ..Default::default()
         };
-        let mut details = summary.clone();
-        let mut options = UsageOptions {
-            sort: crate::domain::UsageSort::Cost,
-            ..Default::default()
-        };
-        assert!(same_scope(&summary, &details, options));
-        options.local_hour = Some(0);
-        assert!(!same_scope(&summary, &details, options));
-        options.local_hour = None;
-        options.unpriced_only = true;
-        assert!(!same_scope(&summary, &details, options));
-        options.unpriced_only = false;
-        details.start = chrono::NaiveDate::from_ymd_opt(2026, 12, 25);
-        assert!(!same_scope(&summary, &details, options));
-        details.start = None;
-        details.model = Some(String::new());
-        assert!(!same_scope(&summary, &details, options));
+        let mut main = Main::new();
+        main.apply_report(query.clone(), Box::default(), Default::default());
+        let dates = (
+            chrono::NaiveDate::from_ymd_opt(2025, 12, 31),
+            chrono::NaiveDate::from_ymd_opt(2026, 1, 1),
+        );
+        for bounds in [dates, (None, None)] {
+            for kind in [ExportKind::Daily, ExportKind::Details] {
+                let (q, _) = file_query(&main, kind, bounds).unwrap();
+                assert_eq!((q.start, q.end), bounds);
+                assert_eq!(export_filters(&q, true), "Codex CLI · custom · model");
+            }
+        }
+        assert_eq!(main.report.as_ref().unwrap().query, query);
     }
 }

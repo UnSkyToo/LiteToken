@@ -3,27 +3,13 @@
 mod tests;
 
 use crate::domain::{
-    Breakdown, CacheSample, DateBucket, FeeDetails, FeeGap, GroupBy, Period, Report, Tokens,
-    Totals, UnpricedCounts,
+    Breakdown, CacheSample, DateBucket, FeeDetails, GroupBy, Period, PriceBasis, Report, Tokens,
+    Totals, UsagePrice, ZeroReason,
 };
-use crate::pricing::PriceError;
 use chrono::NaiveDate;
 use std::collections::BTreeMap;
 
-pub(crate) fn event_totals(
-    tokens: Tokens,
-    reported_read: bool,
-    price: Result<u128, PriceError>,
-    recorded: bool,
-) -> Totals {
-    let mut unpriced = UnpricedCounts::default();
-    match price {
-        Err(PriceError::UnknownModel) => unpriced.unknown_model = 1,
-        Err(PriceError::MissingCounts) => unpriced.missing_counts = 1,
-        Err(PriceError::InvalidCounts) => unpriced.invalid_counts = 1,
-        Err(PriceError::MissingRate) => unpriced.missing_rate = 1,
-        Ok(_) => {}
-    }
+pub(crate) fn event_totals(tokens: Tokens, reported_read: bool, price: &UsagePrice) -> Totals {
     let fresh_input = tokens.input.and_then(|input| {
         if input == 0 && tokens.cache_read.is_none() && tokens.cache_write.is_none() {
             return Some(0);
@@ -57,10 +43,9 @@ pub(crate) fn event_totals(
         // Only an observed count belongs in the displayed aggregate.
         cache_read: tokens.cache_read.filter(|_| reported_read),
         cache_write: tokens.cache_write,
-        estimated_usd: price.ok(),
-        priced_records: u64::from(price.is_ok()),
-        recorded_cost_records: u64::from(recorded),
-        unpriced,
+        estimated_usd: Some(price.amount),
+        recorded_cost_records: u64::from(price.basis == PriceBasis::Recorded),
+        unestimated_records: u64::from(price.zero_reason() == Some(ZeroReason::EstimateFailed)),
         records: 1,
         incomplete: tokens.input.is_none() || tokens.output.is_none() || tokens.total.is_none(),
     }
@@ -73,27 +58,9 @@ pub(crate) struct ReportBuilder {
     models: BTreeMap<String, Totals>,
     sources: BTreeMap<String, Totals>,
     fees: FeeDetails,
-    fee_gaps: BTreeMap<(String, String), UnpricedCounts>,
 }
 
 impl ReportBuilder {
-    pub(crate) fn new(review_luna: bool) -> Self {
-        Self {
-            fees: FeeDetails {
-                review_luna,
-                ..FeeDetails::default()
-            },
-            ..Self::default()
-        }
-    }
-
-    fn note_review_date(&mut self, date: NaiveDate) {
-        self.fees.review_dates =
-            Some(self.fees.review_dates.map_or((date, date), |(start, end)| {
-                (start.min(date), end.max(date))
-            }));
-    }
-
     pub(crate) fn add(
         &mut self,
         date: NaiveDate,
@@ -102,25 +69,13 @@ impl ReportBuilder {
         usage: &Totals,
         is_review: bool,
     ) {
-        if is_review {
-            self.note_review_date(date);
-        }
         merge_totals(&mut self.totals, usage);
         merge_totals(self.daily.entry(date).or_default(), usage);
         add_breakdown(&mut self.models, model, usage);
         add_breakdown(&mut self.sources, app, usage);
-        if usage.unpriced.count() != 0 {
-            self.fee_gaps
-                .entry((app.to_owned(), model.to_owned()))
-                .or_default()
-                .merge(&usage.unpriced);
-        }
         if let Some(amount) = usage.estimated_usd {
             let subtotal = if is_review {
-                self.fees.review_priced_records = self
-                    .fees
-                    .review_priced_records
-                    .saturating_add(usage.priced_records);
+                self.fees.review_records = self.fees.review_records.saturating_add(usage.records);
                 &mut self.fees.review_usd
             } else if usage.recorded_cost_records != 0 {
                 &mut self.fees.recorded_usd
@@ -132,7 +87,7 @@ impl ReportBuilder {
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         group: GroupBy,
         model_names: Vec<String>,
         source_names: Vec<String>,
@@ -150,18 +105,6 @@ impl ReportBuilder {
             }
             periods(grouped)
         };
-        self.fees.gaps = self
-            .fee_gaps
-            .into_iter()
-            .map(|((source, model), reasons)| FeeGap {
-                source,
-                model,
-                reasons,
-            })
-            .collect();
-        self.fees
-            .gaps
-            .sort_by_key(|gap| std::cmp::Reverse(gap.reasons.count()));
         Report {
             comparison: None,
             hourly: Vec::new(),
@@ -215,11 +158,12 @@ pub(crate) fn merge_totals(total: &mut Totals, item: &Totals) {
         .records
         .saturating_add(item.cache_sample.records);
     total.records = total.records.saturating_add(item.records);
-    total.priced_records = total.priced_records.saturating_add(item.priced_records);
     total.recorded_cost_records = total
         .recorded_cost_records
         .saturating_add(item.recorded_cost_records);
-    total.unpriced.merge(&item.unpriced);
+    total.unestimated_records = total
+        .unestimated_records
+        .saturating_add(item.unestimated_records);
     total.incomplete |= item.incomplete;
     if let Some(cost) = item.estimated_usd {
         let sum = total.estimated_usd.unwrap_or(0).checked_add(cost);

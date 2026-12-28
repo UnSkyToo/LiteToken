@@ -170,7 +170,7 @@ fn codex_keeps_last_request_and_subtracts_cumulative_after_resume() {
         counters(20, 5, 10, None),
     );
     let first = parse(&mut parser, 30, first).unwrap();
-    assert_eq!(first.model.as_deref(), Some("first-model"));
+    assert_eq!(first.model.as_deref(), Some("openai/first-model"));
     assert_eq!(
         first.tokens,
         Tokens {
@@ -202,7 +202,7 @@ fn codex_keeps_last_request_and_subtracts_cumulative_after_resume() {
         Value::Null,
     );
     let delta = parse(&mut parser, 60, delta).unwrap();
-    assert_eq!(delta.model.as_deref(), Some("second-model"));
+    assert_eq!(delta.model.as_deref(), Some("openai/second-model"));
     assert_eq!(
         delta.tokens,
         Tokens {
@@ -447,6 +447,68 @@ fn codex_explicit_matching_response_id_still_identifies_a_child_replay() {
     let mut copy = snapshot("2026-12-21T12:00:01Z", usage.clone(), usage);
     copy["payload"]["response_id"] = json!("abc");
     assert!(parse(&mut parser, 30, copy).is_none());
+}
+
+#[test]
+fn codex_uses_explicit_vendor_only_after_exhausting_model_evidence() {
+    let mut parser = Parser::new(Source::Codex, "合成 会话", None);
+    let context = json!({"type":"session_meta","payload":{"id":"a","model_provider":"openai"}});
+    parse(&mut parser, 0, context);
+    let mut parser = Parser::new(Source::Codex, "合成 会话", Some(&parser.checkpoint()));
+    let row = |id, provider: Option<&str>, model: Option<&str>| {
+        json!({
+            "timestamp":"2026-12-20T01:30:00Z","type":"token_usage_record",
+            "payload":{"thread_id":"a","response_id":id,"usage":counters(100,10,0,None),
+                "model_provider":provider,"model":model}
+        })
+    };
+    let first = parse(&mut parser, 1, row("1", None, None)).unwrap();
+    assert_eq!(first.model.as_deref(), Some("gpt-5.6-luna"));
+    let replay = parse(&mut parser, 2, row("1", None, None)).unwrap();
+    assert_eq!(first.key, replay.key);
+    assert_eq!(
+        parse(&mut parser, 3, row("2", Some("anthropic"), None))
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("claude-haiku-5-5")
+    );
+    assert_eq!(
+        parse(
+            &mut parser,
+            4,
+            row("3", Some("openai"), Some("existing-id"))
+        )
+        .unwrap()
+        .model
+        .as_deref(),
+        Some("openai/existing-id")
+    );
+    assert_eq!(
+        parse(
+            &mut parser,
+            5,
+            row("exact", Some("openai"), Some("gpt-5.4"))
+        )
+        .unwrap()
+        .model
+        .as_deref(),
+        Some("gpt-5.4")
+    );
+    assert!(
+        parse(&mut parser, 5, row("4", Some("local-proxy"), None))
+            .unwrap()
+            .model
+            .is_none()
+    );
+    let mut empty = Parser::new(Source::Codex, "独立 会话", None);
+    assert!(
+        parse(&mut empty, 6, row("5", None, None))
+            .unwrap()
+            .model
+            .is_none()
+    );
+    assert!(empty.parse_line(7, b"{bad").is_err());
 }
 
 #[test]

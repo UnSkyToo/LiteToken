@@ -104,18 +104,12 @@ component TrayTrend inherits Rectangle {
         alignment: center; spacing: 3px;
         Label {
             height: 18px; font-size: 12px; font-weight: 600; horizontal-alignment: center;
-            text: root.data.hint.action == ReportAction.sources ? root.data.hint.title :
-                root.data.hint.warning ? Strings.trend-error :
-                root.data.hint.title != "" ? root.data.hint.title : root.data.empty;
+            text: root.data.hint.title != "" ? root.data.hint.title : root.data.empty;
             color: root.data.hint.warning ? Appearance.warning : Appearance.ink;
         }
-        if !root.data.hint.working && (root.height >= 98px || root.data.hint.action == ReportAction.sources) : Caption {
+        if !root.data.hint.working && root.data.hint.action == ReportAction.all-dates && root.height >= 98px : Caption {
             height: 17px; font-size: 11px; horizontal-alignment: center;
-            text: root.data.hint.action == ReportAction.sources ? Strings.path-hint :
-                root.data.hint.action == ReportAction.retry ? Strings.reload-hint :
-                root.data.hint.action == ReportAction.all-dates ? Strings.history-hint :
-                root.data.hint.title == "" && root.metric == Metric.cost ? Strings.cost-hint :
-                Strings.sync-details-hint;
+            text: Strings.view-all-dates;
         }
     }
     if root.show-reading : HorizontalLayout {
@@ -232,7 +226,7 @@ component TrayTrend inherits Rectangle {
 }
 
 export component QuickPanel inherits Window {
-    title: Strings.tray-title;
+    title: Strings.tray-tip;
     no-frame: true;
     always-on-top: true;
     preferred-width: 344px;
@@ -284,7 +278,7 @@ export component QuickPanel inherits Window {
     dates := TraySwitch {
         x: root.inset; y: header.height; width: parent.width - 2 * self.x;
         height: root.tight ? 30px : 32px;
-        labels: [Strings.today, Strings.rolling-days("7"), Strings.rolling-days("30"), Strings.all]; selected: root.data.period;
+        labels: DisplayText.date-presets; selected: root.data.period;
         choose(i) => { root.select-range(i); }
     }
     out property <int> pinned: -1;
@@ -293,12 +287,12 @@ export component QuickPanel inherits Window {
         x: root.inset; width: parent.width - 2 * root.inset;
         y: dates.y + dates.height + 5px; height: 32px;
         background: Appearance.warning.with-alpha(0.08);
-        accessible-label: root.data.stale ? Strings.retry-read : root.data.warning + " · " + Strings.sync-details;
+        accessible-label: root.data.stale ? Strings.retry-report : root.data.warning + " · " + Strings.sync-details;
         activate => { if root.data.stale { root.retry-report(); } else { root.sync-details(); } }
         Label {
             x: 6px; width: parent.width - 12px; font-size: 11px; color: Appearance.warning;
             wrap: word-wrap;
-            text: (root.data.stale ? Strings.read-stale + " · " + Strings.retry : root.data.warning) + "  ›";
+            text: (root.data.stale ? Strings.read-stale + " · " + Strings.retry-report : root.data.warning) + "  ›";
         }
     }
     metrics := UsageCards {

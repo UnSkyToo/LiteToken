@@ -4,11 +4,129 @@ use crate::domain::{Source, Tokens};
 // count produces units of 10^-12 USD, so reports only round when displayed.
 pub const UNITS_PER_USD: u128 = 1_000_000_000_000;
 const UNITS_PER_CENT: u128 = UNITS_PER_USD / 100;
-pub const PRICE_TABLE_DATE: &str = "2026-12-22";
+pub const PRICE_TABLE_DATE: &str = "2026-12-27";
 pub const CODEX_AUTO_REVIEW_MODEL: &str = "codex-auto-review";
 pub const CODEX_AUTO_REVIEW_LUNA_MODEL: &str = "gpt-5.6-luna";
 
-pub use crate::domain::{PriceBasis, PriceError, Rates, UsagePrice};
+pub use crate::domain::{PriceBasis, Rates, UsagePrice};
+
+// A tool may use multiple vendors. Only an explicit provider ID can supply
+// a missing model, and never replace an actual model or a logged amount.
+pub(crate) fn provider_default(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("gpt-5.6-luna"),
+        "anthropic" => Some("claude-haiku-5-5"),
+        "google" | "google-ai" | "gemini" => Some("gemini-3.5-flash-lite"),
+        "moonshotai" | "moonshot" => Some("kimi-k3.2-flash"),
+        "deepseek" | "deepseek-ai" => Some("deepseek-v4.1-flash"),
+        "zai" | "z-ai" | "zhipuai" => Some("glm-4.7-flashx"),
+        "minimax" => Some("minimax-m3"),
+        "qwen" | "alibaba" => Some("qwen4-35b-a3b"),
+        "xai" | "x-ai" => Some("grok-4.3"),
+        "xiaomi" | "xiaomi-mimo" => Some("mimo-v2.6-flash"),
+        "mistral" | "mistralai" => Some("mistral-5-nano"),
+        "meta" => Some("muse-ember-1.0"),
+        "tencent" => Some("hy4-flash"),
+        "amazon" => Some("global.amazon.ergo-1.0"),
+        _ => None,
+    }
+}
+
+// An explicit vendor namespace wins over any family-like name behind a
+// gateway. Never use the logging tool alone to infer a model vendor.
+fn vendor_namespace(id: &str) -> Option<&str> {
+    let id = id.strip_prefix("opencode/").unwrap_or(id);
+    let vendor = if let Some((namespace, id)) = id.split_once('/') {
+        match namespace {
+            "models" if id.starts_with("gemini-") => "google",
+            name => name,
+        }
+    } else {
+        match id.split('-').next()? {
+            "gpt" | "o1" | "o3" | "o4" => "openai",
+            "claude" => "anthropic",
+            "gemini" => "google",
+            "kimi" => "moonshot",
+            "deepseek" => "deepseek",
+            "glm" => "zai",
+            "minimax" => "minimax",
+            "grok" => "xai",
+            "mimo" => "xiaomi",
+            "mistral" => "mistral",
+            "muse" => "meta",
+            "hy4" => "tencent",
+            name if name.starts_with("qwen") => "qwen",
+            "amazon" | "us.amazon.ergo" | "global.amazon.ergo" => "amazon",
+            _ => return None,
+        }
+    };
+    Some(vendor)
+}
+
+fn vendor_rates(model: &str) -> Option<Rates> {
+    let lower = model.trim().to_ascii_lowercase();
+    published_rates(provider_default(vendor_namespace(&lower)?)?)
+}
+
+// The event table stores a model ID, not a provider column. Keep the vendor
+// on an opaque, unlisted ID only when losing it would lose the fallback rate.
+pub(crate) fn model_with_vendor(model: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    let Some(id) = model else {
+        return fallback.map(str::to_owned);
+    };
+    if let Some(vendor) = fallback.and_then(vendor_namespace)
+        && id != CODEX_AUTO_REVIEW_MODEL
+        && !id.contains('/')
+        && vendor_namespace(id).is_none()
+        && model_rates(id).is_none()
+        && vendor_rates(id).is_none()
+    {
+        return Some(format!("{vendor}/{id}"));
+    }
+    Some(id.to_owned())
+}
+
+// Cache the rule, never a prior event's result. Missing or conflicting
+// counts on one event must not affect the next event for the same model.
+#[derive(Clone, Copy)]
+struct PriceRule {
+    basis: PriceBasis,
+    rates: Option<Rates>,
+}
+
+impl PriceRule {
+    fn new(source: &str, model: &str, luna: bool) -> Self {
+        if source == Source::Codex.id() && model == CODEX_AUTO_REVIEW_MODEL {
+            return Self {
+                basis: if luna {
+                    PriceBasis::ReviewLuna
+                } else {
+                    PriceBasis::ReviewZero
+                },
+                rates: if luna {
+                    published_rates(CODEX_AUTO_REVIEW_LUNA_MODEL)
+                } else {
+                    None
+                },
+            };
+        }
+        Self {
+            basis: PriceBasis::Reference,
+            rates: model_rates(model).or_else(|| vendor_rates(model)),
+        }
+    }
+
+    fn apply(self, model: &str, tokens: Tokens) -> UsagePrice {
+        let priced = self
+            .rates
+            .and_then(|rates| rates.quote(tokens, || vendor_rates(model)));
+        UsagePrice {
+            basis: self.basis,
+            amount: priced.map_or(0, |(amount, _)| amount),
+            rates: priced.map(|(_, rates)| rates),
+        }
+    }
+}
 
 pub(crate) fn usage_price(
     source: &str,
@@ -17,45 +135,23 @@ pub(crate) fn usage_price(
     recorded: Option<u128>,
     codex_review_luna: bool,
 ) -> UsagePrice {
-    if let Some(recorded) = recorded {
+    if let Some(amount) = recorded {
         return UsagePrice {
             basis: PriceBasis::Recorded,
-            amount: Ok(recorded),
+            amount,
             rates: None,
         };
     }
-    let is_review = source == Source::Codex.id() && model == Some(CODEX_AUTO_REVIEW_MODEL);
-    if is_review && !codex_review_luna {
-        return UsagePrice {
-            basis: PriceBasis::ReviewZero,
-            amount: Ok(0),
-            rates: None,
-        };
-    }
-    let (basis, model) = if is_review {
-        (PriceBasis::ReviewLuna, Some(CODEX_AUTO_REVIEW_LUNA_MODEL))
-    } else {
-        (PriceBasis::Reference, model)
-    };
-    let rates = model.and_then(model_rates);
-    let amount = rates
-        .ok_or(PriceError::UnknownModel)
-        .and_then(|rates| rates.estimate_checked(tokens));
-    UsagePrice {
-        basis,
-        amount,
-        rates,
-    }
+    let name = model.unwrap_or_default();
+    PriceRule::new(source, name, codex_review_luna).apply(name, tokens)
 }
 
-// Only retain one model's pricing rule per query, even on logs with unique
-// model names. Recorded amounts always override the model and review policy.
 #[derive(Default)]
 pub(crate) struct PagePricing {
     review_luna: bool,
     source: String,
     model: String,
-    rule: Option<UsagePrice>,
+    rule: Option<PriceRule>,
 }
 
 impl PagePricing {
@@ -77,46 +173,50 @@ impl PagePricing {
             return usage_price(source, model, tokens, recorded, self.review_luna);
         }
         let name = model.unwrap_or_default();
-        if let Some(mut rule) = self.rule
+        if let Some(rule) = self.rule
             && self.source == source
             && self.model == name
         {
-            // With no rates, usage_price returns a fixed zero or unknown
-            // model. Every other rule must check the current row's counts.
-            if let Some(rates) = rule.rates {
-                rule.amount = rates.estimate_checked(tokens);
-            }
-            return rule;
+            return rule.apply(name, tokens);
         }
-        let price = usage_price(source, model, tokens, None, self.review_luna);
+        let rule = PriceRule::new(source, name, self.review_luna);
         source.clone_into(&mut self.source);
         name.clone_into(&mut self.model);
-        self.rule = Some(price);
-        price
+        self.rule = Some(rule);
+        rule.apply(name, tokens)
     }
 }
 
 impl Rates {
-    pub fn estimate(self, tokens: Tokens) -> Option<u128> {
-        self.estimate_checked(tokens).ok()
-    }
-
-    pub fn estimate_checked(self, tokens: Tokens) -> Result<u128, PriceError> {
-        self.components(tokens)?
-            .into_iter()
-            .map(|(count, rate)| u128::from(count) * u128::from(rate))
-            .try_fold(0u128, u128::checked_add)
-            .ok_or(PriceError::InvalidCounts)
+    // Only a missing rate can justify retrying with a different rate card.
+    // Invalid counts and arithmetic overflow end the calculation immediately.
+    fn quote(
+        self,
+        tokens: Tokens,
+        fallback: impl FnOnce() -> Option<Self>,
+    ) -> Option<(u128, Self)> {
+        for rates in std::iter::once(self).chain(std::iter::once_with(fallback).flatten()) {
+            let parts = rates.components(tokens)?;
+            if parts.iter().any(|&(count, rate)| count > 0 && rate == 0) {
+                continue;
+            }
+            let amount = parts
+                .into_iter()
+                .map(|(count, rate)| u128::from(count) * u128::from(rate))
+                .try_fold(0u128, u128::checked_add)?;
+            return Some((amount, rates));
+        }
+        None
     }
 
     /// (Token count, rate) for input, output, cache read, standard write, and extended write.
-    pub fn components(self, tokens: Tokens) -> Result<[(u64, u64); 5], PriceError> {
-        let input = tokens.input.ok_or(PriceError::MissingCounts)?;
-        let output = tokens.output.ok_or(PriceError::MissingCounts)?;
+    pub fn components(self, tokens: Tokens) -> Option<[(u64, u64); 5]> {
+        let input = tokens.input?;
+        let output = tokens.output?;
         let read = match tokens.cache_read {
             Some(read) => read,
             None if input == 0 || self.cache_read == 0 => 0,
-            None => return Err(PriceError::MissingCounts),
+            None => return None,
         };
         // Older Codex logs omit writes. When only the write total is available,
         // apply the standard retention rate to the entire count.
@@ -124,38 +224,21 @@ impl Rates {
         let write = match tokens.cache_write {
             Some(write) => write,
             None if extended == 0 => 0,
-            None => return Err(PriceError::MissingCounts),
+            None => return None,
         };
         let uncached = input
             .checked_sub(read)
-            .and_then(|remaining| remaining.checked_sub(write))
-            .ok_or(PriceError::InvalidCounts)?;
-        let standard_write = write
-            .checked_sub(extended)
-            .ok_or(PriceError::InvalidCounts)?;
+            .and_then(|remaining| remaining.checked_sub(write))?;
+        let standard_write = write.checked_sub(extended)?;
 
-        let components = [
+        Some([
             (uncached, self.input),
             (output, self.output),
             (read, self.cache_read),
             (standard_write, self.cache_write),
             (extended, self.cache_write_extended),
-        ];
-        if components
-            .iter()
-            .any(|&(count, rate)| count > 0 && rate == 0)
-        {
-            return Err(PriceError::MissingRate);
-        }
-        Ok(components)
+        ])
     }
-}
-
-pub fn estimate_model(model: Option<&str>, tokens: Tokens) -> Result<u128, PriceError> {
-    model
-        .and_then(model_rates)
-        .ok_or(PriceError::UnknownModel)?
-        .estimate_checked(tokens)
 }
 
 pub fn model_rates(model: &str) -> Option<Rates> {
@@ -455,6 +538,16 @@ pub fn rate_label(rate: u64) -> String {
 mod tests {
     use super::*;
 
+    impl Rates {
+        fn estimate(self, tokens: Tokens) -> Option<u128> {
+            self.quote(tokens, || None).map(|(amount, _)| amount)
+        }
+    }
+
+    fn estimate_model(id: &str, tokens: Tokens) -> Option<u128> {
+        model_rates(id)?.estimate(tokens)
+    }
+
     #[test]
     fn published_table_matches_ids_and_all_five_display_rates() {
         let guide = include_str!("../docs/pricing.md");
@@ -504,12 +597,9 @@ mod tests {
             ("qwen/qwen4-max", 1_747_500_000),
             ("alibaba/qwen4-35b-a3b", 87_900_000),
         ] {
-            assert_eq!(estimate_model(Some(model), usage), Ok(amount), "{model}");
+            assert_eq!(estimate_model(model, usage), Some(amount), "{model}");
         }
-        assert_eq!(
-            estimate_model(Some("opencode/kimi-k3.1-pro-fast"), usage),
-            Err(PriceError::MissingRate)
-        );
+        assert_eq!(estimate_model("opencode/kimi-k3.1-pro-fast", usage), None);
     }
 
     #[test]
@@ -535,7 +625,7 @@ mod tests {
             ("tencent/hy4-flash", 84_700_000),
             ("opencode/deepseek-v4.1-flash-ultra-fast", 1_444_800_000),
         ] {
-            assert_eq!(estimate_model(Some(model), usage), Ok(amount), "{model}");
+            assert_eq!(estimate_model(model, usage), Some(amount), "{model}");
         }
         for id in [
             "openai/claude-opus-5-6",
@@ -566,7 +656,7 @@ mod tests {
         for model in ["gpt-6.3-astra", "openai/gpt-6.3-astra-xhigh"] {
             assert_eq!(
                 model_rates(model).unwrap().components(usage),
-                Ok([
+                Some([
                     (700_000, 8_000_000),
                     (100_000, 40_000_000),
                     (200_000, 400_000),
@@ -574,7 +664,7 @@ mod tests {
                     (40_000, 20_000_000),
                 ])
             );
-            assert_eq!(estimate_model(Some(model), usage), Ok(11_080_000_000_000));
+            assert_eq!(estimate_model(model, usage), Some(11_080_000_000_000));
         }
         assert!(model_rates("gpt-6.3-astra-fast").is_none());
         assert!(model_rates("gpt-6.3-sol").is_none());
@@ -601,18 +691,18 @@ mod tests {
             ("minimax-m3.1-flash", 682_500_000_000),
             ("MiniMax-M3", 1_380_000_000_000),
         ] {
-            assert_eq!(estimate_model(Some(model), usage), Ok(amount), "{model}");
+            assert_eq!(estimate_model(model, usage), Some(amount), "{model}");
         }
         assert_eq!(
             estimate_model(
-                Some("kimi-k3.1-pro"),
+                "kimi-k3.1-pro",
                 Tokens {
                     cache_write: Some(200_000),
                     cache_write_extended: Some(100_000),
                     ..usage
                 }
             ),
-            Ok(11_300_000_000_000)
+            Some(11_300_000_000_000)
         );
         assert!(model_rates("custom/kimi-k3.1-pro").is_none());
     }
@@ -644,16 +734,16 @@ mod tests {
             ..Tokens::default()
         };
         assert_eq!(
-            estimate_model(Some("gpt-6.2-sol"), usage),
-            Ok(2_770_000_000_000)
+            estimate_model("gpt-6.2-sol", usage),
+            Some(2_770_000_000_000)
         );
         assert_eq!(
-            estimate_model(Some("claude-fable-5-2"), usage),
-            Ok(10_880_000_000_000)
+            estimate_model("claude-fable-5-2", usage),
+            Some(10_880_000_000_000)
         );
         assert_eq!(
             model_rates("claude-fable-5-2").unwrap().components(usage),
-            Ok([
+            Some([
                 (700_000, 8_000_000),
                 (100_000, 40_000_000),
                 (200_000, 200_000),
@@ -663,13 +753,13 @@ mod tests {
         );
         assert_eq!(
             estimate_model(
-                Some("claude-fable-5-2"),
+                "claude-fable-5-2",
                 Tokens {
                     cache_write_extended: None,
                     ..usage
                 }
             ),
-            Ok(10_640_000_000_000)
+            Some(10_640_000_000_000)
         );
     }
 
@@ -713,19 +803,16 @@ mod tests {
             cache_read: Some(500_000),
             ..Tokens::default()
         };
+        assert_eq!(usd(estimate_model("moonshotai/kimi-k3", sample)), "$16.65");
         assert_eq!(
-            usd(estimate_model(Some("moonshotai/kimi-k3"), sample).ok()),
-            "$16.65"
-        );
-        assert_eq!(
-            estimate_model(Some("deepseek/deepseek-v4-pro"), sample),
-            Ok(4_642_000_000_000)
+            estimate_model("deepseek/deepseek-v4-pro", sample),
+            Some(4_642_000_000_000)
         );
         assert!(model_rates("custom/kimi-k3").is_none());
     }
 
     #[test]
-    fn recognizes_released_snapshots_and_leaves_unknown_models_or_counts_unpriced() {
+    fn exact_rates_check_snapshot_names_and_cache_counts() {
         assert_eq!(model_rates("gpt-5.4-2026-03-05"), model_rates("gpt-5.4"));
         assert_eq!(
             model_rates("anthropic/claude-haiku-4-5-20251001"),
@@ -756,7 +843,162 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_unpriced_records_and_checks_for_overflow() {
+    fn vendor_models_have_rates_and_unknown_usage_stays_distinct_from_an_unlisted_id() {
+        let usage = Tokens {
+            input: Some(1_000_000),
+            cache_read: Some(0),
+            output: Some(0),
+            ..Default::default()
+        };
+        for provider in [
+            "openai",
+            "anthropic",
+            "google",
+            "moonshotai",
+            "deepseek",
+            "zai",
+            "minimax",
+            "qwen",
+            "xai",
+            "xiaomi",
+            "mistral",
+            "meta",
+            "tencent",
+            "amazon",
+        ] {
+            let id = provider_default(provider).unwrap();
+            assert!(estimate_model(id, usage).unwrap() > 0, "{id}");
+        }
+        assert_eq!(provider_default(" OpenAI "), Some("gpt-5.6-luna"));
+        assert_eq!(
+            estimate_model(provider_default("openai").unwrap(), usage),
+            Some(200_000_000_000)
+        );
+        assert_eq!(provider_default("openai-proxy"), None);
+        assert_eq!(provider_default("opencode"), None);
+        for review in [false, true] {
+            let mut page = PagePricing::new(review);
+            for model in [None, Some(""), None] {
+                let price = page.price("codex", model, usage, None);
+                assert_eq!(price.amount, 0);
+                assert!(price.rates.is_none());
+                assert!(!price.basis.is_review());
+                assert_eq!(page.price("codex", model, usage, Some(55)).amount, 55);
+            }
+            assert_eq!(
+                page.price("codex", Some("other-model"), usage, None).amount,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn exact_zero_reasons_follow_the_selected_rule_and_quote() {
+        use crate::domain::ZeroReason::*;
+        let zero = Tokens {
+            input: Some(0),
+            output: Some(0),
+            ..Default::default()
+        };
+        let one = Tokens {
+            input: Some(1),
+            cache_read: Some(0),
+            ..zero
+        };
+        let model = "gpt-5.4";
+        let review = CODEX_AUTO_REVIEW_MODEL;
+        for (id, tokens, logged, luna, reason, amount) in [
+            (review, one, Some(0), false, Some(Logged), 0),
+            (model, zero, None, false, Some(Quoted), 0),
+            (review, zero, None, true, Some(Quoted), 0),
+            (review, one, None, false, Some(ReviewPolicy), 0),
+            (
+                review,
+                Tokens::default(),
+                None,
+                true,
+                Some(EstimateFailed),
+                0,
+            ),
+            ("unlisted", zero, None, false, Some(EstimateFailed), 0),
+            (
+                model,
+                Tokens::default(),
+                None,
+                false,
+                Some(EstimateFailed),
+                0,
+            ),
+            ("OpenAI/new", one, None, false, None, 200_000),
+            (model, one, Some(1), false, None, 1),
+        ] {
+            let price = usage_price("codex", Some(id), tokens, logged, luna);
+            assert_eq!(
+                (price.zero_reason(), price.amount),
+                (reason, amount),
+                "{id}"
+            );
+            assert_eq!(
+                PagePricing::new(luna).price("codex", Some(id), tokens, logged),
+                price
+            );
+        }
+    }
+
+    #[test]
+    fn effective_costs_use_vendor_defaults_then_zero_and_never_cache_a_row_failure() {
+        let tokens = Tokens {
+            input: Some(1_000_000),
+            output: Some(0),
+            cache_read: Some(0),
+            ..Default::default()
+        };
+        let mut page = PagePricing::new(false);
+        for (id, amount) in [
+            ("OpenAI/unlisted", 200_000_000_000),
+            ("gpt-future", 200_000_000_000),
+            ("claude-new", 100_000_000_000),
+            ("google/gemini-next", 300_000_000_000),
+            ("proxy/gpt-future", 0),
+            ("custom-model", 0),
+            ("gpt-5.4", 2_500_000_000_000),
+        ] {
+            let price = |counts| usage_price("codex", Some(id), counts, None, false);
+            let invalid = Tokens {
+                cache_read: Some(1_000_001),
+                ..tokens
+            };
+            for counts in [Tokens::default(), tokens, invalid, tokens] {
+                let cached = page.price("codex", Some(id), counts, None);
+                assert_eq!(cached, price(counts));
+                assert_eq!(
+                    cached.amount,
+                    if counts == tokens { amount } else { 0 },
+                    "{id}"
+                );
+                if counts != tokens {
+                    assert!(cached.rates.is_none());
+                }
+            }
+            assert_eq!(page.price("codex", Some(id), tokens, Some(907)).amount, 907);
+        }
+        // The exact GPT-5.4 reference lacks a cache write price. Use the
+        // entire Luna rate card for that row, then return to the exact rate.
+        let writes = Tokens {
+            cache_write: Some(1_000_000),
+            ..tokens
+        };
+        let price = page.price("codex", Some("gpt-5.4"), writes, None);
+        assert_eq!(price.amount, 250_000_000_000);
+        assert_eq!(price.rates, model_rates("gpt-5.6-luna"));
+        assert_eq!(
+            page.price("codex", Some("gpt-5.4"), tokens, None).amount,
+            2_500_000_000_000
+        );
+    }
+
+    #[test]
+    fn exact_rates_reject_missing_or_inconsistent_inputs_and_overflow() {
         let usage = Tokens {
             input: Some(20),
             output: Some(10),
@@ -765,39 +1007,36 @@ mod tests {
             cache_write_extended: Some(2),
             ..Tokens::default()
         };
-        assert_eq!(estimate_model(None, usage), Err(PriceError::UnknownModel));
-        assert_eq!(
-            estimate_model(Some("gpt-5.5"), usage),
-            Err(PriceError::MissingRate)
-        );
+        assert_eq!(estimate_model("custom-model", usage), None);
+        assert_eq!(estimate_model("gpt-5.5", usage), None);
         let rates = model_rates("gpt-6.2-sol").unwrap();
         assert_eq!(
-            rates.estimate_checked(Tokens {
+            rates.estimate(Tokens {
                 cache_read: None,
                 ..usage
             }),
-            Err(PriceError::MissingCounts)
+            None
         );
         assert_eq!(
-            rates.estimate_checked(Tokens {
+            rates.estimate(Tokens {
                 cache_write: None,
                 ..usage
             }),
-            Err(PriceError::MissingCounts)
+            None
         );
         assert_eq!(
-            rates.estimate_checked(Tokens {
+            rates.estimate(Tokens {
                 cache_write_extended: Some(10),
                 ..usage
             }),
-            Err(PriceError::InvalidCounts)
+            None
         );
         assert_eq!(
-            rates.estimate_checked(Tokens {
+            rates.estimate(Tokens {
                 cache_read: Some(12),
                 ..usage
             }),
-            Err(PriceError::InvalidCounts)
+            None
         );
         let extreme = Rates {
             input: u64::MAX,
@@ -805,13 +1044,13 @@ mod tests {
             ..rates
         };
         assert_eq!(
-            extreme.estimate_checked(Tokens {
+            extreme.estimate(Tokens {
                 input: Some(u64::MAX),
                 output: Some(u64::MAX),
                 cache_read: Some(0),
                 ..Tokens::default()
             }),
-            Err(PriceError::InvalidCounts)
+            None
         );
     }
 

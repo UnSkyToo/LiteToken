@@ -31,6 +31,95 @@ fn count(db: &Connection, table: &str) -> i64 {
 }
 
 #[test]
+fn surplus_projection_columns_are_discarded_without_touching_usage_or_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("汇总 缓存.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let cursor = Cursor {
+        offset: 517,
+        ..Default::default()
+    };
+    store
+        .apply_batch(
+            "fixture",
+            &cursor,
+            &[event("a", 0, "gpt-5.4"), event("b", 3600, "")],
+        )
+        .unwrap();
+    let query = Query::default();
+    let expected = store.report(&query).unwrap();
+    let version = snapshot_version(&store.connection, false).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 2);
+    store
+        .connection
+        .execute_batch(
+            "ALTER TABLE report_overview ADD COLUMN unused INTEGER;
+         ALTER TABLE report_hourly ADD COLUMN unused INTEGER;
+         UPDATE report_overview SET records=900;",
+        )
+        .unwrap();
+    drop(store);
+    assert!(ReportReader::open(&path).is_err());
+    assert!(crate::store::backup::stage_restore(&dir.path().join("copy.db"), &path).is_err());
+    let mut reopened = Store::open(&path).unwrap();
+    assert!(!current(&reopened.connection).unwrap());
+    let reader = ReportReader::open(&path).unwrap();
+    for refreshed in [false, true] {
+        if refreshed {
+            assert_eq!(reopened.refresh_rollups().unwrap(), 2);
+        }
+        assert_eq!(
+            snapshot_version(&reopened.connection, false).unwrap(),
+            version
+        );
+        assert_eq!(reopened.cursor("fixture").unwrap(), Some(cursor.clone()));
+        assert_eq!(reader.report(&query, false).unwrap(), expected);
+    }
+    drop(reopened);
+    assert_eq!(Store::open(&path).unwrap().refresh_rollups().unwrap(), 0);
+}
+
+#[test]
+fn previous_policy_cannot_reuse_stale_totals_for_an_unnamed_model() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let mut entry = event("unnamed", 3600, "");
+    entry.tokens = Tokens {
+        input: Some(1000),
+        output: Some(100),
+        cache_read: Some(100),
+        ..Default::default()
+    };
+    store
+        .apply_batch("test", &Cursor::default(), &[entry])
+        .unwrap();
+    store.refresh_rollups().unwrap();
+    store
+        .connection
+        .execute_batch(
+            "UPDATE report_policy SET policy='1:2026-12-27:2';
+         UPDATE report_hourly SET cost_units='1234567';
+         UPDATE report_overview SET cost_units='1234567';",
+        )
+        .unwrap();
+    assert!(!current(&store.connection).unwrap());
+    for rebuilt in [false, true] {
+        if rebuilt {
+            assert_eq!(store.refresh_rollups().unwrap(), 1);
+        }
+        for luna in [false, true] {
+            let report =
+                report_in_timezone(&store.connection, &Query::default(), &Utc, luna).unwrap();
+            assert_eq!(report.models[0].name, "");
+            assert_eq!(report.totals.total, Some(1100));
+            assert_eq!(report.totals.unestimated_records, 1);
+            assert_eq!(report.totals.estimated_usd, Some(0));
+            assert_eq!(report.totals.records, 1);
+            assert_eq!(report.fees.reference_usd, Some(0));
+        }
+    }
+}
+
+#[test]
 fn tray_local_hours_match_the_day_before_and_after_maintenance() {
     use crate::store::read::{ReportMode, report_snapshot};
 
@@ -90,7 +179,7 @@ fn tray_local_hours_match_the_day_before_and_after_maintenance() {
                     Some(if luna { 4_220_000 } else { 0 })
                 );
                 assert_eq!(tray.hourly[23].total, Some(12));
-                assert_eq!(tray.hourly[23].estimated_usd, None);
+                assert_eq!(tray.hourly[23].estimated_usd, Some(0));
                 assert_eq!(tray.hourly[12].records, 0);
                 assert_eq!(tray.totals.total, Some(48));
                 let mut sum = Totals::default();
@@ -291,7 +380,7 @@ fn reopen_preserves_generation_and_event_triggers() {
 }
 
 #[test]
-fn materialization_preserves_prices_gaps_extreme_values_and_local_boundaries() {
+fn materialization_preserves_fallback_prices_extreme_values_and_local_boundaries() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     // Sunday, January 31 to Monday, February 1 in UTC+05:30.
     let boundary = Utc
@@ -376,7 +465,7 @@ fn materialization_preserves_prices_gaps_extreme_values_and_local_boundaries() {
     // 9 fresh * 2.5 + 1 cached * 0.25 + 2 output * 15 microdollars.
     assert_eq!(first.totals.estimated_usd, Some(52_750_000));
     let report = report_in_timezone(&store.connection, &Query::default(), &Utc, true).unwrap();
-    assert_eq!(report.fees.review_priced_records, 1);
+    assert_eq!(report.fees.review_records, 2);
     assert_eq!(report.fees.review_usd, Some(4_220_000));
     assert_eq!(report.totals.estimated_usd, Some(u128::MAX));
     assert!(report.totals.incomplete);
@@ -554,4 +643,103 @@ fn many_owners_share_one_overview_even_when_the_owner_hour_is_raw() {
     let totals = store.report(&Query::default()).unwrap().totals;
     assert_eq!(totals.estimated_usd, Some(12500));
     assert_eq!(totals, raw.totals);
+}
+
+#[test]
+fn failed_quotes_follow_the_filtered_snapshot_and_review_rule_across_cache_and_restore() {
+    use crate::domain::UsageOptions;
+    use crate::store::{backup, read::detail_summary_in_timezone};
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("估价 对账.db");
+    let mut store = Store::open(&live).unwrap();
+    let mut records = [
+        event("logged", 0, "gpt-5.4"),
+        event("quoted-zero", 1, "gpt-5.4"),
+        event("tiny", 2, "gpt-5.4"),
+        event("invalid", 3, "gpt-5.4"),
+        event("vendor", 4, "openai/future"),
+        event("policy", 5, CODEX_AUTO_REVIEW_MODEL),
+        event("unavailable", 3600, "custom"),
+        event("no-input", 3601, CODEX_AUTO_REVIEW_MODEL),
+    ];
+    for row in &mut records {
+        row.tokens = Tokens {
+            input: Some(1),
+            output: Some(0),
+            cache_read: Some(0),
+            ..Default::default()
+        };
+    }
+    records[0].recorded_cost = Some(0);
+    records[1].tokens.input = Some(0);
+    records[2].recorded_cost = Some(1);
+    records[3].tokens.output = None;
+    records[7].tokens.input = None;
+    store
+        .apply_batch("test", &Cursor::default(), &records)
+        .unwrap();
+    let snapshot = |store: &Store| {
+        let mut result = vec![];
+        for luna in [false, true] {
+            let query = Query::default();
+            let report = report_in_timezone(&store.connection, &query, &Utc, luna).unwrap();
+            let totals = &report.totals;
+            // One logged trillionth plus one input token each at the vendor
+            // default and (only when selected) the Luna review rate.
+            assert_eq!(
+                totals.estimated_usd,
+                Some(if luna { 400_001 } else { 200_001 })
+            );
+            assert_eq!(totals.unestimated_records, if luna { 3 } else { 2 });
+            assert_eq!(totals.recorded_cost_records, 2);
+            assert_eq!(report.fees.reference_usd, Some(200_000));
+            assert_eq!(report.fees.review_usd, Some(if luna { 200_000 } else { 0 }));
+            for (hour, model, missing, amount) in [
+                (0, None, 1, if luna { 400_001 } else { 200_001 }),
+                (0, Some("gpt-5.4"), 1, 1),
+                (0, Some("openai/future"), 0, 200_000),
+                (1, None, if luna { 2 } else { 1 }, 0),
+                (1, Some(CODEX_AUTO_REVIEW_MODEL), u64::from(luna), 0),
+            ] {
+                let query = Query {
+                    model: model.map(str::to_string),
+                    ..Default::default()
+                };
+                let options = UsageOptions {
+                    local_hour: Some(hour),
+                    ..Default::default()
+                };
+                let (_, sum) = detail_summary_in_timezone(
+                    &store.connection,
+                    &query,
+                    options,
+                    &Utc,
+                    luna,
+                    || false,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    (sum.unestimated_records, sum.estimated_usd),
+                    (missing, Some(amount))
+                );
+                result.push(sum);
+            }
+            result.push(report.totals);
+        }
+        result
+    };
+    let expected = snapshot(&store);
+    assert_eq!(store.refresh_rollups().unwrap(), 2);
+    assert_eq!(snapshot(&store), expected);
+    store.connection.execute_batch("UPDATE report_policy SET policy='1:2026-12-27:2'; UPDATE report_overview SET records=55;").unwrap();
+    assert_eq!(snapshot(&store), expected);
+    drop(store);
+    let restored = dir.path().join("恢复.db");
+    backup::stage_restore(&restored, &live).unwrap();
+    backup::apply_pending(&restored).unwrap();
+    let mut reopened = Store::open(&restored).unwrap();
+    assert_eq!(snapshot(&reopened), expected);
+    assert_eq!(reopened.refresh_rollups().unwrap(), 2);
+    assert_eq!(snapshot(&reopened), expected);
 }

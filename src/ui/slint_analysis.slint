@@ -14,7 +14,7 @@ export enum GroupSort { tokens, cost, recent }
 
 export struct AnalysisLine {
     title: string, short-id: string, description: string, tokens: string, cost: string, enabled: bool,
-    last-date: string, last-time: string, evidence: string, inferred: bool, share: float,
+    first-seen: string, last-date: string, last-time: string, evidence: string, inferred: bool, share: float,
 }
 export struct AnalysisView {
     open: bool, filtered: bool, busy: bool, saving: bool, failed: bool, refreshing: bool, events: bool, directory: bool, sort: GroupSort,
@@ -35,7 +35,6 @@ component AnalysisCard inherits Rectangle {
     in property <string> hover-note;
     in property <string> value;
     in property <string> note;
-    in property <bool> warning;
     callback activate();
     in property <string> caption;
     in property <bool> selected;
@@ -47,8 +46,7 @@ component AnalysisCard inherits Rectangle {
     private property <string> old: root.comparison.card-baseline != "" ? root.comparison.card-baseline
         : root.comparison.baseline != "" ? root.comparison.baseline : "—";
     private property <string> difference: !root.comparing ? "" : root.pending ? Strings.updating :
-        root.comparison.pricing-issue ? Strings.partial : !root.show-baseline ? "" :
-        root.comparison.relative == "" ? Strings.no-comparison : root.comparison.relative;
+        !root.show-baseline ? "" : root.comparison.relative;
     private property <string> description: root.comparing && root.show-baseline
         ? Strings.comparison-readout(root.caption, root.comparison.value, root.comparison.baseline, root.difference)
         : Readout.join(Readout.join(root.caption, root.now), root.comparing ? "" : root.note);
@@ -106,9 +104,9 @@ component AnalysisCard inherits Rectangle {
     Caption {
         x: root.pad; y: root.compact && root.comparing ? 46px : 57px; height: 18px;
         width: root.compact || !root.comparing ? root.width - 2 * root.pad : change.x - root.pad - 4px;
-        text: root.comparing ? (root.show-baseline ? Strings.previous + " " + root.old : "")
+        text: root.comparing ? (root.show-baseline && root.old != "—" ? Strings.previous + " " + root.old : "")
             : root.inspect ? root.hover-note : root.note;
-        color: root.warning ? Appearance.warning : Appearance.muted;
+        color: Appearance.muted;
         font-size: root.compact ? 11px : 12px;
     }
     change := Label {
@@ -122,6 +120,9 @@ component AnalysisCard inherits Rectangle {
 
 component BrowserRow inherits PressTarget {
     in property <bool> expanded;
+    in property <bool> is-record;
+    in property <bool> show-first;
+    callback toggle-first();
     in property <bool> reviewing;
     in property <AnalysisLine> item;
     in property <GroupSort> sort;
@@ -130,14 +131,20 @@ component BrowserRow inherits PressTarget {
     in property <length> figure-width;
     in property <length> activity-width;
     in property <length> column-spacing;
-    height: root.compact ? 50px : 55px;
+    height: (root.compact ? 50px : 55px) + (root.show-first ? 22px : 0px);
     available: root.item.enabled;
-    background: root.expanded || root.down ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
+    background: (root.expanded || root.down) && !Appearance.high-contrast ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
-        + " · " + root.item.tokens + (root.reviewing ? " · " : " " + Strings.tokens + " · ") + root.item.cost;
-    accessible-description: root.item.evidence + " " + root.item.description
-        + (root.sorted ? " · " + Strings.last-active + " " + root.item.last-date + " " + root.item.last-time : "");
+        + " · " + root.item.tokens + (root.reviewing ? " · " + root.item.cost : " " + Strings.tokens + " · " + root.item.cost);
+    accessible-description: Readout.join(root.is-record ? Readout.disclosure(Strings.record-cost, root.expanded) : "",
+        Readout.join(root.item.evidence, root.item.description)
+        + (root.sorted ? " · " + Strings.last-active + " " + root.item.last-date + " " + root.item.last-time + " " + root.item.first-seen : ""));
+    if root.show-first : Caption {
+        y: parent.height - 24px; x: 10px; width: parent.width - 20px; height: 21px;
+        text: root.item.first-seen; color: Appearance.ink;
+    }
     HorizontalLayout {
+        y: 0px; height: root.compact ? 50px : 55px;
         padding-left: 10px; padding-right: 18px - root.column-spacing; spacing: root.column-spacing;
         VerticalLayout {
             horizontal-stretch: 1; alignment: center; spacing: 2px;
@@ -147,7 +154,7 @@ component BrowserRow inherits PressTarget {
                 if root.item.short-id != "" : Caption {
                     text: root.item.short-id; font-size: 11px; width: 64px; horizontal-alignment: right;
                 }
-                if root.item.evidence != "" : Rectangle {
+                if root.item.evidence != "" && (root.item.inferred || root.reviewing) : Rectangle {
                     background: root.item.inferred ? Appearance.selection : DesktopStyle.inset;
                     border-radius: 6px; width: min(badge.preferred-width + 14px, root.compact ? 138px : 196px);
                     height: 20px;
@@ -160,15 +167,28 @@ component BrowserRow inherits PressTarget {
             }
             Caption { text: root.item.description; height: 18px; font-size: root.compact ? 11px : 12px; }
         }
-        if root.sorted : VerticalLayout {
-            width: root.activity-width; alignment: center; spacing: 2px;
-            Label {
-                text: root.item.last-time; height: 20px; horizontal-alignment: right;
-                font-family: "Segoe UI"; font-size: 13px; font-weight: root.sort == GroupSort.recent ? 600 : 400;
-                color: root.sort == GroupSort.recent ? Appearance.ink : Appearance.muted;
-            }
-            Caption {
-                text: root.item.last-date; height: 17px; horizontal-alignment: right; font-size: 11px;
+        if root.sorted : PressTarget {
+            width: root.activity-width; available: root.item.first-seen != "";
+            accessible-label: Readout.disclosure(root.item.first-seen,root.show-first);
+            accessible-description: Strings.last-active + " " + root.item.last-date + " " + root.item.last-time;
+            accessible-checkable: true; accessible-checked: root.show-first;
+            activate => { self.regain-focus(); root.toggle-first(); }
+            VerticalLayout {
+                alignment: center; spacing: 2px;
+                HorizontalLayout {
+                    height: 20px; spacing: 3px; alignment: end;
+                    if root.item.first-seen != "" : ChevronGlyph {
+                        up: root.show-first; cross-axis-self-alignment: center; stroke: Appearance.accent;
+                    }
+                    Label {
+                        text: root.item.last-time; horizontal-alignment: right;
+                        font-family: "Segoe UI"; font-size: 13px; font-weight: root.sort == GroupSort.recent ? 600 : 400;
+                        color: root.sort == GroupSort.recent ? Appearance.ink : Appearance.muted;
+                    }
+                }
+                Caption {
+                    text: root.item.last-date; height: 17px; horizontal-alignment: right; font-size: 11px;
+                }
             }
         }
         for value[i] in [root.item.tokens, root.item.cost] : Rectangle {
@@ -200,7 +220,6 @@ export component AnalysisPanel inherits Rectangle {
     in property <RecordFeeView> fee;
     callback open-record(int);
     callback collapse();
-    callback full-fee();
     in property <bool> covered;
     changed covered => { if root.covered { root.show-scope = false; root.show-evidence = false; } else { keys.focus(); } }
     in property <AnalysisView> view;
@@ -216,6 +235,7 @@ export component AnalysisPanel inherits Rectangle {
     callback browse-change(bool, string, bool);
     callback sync-details();
     callback close(bool);
+    callback edit-filters();
     changed from-comparison => { if !root.covered { keys.focus(); } }
     in property <FeeView> fees;
     in property <UsageSummary> report-summary;
@@ -249,7 +269,6 @@ export component AnalysisPanel inherits Rectangle {
     in property <bool> report-pending;
     callback pricing();
     callback retry-report();
-    callback view-unpriced();
     callback action(int);
     callback save-name(string);
     callback verify-directory(string);
@@ -262,6 +281,12 @@ export component AnalysisPanel inherits Rectangle {
     private property <length> activity-width: root.tight-heading && !Appearance.english ? 72px : 88px;
     private property <length> column-spacing: root.tight-heading && root.sorted ? 4px : 8px;
     private property <bool> sorted: !root.view.events && !root.view.reviewing;
+    private property <int> first-index: -1;
+    changed view => { root.first-index = -1; }
+    private property <bool> empty-list: root.view.rows.length == 0;
+    changed empty-list => {
+        if root.empty-list && root.browsing && !root.covered && !root.editing && !root.checking { keys.focus(); }
+    }
     private property <bool> show-evidence;
     changed has-evidence => { if !root.has-evidence { root.show-evidence = false; } }
     private property <bool> has-evidence: !root.view.reviewing && root.view.coverage != "";
@@ -291,6 +316,7 @@ export component AnalysisPanel inherits Rectangle {
                 reject
             } else if event.text == Key.Escape {
                 if root.info-open { root.close-info(); }
+                else if root.first-index >= 0 { root.first-index = -1; }
                 else if root.editing || root.checking { root.leave-editor(); }
                 else if root.active-index >= 0 { root.collapse(); }
                 else if root.view.can-back { root.action(1); }
@@ -324,25 +350,29 @@ export component AnalysisPanel inherits Rectangle {
                     // A drilled group has a narrower scope than either report section.
                     if !root.from-comparison : Tab {
                         text: Strings.breakdown; width: Appearance.english ? 104px : 60px; primary: true; selected: root.section == AnalysisSection.composition;
-                        accessible-description: Strings.breakdown-hint;
                         activate => { root.leave-editor(); root.section = AnalysisSection.composition; }
                     }
                     if !root.from-comparison : Tab {
                         text: Strings.compare; width: Appearance.english ? 82px : 60px; primary: true; selected: root.section == AnalysisSection.comparison;
-                        accessible-description: Strings.comparison-hint;
                         activate => { root.leave-editor(); root.section = AnalysisSection.comparison; }
                     }
                 }
                 if !root.view.can-back : PressTarget {
                     horizontal-stretch: 1;
-                    accessible-label: root.comparing ? Strings.compare-scope : Strings.scope-hint;
-                    accessible-description: root.period-label;
+                    property <bool> disclosure: root.show-scope;
+                    changed disclosure => { if !self.disclosure && !root.covered { self.regain-focus(); } }
+                    accessible-label: root.comparing ? Strings.ranges-and-filters : Strings.filters;
+                    accessible-checkable: true; accessible-checked: self.disclosure;
+                    accessible-description: !root.comparing || root.comparison.current == "" ? root.period-label :
+                        Readout.join(root.scope, Readout.join(Strings.current + " " + root.comparison.current,
+                            Readout.join(Strings.previous + " " + root.comparison.previous,
+                                Readout.join(Strings.local-cutoff, Readout.join(root.comparison.cache.inputs,Strings.rate-groups)))));
                     activate => { root.show-scope = true; keys.focus(); }
                     Caption {
                         x: 4px; y: 0px; height: parent.height; width: min(self.preferred-width, parent.width - 26px);
                         text: root.period-label;
                         font-size: root.compact ? 11px : 12px;
-                        color: parent.hovered ? Appearance.accent : Appearance.muted;
+                        color: root.comparing || parent.hovered ? Appearance.accent : Appearance.muted;
                         ChevronGlyph {
                             x: parent.width + 6px; y: 13px;
                             stroke: parent.color;
@@ -351,7 +381,7 @@ export component AnalysisPanel inherits Rectangle {
                 }
                 if root.view.parent-id != "" : Caption { text: root.view.parent-id; width: 74px; }
                 if root.view.can-name && !root.view.events && root.view.directory-path == "" : ActionButton {
-                    text: root.checking ? Strings.cancel-verify : Strings.verify-folder; width: 84px;
+                    text: root.checking ? Strings.cancel : Strings.verify-folder; width: 84px;
                     activate => { root.editing = false; root.checking = !root.checking; }
                 }
                 if root.view.can-name : ActionButton {
@@ -374,26 +404,19 @@ export component AnalysisPanel inherits Rectangle {
                       note: root.browsing && root.view.share-note != "" ? Strings.attribution-coverage(root.view.share) :
                           root.showing-parts ? DisplayText.labelled(Strings.fresh-input, root.summary.input) : "" },
                     { kind: Metric.cost, caption: Strings.est-cost, comparison: root.comparison.cost,
-                      value: root.summary.unpriced && root.summary.spent == "—" ? Strings.unpriced : root.summary.spent,
-                      note: root.summary.price-note },
+                      value: root.summary.spent, note: root.browsing && root.summary.unestimated != "" ? Strings.unestimated-short(root.summary.unestimated) : "" },
                     { kind: Metric.records, caption: Strings.total-records, comparison: root.comparison.records,
                       value: root.summary.records,
-                      note: root.browsing ? root.view.group-note : root.showing-parts && root.fees.coverage != ""
-                            && root.fees.coverage != "—" ? Strings.price-coverage + root.fees.coverage : "" },
+                      note: root.browsing ? root.view.group-note : "" },
                     { kind: Metric.cache, caption: Strings.cache-rate, comparison: root.comparison.cache,
                       value: root.summary.cache-rate,
-                      note: DisplayText.labelled(Strings.cache-samples, root.summary.cache-records) }
+                      note: root.summary.cache-records == root.summary.records ? "" : DisplayText.labelled(Strings.cache-samples, root.summary.cache-records) }
                 ] : AnalysisCard {
                     width: (root.width - DesktopStyle.gutter * 3) / 4;
-                    caption: item.kind == Metric.cost && (root.comparing ? item.comparison.unpriced :
-                        root.summary.unpriced && root.summary.spent != "—")
-                        ? Strings.priced-usd : item.caption;
+                    caption: item.caption;
                     value: root.blocked && !root.same-report ? "" : item.value;
                     note: root.blocked ? "" : item.note;
-                    warning: !root.comparing && !root.blocked && root.summary.unpriced && item.kind == Metric.cost;
-                    hover-note: root.showing-parts && item.kind == Metric.cost && root.fees.coverage != ""
-                        && root.fees.coverage != "—" ? Strings.price-coverage + root.fees.coverage :
-                        root.browsing && !root.blocked && item.kind == Metric.tokens && root.view.share != "—" ? root.view.share-note : "";
+                    hover-note: root.browsing && !root.blocked && item.kind == Metric.tokens && root.view.share != "—" ? root.view.share-note : "";
                     comparing: root.comparing;
                     show-baseline: root.show-baseline;
                     comparison: item.comparison;
@@ -414,7 +437,6 @@ export component AnalysisPanel inherits Rectangle {
                 data: root.fees; pending: root.report-pending;
                 pricing => { root.pricing(); }
                 retry => { root.retry-report(); }
-                view-unpriced => { root.view-unpriced(); }
             }
             if root.section != AnalysisSection.composition : Rectangle {
                 vertical-stretch: 1;
@@ -424,11 +446,9 @@ export component AnalysisPanel inherits Rectangle {
                     view: root.comparison;
                     pending: root.report-pending;
                     selected: root.compare-metric;
-                    period-details => { root.show-scope = true; keys.focus(); }
                     by-model <=> root.compare-model;
                     browse(model, key, cost) => { root.browse-change(model, key, cost); }
                     sync-details => { root.sync-details(); }
-                    pricing => { root.pricing(); }
                 }
                 if root.browsing : VerticalLayout {
                     spacing: DesktopStyle.gutter;
@@ -449,7 +469,7 @@ export component AnalysisPanel inherits Rectangle {
                         path := LineEdit {
                             init => { self.focus(); }
                             placeholder-text: Strings.paste-path;
-                            accessible-label: Strings.verify-path;
+                            accessible-label: Strings.verify-folder;
                             accepted(text) => { root.verify-directory(text); root.leave-editor(); }
                         }
                         ActionButton {
@@ -462,7 +482,7 @@ export component AnalysisPanel inherits Rectangle {
                         alias := LineEdit {
                             init => { self.focus(); self.select-all(); }
                             text: root.view.alias;
-                            placeholder-text: root.view.events ? Strings.session-alias : Strings.folder-alias;
+                            placeholder-text: Strings.alias-hint;
                             accessible-label: Strings.custom-name;
                             accepted(text) => { root.save-name(text); root.leave-editor(); }
                         }
@@ -485,7 +505,7 @@ export component AnalysisPanel inherits Rectangle {
                             if !root.view.can-back && !root.view.reviewing : SegmentGroup {
                                 width: Appearance.english ? 137px : 106px; height: 30px; cross-axis-self-alignment: center;
                                 Choice { text: Strings.sessions; selected: !root.view.directory; chosen => { root.browse(false); } }
-                                Choice { text: Strings.folders; accessible-description: Strings.folder-hint; selected: root.view.directory; chosen => { root.browse(true); } }
+                                Choice { text: Strings.folders; selected: root.view.directory; chosen => { root.browse(true); } }
                             }
                             if root.view.can-back || root.view.reviewing : Caption {
                                 text: root.view.reviewing ? (root.view.deciding ? Strings.pending-sessions : Strings.candidate-folder)
@@ -523,45 +543,72 @@ export component AnalysisPanel inherits Rectangle {
                     if !root.stale && (root.blocked || root.view.rows.length == 0) : StatusPane {
                         vertical-stretch: 1;
                         warning: root.view.failed; working: root.view.busy || root.view.refreshing;
-                        title: root.view.failed ? Strings.load-failed-for(Strings.analysis) : root.view.saving ? Strings.saving-attribution :
+                        title: root.view.failed ? Strings.load-failed-for(Strings.analysis) : root.view.saving ? Strings.saving :
                             root.view.refreshing ? Strings.usage-changed :
-                            root.view.busy ? Strings.checking-match : root.view.notice != "" ? root.view.notice :
-                            root.view.events ? Strings.empty-session : Strings.empty-usage;
-                        detail: root.view.failed ? Strings.analysis-retry :
-                            root.blocked || root.view.notice != "" || root.view.can-back || root.from-comparison ? "" : Strings.adjust-scope;
-                        action: root.view.failed ? Strings.retry : "";
-                        activate => { root.action(7); }
+                            root.view.busy ? Strings.reading : root.view.notice != "" ? root.view.notice :
+                            Strings.no-records;
+                        action: root.view.failed ? Strings.retry-analysis :
+                            root.blocked || root.view.saving || root.view.notice != "" || root.view.can-back
+                            || root.view.reviewing || root.from-comparison ? "" : Strings.back-to(Strings.overview);
+                        activate => {
+                            if root.view.failed { root.action(7); }
+                            else { root.edit-filters(); }
+                        }
                     }
                     if (!root.blocked || root.stale) && root.view.rows.length > 0 : Region {
                         clip: true; vertical-stretch: 1;
-                        list := ScrollView {
-                            content-width: self.visible-width;
-                            VerticalLayout {
-                                width: list.visible-width;
-                                for row[i] in root.view.rows : entry := VerticalLayout {
-                                    property <bool> expanded: root.view.events && root.active-index == i;
-                                    changed height => {
-                                        if self.expanded { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
-                                    }
-                                    BrowserRow {
-                                        available: row.enabled && !root.blocked;
-                                        item: row; reviewing: root.view.reviewing; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
-                                        compact: root.compact; figure-width: root.figure-width; column-spacing: root.column-spacing;
-                                        accessible-checkable: root.view.events; accessible-checked: entry.expanded; expanded: entry.expanded;
-                                        activate => { if root.view.events { root.open-record(i); } else { root.navigate(10 + i); } }
-                                        changed focused => {
-                                            if self.focused { list.content-y = clamp(list.content-y, -entry.y, max(-entry.y, list.visible-height - entry.y - self.height)); }
+                        FocusScope {
+                            key-pressed(event) => {
+                                if root.active-index >= 0 && (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                                    list.content-y = clamp(list.content-y + (event.text == Key.DownArrow ? -38px : 38px),
+                                        min(0px,list.visible-height - list.content-height),0px);
+                                    accept
+                                } else { reject }
+                            }
+                            list := ScrollView {
+                                content-width: self.visible-width;
+                                VerticalLayout {
+                                    width: list.visible-width;
+                                    for row[i] in root.view.rows : entry := VerticalLayout {
+                                        property <bool> expanded: root.view.events && root.active-index == i;
+                                        property <length> saved-y;
+                                        changed expanded => {
+                                            if !self.expanded && root.active-index < 0 && trigger.available {
+                                                trigger.regain-focus();
+                                                list.content-y = self.saved-y;
+                                            }
                                         }
+                                        changed height => {
+                                            if self.expanded || root.first-index == i { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
+                                        }
+                                        trigger := BrowserRow {
+                                            show-first: root.first-index == i;
+                                            toggle-first => { root.first-index = self.show-first ? -1 : i; }
+                                            available: row.enabled && !root.blocked;
+                                            item: row; reviewing: root.view.reviewing; sort: root.view.sort; sorted: root.sorted; activity-width: root.activity-width;
+                                            compact: root.compact; figure-width: root.figure-width; column-spacing: root.column-spacing;
+                                            is-record: root.view.events; accessible-checkable: root.view.events; accessible-checked: entry.expanded; expanded: entry.expanded;
+                                            activate => {
+                                                if root.view.events {
+                                                    if !entry.expanded { entry.saved-y = list.content-y; }
+                                                    self.regain-focus();
+                                                    root.open-record(i);
+                                                } else { root.navigate(10 + i); }
+                                            }
+                                            changed focused => {
+                                                if self.focused { list.content-y = clamp(list.content-y, -entry.y, max(-entry.y, list.visible-height - entry.y - self.height)); }
+                                            }
+                                        }
+                                        if entry.expanded : InlineCharge { fee: root.fee; }
                                     }
-                                    if entry.expanded : InlineCharge { fee: root.fee; full-fee => { root.full-fee(); } }
                                 }
                             }
                         }
                     }
-                    if root.view.reviewing && !root.blocked && (root.list-notice != "" || !root.view.deciding || root.view.decision != "") : Caption {
-                        text: root.list-notice != "" ? root.list-notice : Strings.review-help;
+                    if root.view.reviewing && !root.blocked && root.list-notice != "" : Caption {
+                        text: root.list-notice;
                         height: self.preferred-height; wrap: word-wrap;
-                        color: root.list-notice != "" ? Appearance.accent : Appearance.muted;
+                        color: Appearance.accent;
                     }
                     if !root.view.deciding && !root.view.failed : HorizontalLayout {
                         height: 32px; spacing: 12px;
@@ -570,8 +617,8 @@ export component AnalysisPanel inherits Rectangle {
                             available: !root.blocked; toggled => { root.action(-1); }
                         }
                         if root.view.can-infer && root.view.review-button != "" : OptionCheck {
-                            text: Appearance.english || root.width < 700px ? Strings.subagent-inferred : Strings.subagent-hint;
-                            accessible-label: Strings.subagent-hint; checked: root.view.include-agents;
+                            text: Strings.subagent-inferred;
+                            checked: root.view.include-agents;
                             available: !root.blocked && root.view.include-inferred; toggled => { root.action(-2); }
                         }
                         Pager {
@@ -587,7 +634,7 @@ export component AnalysisPanel inherits Rectangle {
                         height: 32px; spacing: 8px;
                         Caption { text: root.stale ? Strings.read-stale : ""; horizontal-stretch: 1; color: Appearance.warning; }
                         if root.stale : ActionButton {
-                            text: Strings.retry; width: 102px; accessible-description: Strings.load-failed-for(Strings.analysis);
+                            text: Strings.retry-analysis; width: 116px; accessible-description: Strings.load-failed-for(Strings.analysis);
                             activate => { root.action(7); }
                         }
                         if root.view.deciding : ActionButton { text: Strings.cancel; width: 72px; available: !root.blocked; activate => { root.action(-5); } }
@@ -618,7 +665,7 @@ export component AnalysisPanel inherits Rectangle {
                         text: root.show-evidence ? Strings.attribution-evidence : root.comparing ? Strings.ranges-and-filters : Strings.filters;
                         font-size: 14px; font-weight: 600; horizontal-stretch: 1;
                     }
-                    CloseIcon { width: 28px; accessible-label: Strings.close-help; pressed(keyboard) => { root.close-info(); } }
+                    CloseIcon { width: 28px; accessible-label: Strings.close; pressed(keyboard) => { root.close-info(); } }
                 }
                 if root.show-scope : Caption { text: root.scope; wrap: char-wrap; height: self.preferred-height; }
                 if root.show-scope && root.comparing && root.comparison.current != "" : VerticalLayout {
@@ -631,15 +678,14 @@ export component AnalysisPanel inherits Rectangle {
                         Label { text: period.label; font-size: 13px; width: Appearance.english ? 60px : 28px; }
                         Label { text: period.dates; font-size: 13px; horizontal-stretch: 1; }
                     }
-                    Caption { text: Strings.local-cutoff; height: 18px; }
+                    Caption { text: Strings.local-cutoff; height: self.preferred-height; wrap: word-wrap; accessible-role: text; }
+                    if root.comparison.cache.inputs != "" : Caption {
+                        text: root.comparison.cache.inputs + "\n" + Strings.rate-groups;
+                        wrap: word-wrap; height: self.preferred-height;
+                    }
                 }
                 if root.show-evidence : Caption {
                     text: root.view.coverage + (root.view.extra-coverage == "" ? "" : "\n" + root.view.extra-coverage);
-                    wrap: word-wrap; height: self.preferred-height;
-                }
-                if root.show-evidence && root.view.can-infer : Caption {
-                    text: root.view.include-inferred ? Strings.inferred-help :
-                        Strings.direct-help;
                     wrap: word-wrap; height: self.preferred-height;
                 }
             }

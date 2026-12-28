@@ -8,15 +8,20 @@ use std::thread;
 use std::time::Duration;
 
 use super::settings::{Preferences, SettingsState, backup_settings, save_preferences};
-use super::{SettingsError, SyncRequests, Theme, Update, UpdateSender};
+use super::{SyncRequests, Theme, Update, UpdateSender};
 use crate::domain::SourcePaths;
 
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum Request {
     Label(String, String),
-    Settings(SourcePaths, Option<(u64, Theme)>, Option<(Language, bool)>),
-    CodexReviewPricing(bool),
+    Settings {
+        request_id: u64,
+        paths: SourcePaths,
+        theme: Theme,
+        language: Language,
+        review_luna: bool,
+    },
     DiscardFailedDraft(u64),
     Flush(Sender<bool>),
 }
@@ -61,33 +66,33 @@ impl PreferenceWriter {
     pub(super) fn set_settings(
         &self,
         paths: SourcePaths,
-        selection: Option<(u64, Theme)>,
-        desktop: Option<(Language, bool)>,
+        theme: Theme,
+        language: Language,
+        review_luna: bool,
+        request_id: u64,
     ) {
         self.unconfirmed.set(true);
         if self
             .requests
-            .send(Request::Settings(paths, selection, desktop))
+            .send(Request::Settings {
+                request_id,
+                paths,
+                theme,
+                language,
+                review_luna,
+            })
             .is_err()
         {
-            self.updates.settings_finished(selection, false);
+            self.updates.publish(Update::SettingsFinished {
+                request_id,
+                saved: false,
+                pricing_changed: false,
+            });
         }
     }
 
     pub(super) fn discard_failed_draft(&self, request_id: u64) {
         let _ = self.requests.send(Request::DiscardFailedDraft(request_id));
-    }
-
-    pub(super) fn set_pricing(&self, enabled: bool) {
-        self.unconfirmed.set(true);
-        if self
-            .requests
-            .send(Request::CodexReviewPricing(enabled))
-            .is_err()
-        {
-            self.updates
-                .publish(Update::SettingsError(SettingsError::Pricing));
-        }
     }
 
     pub(super) fn flush(&self) -> Result<(), String> {
@@ -112,16 +117,6 @@ impl Drop for PreferenceWriter {
     }
 }
 
-impl UpdateSender {
-    fn settings_finished(&self, selection: Option<(u64, Theme)>, saved: bool) {
-        if let Some((request_id, _)) = selection {
-            self.publish(Update::SettingsFinished { request_id, saved });
-        } else if !saved {
-            self.publish(Update::SettingsError(SettingsError::Save));
-        }
-    }
-}
-
 struct Worker {
     directory: PathBuf,
     settings: Arc<Mutex<SettingsState>>,
@@ -131,11 +126,7 @@ struct Worker {
 
 impl Worker {
     fn run(self, requests: Receiver<Request>) {
-        // A successful write to one category cannot acknowledge a failed
-        // change to the other. Retrying that change clears its own error.
-        let mut settings_saved = true;
         let mut failed_draft = None;
-        let mut pricing_saved = true;
         let mut label_failures = std::collections::BTreeSet::new();
         for request in requests {
             match request {
@@ -155,61 +146,34 @@ impl Worker {
                     }
                     self.updates.publish(Update::LabelSaved(ok));
                 }
-                Request::Settings(paths, selection, desktop) => {
-                    let result = self.apply_settings(paths, selection, desktop);
-                    settings_saved = result.is_ok();
-                    failed_draft = match (settings_saved, selection, desktop) {
-                        (false, Some((id, _)), Some(_)) => Some(id),
-                        _ => None,
-                    };
-                    self.updates.settings_finished(selection, settings_saved);
-                    if let Ok((resync, repriced)) = result {
-                        if desktop.is_some() {
-                            pricing_saved = true;
-                        }
-                        if repriced {
-                            self.updates.publish(Update::CodexReviewPricingChanged);
-                        }
-                        if resync {
-                            self.sync.request(super::SyncMode::Settings);
-                        }
+                Request::Settings {
+                    request_id,
+                    paths,
+                    theme,
+                    language,
+                    review_luna,
+                } => {
+                    let result = self.apply_settings(paths, theme, language, review_luna);
+                    failed_draft = result.is_err().then_some(request_id);
+                    self.updates.publish(Update::SettingsFinished {
+                        request_id,
+                        saved: result.is_ok(),
+                        pricing_changed: matches!(result, Ok((_, true))),
+                    });
+                    if matches!(result, Ok((true, _))) {
+                        self.sync.request(super::SyncMode::Settings);
                     }
                 }
                 Request::DiscardFailedDraft(id) => {
-                    // Only the rejected draft being abandoned is resolved.
-                    // A newer request, label error or pricing failure still counts.
                     if failed_draft == Some(id) {
-                        settings_saved = true;
                         failed_draft = None;
                     }
                 }
-                Request::CodexReviewPricing(enabled) => {
-                    pricing_saved = self.apply_pricing(enabled);
-                }
                 Request::Flush(reply) => {
-                    let _ =
-                        reply.send(settings_saved && pricing_saved && label_failures.is_empty());
+                    let _ = reply.send(failed_draft.is_none() && label_failures.is_empty());
                 }
             }
         }
-    }
-
-    fn apply_pricing(&self, enabled: bool) -> bool {
-        let (mut preferences, config_error) = self.snapshot();
-        if config_error {
-            self.updates
-                .publish(Update::Sync(super::SyncStatus::ConfigError));
-            return false;
-        }
-        preferences.codex_review_luna = enabled;
-        if save_preferences(&self.directory, &preferences).is_err() {
-            self.updates
-                .publish(Update::SettingsError(SettingsError::Pricing));
-            return false;
-        }
-        self.settings.lock().unwrap().preferences = preferences;
-        self.updates.publish(Update::CodexReviewPricingChanged);
-        true
     }
 
     fn snapshot(&self) -> (Preferences, bool) {
@@ -220,8 +184,9 @@ impl Worker {
     fn apply_settings(
         &self,
         paths: SourcePaths,
-        selection: Option<(u64, Theme)>,
-        desktop: Option<(Language, bool)>,
+        theme: Theme,
+        language: Language,
+        review: bool,
     ) -> io::Result<(bool, bool)> {
         let paths = SourcePaths {
             claude: paths.claude.trim().to_owned(),
@@ -231,13 +196,8 @@ impl Worker {
             antigravity: paths.antigravity.trim().to_owned(),
         };
         let (mut preferences, config_error) = self.snapshot();
-        let changed = paths != preferences.paths;
-        let resync = config_error || selection.is_none() || changed;
-        let theme = selection.map_or(preferences.theme, |(_, theme)| theme);
-        // One settings edit is persisted as a unit. A price-only change
-        // invalidates the displayed report but does not rescan the logs.
-        let (language, review) =
-            desktop.unwrap_or((preferences.language, preferences.codex_review_luna));
+        // A pricing change refreshes reports without rescanning logs.
+        let resync = config_error || paths != preferences.paths;
         let repriced = review != preferences.codex_review_luna;
         if resync || theme != preferences.theme || language != preferences.language || repriced {
             preferences.language = language;
@@ -249,7 +209,7 @@ impl Worker {
             }
             save_preferences(&self.directory, &preferences)?;
             let mut settings = self.settings.lock().unwrap();
-            if changed || config_error {
+            if resync {
                 settings.paths_generation = settings.paths_generation.wrapping_add(1);
                 settings.sync.apply_paths(&preferences.paths);
             }

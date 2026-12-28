@@ -1,6 +1,6 @@
 import { Strings } from "strings.slint";
 import { Appearance, Label, SurfaceColors } from "slint_controls.slint";
-import { DropdownGlyph, SettingsGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
+import { DropdownGlyph, SettingsGlyph, SyncGlyph } from "slint_icons.slint";
 
 export component AppIcon inherits Image {
     width: 24px;
@@ -76,7 +76,6 @@ export component Tab inherits PressTarget {
 
 export component SettingsButton inherits PressTarget {
     in property <string> text;
-    in property <bool> warning;
     private property <color> ink: root.hovered || root.focused ? Appearance.accent : Appearance.muted;
     accessible-label: root.text;
     height: 32px;
@@ -84,14 +83,11 @@ export component SettingsButton inherits PressTarget {
         height: parent.height;
         alignment: center;
         spacing: 6px;
-        if !root.warning : SettingsGlyph {
+        SettingsGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.warning : WarningGlyph {
-            cross-axis-self-alignment: center; stroke: Appearance.warning;
-        }
         if root.text != "" : Label {
-            text: root.text; color: root.warning ? Appearance.warning : root.ink; font-size: 13px;
+            text: root.text; color: root.ink; font-size: 13px;
         }
     }
 }

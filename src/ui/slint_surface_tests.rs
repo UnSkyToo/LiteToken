@@ -32,13 +32,12 @@ fn app(width: u32, height: u32) -> Overview {
             total_unit: "万".into(),
             spent: "$12.80".into(),
             records: "28".into(),
-            price_note: "3 条未计价".into(),
-            unpriced: true,
             incomplete: false,
             input: "36.2万".into(),
             output: "18.8万".into(),
             cache_read: "63.6万".into(),
             cache_write: "6.2万".into(),
+            unestimated: Default::default(),
             cache_rate: "60.0%".into(),
             cache_records: "28".into(),
         },
@@ -109,7 +108,7 @@ fn overview_empty_states_offer_only_the_relevant_action() {
         assert_eq!(action.replace(0), expected, "{name}");
         assert_eq!(ui.get_editor_open(), name == "sources");
     }
-    assert_eq!(ui.get_settings_page(), SettingsPage::Sources);
+    assert_eq!(ui.get_settings_page(), SettingsPage::Data);
     escape(w);
     assert!(!ui.get_editor_open());
     ui.global::<Appearance>().set_dark(true);
@@ -127,7 +126,7 @@ fn overview_empty_states_offer_only_the_relevant_action() {
             ui.get_editor_open(),
             "source action at scale {scale_factor}"
         );
-        assert_eq!(ui.get_settings_page(), SettingsPage::Sources);
+        assert_eq!(ui.get_settings_page(), SettingsPage::Data);
         escape(w);
     }
 }
@@ -146,15 +145,7 @@ fn unavailable_metrics_preserve_usage_and_zero_values() {
         ..Default::default()
     };
     data.summary = usage_summary(Some(&totals));
-    data.metric = Metric::Cost;
-    data.plot_empty = "这个范围内暂无可计价记录".into();
-    ui.set_data(data.clone());
-    assert!(data.summary.unpriced);
     assert_eq!(data.summary.spent, "—");
-    capture_window(w, "empty-unpriced");
-    press(w, 314., 434.);
-    assert!(ui.get_composition_open());
-    escape(w);
     data.metric = Metric::Cache;
     data.plot_empty = t::no_valid_samples().into();
     ui.set_data(data.clone());
@@ -165,7 +156,6 @@ fn unavailable_metrics_preserve_usage_and_zero_values() {
     ui.on_select_metric(move |metric| out.set(Some(metric)));
     press(w, 314., 434.);
     assert_eq!(chosen.take(), Some(Metric::Records));
-    totals.priced_records = 1;
     totals.estimated_usd = Some(0);
     totals.cache_sample = CacheSample {
         records: 1,
@@ -174,7 +164,6 @@ fn unavailable_metrics_preserve_usage_and_zero_values() {
     };
     totals.cache_read = Some(0);
     data.summary = usage_summary(Some(&totals));
-    assert!(!data.summary.unpriced);
     assert_eq!(data.summary.spent, "$0.00");
     assert_eq!(data.summary.cache_rate, "0.0%");
     assert_eq!(data.summary.total, "1,220");
@@ -296,7 +285,6 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
         let read = percent.map(|p| input * p / 100);
         Totals {
             records: count,
-            priced_records: count,
             estimated_usd: Some(u128::from(count) * crate::pricing::UNITS_PER_USD / 100),
             input: Some(input),
             fresh_input: Some(input - read.unwrap_or_default()),
@@ -389,7 +377,7 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     data.check_label = "20:35".into();
     data.check_minute = 20 * 60 + 35;
     data.summary = usage_summary(main.displayed_report().map(|r| &r.totals));
-    data.comparison.scope = "全部工具  ·  全部模型".into();
+    data.comparison.scope = Default::default();
     data.comparison.previous = "2026-12-22 00:00  –  2026-12-22 20:35".into();
     data.comparison.current = "2026-12-23 00:00  –  2026-12-23 20:35".into();
     data.comparison.cache = ChangeMetric {
@@ -398,7 +386,8 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
         summary: "+4.2 个百分点".into(),
         relative: "+4.2 个百分点".into(),
         net: "+4.2 个百分点".into(),
-        coverage: "有效缓存样本  本期 942/971 条  ·  上期 850/889 条".into(),
+        coverage: t::sample_coverage(942, 971, 850, 889).into(),
+        inputs: t::rate_inputs(79700, 100000, 83900, 100000).into(),
         models: list(vec![ChangeItem {
             title: "gpt-5.4".into(),
             key: "gpt-5.4".into(),
@@ -437,7 +426,7 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
     assert!(data.bars.row_data(2).unwrap().detail.contains("0.0%"));
     assert!(data.bars.row_data(19).unwrap().unavailable);
     assert!(!data.bars.row_data(2).unwrap().unavailable);
-    assert_eq!(data.bars.row_data(19).unwrap().amount, "无有效缓存样本");
+    assert_eq!(data.bars.row_data(19).unwrap().amount, "无有效样本");
     assert_eq!(data.bars.row_data(2).unwrap().amount, "0.0%");
     app.set_data(data.clone());
     let selected = Rc::new(Cell::new(-2));
@@ -590,7 +579,6 @@ fn comparison_sample() -> (Main, ChangeView, ChangeView) {
                 });
             for t in [&mut counts, &mut p.totals, &mut p.sources[index].totals] {
                 t.records += records;
-                t.priced_records += records;
                 *t.total.get_or_insert(0) += total;
                 *t.estimated_usd.get_or_insert(0) += u128::from(cents) * UNITS_PER_USD / 100;
                 t.cache_sample.records += records;
@@ -685,9 +673,34 @@ fn empty_overview_retains_comparison_only_for_history_or_an_issue() {
     assert!(app.get_show_comparison());
     data.comparison.sync_issue = false;
     data.summary.records = "1".into();
-    data.summary.unpriced = true;
     app.set_data(data);
     assert!(!app.get_empty_report() && app.get_show_comparison());
+}
+
+#[test]
+fn empty_analysis_returns_to_the_overview_date_filter_by_keyboard() {
+    let app = app(680, 520);
+    let mut data = app.get_data();
+    data.analysis.open = true;
+    let weak = app.as_weak();
+    app.on_analysis_action(move |action| {
+        assert_eq!(action, 2);
+        let app = weak.unwrap();
+        let mut data = app.get_data();
+        data.analysis.open = false;
+        app.set_data(data);
+    });
+    let calendar = Rc::new(Cell::new(false));
+    let out = calendar.clone();
+    app.on_custom_range(move || out.set(true));
+    app.set_data(data);
+    let w = app.window();
+    capture_window(w, "analysis-no-rows");
+    press(w, 340., 376.);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_data().analysis.open);
+    settings_key(w, Key::Return);
+    assert!(calendar.get(), "the date selector should have focus");
 }
 
 #[test]
@@ -704,7 +717,7 @@ fn analysis_retry_is_next_to_the_error_or_the_retained_page() {
     app.on_analysis_action(move |action| out.set(action));
     app.set_data(data.clone());
     capture_window(w, "analysis-error");
-    press(w, 340., 412.);
+    press(w, 340., 397.);
     assert_eq!(calls.replace(0), 7);
     data.analysis.rows = list(vec![AnalysisLine {
         title: "Synthetic session".into(),
@@ -731,12 +744,7 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
     data.range_caption = "2026-12-17  —  2026-12-23".into();
     data.metric = Metric::Tokens;
     data.summary = usage_summary(Some(&report.totals));
-    data.fees = fee_view(
-        &main,
-        &SyncStatus::Finished(Default::default()),
-        None,
-        false,
-    );
+    data.fees = fee_view(&main, &SyncStatus::Finished(Default::default()));
     assert_eq!(data.summary.records, comparison.records.card_value);
     assert_eq!(data.summary.spent, comparison.cost.card_value);
     assert_eq!(data.summary.cache_rate, comparison.cache.card_value);
@@ -768,11 +776,12 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
             .map(|(model, title)| AnalysisLine {
                 title: title.into(),
                 description: format!(
-                    "{} · {} 条 · 首次 2026-12-17 09:16",
+                    "{} · {} 条",
                     model.name,
                     format_count(Some(model.totals.records))
                 )
                 .into(),
+                first_seen: t::first_seen("2026-12-17 09:16").into(),
                 last_date: "2026-12-23".into(),
                 last_time: "17:56:24".into(),
                 tokens: crate::ui::view::analysis_tokens(model.totals.total).into(),
@@ -792,13 +801,13 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
         AnalysisView {
             open: true,
             directory,
-            scope: format!("{}  ·  全部工具  ·  全部模型", data.range_caption).into(),
+            scope: data.range_caption.clone(),
             summary: data.summary.clone(),
             token_value: data.fees.token_value.clone(),
             group_note: if directory {
-                "5 个目录分组"
+                "5 个目录"
             } else {
-                "5 个会话分组"
+                "5 个会话"
             }
             .into(),
             can_infer: directory,
@@ -862,6 +871,20 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
             let frame = w.take_snapshot().unwrap();
             if width == 1000 {
                 capture_window(w, &format!("aligned-{name}"));
+                if matches!(name, "sessions" | "folders") {
+                    press(w, 680., 250.);
+                    let first = w.take_snapshot().unwrap();
+                    capture_window(w, &format!("first-{name}"));
+                    settings_key(w, Key::Return);
+                    let hidden = w.take_snapshot().unwrap();
+                    assert!(
+                        first.as_slice()[1000 * 286..1000 * 320]
+                            != hidden.as_slice()[1000 * 286..1000 * 320]
+                    );
+                    settings_key(w, " ");
+                    escape(w);
+                    assert!(app.get_data().analysis.open);
+                }
             }
             let pixel = |x: f32, y: f32| {
                 frame.as_slice()[(y * factor) as usize * width as usize + (x * factor) as usize]
@@ -878,7 +901,13 @@ fn analysis_tabs_keep_card_header_and_footer_positions_at_each_scale() {
                 }
             }
             let h = height as f32 / factor;
-            assert_eq!(pixel(43., h - 48.), canvas, "{name} footer");
+            if name == "parts" {
+                // Composition now uses the former explanatory footer for data.
+                assert_ne!(pixel(43., h - 48.), canvas);
+                assert_ne!(pixel(43., h - 18.), canvas);
+            } else {
+                assert_eq!(pixel(43., h - 48.), canvas, "{name} footer");
+            }
             assert_ne!(pixel(43., h - 58.), canvas, "{name} body");
             assert_eq!(app.get_comparison_open(), name == "compare");
             assert_eq!(app.get_composition_open(), name == "parts");
@@ -956,9 +985,14 @@ fn comparison_cards_keep_checked_deltas_when_only_source_skips_are_present() {
         app.get_comparison_open(),
         "Esc closes only the aligned periods"
     );
-    press(w, 939., 574.);
     w.take_snapshot().unwrap();
-    press(w, 49., 340.);
+    settings_key(w, Key::Return);
+    let reopened = w.take_snapshot().unwrap();
+    escape(w);
+    assert!(app.get_comparison_open());
+    assert!(reopened.as_slice() != w.take_snapshot().unwrap().as_slice());
+    settings_key(w, " ");
+    escape(w);
     assert!(app.get_comparison_open());
     for (x, name) in [
         (365., "cards-cost"),
@@ -992,8 +1026,6 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
     let mut data = app.get_data();
     data.metric = Metric::Cost;
     data.by_model = false;
-    data.summary.unpriced = false;
-    data.summary.price_note = "按 API 参考价估算".into();
     let change = |key: &str, name: &str, old: &str, new: &str, delta: &str| ChangeItem {
         key: key.into(),
         title: name.into(),
@@ -1006,14 +1038,13 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
         ..Default::default()
     };
     data.comparison = ChangeView {
-        scope: "全部工具  ·  全部模型".into(),
+        scope: Default::default(),
         previous: "2026-12-08 00:00  –  2026-12-14 14:32".into(),
         current: "2026-12-15 00:00  –  2026-12-21 14:32".into(),
         cost: ChangeMetric {
             value: "$12.80".into(),
             baseline: "$10.00".into(),
             summary: "+$2.80  ·  +28.0%".into(),
-            coverage: "计价覆盖  本期 28/28 条  ·  上期 25/25 条".into(),
             sources: list(vec![
                 change("codex", "Codex CLI", "$4.00", "$8.20", "+$4.20"),
                 change("claude", "Claude Code", "$4.00", "$2.10", "−$1.90"),
@@ -1036,7 +1067,6 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
             value: "1,248,000".into(),
             baseline: "1,040,000".into(),
             summary: "+20.8万  ·  +20.0%".into(),
-            coverage: "计价覆盖  本期 28/28 条  ·  上期 25/25 条".into(),
             models: list(vec![change(
                 "gpt-5.4",
                 "gpt-5.4",
@@ -1059,7 +1089,7 @@ fn comparison_shortcut_reuses_the_overview_and_restores_the_drilled_group() {
         data.analysis = AnalysisView {
             open: true,
             filtered: true,
-            scope: "近 7 天 · Codex CLI · 全部模型".into(),
+            scope: "近 7 天 · Codex CLI".into(),
             ..Default::default()
         };
         app.set_data(data);
@@ -1169,13 +1199,13 @@ fn missing_period_has_one_reason_and_yields_to_source_errors() {
         (
             ComparisonStatus::NoPrevious,
             Language::SimplifiedChinese,
-            "上期暂无记录",
+            "上期 · 暂无记录",
             "prior",
         ),
         (
             ComparisonStatus::NoCurrent,
             Language::English,
-            "No records in this period",
+            "Current · No records",
             "current",
         ),
     ] {
@@ -1225,7 +1255,7 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     data.comparison.sync_tool = 2;
     data.comparison.tokens = ChangeMetric {
         summary: "暂无法比较".into(),
-        reason: "OpenCode · 同步跳过 53 条记录".into(),
+        reason: "OpenCode · 同步跳过 53 条".into(),
         ..Default::default()
     };
     let opened = Rc::new(Cell::new(false));
@@ -1245,31 +1275,6 @@ fn comparison_remedies_keep_the_original_comparison_available() {
     press(w, 837., 632.);
     assert!(app.get_comparison_open());
     capture_window(w, "comparison-sync-issue");
-    escape(w);
-    data.metric = Metric::Cost;
-    data.comparison.sync_issue = false;
-    data.comparison.previous = "2026-12-08 00:00  –  2026-12-14 14:32".into();
-    data.comparison.current = "2026-12-15 00:00  –  2026-12-21 14:32".into();
-    data.comparison.cost = ChangeMetric {
-        unpriced: true,
-        pricing_issue: true,
-        summary: "暂无法比较".into(),
-        value: "$12.80".into(),
-        baseline: "$10.00".into(),
-        coverage: "计价覆盖  本期 25/28 条  ·  上期 25/25 条".into(),
-        reason: "部分记录未计价，仅列已计价小计".into(),
-        ..Default::default()
-    };
-    app.set_data(data);
-    w.set_size(PhysicalSize::new(680, 520));
-    capture_window(w, "pricing-issue");
-    press(w, 600., 308.);
-    assert!(app.get_comparison_open());
-    capture_window(w, "comparison-unpriced");
-    press(w, 340., 365.);
-    assert!(app.get_editor_open() && app.get_settings_page() == SettingsPage::Pricing);
-    escape(w);
-    assert!(app.get_comparison_open());
     escape(w);
     w.take_snapshot().unwrap();
     assert!(!app.get_comparison_open());
@@ -1337,13 +1342,12 @@ fn large_summary() -> UsageSummary {
         cache_records: "95,400".into(),
         cache_rate: "96.9%".into(),
         spent: "$15,482.16".into(),
-        price_note: "2,489 条未计价".into(),
-        unpriced: true,
         incomplete: false,
         input: "7.5亿".into(),
         output: "6430.0万".into(),
         cache_read: "235.9亿".into(),
         cache_write: "1170.0万".into(),
+        unestimated: Default::default(),
     }
 }
 
@@ -1553,7 +1557,7 @@ fn a_taller_split_overview_does_not_reduce_ranking_capacity() {
 }
 
 #[test]
-fn compact_overview_centers_the_footer_and_exports_from_data_and_backup() {
+fn compact_overview_centers_the_footer_and_exports_from_data_settings() {
     let app = app(1000, 600);
     let w = app.window();
     assert_eq!(
@@ -1563,6 +1567,7 @@ fn compact_overview_centers_the_footer_and_exports_from_data_and_backup() {
     let mut data = app.get_data();
     data.comparison.tokens.reason = "暂无法比较".into();
     data.summary = large_summary();
+    data.fees.review_enabled = true;
     app.set_data(data);
     let loaded = Rc::new(Cell::new(0));
     let counter = loaded.clone();
@@ -1609,36 +1614,55 @@ fn compact_overview_centers_the_footer_and_exports_from_data_and_backup() {
     w.take_snapshot().unwrap();
     assert_eq!(app.get_settings_page(), SettingsPage::General);
     assert_eq!(loaded.get(), 0);
-    press(w, 88., 214.);
+    press(w, 88., 127.);
     w.take_snapshot().unwrap();
-    assert!(app.get_storage_open());
+    assert!(app.get_data_settings_open());
     assert_eq!(loaded.get(), 1);
     // An unavailable query must not launch either export.
-    press(w, 900., 434.);
-    press(w, 900., 512.);
+    press(w, 300., 548.);
+    press(w, 480., 548.);
     assert_eq!(command.get(), None);
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
-        summary: "2026-12-17 — 2026-12-23 · 全部工具 · 全部模型".into(),
-        details: "2026-12-17 — 2026-12-23 · 全部工具 · 全部模型".into(),
+        period: "2026-12-17 — 2026-12-23".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: Default::default(),
+        details: Default::default(),
         shared_scope: true,
         ..Default::default()
     });
     capture_window(w, "export-default");
-    press(w, 900., 425.);
+    press(w, 300., 548.);
     assert_eq!(command.take(), Some(DataAction::ExportSummary));
-    press(w, 900., 486.);
+    press(w, 480., 548.);
     assert_eq!(command.take(), Some(DataAction::ExportDetails));
     app.set_file_data(DataView {
         busy: true,
         ..app.get_file_data()
     });
-    w.take_snapshot().unwrap();
-    press(w, 900., 425.);
-    press(w, 900., 486.);
+    capture_window(w, "data-busy");
+    press(w, 300., 548.);
+    press(w, 480., 548.);
+    press(w, 694., 548.);
+    press(w, 880., 548.);
     assert_eq!(command.get(), None);
+    app.set_file_data(DataView {
+        busy: false,
+        error: true,
+        message: "无法写入 CSV，请检查目录权限和磁盘空间。".into(),
+        details_status: ExportStatus::Failed,
+        details: Default::default(),
+        shared_scope: false,
+        ..app.get_file_data()
+    });
+    capture_window(w, "data-export-error");
+    press(w, 480., 548.);
+    assert_eq!(command.take(), None);
+    press(w, 300., 548.);
+    assert_eq!(command.take(), Some(DataAction::ExportSummary));
     escape(w);
-    assert!(!app.get_editor_open() && !app.get_storage_open());
+    assert!(!app.get_editor_open() && !app.get_data_settings_open());
 }
 
 #[test]
@@ -1648,7 +1672,7 @@ fn narrow_cards_keep_comparison_and_metric_targets_separate() {
     let mut data = app.get_data();
     data.summary = large_summary();
     data.metric = Metric::Cost;
-    data.plot_empty = "这个范围内暂无可计价记录".into();
+    data.plot_empty = "".into();
     data.comparison.cost.reason = "暂无法比较".into();
     app.set_data(data);
     let selected = Rc::new(Cell::new(None));
@@ -1724,7 +1748,7 @@ fn trend_inspection_returns_to_the_peak_on_exit_or_escape() {
     w.dispatch_event(WindowEvent::PointerExited);
     check_peak();
     move_to(447., 370.);
-    app.invoke_settings(SettingsPage::Storage);
+    app.invoke_settings(SettingsPage::Data);
     w.take_snapshot().unwrap();
     escape(w);
     assert!(!app.get_editor_open());
@@ -1743,9 +1767,9 @@ fn details() -> UsageDetailsView {
                 ("gpt-5.4", "Codex CLI", "$0.0148", "估算"),
                 ("claude-sonnet-4-6", "Claude Code", "$0.0182", "估算"),
                 ("gemini-3-pro", "Gemini CLI", "$0.0122", "估算"),
-                ("custom-model", "OpenCode", "未计价", ""),
+                ("custom-model", "OpenCode", "$0.0000", "估算"),
                 ("deepseek-v3.2", "OpenCode", "$0.0091", "日志金额"),
-                ("codex-auto-review", "Codex CLI", "$0.0000", "零价估算"),
+                ("codex-auto-review", "Codex CLI", "$0.0000", "估算"),
             ][i % 6];
             UsageDetailView {
                 date: "2026-12-21".into(),
@@ -1774,8 +1798,7 @@ fn details() -> UsageDetailsView {
         scope: "2026-12-21".into(),
         has_period: true,
         has_sessions: true,
-        unpriced_count: "3".into(),
-        filters: "全部工具 · 全部模型".into(),
+        filters: Default::default(),
         rows: list(rows),
         can_next: true,
         page: "第 1 页".into(),
@@ -1842,7 +1865,7 @@ fn detail_footer_waits_for_a_result_but_keeps_a_completed_empty_summary() {
     ui.set_data(report.clone());
     let opened = Rc::new(Cell::new(false));
     let out = opened.clone();
-    ui.on_show_usage_summary(move |open| out.set(open));
+    ui.on_retry_usage_summary(move || out.set(true));
     let mut page = details();
     page.rows = Default::default();
     page.can_next = false;
@@ -1870,7 +1893,7 @@ fn detail_footer_waits_for_a_result_but_keeps_a_completed_empty_summary() {
     ui.set_data(report);
     assert!(footer_visible());
     press(w, 914., 140.);
-    assert!(opened.replace(false));
+    assert!(!opened.get());
 
     // Paging can keep the previous rows on screen while the next page loads.
     let mut next = details();
@@ -1879,6 +1902,39 @@ fn detail_footer_waits_for_a_result_but_keeps_a_completed_empty_summary() {
     assert!(footer_visible());
     press(w, 914., 140.);
     assert!(!opened.get());
+}
+
+#[test]
+fn page_count_is_hidden_only_for_a_matching_ready_single_page() {
+    let app = app(680, 520);
+    let w = app.window();
+    let mut d = details();
+    d.can_next = false;
+    d.has_period = false;
+    d.summary.records = "12".into();
+    d.summary.tokens = "1,234".into();
+    d.summary_covers_page = true;
+    let has_count = |page: &UsageDetailsView| {
+        app.set_usage_details(page.clone());
+        let frame = w.take_snapshot().unwrap();
+        frame.as_slice().as_chunks::<680>().0[481..504]
+            .iter()
+            .any(|row| row[16..165].iter().any(|p| *p != row[0]))
+    };
+    assert!(!has_count(&d));
+    capture_window(w, "details-one-page");
+    d.summary.pending = true;
+    assert!(has_count(&d));
+    d.summary.pending = false;
+    d.summary.failed = true;
+    assert!(has_count(&d));
+    d.summary.failed = false;
+    d.can_next = true;
+    assert!(has_count(&d));
+    d.can_next = false;
+    d.summary_covers_page = false;
+    d.summary.records = "13".into();
+    assert!(has_count(&d));
 }
 
 #[test]
@@ -1914,9 +1970,7 @@ fn detail_notices_counts_and_page_numbers_keep_action_targets_in_place() {
     let out = selected.clone();
     ui.on_open_record_fee(move |i| out.set(i));
     let out = selected.clone();
-    ui.on_filter_unpriced(move |_| out.set(20));
-    let out = selected.clone();
-    ui.on_show_usage_summary(move |_| out.set(21));
+    ui.on_retry_usage_summary(move || out.set(21));
     for (width, height) in [(1000, 600), (680, 520)] {
         w.set_size(PhysicalSize::new(width, height));
         let mut d = details();
@@ -1928,30 +1982,26 @@ fn detail_notices_counts_and_page_numbers_keep_action_targets_in_place() {
         let end = ((height - 44) * width) as usize;
         assert!(table.as_slice()[..end] == shown.as_slice()[..end]);
         assert!(table.as_slice()[end..] != shown.as_slice()[end..]);
-        let checkbox = if width == 680 { 498. } else { 815. };
-        for (page, qty) in [(1, "9"), (2, "10"), (1000, "1,234,567")] {
+        for page in [1, 2, 1000] {
             if page > 1 {
                 d.notice = "".into();
             }
-            d.unpriced_count = qty.into();
             d.page = format!("第 {page} 页").into();
             ui.set_usage_details(d.clone());
             w.take_snapshot().unwrap();
             if page == 1 {
                 capture_window(w, &format!("detail-notice-{width}"));
             }
-            press(w, 60., 220.);
+            press(w, 60., 240.);
             assert_eq!(selected.replace(-1), 0);
-            press(w, checkbox, 68.);
-            assert_eq!(selected.replace(-1), 20);
             press(w, 220., 142.);
-            assert_eq!(selected.replace(-1), 21);
+            assert_eq!(selected.replace(-1), -1);
         }
     }
 }
 
 #[test]
-fn detail_summary_expands_in_place_and_keeps_the_underlying_page() {
+fn detail_summary_stays_visible_and_retries_independently_of_rows() {
     use crate::domain::CacheSample;
     use crate::ui::usage_details::summary_view;
     use slint::Model;
@@ -1959,118 +2009,90 @@ fn detail_summary_expands_in_place_and_keeps_the_underlying_page() {
     let w = app.window();
     let mut data = details();
     data.has_period = false;
-    data.scope = "2026-12-17  —  2026-12-23".into();
-    let button = Rc::new(Cell::new(false));
-    let opened = button.clone();
-    let weak = app.as_weak();
-    app.on_show_usage_summary(move |open| {
-        opened.set(open);
-        let app = weak.unwrap();
-        let mut d = app.get_usage_details();
-        let totals = if d.unpriced_only {
-            Totals {
-                records: 3,
-                total: Some(18_600),
-                cache_sample: CacheSample {
-                    records: 3,
-                    input: 16_200,
-                    read: 12_000,
-                },
-                ..Default::default()
-            }
-        } else {
-            Totals {
-                records: 18,
-                priced_records: 15,
-                total: Some(120_600),
-                estimated_usd: Some(162_900_000_000),
-                cache_sample: CacheSample {
-                    records: 18,
-                    input: 106_200,
-                    read: 81_000,
-                },
-                ..Default::default()
-            }
-        };
-        d.summary = if open {
-            summary_view(&totals)
-        } else {
-            FilterSummaryView::default()
-        };
-        app.set_usage_details(d);
+    data.summary = summary_view(&Totals {
+        records: 18,
+        total: Some(120_600),
+        estimated_usd: Some(162_900_000_000),
+        cache_sample: CacheSample {
+            records: 16,
+            input: 106_200,
+            read: 81_000,
+        },
+        ..Default::default()
     });
-    let picked = Rc::new(Cell::new(false));
-    let pressed = picked.clone();
-    app.on_open_record_fee(move |_| pressed.set(true));
     app.set_usage_details(data.clone());
-    capture_window(w, "detail-table");
-    press(w, 871., 106.);
     capture_window(w, "detail-summary");
-    assert!(button.get());
     let shown = app.get_usage_details();
     assert_eq!(shown.rows.row_count(), 12);
     assert_eq!(shown.summary.records, "18");
     assert_eq!(shown.summary.tokens, "120,600");
     assert_eq!(shown.summary.cost, "$0.1629");
     assert_eq!(shown.summary.rate, "76.3%");
-    press(w, 871., 106.);
-    assert!(!button.get() && !picked.get());
+    assert!(shown.summary.sample_note.contains("16"));
+    assert!(shown.summary.unestimated.is_empty());
+    assert!(!app.invoke_dismiss_dialog());
     data.page = "第 2 页".into();
     data.can_previous = true;
     data.can_next = false;
+    data.rows = list(data.rows.iter().take(6).collect());
+    app.set_usage_details(data.clone());
+    capture_window(w, "detail-summary-next");
+    assert_eq!(app.get_usage_details().summary.records, "18");
+    data.summary = summary_view(&Totals {
+        records: 18,
+        total: Some(18_000),
+        estimated_usd: Some(0),
+        unestimated_records: 18,
+        cache_sample: CacheSample {
+            records: 18,
+            input: 18_000,
+            read: 9_000,
+        },
+        ..Default::default()
+    });
     data.rows = list(
-        data.rows
-            .iter()
-            .take(6)
-            .enumerate()
-            .map(|(i, mut r)| {
-                r.time = format!("14:0{}:12", 5 - i).into();
-                r
+        (0..6)
+            .map(|index| UsageDetailView {
+                model: "custom-model".into(),
+                tool: "OpenCode".into(),
+                cost: "$0.0000".into(),
+                cost_source: t::estimate().into(),
+                total: "1,000".into(),
+                date: "2026-12-21".into(),
+                time: format!("14:0{}:12", 5 - index).into(),
+                counts: RecordCounts {
+                    input: "500".into(),
+                    output: "0".into(),
+                    cache_read: "500".into(),
+                    cache_write: "0".into(),
+                },
+                ..Default::default()
             })
             .collect(),
     );
-    app.set_usage_details(data.clone());
-    w.take_snapshot().unwrap();
-    press(w, 871., 106.);
-    capture_window(w, "detail-summary-next");
-    assert_eq!(app.get_usage_details().summary.records, "18");
-    escape(w);
-    assert!(!button.get() && app.get_usage_details().open);
-    assert_eq!(app.get_usage_details().page, "第 2 页");
-    data.page = "第 1 页".into();
-    data.can_previous = false;
-    data.unpriced_only = true;
-    data.rows = list(
-        details()
-            .rows
-            .iter()
-            .chain(data.rows.iter())
-            .filter(|r| r.cost == "未计价")
-            .collect(),
-    );
-    app.set_usage_details(data.clone());
-    w.take_snapshot().unwrap();
-    press(w, 871., 106.);
-    capture_window(w, "detail-unpriced");
-    assert_eq!(app.get_usage_details().summary.cost, "—");
-    assert_eq!(app.get_usage_details().summary.rate, "74.1%");
-    assert!(app.invoke_dismiss_dialog());
-    assert!(!button.get());
+    let current = data.summary.clone();
     data.has_period = true;
+    data.grouped = true;
     data.scope = "2026-12-21  14:00 – 15:00".into();
     data.filters = "OpenCode · custom-model".into();
-    app.set_usage_details(data);
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(680, 520));
-    w.take_snapshot().unwrap();
-    press(w, 588., 143.);
+    app.set_usage_details(data.clone());
     capture_window(w, "detail-hour-dark");
-    assert!(button.get());
-    escape(w);
-    assert!(!button.get() && app.get_usage_details().has_period);
-    let mut data = app.get_usage_details();
+    let button = Rc::new(Cell::new(false));
+    let retries = button.clone();
+    let weak = app.as_weak();
+    app.on_retry_usage_summary(move || {
+        retries.set(true);
+        let app = weak.unwrap();
+        let mut d = app.get_usage_details();
+        d.summary = current.clone();
+        app.set_usage_details(d);
+    });
+    let picked = Rc::new(Cell::new(-1));
+    let pressed = picked.clone();
+    app.on_open_record_fee(move |idx| pressed.set(idx));
     data.summary = FilterSummaryView {
-        open: true,
         pending: true,
         ..Default::default()
     };
@@ -2081,14 +2103,15 @@ fn detail_summary_expands_in_place_and_keeps_the_underlying_page() {
     data.summary.failed = true;
     app.set_usage_details(data);
     capture_window(w, "detail-error");
-    press(w, 600., 180.);
+    press(w, 200., 240.);
+    assert_eq!(picked.get(), 0);
+    press(w, 600., 147.);
     assert!(button.get() && !app.get_usage_details().summary.failed);
+    capture_window(w, "detail-reloaded");
     let ready = w.take_snapshot().unwrap();
-    // The live summary can change without moving the filters or the list.
     assert!(loading.as_slice()[..680 * 120] == ready.as_slice()[..680 * 120]);
-    assert!(loading.as_slice()[680 * 210..] == ready.as_slice()[680 * 210..]);
-    escape(w);
-    assert!(!button.get());
+    assert_eq!(app.get_usage_details().page, "第 2 页");
+    assert!(app.get_usage_details().grouped);
 }
 
 #[test]
@@ -2098,13 +2121,11 @@ fn failed_details_retry_in_place_without_clearing_filters_or_stale_rows() {
     let retries = Rc::new(Cell::new(0));
     let calls = retries.clone();
     app.on_reload_usage_details(move || calls.set(calls.get() + 1));
-    app.on_filter_unpriced(|_| panic!("retry must keep the pricing filter"));
     app.on_clear_usage_period(|| panic!("retry must keep the selected period"));
     for (english, lang) in [(false, "zh"), (true, "en")] {
         app.global::<Appearance>().set_english(english);
         let mut page = details();
         page.failed = true;
-        page.unpriced_only = true;
         page.filters = "Codex CLI".into();
         page.rows = list(vec![]);
         app.set_usage_details(page.clone());
@@ -2128,7 +2149,7 @@ fn failed_details_retry_in_place_without_clearing_filters_or_stale_rows() {
         capture_window(w, &format!("details-stale-error-{lang}"));
         press(w, 595., 492.);
         assert_eq!(retries.replace(0), 1);
-        assert!(app.get_usage_details().unpriced_only && app.get_usage_details().has_period);
+        assert!(app.get_usage_details().has_period);
     }
 }
 
@@ -2137,7 +2158,7 @@ fn tab_navigation_cannot_escape_the_active_dialog() {
     let app = app(680, 520);
     let w = app.window();
     for tabs in -6i32..9 {
-        app.invoke_settings(SettingsPage::Storage);
+        app.invoke_settings(SettingsPage::Data);
         w.take_snapshot().unwrap();
         for _ in 0..tabs.abs() {
             let text: SharedString = if tabs < 0 { Key::Backtab } else { Key::Tab }.into();
@@ -2185,8 +2206,6 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     app.on_close_usage(move || out.set(30));
     let out = action.clone();
     app.on_clear_usage_period(move || out.set(31));
-    let out = action.clone();
-    app.on_filter_unpriced(move |on| out.set(if on { 32 } else { 33 }));
     capture_window(w, "details");
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(680, 520));
@@ -2197,23 +2216,20 @@ fn sticky_table_keeps_columns_rows_and_navigation_in_sync() {
     assert_eq!(action.get(), 1);
     press(w, 348., 180.);
     assert_eq!(action.get(), 2);
-    press(w, 166., 221.);
+    press(w, 166., 240.);
     assert_eq!(action.get(), 10);
     press(w, 616., 489.);
     assert_eq!(action.get(), 21);
     press(w, 610., 105.);
     assert_eq!(action.get(), 31);
-    press(w, 535., 68.);
-    assert_eq!(action.get(), 32);
     let mut data = details();
-    data.unpriced_only = true;
     data.can_next = false;
     data.rows = Default::default();
-    data.unpriced_count = "0".into();
     app.set_usage_details(data);
     capture_window(w, "details-empty");
-    press(w, 340., 355.);
-    assert_eq!(action.get(), 33);
+    action.set(-1);
+    press(w, 340., 374.);
+    assert_eq!(action.get(), 31);
     escape(w);
     assert_eq!(action.get(), 30);
 }
@@ -2300,10 +2316,13 @@ fn single_fee_closes_when_its_detail_or_session_page_is_invalidated() {
         }
         app.set_data(data.clone());
         w.take_snapshot().unwrap();
-        app.invoke_show_record_fee(RecordFeeView {
-            total: "$1.23".into(),
-            ..Default::default()
-        });
+        app.invoke_show_record_fee(
+            0,
+            RecordFeeView {
+                total: "$1.23".into(),
+                ..Default::default()
+            },
+        );
         data.busy = true;
         app.set_data(data.clone());
         w.take_snapshot().unwrap();
@@ -2341,79 +2360,18 @@ fn inline_charges_are_scoped_to_one_record_and_its_page() {
         records: "28".into(),
         tokens: "124.8万".into(),
         cost: "$12.80".into(),
-        partial: true,
-        price_note: "3 条未计价".into(),
         ..Default::default()
     };
     app.set_usage_details(page.clone());
-    let show = app.as_weak();
-    app.on_open_record_fee(move |index| {
-        assert!(matches!(index, 1 | 8));
-        show.unwrap().invoke_show_record_fee(RecordFeeView {
-            model: "claude-sonnet-4-6".into(),
-            note: t::api_estimate().into(),
-            counts: RecordCounts {
-                input: "1,200".into(),
-                output: "800".into(),
-                cache_read: "6,000".into(),
-                cache_write: "200".into(),
-            },
-            total: "$0.01815".into(),
-            parts: list(
-                [
-                    ("新增输入", "1,200", "$3", "$0.0036"),
-                    ("输出", "800", "$15", "$0.012"),
-                    ("缓存读取", "6,000", "$0.30", "$0.0018"),
-                    ("常规缓存写入", "200", "$3.75", "$0.00075"),
-                ]
-                .map(|(label, count, rate, subtotal)| RecordFeePart {
-                    label: label.into(),
-                    count: count.into(),
-                    rate: rate.into(),
-                    subtotal: subtotal.into(),
-                })
-                .to_vec(),
-            ),
-            ..Default::default()
-        });
-    });
-    capture_window(w, "inline-list");
-    press(w, 401., 221.);
-    capture_window(w, "inline-fee");
-    assert_eq!(app.get_inline_row(), 1);
-    press(w, 920., 274.);
-    capture_window(w, "inline-rates");
-    press(w, 65., 274.);
-    w.take_snapshot().unwrap();
-    assert_eq!(app.get_inline_row(), -1);
-    assert!(app.get_record_fee_open());
-    escape(w);
-    w.take_snapshot().unwrap();
-    press(w, 401., 221.);
-    w.take_snapshot().unwrap();
-    assert_eq!(app.get_inline_row(), 1);
-    escape(w);
-    assert!(!app.get_record_fee_open());
-    w.take_snapshot().unwrap();
-    press(w, 401., 509.);
-    w.take_snapshot().unwrap();
-    assert_eq!(app.get_inline_row(), 8);
-    page.pending = true;
-    app.set_usage_details(page);
-    w.take_snapshot().unwrap();
-    assert!(!app.get_record_fee_open());
-}
-
-#[test]
-fn record_and_about_close_without_losing_details() {
-    let app = app(950, 610);
-    let w = app.window();
-    app.set_usage_details(details());
-    app.invoke_show_record_fee(RecordFeeView {
+    let original = RecordFeeView {
         model: "claude-sonnet-4-6".into(),
-        context: "OpenCode · 2026-12-21 14:48:38".into(),
-        session: "测试项目 · 修复增量导入并核对同一会话在不同日期范围内的用量".into(),
         note: t::api_estimate().into(),
+        counts: RecordCounts {
+            input: "1,200".into(),
+            output: "800".into(),
+            cache_read: "6,000".into(),
+            cache_write: "200".into(),
+        },
         total: "$0.01815".into(),
         parts: list(
             [
@@ -2430,13 +2388,105 @@ fn record_and_about_close_without_losing_details() {
             })
             .to_vec(),
         ),
-        counts: RecordCounts {
-            input: "1,200".into(),
-            output: "800".into(),
-            cache_read: "6,000".into(),
-            cache_write: "200".into(),
-        },
+        ..Default::default()
+    };
+    let show = app.as_weak();
+    let charge = original.clone();
+    app.on_open_record_fee(move |index| {
+        assert!(matches!(index, 1 | 8));
+        show.unwrap().invoke_show_record_fee(index, charge.clone());
     });
+    capture_window(w, "inline-list");
+    press(w, 401., 221.);
+    capture_window(w, "inline-fee");
+    assert_eq!(app.get_inline_row(), 1);
+    let mut variant = original.clone();
+    variant.counts.input = "9,876,543".into();
+    let wide = w.take_snapshot().unwrap();
+    app.invoke_show_record_fee(1, variant);
+    assert!(wide.as_slice() != w.take_snapshot().unwrap().as_slice());
+    w.set_size(PhysicalSize::new(680, 520));
+    let narrow = w.take_snapshot().unwrap();
+    app.invoke_show_record_fee(1, original);
+    assert!(narrow.as_slice() != w.take_snapshot().unwrap().as_slice());
+    capture_window(w, "inline-fee-narrow");
+    w.set_size(PhysicalSize::new(1000, 600));
+    w.take_snapshot().unwrap();
+    // The first activation already shows all rates. Escape returns to the
+    // original row and Return can immediately reopen its disclosure.
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_record_fee_open());
+    settings_key(w, Key::Return);
+    w.take_snapshot().unwrap();
+    assert_eq!(app.get_inline_row(), 1);
+    escape(w);
+    w.take_snapshot().unwrap();
+    press(w, 401., 509.);
+    w.take_snapshot().unwrap();
+    assert_eq!(app.get_inline_row(), 8);
+    page.pending = true;
+    app.set_usage_details(page);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_record_fee_open());
+}
+
+#[test]
+fn record_and_about_close_without_losing_details() {
+    let app = app(950, 610);
+    let w = app.window();
+    use slint::Model;
+    let mut page = details();
+    let title = "测试项目 · 修复增量导入并核对同一会话在不同日期范围内的用量";
+    let mut row = page.rows.row_data(1).unwrap();
+    row.session = title.into();
+    page.has_period = false;
+    page.rows = list(vec![row]);
+    page.can_next = false;
+    page.summary_covers_page = true;
+    page.summary = crate::ui::usage_details::summary_view(&Totals {
+        records: 1,
+        total: Some(8_200),
+        estimated_usd: Some(18_150_000_000),
+        cache_sample: crate::domain::CacheSample {
+            records: 1,
+            input: 7_400,
+            read: 6_000,
+        },
+        ..Default::default()
+    });
+    app.set_usage_details(page);
+    app.invoke_show_record_fee(
+        0,
+        RecordFeeView {
+            model: "claude-sonnet-4-6".into(),
+            context: "Claude Code · 2026-12-21 14:48:38".into(),
+            session: title.into(),
+            note: t::api_estimate().into(),
+            total: "$0.01815".into(),
+            parts: list(
+                [
+                    ("新增输入", "1,200", "$3", "$0.0036"),
+                    ("输出", "800", "$15", "$0.012"),
+                    ("缓存读取", "6,000", "$0.30", "$0.0018"),
+                    ("常规缓存写入", "200", "$3.75", "$0.00075"),
+                ]
+                .map(|(label, count, rate, subtotal)| RecordFeePart {
+                    label: label.into(),
+                    count: count.into(),
+                    rate: rate.into(),
+                    subtotal: subtotal.into(),
+                })
+                .to_vec(),
+            ),
+            counts: RecordCounts {
+                input: "1,200".into(),
+                output: "800".into(),
+                cache_read: "6,000".into(),
+                cache_write: "200".into(),
+            },
+        },
+    );
     capture_window(w, "record");
     w.set_size(PhysicalSize::new(680, 520));
     app.global::<Appearance>().set_english(true);
@@ -2454,19 +2504,22 @@ fn record_and_about_close_without_losing_details() {
     }]);
     english.can_next = false;
     app.set_usage_details(english);
-    app.invoke_show_record_fee(RecordFeeView {
-        model: "claude-sonnet-4-6".into(),
-        context: "OpenCode · 2026-12-21 14:48:38".into(),
-        note: t::api_estimate().into(),
-        total: "$0.00075".into(),
-        parts: list(vec![RecordFeePart {
-            label: t::extended_write().into(),
-            count: "200".into(),
-            rate: "$3.75".into(),
-            subtotal: "$0.00075".into(),
-        }]),
-        ..Default::default()
-    });
+    app.invoke_show_record_fee(
+        0,
+        RecordFeeView {
+            model: "claude-sonnet-4-6".into(),
+            context: "OpenCode · 2026-12-21 14:48:38".into(),
+            note: t::api_estimate().into(),
+            total: "$0.00075".into(),
+            parts: list(vec![RecordFeePart {
+                label: t::extended_write().into(),
+                count: "200".into(),
+                rate: "$3.75".into(),
+                subtotal: "$0.00075".into(),
+            }]),
+            ..Default::default()
+        },
+    );
     capture_window(w, "record-en");
     app.set_usage_details(details());
     app.global::<Appearance>().set_english(false);
@@ -2478,7 +2531,7 @@ fn record_and_about_close_without_losing_details() {
     w.take_snapshot().unwrap();
     press(w, 901., 27.);
     w.take_snapshot().unwrap();
-    press(w, 855., 331.);
+    press(w, 855., 296.);
     assert_eq!(app.get_settings_page(), SettingsPage::About);
     capture_window(w, "about");
     assert!(app.get_editor_open());
@@ -2496,7 +2549,7 @@ fn hook_analysis_navigation(app: &Overview) {
             0 => {
                 data.analysis = AnalysisView {
                     open: true,
-                    scope: "近 7 天 · 全部工具 · 全部模型".into(),
+                    scope: "近 7 天".into(),
                     ..Default::default()
                 }
             }
@@ -2531,6 +2584,19 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
     data.fees.available = true;
     data.fees.review_enabled = true;
     app.set_data(data);
+    let action = Rc::new(Cell::new(None));
+    let out = action.clone();
+    app.on_data_action(move |kind| out.set(Some(kind)));
+    app.set_file_data(DataView {
+        size: "42.91 MiB".into(),
+        period: "2026-12-17  —  2026-12-23".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: Default::default(),
+        details: Default::default(),
+        shared_scope: true,
+        ..Default::default()
+    });
     let saved = Rc::new(Cell::new(false));
     let out = saved.clone();
     app.on_save_settings(move |_, _, _, _| out.set(true));
@@ -2541,15 +2607,24 @@ fn compact_report_actions_keep_their_targets_and_return_path_at_high_dpi() {
         w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
         w.set_size(PhysicalSize::new(width, height));
         w.take_snapshot().unwrap();
-        open_storage(&app, 680.);
+        open_data_settings(&app, 680.);
+        press(w, 234., 472.);
+        assert_eq!(action.take(), Some(DataAction::ExportSummary));
+        press(w, 344., 472.);
+        assert_eq!(action.take(), Some(DataAction::ExportDetails));
+        press(w, 486., 472.);
+        assert_eq!(action.take(), Some(DataAction::Backup));
+        press(w, 593., 472.);
+        assert_eq!(action.take(), Some(DataAction::Restore));
         escape(w);
         assert!(!app.get_editor_open());
         open_composition(&app);
         press(w, 602., 205.);
         assert!(app.get_editor_open());
-        assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+        assert_eq!(app.get_settings_page(), SettingsPage::Data);
         capture_window(w, name);
-        press(w, 213., 201.);
+        press(w, 213., 305.);
+        assert!(app.get_settings_dirty());
         escape(w);
         assert!(app.get_editor_open() && app.get_confirming_settings());
         w.take_snapshot().unwrap();
@@ -2597,7 +2672,7 @@ fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
     w.take_snapshot().unwrap();
     assert!(!app.get_settings_dirty());
     press(w, 588., 99.);
-    app.set_settings_page(SettingsPage::Sources);
+    app.set_settings_page(SettingsPage::Data);
     w.take_snapshot().unwrap();
     press(w, 596., 35.);
     assert_eq!(submitted.take(), Some(true));
@@ -2617,7 +2692,6 @@ fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
     data.models = list(vec![t::all_models().into()]);
     data.summary = usage_summary(Some(&Totals {
         records: 12,
-        priced_records: 12,
         total: Some(1_234_567),
         fresh_input: Some(8_000),
         output: Some(3_000),
@@ -2627,7 +2701,7 @@ fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
     data.activity = t::checked_time("14:32").into();
     data.status = label_value(t::last_check(), "14:32").into();
     data.has_hours = true;
-    data.hint.title = t::loading_usage().into();
+    data.hint.title = t::reading().into();
     data.unit = Metric::Tokens.unit().into();
     app.set_data(data.clone());
     capture_window(w, "language-en-overview");
@@ -2679,25 +2753,31 @@ fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
     tray.set_data(QuickData {
         summary: data.summary.clone(),
         activity: t::checked_time("14:32").into(),
-        empty: t::loading_usage().into(),
+        empty: t::reading().into(),
         ..Default::default()
     });
     capture_window(tray.window(), "language-en-tray");
     tray.window().set_size(PhysicalSize::new(250, 350));
     capture_window(tray.window(), "language-en-tray-narrow");
-    app.invoke_settings(SettingsPage::Sources);
-    capture_window(w, "language-en-sources");
-    app.set_settings_page(SettingsPage::Pricing);
-    capture_window(w, "language-en-pricing");
+    data.fees.review_enabled = true;
+    app.set_data(data);
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
-        summary: "2026-12-15 — 2026-12-21 · All tools · All models".into(),
-        details: "2026-12-21  15:00 – 16:00 · Codex CLI · gpt-5.4 · Unpriced only".into(),
+        period: "2026-12-15 — 2026-12-21".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: "All".into(),
+        details: "Codex CLI · gpt-5.4".into(),
         ..Default::default()
     });
-    app.set_settings_page(SettingsPage::Storage);
-    capture_window(w, "language-en-storage");
-    assert!(app.get_storage_open());
+    app.invoke_settings(SettingsPage::Data);
+    capture_window(w, "language-en-data");
+    press(w, 245., 305.);
+    assert!(app.get_settings_dirty());
+    capture_window(w, "language-en-data-checked");
+    press(w, 245., 305.);
+    assert!(!app.get_settings_dirty());
+    assert!(app.get_data_settings_open());
     escape(w);
     w.take_snapshot().unwrap();
     assert!(!app.get_editor_open());
@@ -2719,6 +2799,65 @@ fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
 }
 
 #[test]
+fn review_pricing_shares_the_sources_draft_but_survives_path_reset() {
+    let app = app(680, 520);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.fees.review_enabled = true;
+    app.set_data(data);
+    let original = SourceInputs {
+        claude: "C:/合成 样本/Claude".into(),
+        codex: "C:/合成 样本/Codex".into(),
+        opencode: "C:/合成 样本/OpenCode".into(),
+        gemini: "C:/合成 样本/Gemini".into(),
+        antigravity: "C:/合成 样本/Antigravity".into(),
+    };
+    app.set_source_inputs(original.clone());
+    let submitted = Rc::new(Cell::new(None));
+    let out = submitted.clone();
+    app.on_save_settings(move |paths, _, review, _| out.set(Some((paths, review))));
+    app.invoke_settings(SettingsPage::Data);
+    w.take_snapshot().unwrap();
+    press(w, 235., 305.);
+    assert!(app.get_settings_dirty());
+    capture_window(w, "settings-sources-checked");
+    press(w, 80., 84.);
+    w.take_snapshot().unwrap();
+    press(w, 80., 127.);
+    w.take_snapshot().unwrap();
+    press(w, 235., 305.);
+    assert!(!app.get_settings_dirty());
+    press(w, 235., 305.);
+    press(w, 580., 163.);
+    assert_eq!(app.get_source_inputs(), original);
+    escape(w);
+    capture_window(w, "settings-sources-confirm");
+    assert!(app.get_confirming_settings() && submitted.take().is_none());
+    escape(w);
+    w.take_snapshot().unwrap();
+    press(w, 600., 35.);
+    let (paths, review) = submitted.take().unwrap();
+    assert!(review);
+    assert_eq!(
+        paths,
+        SourceInputs {
+            codex: Default::default(),
+            ..original
+        }
+    );
+    app.invoke_finish_settings_save(true);
+    app.set_settings_review_luna(true);
+    app.invoke_settings(SettingsPage::Data);
+    w.take_snapshot().unwrap();
+    assert!(!app.get_settings_dirty());
+    press(w, 235., 305.);
+    w.take_snapshot().unwrap();
+    press(w, 600., 35.);
+    assert!(!submitted.take().unwrap().1);
+    app.invoke_finish_settings_save(true);
+}
+
+#[test]
 fn settings_sections_keep_drafts_across_exports_and_backup_actions() {
     let app = app(950, 610);
     let w = app.window();
@@ -2727,17 +2866,20 @@ fn settings_sections_keep_drafts_across_exports_and_backup_actions() {
     app.set_data(data);
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
-        summary: "近 7 天 · 全部工具 · 全部模型".into(),
-        details: "近 7 天 · 全部工具 · 全部模型".into(),
+        period: "近 7 天".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: Default::default(),
+        details: Default::default(),
         shared_scope: true,
         ..Default::default()
     });
     let storage = Rc::new(Cell::new(None));
     let out = storage.clone();
     app.on_data_action(move |kind| out.set(Some(kind)));
-    let loaded = Rc::new(Cell::new(false));
+    let loaded = Rc::new(Cell::new(0));
     let out = loaded.clone();
-    app.on_load_data(move || out.set(true));
+    app.on_load_data(move || out.set(out.get() + 1));
     let saved = Rc::new(Cell::new(None));
     let out = saved.clone();
     app.on_save_settings(move |paths, theme, review, _| out.set(Some((paths, theme, review))));
@@ -2745,35 +2887,33 @@ fn settings_sections_keep_drafts_across_exports_and_backup_actions() {
     assert!(app.get_editor_open());
     w.take_snapshot().unwrap();
     press(w, 536., 188.);
-    press(w, 82., 171.);
-    capture_window(w, "settings-pricing");
-    assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
-    press(w, 240., 209.);
-    press(w, 88., 215.);
-    capture_window(w, "settings-storage");
-    assert!(app.get_storage_open());
-    assert!(loaded.get());
-    press(w, 843., 181.);
+    press(w, 82., 127.);
+    capture_window(w, "settings-data");
+    assert_eq!(app.get_settings_page(), SettingsPage::Data);
+    press(w, 240., 340.);
+    capture_window(w, "settings-data-draft");
+    assert!(app.get_data_settings_open());
+    assert_eq!(loaded.get(), 1);
+    press(w, 665., 556.);
     assert_eq!(storage.take(), Some(DataAction::Backup));
-    press(w, 845., 260.);
+    press(w, 845., 556.);
     assert_eq!(storage.take(), Some(DataAction::Restore));
     app.set_file_data(DataView {
         pending: true,
         ..app.get_file_data()
     });
     w.take_snapshot().unwrap();
-    press(w, 845., 260.);
+    press(w, 845., 556.);
     assert_eq!(storage.take(), Some(DataAction::CancelRestore));
-    press(w, 845., 111.);
+    press(w, 866., 476.);
     assert_eq!(storage.take(), Some(DataAction::OpenFolder));
     // Export uses saved preferences without submitting the pending draft.
-    loaded.set(false);
-    press(w, 845., 425.);
+    press(w, 306., 556.);
     assert_eq!(storage.take(), Some(DataAction::ExportSummary));
-    press(w, 845., 486.);
+    press(w, 476., 556.);
     assert_eq!(storage.take(), Some(DataAction::ExportDetails));
-    assert!(!loaded.get());
-    assert!(app.get_storage_open() && app.get_settings_dirty());
+    assert_eq!(loaded.get(), 1);
+    assert!(app.get_data_settings_open() && app.get_settings_dirty());
     capture_window(w, "settings-isolated-draft");
     assert!(saved.take().is_none());
     press(w, 870., 36.);
@@ -2821,13 +2961,11 @@ fn settings_back_and_native_close_protect_drafts_until_save_succeeds() {
     press(w, 545., 184.);
     press(w, 87., 127.);
     w.take_snapshot().unwrap();
-    press(w, 880., 166.);
-    press(w, 85., 170.);
-    w.take_snapshot().unwrap();
-    press(w, 240., 209.);
+    press(w, 880., 130.);
+    press(w, 240., 340.);
     press(w, 88., 84.);
     w.take_snapshot().unwrap();
-    press(w, 852., 331.);
+    press(w, 852., 296.);
     capture_window(w, "settings-three-changes");
     assert!(app.invoke_dismiss_dialog());
     capture_window(w, "settings-unsaved");
@@ -2935,26 +3073,26 @@ fn settings_paths_submit_by_keyboard_and_recover_an_unreadable_configuration() {
     let submit = Rc::new(Cell::new(None));
     let out = submit.clone();
     app.on_save_settings(move |p, _, _, _| out.set(Some(p)));
-    app.invoke_settings(SettingsPage::Sources);
+    app.invoke_settings(SettingsPage::Data);
     w.take_snapshot().unwrap();
     press(w, 875., 36.);
     assert!(!app.get_settings_dirty() && !app.get_saving_settings());
     assert!(submit.take().is_none());
-    press(w, 453., 166.);
+    press(w, 453., 130.);
     settings_key(w, r"C:\合成 路径");
     assert!(app.get_settings_dirty());
-    press(w, 85., 215.);
+    press(w, 85., 83.);
     w.take_snapshot().unwrap();
     press(w, 85., 127.);
     capture_window(w, "settings-edited-path");
-    press(w, 452., 166.);
+    press(w, 452., 130.);
     settings_key(w, Key::Return);
     assert_eq!(submit.take().unwrap().claude, r"C:\合成 路径");
     app.invoke_finish_settings_save(true);
     let mut data = app.get_data();
     data.config_error = true;
     app.set_data(data);
-    app.invoke_settings(SettingsPage::Sources);
+    app.invoke_settings(SettingsPage::Data);
     capture_window(w, "settings-repair");
     assert!(!app.get_settings_dirty());
     press(w, 876., 36.);
@@ -2964,19 +3102,86 @@ fn settings_paths_submit_by_keyboard_and_recover_an_unreadable_configuration() {
     assert!(!app.get_editor_open());
 }
 
-fn open_storage(app: &Overview, width: f32) {
+fn open_data_settings(app: &Overview, width: f32) {
     let w = app.window();
     press(w, width - 50., 24.);
     w.take_snapshot().unwrap();
     assert!(app.get_editor_open());
     assert_eq!(app.get_settings_page(), SettingsPage::General);
-    press(w, 80., 214.);
+    press(w, 80., 127.);
     w.take_snapshot().unwrap();
-    assert!(app.get_storage_open());
+    assert!(app.get_data_settings_open());
 }
 
 #[test]
-fn data_and_backup_preserves_detail_and_analysis_export_scope() {
+fn export_date_editor_stays_in_settings_and_preserves_the_main_range_and_draft() {
+    let app = app(1000, 600);
+    let w = app.window();
+    slint_dialogs::hook_controls(&app);
+    let mut data = app.get_data();
+    data.fees.review_enabled = true;
+    app.set_data(data);
+    let main_range = app.get_data().range_caption;
+    app.set_file_data(DataView {
+        size: "42.91 MiB".into(),
+        period: "2026-12-30  —  2027-01-02".into(),
+        start: "2026-12-30".into(),
+        end: "2027-01-02".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: Default::default(),
+        details: Default::default(),
+        shared_scope: true,
+        ..Default::default()
+    });
+    let selected = Rc::new(Cell::new(-1));
+    let out = selected.clone();
+    app.on_select_export_range(move |index| out.set(index));
+    app.on_select_range(|_| panic!("export must not update the overview"));
+    app.on_save_settings(|_, _, _, _| panic!("export dates are not a settings save"));
+    open_data_settings(&app, 1000.);
+    capture_window(w, "export-independent");
+    press(w, 330., 480.);
+    capture_window(w, "export-date-editor");
+    assert!(app.get_export_dates_open());
+    press(w, 455., 328.);
+    capture_window(w, "export-calendar");
+    assert!(app.get_editor_calendar().title.contains("12"));
+    escape(w);
+    w.take_snapshot().unwrap();
+    assert!(app.get_data_settings_open() && !app.get_export_dates_open());
+    assert!(!app.get_settings_dirty());
+    press(w, 245., 340.);
+    assert!(app.get_settings_dirty());
+    for (index, x) in [360., 469., 578., 687.].into_iter().enumerate() {
+        w.take_snapshot().unwrap();
+        press(w, 330., 480.);
+        w.take_snapshot().unwrap();
+        assert!(app.get_export_dates_open());
+        press(w, x, 263.);
+        assert_eq!(selected.replace(-1), index as i32);
+        assert!(!app.get_export_dates_open() && app.get_settings_dirty());
+    }
+    w.take_snapshot().unwrap();
+    press(w, 330., 480.);
+    w.take_snapshot().unwrap();
+    app.invoke_apply_date_range("2027-02-29".into(), "2027-01-01".into());
+    assert!(app.get_export_dates_open() && !app.get_date_error().is_empty());
+    app.invoke_apply_date_range("2027-01-02".into(), "2027-01-01".into());
+    assert!(app.get_export_dates_open() && !app.get_date_error().is_empty());
+    app.invoke_apply_date_range("2026-12-31".into(), "2027-01-01".into());
+    assert!(app.get_data_settings_open() && !app.get_export_dates_open());
+    assert!(app.get_settings_dirty() && !app.get_confirming_settings());
+    assert_eq!(app.get_data().range_caption, main_range);
+    w.take_snapshot().unwrap();
+    press(w, 330., 480.);
+    assert!(app.invoke_dismiss_dialog());
+    assert!(!app.get_export_dates_open() && app.get_settings_dirty());
+    assert!(!app.get_confirming_settings());
+}
+
+#[test]
+fn data_settings_preserve_detail_and_analysis_export_scope() {
     let app = app(680, 520);
     let w = app.window();
     let action = Rc::new(Cell::new(None));
@@ -2985,14 +3190,17 @@ fn data_and_backup_preserves_detail_and_analysis_export_scope() {
     app.set_usage_details(details());
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
-        summary: "近 7 天 · 全部工具 · 全部模型".into(),
-        details: "2026-12-21  15:00 – 16:00 · Codex CLI · gpt-5.4 · 只看未计价".into(),
+        period: "近 7 天".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: "全部".into(),
+        details: "Codex CLI · gpt-5.4".into(),
         ..Default::default()
     });
     w.take_snapshot().unwrap();
-    open_storage(&app, 680.);
+    open_data_settings(&app, 680.);
     capture_window(w, "export-filtered");
-    press(w, 580., 450.);
+    press(w, 344., 472.);
     assert_eq!(action.take(), Some(DataAction::ExportDetails));
     escape(w);
     assert!(!app.get_editor_open() && app.get_usage_details().open);
@@ -3003,14 +3211,15 @@ fn data_and_backup_preserves_detail_and_analysis_export_scope() {
     w.take_snapshot().unwrap();
     app.set_file_data(DataView {
         shared_scope: true,
-        details: "近 7 天 · 全部工具 · 全部模型".into(),
+        summary: Default::default(),
+        details: Default::default(),
         ..app.get_file_data()
     });
-    open_storage(&app, 680.);
+    open_data_settings(&app, 680.);
     capture_window(w, "export-analysis");
-    press(w, 580., 395.);
+    press(w, 234., 472.);
     assert_eq!(action.take(), Some(DataAction::ExportSummary));
-    press(w, 580., 439.);
+    press(w, 344., 472.);
     assert_eq!(action.take(), Some(DataAction::ExportDetails));
     escape(w);
     assert!(app.get_data().analysis.open);
@@ -3029,10 +3238,10 @@ fn settings_clear_only_the_selected_source_and_keep_palette() {
     let result = Rc::new(Cell::new(None));
     let out = result.clone();
     app.on_save_settings(move |paths, theme, review, _| out.set(Some((paths, theme, review))));
-    app.set_settings_page(SettingsPage::Sources);
+    app.set_settings_page(SettingsPage::Data);
     app.invoke_open_editor(EditorKind::Settings);
     capture_window(w, "settings-paths");
-    press(w, 880., 166.);
+    press(w, 880., 130.);
     press(w, 99., 83.);
     w.take_snapshot().unwrap();
     press(w, 550., 199.);
@@ -3045,10 +3254,13 @@ fn settings_clear_only_the_selected_source_and_keep_palette() {
     assert!(saved.claude.is_empty());
     assert_eq!(saved.codex, paths.codex);
     assert!(!app.get_editor_open());
-    app.set_settings_page(SettingsPage::Sources);
+    app.set_settings_page(SettingsPage::Data);
     app.invoke_open_editor(EditorKind::Settings);
     w.take_snapshot().unwrap();
-    press(w, 280., 388.);
+    press(w, 839., 92.);
+    assert!(!app.get_settings_dirty(), "the heading has no bulk reset");
+    press(w, 880., 130.);
+    press(w, 880., 171.);
     press(w, 876., 36.);
     assert!(app.get_saving_settings() && app.get_editor_open());
     app.invoke_finish_settings_save(true);
@@ -3122,6 +3334,52 @@ fn all_and_custom_dates_remain_reachable_by_keyboard_and_in_narrow_windows() {
 }
 
 #[test]
+fn main_date_presets_apply_immediately_without_changing_export_dates() {
+    let app = app(1000, 600);
+    let w = app.window();
+    let picked = Rc::new(Cell::new(None));
+    let out = picked.clone();
+    app.on_select_range(move |index| out.set(Some(Range::PRESETS[index as usize])));
+    app.on_select_export_range(|_| panic!("A main date choice must not affect exports"));
+    app.on_apply_date_range(|_, _| panic!("Presets must not apply the typed dates"));
+    app.set_file_data(DataView {
+        period: "2025-12-30  —  2026-01-02".into(),
+        ..Default::default()
+    });
+    app.set_start_date("2026-12-15".into());
+    app.set_end_date("2026-12-21".into());
+    for (scale_factor, width, height, english) in [
+        (1., 1000, 600, false),
+        (1.5, 1020, 780, false),
+        (2., 1360, 1040, true),
+    ] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        w.set_size(PhysicalSize::new(width, height));
+        app.global::<Appearance>().set_english(english);
+        let center = (
+            width as f32 / scale_factor / 2.,
+            height as f32 / scale_factor / 2.,
+        );
+        for (offset, range) in [
+            (-125., Range::Today),
+            (-20., Range::Week),
+            (86., Range::Month),
+            (187., Range::All),
+        ] {
+            app.invoke_open_editor(EditorKind::Dates);
+            w.take_snapshot().unwrap();
+            if range == Range::Today {
+                capture_window(w, &format!("custom-presets-{width}"));
+            }
+            press(w, center.0 + offset, center.1 - 37.);
+            assert!(!app.get_editor_open());
+            assert_eq!(picked.take(), Some(range));
+            assert_eq!(app.get_file_data().period, "2025-12-30  —  2026-01-02");
+        }
+    }
+}
+
+#[test]
 fn dates_can_be_chosen_and_edited_without_stale_errors() {
     let app = app(950, 610);
     let w = app.window();
@@ -3130,17 +3388,17 @@ fn dates_can_be_chosen_and_edited_without_stale_errors() {
     app.set_end_date("2026-12-21".into());
     app.invoke_open_editor(EditorKind::Dates);
     capture_window(w, "dates");
-    press(w, 440., 297.);
+    press(w, 440., 334.);
     capture_window(w, "calendar");
     assert!(app.get_editor_calendar().title.contains("12"));
-    press(w, 330., 341.);
+    press(w, 330., 357.);
     capture_window(w, "dates-chosen");
-    press(w, 658., 364.);
+    press(w, 658., 374.);
     assert!(!app.get_date_error().is_empty());
     assert!(app.get_editor_open());
-    press(w, 440., 297.);
+    press(w, 440., 334.);
     w.take_snapshot().unwrap();
-    press(w, 333., 326.);
+    press(w, 333., 342.);
     w.take_snapshot().unwrap();
     assert!(app.get_date_error().is_empty());
     escape(w);
@@ -3226,7 +3484,6 @@ fn sync_icons_keep_their_anchor_across_hover_status_and_elapsed_time() {
             "",
         ] {
             data.busy = !text.is_empty();
-            data.settings_failed = text.is_empty();
             ui.set_data(data.clone());
             ui.set_sync_feedback(SyncFeedback {
                 button: text.into(),
@@ -3234,7 +3491,6 @@ fn sync_icons_keep_their_anchor_across_hover_status_and_elapsed_time() {
             });
             assert_eq!(position(), anchor, "{text} at {width}");
         }
-        capture_window(main, &format!("settings-warning-{width}"));
     }
 }
 
@@ -3336,6 +3592,17 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
             .to_vec(),
         ),
         tool_warning: list(vec![false; 5]),
+        tool_success: list(
+            [
+                "2026-12-21 14:32:07",
+                "2026-12-21 14:32:07",
+                "2026-12-21 14:32:07",
+                "",
+                "",
+            ]
+            .map(Into::into)
+            .to_vec(),
+        ),
         scope: "主窗口日期 · 2026-12-15 — 2026-12-21".into(),
         status: "检查完成".into(),
         counts: "检查 267 个文件（85 个压缩）".into(),
@@ -3378,7 +3645,7 @@ fn sync_tool_switch_and_copy_use_the_displayed_source() {
     press(w, 715., 549.);
     w.take_snapshot().unwrap();
     assert!(app.get_editor_open());
-    assert_eq!(app.get_settings_page(), SettingsPage::Sources);
+    assert_eq!(app.get_settings_page(), SettingsPage::Data);
     escape(w);
     assert!(!app.get_editor_open() && app.get_sync_details_view().open);
     app.set_sync_details_view(SyncDetailsView {
@@ -3404,7 +3671,6 @@ fn composition_uses_the_overview_report_and_separate_denominators() {
     let w = app.window();
     let totals = Totals {
         records: 100_000,
-        priced_records: 100_000,
         input: Some(15_600_000),
         fresh_input: Some(13_500_000),
         cache_read: Some(2_000_000),
@@ -3431,17 +3697,10 @@ fn composition_uses_the_overview_report_and_separate_denominators() {
     };
     let mut main = Main::new();
     main.apply_report(Query::default(), Box::new(report), Default::default());
-    data.fees = fee_view(
-        &main,
-        &SyncStatus::Finished(Default::default()),
-        None,
-        false,
-    );
+    data.fees = fee_view(&main, &SyncStatus::Finished(Default::default()));
     assert_eq!(data.summary.cache_rate, "12.8%");
     assert_eq!(data.fees.parts.row_data(1).unwrap().share, "11.8%");
     assert_eq!(data.fees.reference, data.summary.spent);
-    assert_eq!(data.fees.coverage, "100.0%");
-    assert!(!data.fees.has_unpriced_details);
     app.set_data(data);
     open_composition(&app);
     capture_window(w, "composition-priced");
@@ -3472,7 +3731,7 @@ fn composition_uses_the_overview_report_and_separate_denominators() {
 }
 
 #[test]
-fn composition_preserves_the_route_to_settings_and_unpriced_details() {
+fn composition_preserves_the_route_to_settings_and_ranking() {
     let app = app(1000, 600);
     hook_analysis_navigation(&app);
     let w = app.window();
@@ -3492,72 +3751,17 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
         })
         .0,
         data_range: "数据覆盖 2026-12-15 — 2026-12-21".into(),
-        coverage: "89.3%".into(),
-        priced_note: "已计价 25 / 28 条".into(),
-        priced_fraction: 25. / 28.,
         recorded: "$2.40".into(),
         reference: "$10.40".into(),
-        cache_coverage: "有效 18 / 28 条".into(),
-        unpriced: "3".into(),
-        has_unpriced_details: true,
         review_enabled: true,
         review_amount: "$0.00 · 3 条".into(),
-        review_range: "2026-12-16 — 2026-12-20".into(),
-        gaps: list(vec![FeeGapRow {
-            title: "custom-model".into(),
-            reason: "OpenCode · 模型未收录单价 3 条".into(),
-            count: "3 条".into(),
-        }]),
         ..Default::default()
     };
     app.set_data(data);
-    let weak = app.as_weak();
-    app.on_show_usage(move |only| {
-        assert!(only);
-        weak.unwrap().set_usage_details(UsageDetailsView {
-            open: true,
-            unpriced_only: true,
-            ..Default::default()
-        });
-    });
-    let weak = app.as_weak();
-    app.on_close_usage(move || weak.unwrap().set_usage_details(Default::default()));
     open_composition(&app);
     capture_window(w, "composition");
     w.set_size(PhysicalSize::new(680, 520));
     capture_window(w, "composition-narrow");
-    let normal = w.take_snapshot().unwrap();
-    w.dispatch_event(WindowEvent::PointerMoved {
-        position: slint::LogicalPosition::new(238., 135.),
-    });
-    capture_window(w, "composition-coverage");
-    let hovered = w.take_snapshot().unwrap();
-    let note = 680 * 148..680 * 173;
-    assert_ne!(
-        &normal.as_slice()[note.clone()],
-        &hovered.as_slice()[note.clone()]
-    );
-    w.dispatch_event(WindowEvent::PointerMoved {
-        position: slint::LogicalPosition::new(320., 330.),
-    });
-    assert_eq!(
-        &normal.as_slice()[note.clone()],
-        &w.take_snapshot().unwrap().as_slice()[note.clone()]
-    );
-    let focused = (0..25).any(|_| {
-        settings_key(w, Key::Tab);
-        let frame = w.take_snapshot().unwrap();
-        // The note changes to coverage when the cost card gains keyboard focus.
-        frame.as_slice()[note.clone()]
-            .as_chunks::<680>()
-            .0
-            .iter()
-            .zip(hovered.as_slice()[note.clone()].as_chunks::<680>().0)
-            .all(|(row, expected)| row[191..321] == expected[191..321])
-    });
-    assert!(focused, "coverage should be reachable by keyboard");
-    capture_window(w, "composition-focus");
-    settings_key(w, Key::Tab);
     app.global::<Appearance>().set_dark(true);
     w.set_size(PhysicalSize::new(1000, 600));
     capture_window(w, "composition-dark");
@@ -3566,29 +3770,9 @@ fn composition_preserves_the_route_to_settings_and_unpriced_details() {
     press(w, 917., 205.);
     w.take_snapshot().unwrap();
     assert!(app.get_editor_open());
-    assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+    assert_eq!(app.get_settings_page(), SettingsPage::Data);
     escape(w);
     assert!(!app.get_editor_open() && app.get_composition_open());
-    let mut data = app.get_data();
-    data.pending = true;
-    app.set_data(data.clone());
-    w.take_snapshot().unwrap();
-    press(w, 901., 572.);
-    assert!(!app.get_usage_details().open);
-    data.pending = false;
-    app.set_data(data);
-    w.take_snapshot().unwrap();
-    press(w, 901., 572.);
-    capture_window(w, "composition-details");
-    assert!(app.get_usage_details().open && app.get_usage_details().unpriced_only);
-    escape(w);
-    w.take_snapshot().unwrap();
-    assert!(!app.get_usage_details().open && app.get_composition_open());
-    press(w, 901., 572.);
-    w.take_snapshot().unwrap();
-    press(w, 60., 104.);
-    assert!(!app.get_usage_details().open && app.get_composition_open());
-    w.take_snapshot().unwrap();
     press(w, 51., 68.);
     w.take_snapshot().unwrap();
     press(w, 108., 205.);
@@ -3609,12 +3793,15 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     let app = app(680, 520);
     let w = app.window();
     app.global::<Appearance>().set_dark(true);
-    app.invoke_settings(SettingsPage::Storage);
+    app.invoke_settings(SettingsPage::Data);
     app.set_file_data(DataView {
         size: "42.91 MiB".into(),
         pending: true,
-        summary: "近 30 天 · 全部工具 · 全部模型".into(),
-        details: "2026-12-17  —  2026-12-21 · Codex CLI · gpt-5.4 · 只看未计价".into(),
+        period: "近 30 天".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        summary: "全部".into(),
+        details: "Codex CLI · gpt-5.4".into(),
         ..Default::default()
     });
     capture_window(w, "data-narrow");
@@ -3622,15 +3809,13 @@ fn narrow_dialogs_keep_their_contents_and_close_only_the_top_layer() {
     assert!(!app.get_editor_open());
     app.invoke_settings(SettingsPage::General);
     capture_window(w, "settings-narrow");
-    press(w, 91., 214.);
-    capture_window(w, "settings-storage-narrow");
-    assert!(app.get_storage_open());
-    press(w, 91., 170.);
-    capture_window(w, "settings-pricing-narrow");
-    assert_eq!(app.get_settings_page(), SettingsPage::Pricing);
+    press(w, 91., 127.);
+    capture_window(w, "settings-data-narrow");
+    assert!(app.get_data_settings_open());
+    assert_eq!(app.get_settings_page(), SettingsPage::Data);
     press(w, 90., 83.);
     w.take_snapshot().unwrap();
-    press(w, 592., 330.);
+    press(w, 592., 295.);
     capture_window(w, "about-narrow");
     assert!(app.invoke_dismiss_dialog());
     assert!(!app.get_editor_open());
@@ -3646,7 +3831,7 @@ fn workspace_directory_filter_keeps_the_inference_checkbox_without_agent_actions
         directory: true,
         can_infer: true,
         include_inferred: true,
-        scope: "近 7 天 · Gemini CLI · 全部模型".into(),
+        scope: "近 7 天 · Gemini CLI".into(),
         ..Default::default()
     };
     let action = Rc::new(Cell::new(0));
@@ -3719,17 +3904,16 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
         can_infer: true,
         include_inferred: true,
         include_agents: true,
-        scope: "近 7 天 · 全部工具 · 全部模型".into(),
+        scope: "近 7 天".into(),
         summary: UsageSummary {
             total: "124.8万".into(),
             spent: "$12.80".into(),
             records: "28".into(),
-            price_note: "按 API 参考价估算".into(),
             cache_rate: "60.0%".into(),
             cache_records: "28".into(),
             ..Default::default()
         },
-        group_note: "4 个目录分组".into(),
+        group_note: "4 个目录".into(),
         share: "90.0%".into(),
         share_note: "112.3万 / 124.8万".into(),
         coverage: "直接确认 92.3万  ·  按会话推断 12.0万  ·  按轮次推断 8.0万 Token".into(),
@@ -3767,7 +3951,8 @@ fn directory_sort_evidence_and_back_use_distinct_actions() {
                 evidence: evidence.into(),
                 inferred: evidence.starts_with("推断"),
                 enabled: true,
-                description: format!("{tool}  ·  7 条  ·  首次 2026-12-15 11:35").into(),
+                description: format!("{tool}  ·  7 条").into(),
+                first_seen: t::first_seen("2026-12-15 11:35").into(),
                 last_date: "2026-12-21".into(),
                 last_time: "14:30:00".into(),
                 ..Default::default()
@@ -3924,7 +4109,6 @@ fn tray_today_keeps_the_cache_summary_when_switching_trends() {
     ];
     let counts = |n: u64| Totals {
         records: 5 * n,
-        priced_records: 5 * n,
         estimated_usd: Some(84 * UNITS_PER_USD / 100 * u128::from(n)),
         fresh_input: Some(14_400 * n),
         cache_write: Some(1_700 * n),
@@ -3965,7 +4149,7 @@ fn tray_today_keeps_the_cache_summary_when_switching_trends() {
     };
     for (metric, name, tooltip) in [
         (Metric::Tokens, "tray-today", "3.9亿 Token"),
-        (Metric::Records, "tray-records", "1,160 条记录"),
+        (Metric::Records, "tray-records", "1,160 条"),
         (Metric::Cost, "tray-cost", "$194.88"),
     ] {
         quick.metric = metric;
@@ -4126,4 +4310,515 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     check(44., 329., 8);
     check(211., 329., 9);
     check(233., 16., 10);
+}
+
+#[test]
+fn comparison_explains_disjoint_and_reweighted_groups_in_both_languages() {
+    use crate::domain::{
+        Breakdown, CacheSample, ComparisonPeriod, ComparisonStatus, PeriodComparison, Report,
+    };
+    use crate::ui::comparison::report_view;
+    let app = app(1000, 600);
+    let w = app.window();
+    let period = |day, groups: &[(&str, u128, u128)]| {
+        let start = NaiveDate::from_ymd_opt(2026, 12, day)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let mut p = ComparisonPeriod {
+            start,
+            end: start + chrono::Days::new(1),
+            ..Default::default()
+        };
+        for &(name, read, input) in groups {
+            let total = input as u64;
+            let totals = Totals {
+                records: 1,
+                total: Some(total),
+                estimated_usd: Some(0),
+                cache_sample: CacheSample {
+                    records: 1,
+                    input,
+                    read,
+                },
+                ..Default::default()
+            };
+            p.totals.records += 1;
+            *p.totals.total.get_or_insert(0) += total;
+            p.totals.estimated_usd = Some(0);
+            p.totals.cache_sample.input += input;
+            p.totals.cache_sample.read += read;
+            p.totals.cache_sample.records += 1;
+            p.models.push(Breakdown {
+                name: name.into(),
+                totals,
+            });
+        }
+        p.sources = p.models.clone();
+        p
+    };
+    let mut main = Main::new();
+    for (english, tag) in [(false, "zh"), (true, "en")] {
+        app.global::<Appearance>().set_english(english);
+        if english {
+            Language::English
+        } else {
+            Language::SimplifiedChinese
+        }
+        .activate();
+        for (kind, previous, current) in [
+            (
+                "disjoint",
+                period(21, &[("A", 80, 100)]),
+                period(22, &[("B", 20, 100)]),
+            ),
+            (
+                "weighted",
+                period(21, &[("A", 810, 900), ("B", 30, 100)]),
+                period(22, &[("A", 90, 100), ("B", 270, 900)]),
+            ),
+            (
+                "offset",
+                period(21, &[("A", 80, 100), ("B", 20, 100)]),
+                period(22, &[("A", 20, 100), ("B", 80, 100)]),
+            ),
+        ] {
+            let mut data = app.get_data();
+            data.metric = Metric::Cache;
+            data.by_model = true;
+            data.sources = list(vec![t::all_tools().into()]);
+            data.models = list(vec![t::all_models().into()]);
+            data.range_caption = "2026-12-22".into();
+            data.summary = usage_summary(Some(&current.totals));
+            main.apply_report(
+                Query::default(),
+                Box::new(Report {
+                    totals: current.totals.clone(),
+                    comparison: Some(Box::new(PeriodComparison {
+                        current,
+                        previous,
+                        status: ComparisonStatus::Ready,
+                    })),
+                    ..Default::default()
+                }),
+                Default::default(),
+            );
+            data.comparison =
+                report_view(&main, &SyncStatus::Finished(Default::default()), |_| None);
+            app.set_data(data);
+            w.set_size(PhysicalSize::new(1000, 600));
+            capture_window(w, &format!("rate-{tag}-{kind}-overview"));
+            press(w, 130., 580.);
+            assert!(app.get_comparison_open());
+            w.dispatch_event(WindowEvent::PointerExited);
+            capture_window(w, &format!("rate-{tag}-{kind}"));
+            w.set_size(PhysicalSize::new(680, 520));
+            capture_window(w, &format!("rate-{tag}-{kind}-small"));
+            if kind == "weighted" {
+                press(w, 405., 68.);
+                capture_window(w, &format!("rate-{tag}-inputs"));
+                escape(w);
+                w.take_snapshot().unwrap();
+            }
+            escape(w);
+            assert!(!app.get_comparison_open());
+        }
+    }
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
+fn session_charge_keeps_the_original_row_after_scrolling_and_escape() {
+    let app = app(1000, 600);
+    let w = app.window();
+    let mut data = app.get_data();
+    data.analysis = AnalysisView {
+        open: true,
+        events: true,
+        can_back: true,
+        parent_title: "合成会话".into(),
+        scope: "2026-12-21".into(),
+        summary: usage_summary(Some(&Totals {
+            total: Some(14_400),
+            records: 12,
+            estimated_usd: Some(36_000_000_000),
+            cache_sample: crate::domain::CacheSample {
+                records: 12,
+                input: 14_400,
+                read: 0,
+            },
+            ..Default::default()
+        })),
+        rows: list(
+            (0..12)
+                .map(|i| AnalysisLine {
+                    title: format!("gpt-5.4 · {i}").into(),
+                    description: format!("Codex CLI · 2026-12-21 14:{i:02}:30").into(),
+                    tokens: "1,200".into(),
+                    cost: "$0.003".into(),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    app.set_data(data);
+    let weak = app.as_weak();
+    let selected = Rc::new(Cell::new(None));
+    let index = selected.clone();
+    app.on_analysis_action(move |code| {
+        assert!(code >= 10);
+        index.set(Some(code - 10));
+        weak.unwrap().invoke_show_record_fee(
+            code - 10,
+            RecordFeeView {
+                model: "gpt-5.4".into(),
+                context: format!("Codex CLI · 2026-12-21 14:{:02}:30", code - 10).into(),
+                session: "合成会话 · 回归核对长名称、日期、计数和各分项费用 "
+                    .repeat(5)
+                    .into(),
+                note: t::api_estimate().into(),
+                total: "$0.003".into(),
+                counts: RecordCounts {
+                    input: "1,200".into(),
+                    output: "0".into(),
+                    cache_write: "0".into(),
+                    cache_read: "0".into(),
+                },
+                parts: list(
+                    [
+                        (t::fresh_input(), "1,200", "$2.5", "$0.003"),
+                        (t::output(), "0", "$15", "$0.00"),
+                        (t::cache_read(), "0", "$0.25", "$0.00"),
+                        (t::regular_write(), "0", "—", "$0.00"),
+                    ]
+                    .map(|(label, count, rate, subtotal)| RecordFeePart {
+                        label: label.into(),
+                        count: count.into(),
+                        rate: rate.into(),
+                        subtotal: subtotal.into(),
+                    })
+                    .to_vec(),
+                ),
+            },
+        );
+    });
+    for (width, height, y) in [(1000, 600, 495.), (680, 520, 415.)] {
+        w.set_size(PhysicalSize::new(width, height));
+        w.take_snapshot().unwrap();
+        press(w, 200., y);
+        let first = selected.take().unwrap();
+        assert_eq!(app.get_inline_row(), first);
+        capture_window(w, &format!("session-fee-{width}"));
+        settings_key(w, Key::DownArrow);
+        capture_window(w, &format!("session-fee-scroll-{width}"));
+        escape(w);
+        w.take_snapshot().unwrap();
+        assert!(!app.get_record_fee_open());
+        settings_key(w, Key::Return);
+        assert_eq!(selected.take(), Some(first));
+        escape(w);
+        w.take_snapshot().unwrap();
+        press(w, 200., y);
+        assert_eq!(selected.take(), Some(first));
+        escape(w);
+        w.take_snapshot().unwrap();
+    }
+}
+
+#[test]
+fn source_issues_keep_repair_in_context_with_the_last_result() {
+    let app = app(680, 520);
+    let w = app.window();
+    app.set_sync_tools(list(Source::ALL.iter().map(|s| s.label().into()).collect()));
+    for (language, tag) in [
+        (Language::English, "en"),
+        (Language::SimplifiedChinese, "zh"),
+    ] {
+        language.activate();
+        app.global::<Appearance>()
+            .set_english(language == Language::English);
+        let mut data = app.get_data();
+        data.activity = t::checked_time("14:32").into();
+        data.status = t::sync_stale().into();
+        app.set_data(data);
+        app.set_sync_details_view(SyncDetailsView {
+            open: true,
+            tool_index: 1,
+            tool_status: list(
+                [
+                    t::checked(),
+                    t::logs_error(),
+                    t::conflicts(),
+                    t::no_logs(),
+                    t::unavailable_path(),
+                ]
+                .map(Into::into)
+                .to_vec(),
+            ),
+            tool_warning: list(vec![false, true, true, false, true]),
+            tool_success: list(
+                ["2026-12-21 14:32:07", "", "", "", ""]
+                    .map(Into::into)
+                    .to_vec(),
+            ),
+            status: t::logs_error().into(),
+            recovery: t::fix_source_read().into(),
+            warning: true,
+            scope: t::scope_dates("2026-12-15 — 2026-12-21").into(),
+            checked: "2026-12-21 14:32:07".into(),
+            last_success: "2026-12-20 10:24:19".into(),
+            counts: format!("{} · {}", t::files_checked(7), t::read_errors(2)).into(),
+            coverage: "2026-10-01 — 2026-12-20".into(),
+            paths: "D:/合成 数据/Codex".into(),
+            ..Default::default()
+        });
+        w.take_snapshot().unwrap();
+        capture_window(w, &format!("sync-repair-{tag}"));
+        app.set_sync_details_view(SyncDetailsView::default());
+        w.take_snapshot().unwrap();
+    }
+}
+
+#[test]
+fn exact_zero_explanations_and_the_one_failed_quote_are_visible_without_a_second_action() {
+    use crate::domain::{PriceBasis, Tokens, UsageCursor, UsageDetail, UsagePrice, UsageSession};
+    use crate::pricing::model_rates;
+    use crate::ui::usage_details::{record_fee, summary_view};
+    let app = app(1000, 600);
+    let w = app.window();
+    for (language, tag) in [
+        (Language::SimplifiedChinese, "zh"),
+        (Language::English, "en"),
+    ] {
+        language.activate();
+        app.global::<Appearance>()
+            .set_english(language == Language::English);
+        let mut page = details();
+        page.has_period = false;
+        page.can_next = false;
+        page.page = t::page_number(1).into();
+        page.summary_covers_page = true;
+        let mut all = Totals::default();
+        let mut fees = Vec::new();
+        let mut rows = Vec::new();
+        for (index, (basis, model, source, amount, expected)) in [
+            (
+                PriceBasis::Recorded,
+                "free-channel",
+                "opencode",
+                0,
+                t::zero_logged(),
+            ),
+            (
+                PriceBasis::Reference,
+                "gpt-5.4",
+                "codex",
+                0,
+                t::zero_quoted(),
+            ),
+            (
+                PriceBasis::ReviewZero,
+                "codex-auto-review",
+                "codex",
+                0,
+                t::zero_policy(),
+            ),
+            (
+                PriceBasis::Reference,
+                "custom-model",
+                "opencode",
+                0,
+                t::zero_failed(),
+            ),
+            (
+                PriceBasis::Recorded,
+                "custom-model",
+                "opencode",
+                1,
+                t::logged_cost(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = if index == 1 { 0 } else { 1000 };
+            let tokens = Tokens {
+                input: Some(n),
+                cache_read: Some(n / 2),
+                cache_write: Some(0),
+                output: Some(0),
+                total: Some(n),
+                ..Default::default()
+            };
+            let totals = Totals {
+                records: 1,
+                input: tokens.input,
+                fresh_input: Some(n / 2),
+                output: tokens.output,
+                cache_read: tokens.cache_read,
+                cache_write: tokens.cache_write,
+                total: tokens.total,
+                estimated_usd: Some(amount),
+                unestimated_records: u64::from(index == 3),
+                ..Default::default()
+            };
+            all.records += 1;
+            all.unestimated_records += totals.unestimated_records;
+            *all.total.get_or_insert(0) += n;
+            *all.estimated_usd.get_or_insert(0) += amount;
+            if n > 0 {
+                all.cache_sample.records += 1;
+                all.cache_sample.input += u128::from(n);
+                all.cache_sample.read += u128::from(n / 2);
+            }
+            let date = NaiveDate::from_ymd_opt(2026, 12, 21)
+                .unwrap()
+                .and_hms_opt(14, 52 - index as u32, 38)
+                .unwrap();
+            let record = UsageDetail {
+                model: model.into(),
+                tokens,
+                totals,
+                cursor: UsageCursor {
+                    source: source.into(),
+                    event_key: index.to_string(),
+                    timestamp: date
+                        .and_local_timezone(chrono::Local)
+                        .single()
+                        .unwrap()
+                        .timestamp(),
+                    version: Default::default(),
+                    value: None,
+                },
+                price: UsagePrice {
+                    basis,
+                    amount,
+                    rates: model_rates(model),
+                },
+                session: Some(UsageSession {
+                    fingerprint: "test-abc123".into(),
+                    title: Some(
+                        if tag == "zh" {
+                            "合成项目 · 用量核对"
+                        } else {
+                            "Synthetic project · Usage review"
+                        }
+                        .into(),
+                    ),
+                }),
+            };
+            let fee = record_fee(&record, |_| None);
+            assert!(fee.note.contains(expected));
+            assert_eq!(
+                fee.total,
+                if index == 4 {
+                    "$0.000000000001"
+                } else {
+                    "$0.00"
+                }
+            );
+            rows.push(UsageDetailView {
+                date: "2026-12-21".into(),
+                time: date.format("%H:%M:%S").to_string().into(),
+                tool: crate::domain::app_label(source).into(),
+                session: fee.session.clone(),
+                model: model.into(),
+                counts: fee.counts.clone(),
+                total: format_count(Some(n)).into(),
+                cost: if amount == 0 { "$0.0000" } else { "<$0.0001" }.into(),
+                cost_source: if basis == PriceBasis::Recorded {
+                    t::logged_cost()
+                } else {
+                    t::estimate()
+                }
+                .into(),
+            });
+            fees.push(fee);
+        }
+        page.summary = summary_view(&all);
+        assert_eq!(page.summary.unestimated, t::unestimated_count("1"));
+        page.rows = list(rows);
+        let mut data = app.get_data();
+        data.sources = list(vec![t::all_tools().into()]);
+        data.models = list(vec![t::all_models().into()]);
+        data.activity = t::checked_time("14:32").into();
+        data.summary = usage_summary(Some(&all));
+        assert_eq!(data.summary.unestimated, "1");
+        app.set_data(data);
+        app.set_usage_details(page);
+        let weak = app.as_weak();
+        app.on_open_record_fee(move |index| {
+            weak.unwrap()
+                .invoke_show_record_fee(index, fees[index as usize].clone())
+        });
+        w.set_size(PhysicalSize::new(1000, 600));
+        w.take_snapshot().unwrap();
+        for (i, kind) in ["logged", "quoted", "policy", "failed", "tiny"]
+            .iter()
+            .enumerate()
+        {
+            press(w, 230., 202. + i as f32 * 42.);
+            w.take_snapshot().unwrap();
+            assert_eq!(app.get_inline_row(), i as i32);
+            capture_window(w, &format!("zero-{tag}-{kind}"));
+            if i == 3 {
+                w.set_size(PhysicalSize::new(680, 520));
+                capture_window(w, &format!("zero-{tag}-narrow"));
+                let appearance = app.global::<Appearance>();
+                appearance.set_system_palette(SystemPalette {
+                    canvas: Color::from_rgb_u8(0, 0, 0),
+                    ink: Color::from_rgb_u8(255, 255, 255),
+                    selection: Color::from_rgb_u8(255, 255, 0),
+                    selected_ink: Color::from_rgb_u8(0, 0, 0),
+                });
+                appearance.set_high_contrast(true);
+                capture_window(w, &format!("zero-{tag}-contrast"));
+                appearance.set_high_contrast(false);
+                w.set_size(PhysicalSize::new(1000, 600));
+            }
+            escape(w);
+            w.take_snapshot().unwrap();
+            assert!(!app.get_record_fee_open());
+        }
+    }
+    Language::SimplifiedChinese.activate();
+}
+
+#[test]
+fn existing_destination_is_readable_to_the_end_in_narrow_data_settings() {
+    let app = app(680, 520);
+    let w = app.window();
+    let path = format!("C:/{}target.csv", "合成 数据/".repeat(55));
+    let message = t::exists(&path);
+    app.set_file_data(DataView {
+        error: true,
+        message: message.clone().into(),
+        ..Default::default()
+    });
+    app.invoke_settings(SettingsPage::Data);
+    capture_window(w, "file-exists-long");
+    assert_eq!(app.get_file_data().message, message);
+    let initial = w.take_snapshot().unwrap();
+    let mut scrolled = false;
+    for _ in 0..12 {
+        settings_key(w, Key::Tab);
+        let before = w.take_snapshot().unwrap();
+        settings_key(w, Key::End);
+        let after = w.take_snapshot().unwrap();
+        if before.as_slice().as_chunks::<680>().0[200..420]
+            .iter()
+            .zip(&after.as_slice().as_chunks::<680>().0[200..420])
+            .any(|(a, b)| a[24..140] != b[24..140])
+        {
+            scrolled = true;
+            capture_window(w, "file-exists-end");
+            settings_key(w, Key::Home);
+            break;
+        }
+    }
+    assert!(scrolled);
+    assert_eq!(initial.width(), 680);
+    assert!(!app.get_settings_dirty());
 }

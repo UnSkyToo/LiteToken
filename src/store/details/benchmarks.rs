@@ -10,8 +10,7 @@ fn detail_latency() {
     let path = dir.path().join("明细 性能.sqlite3");
     let mut writer = Store::open(&path).unwrap();
     let start = Instant::now();
-    // Fewer than a full page of unpriced rows, all at the oldest end, so
-    // unpriced-only must exhaust the index. All remaining rows need estimates.
+    // Seven older zero-cost records exercise the sparse model index.
     writer
         .connection
         .execute(
@@ -46,20 +45,16 @@ fn detail_latency() {
                 start.elapsed().as_micros()
             );
         }
-        for (query, sort, unpriced_only) in [
-            (&all, UsageSort::Cost, false),
-            (&rare, UsageSort::Time, false),
-            (&rare, UsageSort::Tokens, false),
-            (&rare, UsageSort::Cost, false),
-            (&all, UsageSort::Cost, true),
-            (&all, UsageSort::Time, true),
-            (&all, UsageSort::Tokens, true),
+        for (query, sort) in [
+            (&all, UsageSort::Cost),
+            (&rare, UsageSort::Time),
+            (&rare, UsageSort::Tokens),
+            (&rare, UsageSort::Cost),
         ] {
             let reader = ReportReader::open(&path).unwrap();
             let options = UsageOptions {
                 local_hour: None,
                 sort,
-                unpriced_only,
             };
             let mut times = [0; 3];
             for sample in &mut times {
@@ -68,10 +63,10 @@ fn detail_latency() {
                     .usage_page(query, options, &UsagePosition::First, false)
                     .unwrap();
                 *sample = start.elapsed().as_micros();
-                if query.model.is_some() || unpriced_only {
+                if query.model.is_some() {
                     assert_eq!(page.rows.len(), 7);
                     assert!(!page.has_next);
-                    assert!(page.rows.iter().all(|r| r.price.amount.is_err()));
+                    assert!(page.rows.iter().all(|r| r.price.amount == 0));
                 } else {
                     assert_eq!(page.rows.len(), PAGE_SIZE);
                     assert!(page.has_next);
@@ -82,10 +77,10 @@ fn detail_latency() {
             let first = times[0];
             times.sort_unstable();
             eprintln!(
-                "records=500000 maintained={maintained} model={:?} sort={sort:?} unpriced_only={unpriced_only} cold(us)={first} median(us)={}",
+                "records=500000 maintained={maintained} model={:?} sort={sort:?} cold(us)={first} median(us)={}",
                 query.model, times[1]
             );
-            if maintained && query.model.is_none() && !unpriced_only {
+            if maintained && query.model.is_none() {
                 let first = reader
                     .usage_page(query, options, &UsagePosition::First, false)
                     .unwrap();

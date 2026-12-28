@@ -17,8 +17,7 @@ CREATE TABLE IF NOT EXISTS report_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     policy TEXT NOT NULL
 );
--- Individual price extrema, not sums. Big-endian u128 sorts exactly and
--- the empty BLOB (unpriced) sorts before a known zero in either policy.
+-- Individual price extrema encoded as big-endian u128 for exact sorting.
 CREATE TABLE IF NOT EXISTS report_price_ranges (
     hour INTEGER PRIMARY KEY,
     low BLOB NOT NULL, high BLOB NOT NULL,
@@ -68,11 +67,9 @@ BEGIN
 END;
 CREATE TABLE IF NOT EXISTS report_hourly (
     hour INTEGER NOT NULL, source TEXT NOT NULL, model TEXT NOT NULL,
-    basis INTEGER NOT NULL, records INTEGER NOT NULL, priced INTEGER NOT NULL,
+    basis INTEGER NOT NULL, records INTEGER NOT NULL,
     input_tokens INTEGER, fresh_input INTEGER, output_tokens INTEGER, total_tokens INTEGER,
     cache_read INTEGER, cache_write INTEGER, cost_units TEXT,
-    unknown_model INTEGER NOT NULL, missing_counts INTEGER NOT NULL,
-    invalid_counts INTEGER NOT NULL, missing_rate INTEGER NOT NULL,
     incomplete INTEGER NOT NULL,
     PRIMARY KEY (hour, source, model, basis)
 ) WITHOUT ROWID;
@@ -80,11 +77,9 @@ CREATE TABLE IF NOT EXISTS report_hourly (
 -- Same pricing and sample semantics, independent of owner cardinality.
 CREATE TABLE IF NOT EXISTS report_overview (
     hour INTEGER NOT NULL, source TEXT NOT NULL, model TEXT NOT NULL,
-    basis INTEGER NOT NULL, records INTEGER NOT NULL, priced INTEGER NOT NULL,
+    basis INTEGER NOT NULL, records INTEGER NOT NULL,
     input_tokens INTEGER, fresh_input INTEGER, output_tokens INTEGER, total_tokens INTEGER,
     cache_read INTEGER, cache_write INTEGER, cost_units TEXT,
-    unknown_model INTEGER NOT NULL, missing_counts INTEGER NOT NULL,
-    invalid_counts INTEGER NOT NULL, missing_rate INTEGER NOT NULL,
     incomplete INTEGER NOT NULL,
     PRIMARY KEY (hour, source, model, basis)
 ) WITHOUT ROWID;

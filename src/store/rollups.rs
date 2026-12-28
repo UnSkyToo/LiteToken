@@ -7,7 +7,7 @@ use rusqlite::{Connection, Row, TransactionBehavior, params};
 
 use super::read::{EVENT_COLUMNS, event_usage};
 use super::{Store, decode_count, encode_count};
-use crate::domain::{CacheSample, PriceBasis, Totals, UnpricedCounts};
+use crate::domain::{CacheSample, PriceBasis, Totals};
 use crate::pricing::PRICE_TABLE_DATE;
 use crate::reporting::merge_totals;
 
@@ -25,14 +25,16 @@ const REVIEW_LUNA: i64 = 3;
 // Partition rows with a known cache denominator from incomplete rows so a
 // missing read count never biases the ratio.
 const CACHE_SAMPLE: i64 = 4;
-// Two price bits, one sample bit, then the ownership partition. Partition
+// Isolate failed quotes from real zeroes without a new column or event flag.
+const UNESTIMATED: i64 = 8;
+// Two price bits, sample and failed-quote flags, then ownership. Partition
 // zero remains available for explicitly late links to unassigned events.
-pub(super) const PART_SHIFT: u32 = 3;
+pub(super) const PART_SHIFT: u32 = 4;
 
 // Keep the first release at policy 1. Rate changes invalidate summaries
 // independently through the price table date.
 fn policy() -> String {
-    format!("1:{PRICE_TABLE_DATE}")
+    format!("1:{PRICE_TABLE_DATE}:3")
 }
 
 pub(super) fn current(db: &Connection) -> rusqlite::Result<bool> {
@@ -99,29 +101,24 @@ impl Store {
     }
 }
 
-// Option ordering matches the detail cursor. A range containing both priced
-// and unpriced events has a missing lower bound and a known upper bound.
+// Only populated hours are written. Zero is a valid lower and upper bound.
 struct PriceRange {
-    low: Option<u128>,
-    high: Option<u128>,
+    low: u128,
+    high: u128,
 }
 
 impl PriceRange {
     fn empty() -> Self {
         Self {
-            low: Some(u128::MAX),
-            high: None,
+            low: u128::MAX,
+            high: 0,
         }
     }
 
-    fn add(&mut self, price: Option<u128>) {
+    fn add(&mut self, price: u128) {
         self.low = self.low.min(price);
         self.high = self.high.max(price);
     }
-}
-
-pub(super) fn cost_key(value: Option<u128>) -> Vec<u8> {
-    value.map_or_else(Vec::new, |amount| amount.to_be_bytes().to_vec())
 }
 
 struct Slice {
@@ -192,6 +189,11 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
             } else {
                 basis
             };
+            let basis = if usage.unestimated_records != 0 {
+                basis | UNESTIMATED
+            } else {
+                basis
+            };
             if let Some(slice) = slice.as_mut() {
                 let group = slice.totals.entry(basis).or_insert_with(|| {
                     groups += 1;
@@ -212,17 +214,17 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
             merge_totals(compact, usage);
             oversized |= compact.cache_sample.input > u128::from(u64::MAX);
         };
-        luna.add(totals.estimated_usd);
+        luna.add(price.amount);
         if !price.basis.is_review() {
-            free.add(totals.estimated_usd);
+            free.add(price.amount);
         }
         match price.basis {
             PriceBasis::Reference => add(REFERENCE, &totals),
             PriceBasis::Recorded => add(RECORDED, &totals),
             PriceBasis::ReviewLuna | PriceBasis::ReviewZero => {
                 add(REVIEW_LUNA, &totals);
-                let standard = event_usage(row, source, model, false)?.0;
-                free.add(standard.estimated_usd);
+                let (standard, _, free_price) = event_usage(row, source, model, false)?;
+                free.add(free_price.amount);
                 add(REVIEW_FREE, &standard);
             }
         }
@@ -245,8 +247,8 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
             if raw_overview {
                 // An unvisited tail could contain any price.
                 for range in [&mut free, &mut luna] {
-                    range.add(None);
-                    range.add(Some(u128::MAX));
+                    range.add(0);
+                    range.add(u128::MAX);
                 }
                 overview.clear();
                 overview.insert((String::new(), String::new(), RAW), Totals::default());
@@ -264,21 +266,20 @@ fn rebuild(db: &Connection, hour: i64) -> rusqlite::Result<()> {
         db.prepare_cached("INSERT OR REPLACE INTO report_price_ranges VALUES (?1,?2,?3,?4,?5)")?
             .execute(params![
                 hour,
-                cost_key(free.low),
-                cost_key(free.high),
-                cost_key(luna.low),
-                cost_key(luna.high)
+                free.low.to_be_bytes(),
+                free.high.to_be_bytes(),
+                luna.low.to_be_bytes(),
+                luna.high.to_be_bytes()
             ])?;
     }
     db.prepare_cached("DELETE FROM report_hourly WHERE hour=?1")?
         .execute([hour])?;
     db.prepare_cached("DELETE FROM report_overview WHERE hour=?1")?
         .execute([hour])?;
-    let mut insert = db
-        .prepare_cached("INSERT INTO report_hourly VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
-    let mut compact = db.prepare_cached(
-        "INSERT INTO report_overview VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-    )?;
+    let mut insert =
+        db.prepare_cached("INSERT INTO report_hourly VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
+    let mut compact =
+        db.prepare_cached("INSERT INTO report_overview VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
     for ((source, model, basis), t) in overview {
         insert_totals(&mut compact, hour, &source, &model, basis, &t)?;
     }
@@ -324,7 +325,6 @@ fn insert_totals(
         model,
         basis,
         t.records as i64,
-        t.priced_records as i64,
         encode_count(t.input),
         encode_count(t.fresh_input),
         encode_count(t.output),
@@ -332,10 +332,6 @@ fn insert_totals(
         encode_count(t.cache_read),
         encode_count(t.cache_write),
         t.estimated_usd.map(|v| v.to_string()),
-        t.unpriced.unknown_model as i64,
-        t.unpriced.missing_counts as i64,
-        t.unpriced.invalid_counts as i64,
-        t.unpriced.missing_rate as i64,
         t.incomplete
     ])?;
     Ok(())
@@ -354,9 +350,9 @@ pub(super) fn hour_usage(row: &Row<'_>, luna: bool) -> rusqlite::Result<Option<(
 
 fn totals(row: &Row<'_>, basis: i64) -> rusqlite::Result<Totals> {
     let records = row.get::<_, i64>(4)? as u64;
-    let cost = row.get_ref(12)?.as_str_or_null()?;
-    let input = decode_count(row.get(6)?);
-    let read = decode_count(row.get(10)?);
+    let cost = row.get_ref(11)?.as_str_or_null()?;
+    let input = decode_count(row.get(5)?);
+    let read = decode_count(row.get(9)?);
     let cache_sample = if row.get::<_, i64>(3)? & CACHE_SAMPLE != 0 {
         CacheSample {
             input: input.unwrap_or_default().into(),
@@ -369,31 +365,29 @@ fn totals(row: &Row<'_>, basis: i64) -> rusqlite::Result<Totals> {
     Ok(Totals {
         cache_sample,
         records,
-        priced_records: row.get::<_, i64>(5)? as u64,
         recorded_cost_records: if basis == RECORDED { records } else { 0 },
+        unestimated_records: if row.get::<_, i64>(3)? & UNESTIMATED != 0 {
+            records
+        } else {
+            0
+        },
         input,
-        fresh_input: decode_count(row.get(7)?),
-        output: decode_count(row.get(8)?),
-        total: decode_count(row.get(9)?),
+        fresh_input: decode_count(row.get(6)?),
+        output: decode_count(row.get(7)?),
+        total: decode_count(row.get(8)?),
         cache_read: read,
-        cache_write: decode_count(row.get(11)?),
+        cache_write: decode_count(row.get(10)?),
         estimated_usd: cost
             .map(|v| {
                 v.parse().map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
-                        12,
+                        11,
                         rusqlite::types::Type::Text,
                         Box::new(e),
                     )
                 })
             })
             .transpose()?,
-        unpriced: UnpricedCounts {
-            unknown_model: row.get::<_, i64>(13)? as u64,
-            missing_counts: row.get::<_, i64>(14)? as u64,
-            invalid_counts: row.get::<_, i64>(15)? as u64,
-            missing_rate: row.get::<_, i64>(16)? as u64,
-        },
-        incomplete: row.get(17)?,
+        incomplete: row.get(12)?,
     })
 }

@@ -67,6 +67,8 @@ struct LogPayload<'a> {
     kind: Option<String>,
     timestamp: Option<String>,
     model: Option<String>,
+    #[serde(borrow)]
+    model_provider: Option<&'a RawValue>,
     id: Option<String>,
     thread_id: Option<String>,
     session_id: Option<String>,

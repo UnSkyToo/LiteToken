@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 fn bounds(p: &ComparisonPeriod) -> String {
     let start = p.start.format("%Y-%m-%d %H:%M");
-    let end = p.end.format("%Y-%m-%d %H:%M");
+    let end = p.end.format("%Y-%m-%d %H:%M:%S");
     format!("{start}  –  {end}")
 }
 
@@ -34,15 +34,20 @@ fn period_caption(p: &ComparisonPeriod, years: bool) -> String {
     }
 }
 
-fn problem(status: ComparisonStatus) -> &'static str {
+fn problem(status: ComparisonStatus) -> String {
     match status {
         ComparisonStatus::NotApplicable => t::no_prior_range(),
         ComparisonStatus::AmbiguousTime => t::ambiguous_clock(),
         ComparisonStatus::MissingDays => t::missing_days(),
-        ComparisonStatus::NoPrevious => t::empty_prior(),
-        ComparisonStatus::NoCurrent => t::empty_current(),
+        ComparisonStatus::NoPrevious => {
+            return super::view::join_parts(t::previous(), t::no_records());
+        }
+        ComparisonStatus::NoCurrent => {
+            return super::view::join_parts(t::current(), t::no_records());
+        }
         ComparisonStatus::Ready => "",
     }
+    .to_owned()
 }
 
 enum SourceWarning {
@@ -70,7 +75,7 @@ fn source_warning(
             continue;
         }
         let reason = match recent(tool) {
-            None => t::never_checked().to_string(),
+            None => t::none_yet().to_string(),
             Some(row) if !row.found => t::sources_missing().to_string(),
             Some(row) if row.io_errors > 0 => t::read_errors(row.io_errors),
             Some(row) if row.conflicts > 0 => t::source_conflicts(row.conflicts),
@@ -116,6 +121,7 @@ pub(super) fn report_view(
     let Some(pair) = shown.data.comparison.as_deref() else {
         return ChangeView::default();
     };
+    let period_issue = problem(pair.status);
     let mut sync_issue = false;
     let mut sync_tool = -1;
     let mut partial = String::new();
@@ -123,9 +129,9 @@ pub(super) fn report_view(
     let issue = if main.surface.failed() {
         t::read_stale()
     } else if main.surface.pending() {
-        t::report_updating()
+        t::updating()
     } else if sync.busy() {
-        t::sync_before_compare()
+        t::syncing()
     } else if matches!(
         sync,
         SyncStatus::Failed | SyncStatus::ConfigError | SyncStatus::IncompatibleDatabase
@@ -134,7 +140,7 @@ pub(super) fn report_view(
         match sync {
             SyncStatus::ConfigError => t::settings_error(),
             SyncStatus::IncompatibleDatabase => t::incompatible(),
-            _ => t::sync_stale(),
+            _ => super::sync_status::failure_title(Some(&shown.data)),
         }
     } else {
         match source_warning(pair, recent) {
@@ -147,9 +153,9 @@ pub(super) fn report_view(
             Some(SourceWarning::Partial(index, message)) => {
                 sync_tool = index as i32;
                 partial = message;
-                problem(pair.status)
+                &period_issue
             }
-            None => problem(pair.status),
+            None => &period_issue,
         }
     };
     let unavailable = matches!(
@@ -166,19 +172,8 @@ pub(super) fn report_view(
     } else {
         bounds(&pair.previous)
     };
-    let scope = format!(
-        "{}  ·  {}",
-        shown
-            .query
-            .source
-            .as_deref()
-            .map_or(t::all_tools(), app_label),
-        shown
-            .query
-            .model
-            .as_deref()
-            .map_or(t::all_models(), model_name)
-    );
+    let scope =
+        super::view::filter_caption(shown.query.source.as_deref(), shown.query.model.as_deref());
     let periods = if unavailable {
         String::new()
     } else {
@@ -295,13 +290,29 @@ fn metric_view(
         baseline: value(old.filter(|_| b.records != 0)).into(),
         card_value: card_value(metric, if !show { metric.value(shown) } else { now }).into(),
         card_baseline: card_value(metric, old.filter(|_| show && b.records > 0)).into(),
-        unpriced: metric == Metric::Cost
-            && (a.priced_records < a.records
-                || b.priced_records < b.records
-                || shown.priced_records < shown.records),
         ..Default::default()
     };
+    if show && metric == Metric::Cost {
+        let missing = |period: &str, totals: &Totals| {
+            if totals.unestimated_records == 0 {
+                String::new()
+            } else {
+                label_value(period, super::usage_details::unestimated_note(totals))
+            }
+        };
+        result.coverage =
+            super::view::join_parts(&missing(t::previous(), b), &missing(t::current(), a)).into();
+    }
     if show && metric == Metric::Cache {
+        result.inputs = t::rate_inputs(
+            b.cache_sample.read,
+            b.cache_sample.input,
+            a.cache_sample.read,
+            a.cache_sample.input,
+        )
+        .into();
+        result.previous_input = b.cache_sample.input.to_string().into();
+        result.current_input = a.cache_sample.input.to_string().into();
         result.coverage = t::sample_coverage(
             a.cache_sample.records,
             a.records,
@@ -309,9 +320,6 @@ fn metric_view(
             b.records,
         )
         .into();
-    } else if show {
-        result.coverage =
-            t::priced_coverage(a.priced_records, a.records, b.priced_records, b.records).into();
     }
     let issue = if !problem.is_empty() {
         problem
@@ -321,14 +329,9 @@ fn metric_view(
     {
         t::past_cutoff()
     } else if metric == Metric::Tokens && (a.incomplete || b.incomplete) {
-        t::partial_tokens()
-    } else if metric == Metric::Cost
-        && (a.priced_records < a.records || b.priced_records < b.records)
-    {
-        result.pricing_issue = true;
-        t::partial_cost()
+        t::incomplete_counts()
     } else if metric == Metric::Cache && (now.is_none() || old.is_none()) {
-        t::missing_samples()
+        t::no_valid_samples()
     } else if now.is_none() || old.is_none() {
         // Missing values with no specific failure are the generic empty state.
         return result;
@@ -353,16 +356,13 @@ fn metric_view(
         result.summary = delta(metric, now, old).into();
         result.relative = result.summary.clone();
         result.net = result.summary.clone();
-        result.models = list(rate_changes(
-            &pair.current.models,
-            &pair.previous.models,
-            true,
-        ));
-        result.sources = list(rate_changes(
-            &pair.current.sources,
-            &pair.previous.sources,
-            false,
-        ));
+        let (models, model_note) = rate_changes(&pair.current.models, &pair.previous.models, true);
+        let (sources, source_note) =
+            rate_changes(&pair.current.sources, &pair.previous.sources, false);
+        result.models = list(models);
+        result.model_note = model_note.into();
+        result.sources = list(sources);
+        result.source_note = source_note.into();
         return result;
     }
     let models = contributors(
@@ -394,23 +394,38 @@ fn metric_view(
 
 // Rates are non-additive. Compare only groups sampled in both periods
 // and never add their percentage point changes into an "other" row.
-fn rate_changes(current: &[Breakdown], previous: &[Breakdown], models: bool) -> Vec<ChangeItem> {
+fn rate_changes(
+    current: &[Breakdown],
+    previous: &[Breakdown],
+    models: bool,
+) -> (Vec<ChangeItem>, &'static str) {
     let previous: BTreeMap<_, _> = previous
         .iter()
         .filter_map(|r| Some((r.name.as_str(), Metric::Cache.value(&r.totals)?)))
         .collect();
+    let mut comparable = false;
     let mut changes: Vec<_> = current
         .iter()
         .filter_map(|r| {
             let name = r.name.as_str();
             let a = Metric::Cache.value(&r.totals)?;
             let b = *previous.get(name)?;
+            comparable = true;
             (a != b).then_some((name, a, b))
         })
         .collect();
+    if changes.is_empty() {
+        let note = match (models, comparable) {
+            (true, false) => t::no_common_models(),
+            (false, false) => t::no_common_tools(),
+            (true, true) => t::models_steady(),
+            (false, true) => t::tools_steady(),
+        };
+        return (Vec::new(), note);
+    }
     changes.sort_unstable_by_key(|&(name, a, b)| (std::cmp::Reverse(a.abs_diff(b)), name));
     let peak = changes.first().map_or(1, |(_, a, b)| a.abs_diff(*b));
-    changes
+    let rows = changes
         .into_iter()
         .take(5)
         .map(|(name, a, b)| {
@@ -432,7 +447,8 @@ fn rate_changes(current: &[Breakdown], previous: &[Breakdown], models: bool) -> 
                 can_browse: true,
             }
         })
-        .collect()
+        .collect();
+    (rows, "")
 }
 
 fn contributors(
@@ -619,6 +635,105 @@ mod tests {
         }
     }
     #[test]
+    fn weighted_hit_rates_keep_comparability_separate_from_overall_change() {
+        use crate::domain::CacheSample;
+        use slint::Model;
+        fn period(groups: &[(&str, u128, u128)]) -> ComparisonPeriod {
+            let mut p = ComparisonPeriod::default();
+            for &(name, read, input) in groups {
+                let mut totals = Totals {
+                    records: 1,
+                    ..Default::default()
+                };
+                if input > 0 {
+                    totals.cache_sample = CacheSample {
+                        read,
+                        input,
+                        records: 1,
+                    };
+                    p.totals.cache_sample.input += input;
+                    p.totals.cache_sample.read += read;
+                    p.totals.cache_sample.records += 1;
+                }
+                p.totals.records += 1;
+                p.models.push(Breakdown {
+                    name: name.into(),
+                    totals,
+                });
+            }
+            p.sources = p.models.clone();
+            p
+        }
+        let compare = |previous, current| {
+            let pair = PeriodComparison {
+                status: ComparisonStatus::Ready,
+                previous,
+                current,
+            };
+            metric_view(&pair, Metric::Cache, "", &pair.current.totals)
+        };
+        for language in [
+            litetoken::i18n::Language::English,
+            litetoken::i18n::Language::SimplifiedChinese,
+        ] {
+            language.activate();
+            let absent = compare(period(&[("A", 80, 100)]), period(&[("B", 20, 100)]));
+            assert_eq!(absent.summary, t::rate_delta("−60.0"));
+            assert_eq!(absent.model_note, t::no_common_models());
+            assert_eq!(absent.source_note, t::no_common_tools());
+            let shifted = compare(
+                period(&[("A", 810, 900), ("B", 30, 100)]),
+                period(&[("A", 90, 100), ("B", 270, 900)]),
+            );
+            assert_eq!(shifted.baseline, "84.0%");
+            assert_eq!(shifted.value, "36.0%");
+            assert_eq!(shifted.net, t::rate_delta("−48.0"));
+            assert_eq!(shifted.inputs, t::rate_inputs(840, 1000, 360, 1000));
+            let flat = compare(period(&[("A", 60, 100)]), period(&[("A", 30, 50)]));
+            assert_eq!(flat.summary, t::unchanged());
+            for r in [shifted, flat] {
+                assert_eq!(r.model_note, t::models_steady());
+                assert_eq!(r.source_note, t::tools_steady());
+                assert_eq!(r.models.row_count() + r.sources.row_count(), 0);
+            }
+            let offset = compare(
+                period(&[("A", 80, 100), ("B", 20, 100)]),
+                period(&[("A", 20, 100), ("B", 80, 100)]),
+            );
+            assert_eq!(offset.net, t::unchanged());
+            assert!(offset.model_note.is_empty() && offset.source_note.is_empty());
+            for rows in [offset.models, offset.sources] {
+                assert_eq!(rows.row_count(), 2);
+                assert_eq!(rows.row_data(0).unwrap().change, t::rate_delta("−60.0"));
+                assert_eq!(rows.row_data(1).unwrap().change, t::rate_delta("+60.0"));
+            }
+            let mut one = period(&[("B", 20, 100), ("A", 0, 0)]);
+            one.sources[0].name = "A".into();
+            let mixed = compare(period(&[("A", 80, 100)]), one);
+            assert_eq!(mixed.model_note, t::no_common_models());
+            assert_eq!(mixed.sources.row_count(), 1);
+            assert_eq!(
+                compare(period(&[("A", 0, 0)]), period(&[("A", 60, 100)])).reason,
+                t::no_valid_samples()
+            );
+            let states = [
+                ComparisonStatus::NoPrevious,
+                ComparisonStatus::NoCurrent,
+                ComparisonStatus::NotApplicable,
+            ]
+            .map(problem);
+            assert_eq!(
+                states
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                3
+            );
+        }
+        litetoken::i18n::Language::SimplifiedChinese.activate();
+    }
+
+    #[test]
     fn rates_use_paired_totals_and_percentage_points_without_adding_subgroups() {
         use crate::domain::CacheSample;
         use slint::Model;
@@ -662,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_is_distinct_from_missing_and_unpriced_values_hide_only_cost_delta() {
+    fn zero_cost_comparisons_respect_sync_and_source_status() {
         assert_eq!(delta(Metric::Tokens, 0, 0), "持平");
         assert_eq!(delta(Metric::Tokens, 8, 0), "新增 8");
         assert!(delta(Metric::Tokens, 1_000_000, 800_000).contains("+25.0%"));
@@ -670,7 +785,6 @@ mod tests {
             total: Some(90),
             estimated_usd: Some(100),
             records: 3,
-            priced_records: 2,
             ..Totals::default()
         };
         let row = Breakdown {
@@ -694,10 +808,11 @@ mod tests {
                 .as_str(),
             "持平"
         );
-        let partial = metric_view(&pair, Metric::Cost, "", &total);
-        assert!(partial.pricing_issue && partial.reason.contains("未计价"));
+        let cost = metric_view(&pair, Metric::Cost, "", &total);
+        assert!(cost.coverage.is_empty() && cost.reason.is_empty());
+        assert_eq!(cost.summary, "持平");
         let busy = metric_view(&pair, Metric::Cost, "正在同步，完成后再比较", &total);
-        assert!(busy.unpriced && !busy.pricing_issue);
+        assert_eq!(busy.reason, "正在同步，完成后再比较");
         assert!(
             !metric_view(&pair, Metric::Tokens, "来源有异常", &total)
                 .reason
@@ -705,7 +820,7 @@ mod tests {
         );
     }
     #[test]
-    fn record_changes_include_unpriced_and_incomplete_rows() {
+    fn record_changes_include_incomplete_rows() {
         use slint::Model;
 
         let period = |records| {
@@ -740,7 +855,6 @@ mod tests {
     fn zero_cost_future_event_still_prevents_drill_into_a_different_period() {
         let totals = Totals {
             records: 1,
-            priced_records: 1,
             estimated_usd: Some(0),
             ..Totals::default()
         };
@@ -755,7 +869,6 @@ mod tests {
         };
         let shown = Totals {
             records: 2,
-            priced_records: 2,
             ..totals
         };
         assert!(

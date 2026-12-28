@@ -2,9 +2,9 @@ import { Strings } from "strings.slint";
 import { AboutSlint, LineEdit } from "std-widgets.slint";
 import { DisplayText, Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
-import { BackGlyph, CalculatorGlyph, DatabaseGlyph, FolderGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
+import { BackGlyph, DatabaseGlyph, FolderGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
 import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
-import { DataAction, DataView, StorageSettings } from "slint_data.slint";
+import { DataAction, DataView, DataFiles, FileStatus } from "slint_data.slint";
 
 export struct SourceInputs {
     claude: string,
@@ -16,28 +16,27 @@ export struct SourceInputs {
 
 component PathField inherits HorizontalLayout {
     in property <string> caption;
-    in property <string> kind: Strings.log-folder;
     in-out property <string> value <=> input.text;
     callback submit();
-    spacing: 8px; height: 34px;
+    spacing: 8px;
     Label { text: root.caption; width: 108px; font-size: 13px; font-weight: 500; }
     input := LineEdit {
         horizontal-stretch: 1;
         font-size: 13px;
-        accessible-label: root.caption + " " + root.kind;
+        accessible-label: root.caption;
         accessible-description: root.value == "" ? self.placeholder-text : "";
-        placeholder-text: Strings.auto-detect + (Appearance.english ? " " : "") + root.kind;
+        placeholder-text: Strings.auto-detect;
         accepted(_) => { root.submit(); }
     }
-    ActionButton {
-        width: 87px; text: root.value == "" ? Strings.set-path : Strings.reset-path; quiet: true;
-        accessible-description: root.value == "" ? root.kind : Strings.clear-hint;
+    if root.value != "" : ActionButton {
+        width: 87px; text: Strings.reset-path; quiet: true;
+        accessible-description: Strings.clear-hint;
         accessible-label: root.caption + " · " + self.text;
-        activate => { if root.value != "" { root.value = ""; } input.focus(); }
+        activate => { input.focus(); root.value = ""; }
     }
 }
 
-export enum SettingsPage { general, sources, pricing, storage, about }
+export enum SettingsPage { general, data, about }
 
 component SectionButton inherits PressTarget {
     in property <SettingsPage> page;
@@ -58,13 +57,7 @@ component SectionButton inherits PressTarget {
         if root.page == SettingsPage.general : MonitorGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
-        if root.page == SettingsPage.sources : FolderGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink;
-        }
-        if root.page == SettingsPage.pricing : CalculatorGlyph {
-            cross-axis-self-alignment: center; stroke: root.ink;
-        }
-        if root.page == SettingsPage.storage : DatabaseGlyph {
+        if root.page == SettingsPage.data : DatabaseGlyph {
             cross-axis-self-alignment: center; stroke: root.ink;
         }
         Label { text: root.title; color: root.ink; font-size: 13px; font-weight: root.selected ? 600 : 400; horizontal-stretch: 1; }
@@ -120,11 +113,10 @@ export global SettingsDraft {
     in-out property <string> opencode-path;
     in-out property <string> gemini-path;
     in-out property <string> antigravity-path;
-    out property <bool> sources-changed: claude-path != original.claude || codex-path != original.codex
-        || opencode-path != original.opencode || gemini-path != original.gemini || antigravity-path != original.antigravity;
+    out property <bool> export-changed: review != original-review || original-english != Appearance.english;
+    out property <bool> data-changed: paths != original || review != original-review;
     out property <bool> appearance-changed: theme != original-theme || original-english != Appearance.english;
-    out property <bool> review-changed: review != original-review;
-    out property <bool> dirty: sources-changed || appearance-changed || review-changed;
+    out property <bool> dirty: data-changed || appearance-changed;
     out property <SourceInputs> paths: {
         claude: claude-path, codex: codex-path, opencode: opencode-path,
         gemini: gemini-path, antigravity: antigravity-path,
@@ -145,13 +137,43 @@ export global SettingsDraft {
     }
 }
 
+component SourceSettings inherits Region {
+    in property <bool> compact;
+    in property <bool> review-enabled;
+    callback save();
+    private property <length> row-height: root.compact ? 32px : 34px;
+    height: form.preferred-height;
+    form := VerticalLayout {
+        padding: root.compact ? 12px : 16px; spacing: root.compact ? 4px : 7px;
+        HorizontalLayout {
+            height: 28px; spacing: 8px;
+            FolderGlyph { stroke: Appearance.accent; cross-axis-self-alignment: center; }
+            Label { text: Strings.sources; font-size: DesktopStyle.heading; font-weight: 600; }
+            Rectangle { horizontal-stretch: 1; }
+            Caption { text: Strings.clear-hint; }
+        }
+        PathField { height: root.row-height; caption: "Claude Code"; value <=> SettingsDraft.claude-path; submit => { root.save(); } }
+        PathField { height: root.row-height; caption: "Codex CLI"; value <=> SettingsDraft.codex-path; submit => { root.save(); } }
+        PathField { height: root.row-height; caption: "OpenCode"; value <=> SettingsDraft.opencode-path; submit => { root.save(); } }
+        PathField { height: root.row-height; caption: "Gemini CLI"; value <=> SettingsDraft.gemini-path; submit => { root.save(); } }
+        PathField { height: root.row-height; caption: "Antigravity"; value <=> SettingsDraft.antigravity-path; submit => { root.save(); } }
+        Rule { }
+        HorizontalLayout {
+            height: 28px; alignment: start;
+            OptionCheck {
+                text: Strings.use-luna; checked: SettingsDraft.review; available: root.review-enabled;
+                toggled(on) => { SettingsDraft.review = on; }
+            }
+        }
+    }
+}
+
 component LeaveSettings inherits Rectangle {
     callback save();
     callback discard();
     callback stay();
     private property <string> categories: (SettingsDraft.appearance-changed ? Strings.general : "")
-        + (SettingsDraft.sources-changed ? (SettingsDraft.appearance-changed ? Strings.list-separator : "") + Strings.sources : "")
-        + (SettingsDraft.review-changed ? (SettingsDraft.appearance-changed || SettingsDraft.sources-changed ? Strings.list-separator : "") + Strings.pricing : "");
+        + (SettingsDraft.data-changed ? (SettingsDraft.appearance-changed ? Strings.list-separator : "") + Strings.data : "");
     background: Appearance.scrim;
     init => { keep.regain-focus(); }
     FocusScope {
@@ -206,25 +228,27 @@ export component SettingsEditor inherits Rectangle {
     in property <bool> save-failed;
     in property <bool> repair;
     in property <bool> confirming;
+    in property <bool> editing-dates;
+    callback choose-dates();
     callback back();
     callback save();
     callback discard();
     callback preview-theme(int);
     callback preview-language(bool);
     callback data-action(DataAction);
-    private property <length> nav-width: root.width < 780px ? (Appearance.english ? 149px : 134px) : 166px;
+    private property <length> nav-width: root.width < 780px ? (Appearance.english ? 162px : 138px) : 166px;
     private property <bool> dirty: SettingsDraft.dirty;
     private property <string> status: root.saving ? ""
         : root.save-failed && (root.dirty || root.repair) ? Strings.save-failed
-        : root.dirty && root.page == SettingsPage.storage ? Strings.saved-actions
-        : root.dirty ? Strings.unsaved-changes : root.repair ? Strings.settings-error : "";
+        : SettingsDraft.export-changed && root.page == SettingsPage.data ? Strings.saved-actions
+        : root.repair ? Strings.settings-error : "";
     background: Appearance.canvas;
     init => { keys.focus(); }
     changed confirming => { if !root.confirming && !root.saving { keys.focus(); } }
     changed saving => { if root.saving { wait.focus(); } else if root.save-failed { keys.focus(); } }
     TouchArea {}
     keys := FocusScope {
-        enabled: !root.confirming && !root.saving;
+        enabled: !root.confirming && !root.saving && !root.editing-dates;
         key-pressed(event) => {
             if event.text == Key.Escape { root.back(); accept }
             else if keys.has-focus && (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
@@ -260,8 +284,8 @@ export component SettingsEditor inherits Rectangle {
                     color: root.repair || (root.save-failed && root.dirty) ? Appearance.warning : root.dirty ? Appearance.accent : Appearance.muted;
                 }
                 if root.dirty || root.repair || root.saving : ActionButton {
-                    text: root.saving ? Strings.saving : root.save-failed ? Strings.save-retry :
-                        root.repair && !root.dirty ? Strings.resave : Strings.save-return;
+                    text: root.saving ? Strings.saving : root.save-failed ? Strings.retry :
+                        Strings.save-return;
                     primary: true; width: 110px; available: !root.saving;
                     activate => { root.save(); }
                 }
@@ -270,25 +294,46 @@ export component SettingsEditor inherits Rectangle {
                 spacing: 14px; vertical-stretch: 1;
                 navigation := VerticalLayout {
                     width: root.nav-width;
-                    spacing: 4px; alignment: start;
-                    for title[i] in [Strings.general, Strings.sources, Strings.pricing, Strings.storage] : SectionButton {
+                    spacing: 4px;
+                    for title[i] in [Strings.general, Strings.data] : SectionButton {
                         title: title;
-                        page: [SettingsPage.general, SettingsPage.sources, SettingsPage.pricing, SettingsPage.storage][i];
+                        page: i == 0 ? SettingsPage.general : SettingsPage.data;
                         selected: root.page == self.page;
-                        modified: i == 0 ? SettingsDraft.appearance-changed : i == 1 ? SettingsDraft.sources-changed
-                            : i == 2 && SettingsDraft.review-changed;
+                        modified: self.page == SettingsPage.general ? SettingsDraft.appearance-changed : SettingsDraft.data-changed;
                         activate => { root.page = self.page; }
                     }
+                    if root.page == SettingsPage.data : FileStatus {
+                        view: root.file-data;
+                        review-note: root.save-failed && SettingsDraft.export-changed
+                            ? DisplayText.pair(root.review-note, Strings.saved-actions) : root.review-note;
+                    }
+                    if root.page != SettingsPage.data : Rectangle { vertical-stretch: 1; }
                 }
-                Region {
+                if root.page == SettingsPage.data : Rectangle {
+                    width: body.width - navigation.width - body.spacing;
+                    sources := SourceSettings {
+                        x: 0px; y: 0px; width: parent.width;
+                        compact: parent.height < 480px;
+                        review-enabled: root.review-enabled;
+                        save => { root.save(); }
+                    }
+                    DataFiles {
+                        x: 0px; y: sources.height + DesktopStyle.gutter; width: parent.width;
+                        height: min(208px, parent.height - self.y);
+                        view: root.file-data;
+                        from-analysis: root.from-analysis;
+                        editing-dates: root.editing-dates;
+                        choose-dates => { root.choose-dates(); }
+                        run(action) => { root.data-action(action); }
+                    }
+                }
+                if root.page != SettingsPage.data : Region {
                     width: body.width - navigation.width - body.spacing;
                     VerticalLayout {
                         padding: 18px; spacing: 12px;
-                        if root.page != SettingsPage.general && root.page != SettingsPage.storage : Label {
+                        if root.page == SettingsPage.about : Label {
                             height: 24px; font-size: DesktopStyle.heading; font-weight: 600;
-                            text: root.page == SettingsPage.sources ? Strings.sources
-                                : root.page == SettingsPage.pricing ? Strings.pricing
-                                : DisplayText.labelled(Strings.about, "LiteToken");
+                            text: DisplayText.labelled(Strings.about, "LiteToken");
                         }
                         if root.page == SettingsPage.general : VerticalLayout {
                             spacing: 13px; alignment: start;
@@ -309,7 +354,6 @@ export component SettingsEditor inherits Rectangle {
                                 }
                             }
                             Rule {}
-                            Caption { text: Strings.palette-hint; height: 22px; }
                             HorizontalLayout {
                                 height: 106px; spacing: 10px;
                                 for name[i] in [Strings.neutral-blue, Strings.warm-indigo, Strings.classic-teal] : PaletteTile {
@@ -321,7 +365,7 @@ export component SettingsEditor inherits Rectangle {
                                 }
                             }
                             Region {
-                                height: 90px; background: DesktopStyle.inset;
+                                height: 54px; background: DesktopStyle.inset;
                                 VerticalLayout {
                                     padding: 12px; spacing: 5px;
                                     HorizontalLayout {
@@ -333,60 +377,8 @@ export component SettingsEditor inherits Rectangle {
                                             activate => { root.page = SettingsPage.about; }
                                         }
                                     }
-                                    Caption { text: Strings.app-summary; wrap: word-wrap; vertical-stretch: 1; }
                                 }
                             }
-                        }
-                        if root.page == SettingsPage.sources : VerticalLayout {
-                            alignment: start; spacing: 9px;
-                            Caption { text: Strings.sources-hint; height: 23px; }
-                            PathField { caption: "Claude Code"; value <=> SettingsDraft.claude-path; submit => { root.save(); } }
-                            PathField { caption: "Codex CLI"; value <=> SettingsDraft.codex-path; submit => { root.save(); } }
-                            PathField { caption: "OpenCode"; kind: Strings.database-path; value <=> SettingsDraft.opencode-path; submit => { root.save(); } }
-                            PathField { caption: "Gemini CLI"; kind: Strings.session-folder; value <=> SettingsDraft.gemini-path; submit => { root.save(); } }
-                            PathField { caption: "Antigravity"; kind: Strings.session-folder; value <=> SettingsDraft.antigravity-path; submit => { root.save(); } }
-                            HorizontalLayout {
-                                height: 32px; alignment: start;
-                                ActionButton {
-                                    text: Strings.reset-sources; width: 138px; on-region: true;
-                                    available: SettingsDraft.claude-path != "" || SettingsDraft.codex-path != "" ||
-                                        SettingsDraft.opencode-path != "" || SettingsDraft.gemini-path != "" ||
-                                        SettingsDraft.antigravity-path != "";
-                                    activate => {
-                                        SettingsDraft.claude-path = ""; SettingsDraft.codex-path = ""; SettingsDraft.opencode-path = "";
-                                        SettingsDraft.gemini-path = ""; SettingsDraft.antigravity-path = "";
-                                    }
-                                }
-                            }
-                        }
-                        if root.page == SettingsPage.pricing : VerticalLayout {
-                            spacing: 14px; alignment: start;
-                            Caption { text: Strings.pricing-hint; wrap: word-wrap; height: self.preferred-height; }
-                            Region {
-                                height: 118px; background: DesktopStyle.inset;
-                                VerticalLayout {
-                                    padding: 14px; spacing: 4px;
-                                    Label { text: DisplayText.codex-review; font-weight: 600; height: 22px; }
-                                    HorizontalLayout {
-                                        height: 32px;
-                                        OptionCheck {
-                                            text: Strings.use-luna; checked: SettingsDraft.review; available: root.review-enabled;
-                                            toggled(on) => { SettingsDraft.review = on; }
-                                        }
-                                        Rectangle { horizontal-stretch: 1; }
-                                    }
-                                    Caption { text: Strings.review-hint; wrap: word-wrap; height: self.preferred-height; }
-                                }
-                            }
-                            if root.review-note != "" : Caption {
-                                text: root.review-note; color: Appearance.warning; wrap: word-wrap; height: self.preferred-height;
-                            }
-                        }
-                        if root.page == SettingsPage.storage : StorageSettings {
-                            spacing: root.height < 596px ? 4px : 12px;
-                            view: root.file-data;
-                            from-analysis: root.from-analysis;
-                            run(action) => { root.data-action(action); }
                         }
                         if root.page == SettingsPage.about : VerticalLayout {
                             alignment: start; spacing: 12px;
@@ -535,16 +527,16 @@ component CalendarGrid inherits VerticalLayout {
 }
 
 export component DateEditor inherits Sheet {
+    callback preset(int);
     in property <string> initial-start;
     in property <string> initial-end;
     in-out property <string> error;
     in property <DateCalendar> calendar;
-    out property <length> panel-height: calendar-target < 0 ? 220px : 462px;
+    out property <length> panel-height: calendar-target >= 0 ? 430px : 230px;
     property <int> calendar-target: -1;
     callback apply(string, string);
     callback open-calendar(string);
     callback calendar-step(int, string);
-    title: Strings.custom-dates;
     subtitle: root.calendar-target < 0 ? "" : Strings.select(root.calendar-target == 0 ? Strings.start-date : Strings.end-date);
     take-focus: false;
     init => { start.focus-input(); }
@@ -552,6 +544,15 @@ export component DateEditor inherits Sheet {
     function toggle-calendar(target: int, value: string) {
         root.calendar-target = root.calendar-target == target ? -1 : target;
         if root.calendar-target >= 0 { root.open-calendar(value); }
+    }
+
+    if root.calendar-target < 0 : HorizontalLayout {
+        height: 32px; spacing: 8px;
+        Caption { text: Strings.quick-apply; }
+        for label[index] in DisplayText.date-presets : ActionButton {
+            text: label; horizontal-stretch: 1;
+            activate => { root.preset(index); }
+        }
     }
 
     HorizontalLayout {
@@ -590,17 +591,13 @@ export component DateEditor inherits Sheet {
         }
     }
 
-    Label {
-        text: root.error == "" ? Strings.date-hint : root.error;
-        height: 22px;
-        font-size: 12px;
-        color: root.error == "" ? Appearance.muted : Appearance.warning;
-    }
-
     HorizontalLayout {
         height: 32px;
         spacing: 8px;
-        Rectangle { horizontal-stretch: 1; }
+        Caption {
+            horizontal-stretch: 1;
+            text: root.error; color: Appearance.warning; wrap: word-wrap;
+        }
         ActionButton { text: Strings.cancel; width: 82px; activate => { root.close(false); } }
         ActionButton { text: Strings.apply; width: 88px; primary: true; activate => { root.apply(start.value, end.value); } }
     }

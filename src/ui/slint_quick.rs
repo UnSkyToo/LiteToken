@@ -41,7 +41,6 @@ use super::{
 
 pub(super) const POPUP_SIZE: (i32, i32) = (344, 436);
 const MAX_BARS: usize = 32;
-const RANGES: [Range; 4] = [Range::Today, Range::Week, Range::Month, Range::All];
 
 #[derive(Clone, Copy)]
 struct Placement {
@@ -116,7 +115,7 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> Result<(), String> {
 
 fn hook_controls(popup: &QuickPanel) {
     popup.on_select_range(|index| {
-        if let Some(&range) = RANGES.get(index as usize) {
+        if let Some(&range) = Range::PRESETS.get(index as usize) {
             dispatch(Action::Range(range));
         }
     });
@@ -273,7 +272,7 @@ fn set_data(popup: &QuickPanel, data: QuickData) {
 fn snapshot(ui: &Ui) -> QuickData {
     QuickData {
         activity: sync_status::check_caption(&ui.sync).into(),
-        warning: sync_status::warning(ui).into(),
+        warning: sync_status::warning(ui, ui.quick.displayed_report()).into(),
         stale: ui.quick.surface.failed() && ui.quick.report.is_some(),
         hint: sync_status::empty_report(
             &ui.quick.surface,
@@ -290,10 +289,7 @@ fn snapshot(ui: &Ui) -> QuickData {
 pub(super) fn report_view(quick: &Quick) -> QuickData {
     let report = quick.displayed_report();
     let mut data = QuickData {
-        period: RANGES
-            .iter()
-            .position(|&range| range == quick.range)
-            .map_or(-1, |index| index as i32),
+        period: quick.range.preset_index(),
         metric: quick.metric,
         summary: usage_summary(report.map(|report| &report.totals)),
         ..QuickData::default()
@@ -304,7 +300,7 @@ pub(super) fn report_view(quick: &Quick) -> QuickData {
         data.empty = if quick.surface.failed() {
             t::report_failure()
         } else {
-            t::loading_usage()
+            t::reading()
         }
         .into();
     }
@@ -445,7 +441,7 @@ fn tray_cache_rate_uses_only_matched_inputs_and_distinguishes_zero_from_unknown(
 }
 
 #[test]
-fn tray_record_trend_counts_unpriced_rows_and_preserves_empty_days() {
+fn tray_record_trend_counts_all_rows_and_preserves_empty_days() {
     use crate::domain::{Period, Totals};
     use slint::Model;
 
@@ -471,7 +467,7 @@ fn tray_record_trend_counts_unpriced_rows_and_preserves_empty_days() {
     assert_eq!(data.peak_index, 0);
     assert_eq!(data.bars.row_data(0).unwrap().interval, "12/28");
     assert_eq!(data.bars.row_count(), 7);
-    assert_eq!(data.bars.row_data(0).unwrap().value, "1,234 条记录");
+    assert_eq!(data.bars.row_data(0).unwrap().value, "1,234 条");
     assert!(!data.bars.row_data(1).unwrap().present);
     assert_eq!(data.bars.row_data(6).unwrap().ratio, 0.5);
 
@@ -484,12 +480,12 @@ fn tray_record_trend_counts_unpriced_rows_and_preserves_empty_days() {
     };
     fill_chart(&mut all, &report, (None, None));
     assert_eq!(all.bars.row_count(), MAX_BARS);
-    assert_eq!(all.bars.row_data(0).unwrap().value, "1,851 条记录");
-    assert_eq!(all.bars.row_data(31).unwrap().value, "10 条记录");
+    assert_eq!(all.bars.row_data(0).unwrap().value, "1,851 条");
+    assert_eq!(all.bars.row_data(31).unwrap().value, "10 条");
 }
 
 #[test]
-fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
+fn tray_chart_keeps_clock_slots_and_distinguishes_blank_and_zero_hours() {
     use crate::domain::{Period, Totals};
     use crate::pricing::UNITS_PER_USD;
     use slint::Model;
@@ -497,15 +493,13 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
     let dates = (Some(date), Some(date));
     let mut hours = vec![Totals::default(); 24];
-    for (i, amount) in [(0, None), (8, Some(0)), (23, Some(UNITS_PER_USD))] {
+    for (i, amount) in [(0, Some(0)), (8, Some(0)), (23, Some(UNITS_PER_USD))] {
         hours[i].records = 1;
         hours[i].estimated_usd = amount;
-        hours[i].priced_records = u64::from(amount.is_some());
     }
     let mut report = Report {
         totals: Totals {
             records: 3,
-            priced_records: 2,
             estimated_usd: Some(UNITS_PER_USD),
             ..Default::default()
         },
@@ -528,7 +522,7 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     assert_eq!(data.bars.row_count(), 24);
     let bar = |i| data.bars.row_data(i).unwrap();
     assert_eq!(bar(0).date, "00:00 – 01:00");
-    assert_eq!(bar(0).value, "未计价");
+    assert_eq!(bar(0).value, "$0.00");
     assert!(!bar(7).present);
     assert_eq!(bar(8).value, "$0.00");
     assert_eq!(bar(23).date, "23:00 – 24:00");
@@ -541,7 +535,7 @@ fn tray_chart_keeps_clock_slots_and_distinguishes_unknown_and_free_hours() {
     fill_chart(&mut records, &report, dates);
     assert_eq!(records.bars.row_count(), 24);
     assert_eq!(records.peak_index, 23, "last tied hour is the peak");
-    assert_eq!(records.bars.row_data(0).unwrap().value, "1 条记录");
+    assert_eq!(records.bars.row_data(0).unwrap().value, "1 条");
     assert!(!records.bars.row_data(7).unwrap().present);
     assert_eq!(records.bars.row_data(8).unwrap().ratio, 1.0);
 

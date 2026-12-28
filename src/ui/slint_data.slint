@@ -1,120 +1,225 @@
+import { ScrollView } from "std-widgets.slint";
 import { Strings } from "strings.slint";
-import { Appearance, DesktopStyle, Label } from "slint_controls.slint";
-import { ActionButton, Caption, Rule, SummaryBand, SummaryValue } from "slint_surfaces.slint";
-import { CardCheckGlyph, DownloadGlyph, InfoGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
+import { Appearance, DesktopStyle, DisplayText, Label, Region } from "slint_controls.slint";
+import { ActionButton, Caption } from "slint_surfaces.slint";
+import { PressTarget } from "slint_dashboard.slint";
+import { CalendarGlyph, CardCheckGlyph, DatabaseGlyph, DownloadGlyph, SyncGlyph, WarningGlyph } from "slint_icons.slint";
 
 export enum DataAction { open-folder, export-summary, export-details, backup, restore, cancel-restore }
 
+export enum ExportStatus { loading, ready, failed }
+
 export struct DataView {
-    size: string, summary: string, details: string, message: string,
+    size: string, period: string, start: string, end: string, summary: string, details: string, message: string,
     busy: bool, pending: bool, error: bool,
-    report-failed: bool, details-failed: bool, shared-scope: bool,
+    report-status: ExportStatus, details-status: ExportStatus, shared-scope: bool,
 }
 
-component DataLine inherits HorizontalLayout {
-    in property <string> title;
-    in property <string> subtitle;
-    in property <bool> shared-scope;
-    in property <string> action;
-    in property <bool> enabled;
-    callback invoked();
-    spacing: 12px;
-    height: root.shared-scope ? 36px : 54px;
-    VerticalLayout {
-        horizontal-stretch: 1; alignment: center; spacing: 2px;
-        Label { text: root.title; font-weight: 600; font-size: 13px; height: 20px; }
-        if !root.shared-scope : Caption { text: root.subtitle; wrap: Appearance.english ? word-wrap : char-wrap; height: min(self.preferred-height, 32px); }
-    }
-    ActionButton {
-        width: 124px; height: 32px; cross-axis-self-alignment: center;
-        text: root.action; accessible-label: root.title + " · " + root.action;
-        accessible-description: root.subtitle;
-        available: root.enabled; on-region: true;
-        activate => { root.invoked(); }
-    }
-}
-
-component FileStatus inherits Rectangle {
+// File tasks are independent of the settings draft. Keep their feedback clear
+// of the action buttons, including when a restore result opens this page.
+export component FileStatus inherits ScrollView {
     in property <DataView> view;
-    property <bool> has-message: !root.view.busy && root.view.message != "";
-    private property <bool> warning: root.has-message && root.view.error;
-    height: 48px; border-radius: DesktopStyle.corner;
-    background: DesktopStyle.inset;
-    if root.view.busy : SyncGlyph { x: 13px; y: 16px; stroke: Appearance.accent; }
-    if root.warning : WarningGlyph { x: 13px; y: 15px; stroke: Appearance.warning; }
-    if root.has-message && !root.warning : CardCheckGlyph { x: 14px; y: 17px; stroke: Appearance.accent; }
-    if !root.view.busy && !root.has-message : InfoGlyph { x: 13px; y: 15px; stroke: Appearance.muted; }
-    Caption {
-        x: 39px; width: parent.width - self.x - 12px;
-        text: root.view.busy ? Strings.job-running :
-            root.has-message ? root.view.message : Strings.restore-hint;
-        wrap: Appearance.english ? word-wrap : char-wrap;
-        accessible-label: self.text;
-        color: root.warning ? Appearance.warning :
-            root.view.busy || root.has-message ? Appearance.accent : Appearance.muted;
+    in property <string> review-note;
+    content-width: self.visible-width;
+    vertical-stretch: 1;
+    private property <string> message: root.view.message;
+    changed message => { root.content-y = 0px; }
+    if !root.view.busy && root.content-height > root.visible-height : FocusScope {
+        accessible-role: text; accessible-label: root.message;
+        key-pressed(event) => {
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                root.content-y = clamp(root.content-y + (event.text == Key.UpArrow ? 36px : -36px),
+                    min(0px,root.visible-height - root.content-height),0px);
+                accept
+            } else if event.text == Key.Home || event.text == Key.End {
+                root.content-y = event.text == Key.Home ? 0px : root.visible-height - root.content-height;
+                accept
+            } else { reject }
+        }
+        Rectangle {
+            border-width: parent.has-focus ? 1px : 0px; border-color: Appearance.accent;
+            height: root.content-height; width: root.visible-width;
+        }
+    }
+    VerticalLayout {
+        width: root.visible-width; padding: 10px; spacing: 8px; alignment: start;
+        if root.review-note != "" : Caption {
+            text: root.review-note; color: Appearance.warning; wrap: word-wrap; height: self.preferred-height;
+        }
+        if root.view.busy || root.view.message != "" : VerticalLayout {
+            spacing: 6px;
+            if root.view.busy : SyncGlyph { stroke: Appearance.accent; }
+            if !root.view.busy && root.view.error : WarningGlyph { stroke: Appearance.warning; }
+            if !root.view.busy && !root.view.error : CardCheckGlyph { stroke: Appearance.accent; }
+            Caption {
+                text: root.view.busy ? Strings.job-running : root.view.message;
+                wrap: char-wrap; height: self.preferred-height;
+                accessible-role: text; accessible-label: self.text;
+                color: root.view.error && !root.view.busy ? Appearance.warning : Appearance.ink;
+            }
+        }
     }
 }
 
-export component StorageSettings inherits VerticalLayout {
+component SectionTitle inherits Label {
+    horizontal-stretch: 1;
+    font-size: DesktopStyle.heading;
+    font-weight: 600;
+}
+
+component FileButton inherits ActionButton {
+    horizontal-stretch: 1;
+    preferred-width: 1px;
+    on-region: true;
+}
+
+component ExportPanel inherits Region {
+    in property <DataView> view;
+    in property <bool> from-analysis;
+    in property <bool> editing-dates;
+    in property <length> pad;
+    callback run(DataAction);
+    callback choose-dates();
+    changed editing-dates => { if !root.editing-dates { dates.regain-focus(); } }
+    private property <string> summary-notice: root.view.report-status == ExportStatus.failed
+        ? Strings.load-failed-for(Strings.overview) : root.view.report-status == ExportStatus.loading ? Strings.reading : "";
+    private property <string> details-notice: root.summary-notice != "" ? root.summary-notice
+        : root.view.details-status == ExportStatus.failed ? Strings.load-failed-for(Strings.details)
+        : root.view.details-status == ExportStatus.loading ? Strings.reading : "";
+    private property <bool> common: root.view.shared-scope || root.view.report-status != ExportStatus.ready;
+    private property <bool> has-caption: root.summary-notice != "" || !root.common || root.view.summary != "" || root.from-analysis;
+    VerticalLayout {
+        padding: root.pad; spacing: root.height < 180px ? 2px : 7px;
+        HorizontalLayout {
+            height: root.height < 180px ? 24px : 28px; spacing: 8px;
+            DownloadGlyph { stroke: Appearance.accent; cross-axis-self-alignment: center; }
+            SectionTitle { text: Strings.export-report; }
+        }
+        if !root.has-caption : Rectangle { vertical-stretch: 1; }
+        dates := PressTarget {
+            height: root.height < 180px ? 30px : 36px;
+            accessible-label: DisplayText.pair(Strings.custom-dates, root.view.period);
+            background: self.hovered || self.focused ? Appearance.selection : DesktopStyle.inset;
+            border-width: self.focused || Appearance.high-contrast ? 1px : 0px;
+            border-color: Appearance.accent;
+            CalendarGlyph { x: 9px; y: (parent.height - self.height) / 2; stroke: Appearance.accent; }
+            Label {
+                x: 32px; width: parent.width - 38px;
+                text: root.view.period; font-size: root.width < 285px ? 12px : 14px; font-weight: 600;
+                color: dates.hovered || dates.focused ? Appearance.selected-ink : Appearance.ink;
+            }
+            activate => { root.choose-dates(); }
+        }
+        // Long model identifiers can wrap independently of the controls.
+        if !root.has-caption : Rectangle { vertical-stretch: 1; }
+        if root.has-caption : scope := ScrollView {
+            vertical-stretch: 1; min-height: 0px; content-width: self.visible-width;
+            content-height: max(self.visible-height, ranges.preferred-height);
+            ranges := VerticalLayout {
+                width: scope.visible-width; height: scope.content-height;
+                spacing: root.height < 180px ? 1px : 4px; alignment: center;
+                if root.summary-notice != "" || !root.common || root.view.summary != "" : Caption {
+                    text: root.summary-notice != "" ? root.summary-notice : root.common ? root.view.summary
+                        : DisplayText.pair(Strings.daily-summary, root.view.summary);
+                    color: root.view.report-status == ExportStatus.failed ? Appearance.warning : Appearance.muted;
+                    wrap: word-wrap; height: self.preferred-height; font-size: root.width < 285px ? 11px : 12px;
+                }
+                if !root.common : Caption {
+                    text: root.details-notice != "" ? root.details-notice : DisplayText.pair(Strings.details, root.view.details);
+                    color: root.view.details-status == ExportStatus.failed ? Appearance.warning : Appearance.muted;
+                    wrap: word-wrap; height: self.preferred-height; font-size: root.width < 285px ? 11px : 12px;
+                }
+                if root.from-analysis && root.summary-notice == "" : Caption {
+                    text: Strings.export-analysis; wrap: word-wrap; height: self.preferred-height;
+                    font-size: root.width < 285px ? 11px : 12px;
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 32px; spacing: 8px;
+            FileButton {
+                text: Strings.daily-summary;
+                accessible-description: root.summary-notice != "" ? root.summary-notice :
+                    DisplayText.pair(Strings.export-report, DisplayText.pair(root.view.period, root.view.summary));
+                available: !root.view.busy && root.view.report-status == ExportStatus.ready;
+                activate => { root.run(DataAction.export-summary); }
+            }
+            FileButton {
+                text: Strings.details;
+                accessible-description: root.details-notice != "" ? root.details-notice :
+                    DisplayText.pair(Strings.export-report, DisplayText.pair(root.view.period, root.view.details));
+                available: !root.view.busy && root.view.report-status == ExportStatus.ready && root.view.details-status == ExportStatus.ready;
+                activate => { root.run(DataAction.export-details); }
+            }
+        }
+    }
+}
+
+component DatabasePanel inherits Region {
+    in property <DataView> view;
+    in property <length> pad;
+    callback run(DataAction);
+    VerticalLayout {
+        padding: root.pad; spacing: root.height < 180px ? 4px : 7px;
+        HorizontalLayout {
+            height: root.height < 180px ? 24px : 28px; spacing: 8px;
+            DatabaseGlyph { stroke: Appearance.accent; cross-axis-self-alignment: center; }
+            SectionTitle { text: Strings.local-database; }
+        }
+        VerticalLayout {
+            vertical-stretch: 1; alignment: center; spacing: 3px;
+            HorizontalLayout {
+                height: 30px; spacing: 4px;
+                Label {
+                    text: root.view.size == "" ? "—" : root.view.size; font-family: "Segoe UI";
+                    font-size: root.width < 285px ? 16px : 19px; font-weight: 600; horizontal-stretch: 1;
+                }
+                ActionButton {
+                    text: Strings.open-folder + "  ›"; accessible-label: Strings.open-folder;
+                    quiet: true; width: Appearance.english ? 92px : 78px;
+                    activate => { root.run(DataAction.open-folder); }
+                }
+            }
+            if root.view.pending : Caption {
+                text: Strings.restore-next;
+                wrap: word-wrap; height: self.preferred-height;
+                color: Appearance.accent;
+            }
+        }
+        HorizontalLayout {
+            height: 32px; spacing: 8px;
+            FileButton {
+                text: Strings.new-backup; available: !root.view.busy;
+                accessible-description: Strings.new-backup;
+                activate => { root.run(DataAction.backup); }
+            }
+            FileButton {
+                text: root.view.pending ? Strings.cancel-restore : Strings.restore-backup;
+                accessible-description: root.view.pending ? Strings.restore-next : Strings.restore-hint;
+                available: !root.view.busy;
+                activate => { root.run(root.view.pending ? DataAction.cancel-restore : DataAction.restore); }
+            }
+        }
+    }
+}
+
+export component DataFiles inherits HorizontalLayout {
     in property <DataView> view;
     in property <bool> from-analysis;
     callback run(DataAction);
-    // Keep database actions in the same place while the report is updating.
-    vertical-stretch: 1;
-    alignment: start;
-    SummaryBand {
-        height: 62px;
-        SummaryValue { background: DesktopStyle.inset; caption: Strings.local-database; value: root.view.size; }
-        ActionButton {
-            text: Strings.open-folder; on-region: true; width: 124px; height: 32px; cross-axis-self-alignment: center;
-            activate => { root.run(DataAction.open-folder); }
-        }
+    callback choose-dates();
+    in property <bool> editing-dates;
+    private property <length> pad: root.height < 180px ? 10px : root.width < 600px ? 12px : 16px;
+    spacing: DesktopStyle.gutter;
+    ExportPanel {
+        width: (root.width - root.spacing) / 2; pad: root.pad;
+        view: root.view; from-analysis: root.from-analysis; editing-dates: root.editing-dates;
+        choose-dates => { root.choose-dates(); }
+        run(action) => { root.run(action); }
     }
-    DataLine {
-        title: Strings.backup-database;
-        subtitle: Strings.backup-hint;
-        action: Strings.new-backup; enabled: !root.view.busy;
-        invoked => { root.run(DataAction.backup); }
-    }
-    Rule { }
-    DataLine {
-        title: root.view.pending ? Strings.pending-restore : Strings.restore-backup;
-        subtitle: root.view.pending ? Strings.restore-next : Strings.trusted-backup;
-        action: root.view.pending ? Strings.cancel-restore : Strings.choose-backup;
-        enabled: !root.view.busy; invoked => { root.run(root.view.pending ? DataAction.cancel-restore : DataAction.restore); }
-    }
-    FileStatus { view: root.view; }
-    HorizontalLayout {
-        height: root.from-analysis && root.view.shared-scope ? 54px : 36px;
-        spacing: 8px;
-        DownloadGlyph { stroke: Appearance.muted; cross-axis-self-alignment: center; }
-        Label { text: Strings.export-report; font-size: DesktopStyle.heading; font-weight: 600; }
-        VerticalLayout {
-            horizontal-stretch: 1; alignment: center;
-            if root.view.shared-scope : Caption {
-                text: root.view.summary; horizontal-alignment: right;
-                wrap: char-wrap; height: min(self.preferred-height, 34px);
-            }
-            if root.from-analysis : Caption {
-                text: Strings.export-analysis; horizontal-alignment: right;
-                wrap: word-wrap; height: min(self.preferred-height, 34px);
-            }
-        }
-    }
-    DataLine {
-        title: Strings.daily-summary; shared-scope: root.view.shared-scope;
-        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
-            root.view.summary == "" ? Strings.export-wait(Strings.overview) : root.view.summary;
-        action: Strings.summary-csv; enabled: !root.view.busy && root.view.summary != "";
-        invoked => { root.run(DataAction.export-summary); }
-    }
-    Rule { }
-    DataLine {
-        title: Strings.matching-rows; shared-scope: root.view.shared-scope;
-        subtitle: root.view.report-failed ? Strings.export-failure(Strings.overview) :
-            root.view.details-failed ? Strings.export-failure(Strings.details) :
-            root.view.details == "" ? Strings.export-wait(Strings.details) : root.view.details;
-        action: Strings.details-csv; enabled: !root.view.busy && root.view.details != "";
-        invoked => { root.run(DataAction.export-details); }
+    DatabasePanel {
+        width: (root.width - root.spacing) / 2; pad: root.pad;
+        view: root.view;
+        run(action) => { root.run(action); }
     }
 }

@@ -1,8 +1,8 @@
 use chrono::{Datelike, NaiveDate};
 use litetoken::i18n::t;
 
-use crate::domain::{Breakdown, CacheSample, GroupBy, Period, Totals};
-use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD, usd};
+use crate::domain::{CacheSample, GroupBy, Period, Totals};
+use crate::pricing::{UNITS_PER_USD, usd};
 
 use super::slint_main::UsageSummary;
 use super::{DateBounds, Metric};
@@ -18,6 +18,13 @@ pub(super) fn join_parts(first: &str, second: &str) -> String {
         ("", part) | (part, "") => part.to_owned(),
         _ => format!("{first} · {second}"),
     }
+}
+
+pub(super) fn filter_caption(source: Option<&str>, model: Option<&str>) -> String {
+    join_parts(
+        source.map_or("", crate::domain::app_label),
+        model.map_or("", model_name),
+    )
 }
 
 pub(super) fn session_title(
@@ -72,8 +79,11 @@ pub(super) fn usage_summary(totals: Option<&Totals>) -> UsageSummary {
         total_unit: unit.into(),
         records: format_count(totals.map(|total| total.records)).into(),
         spent: usd(totals.and_then(|total| total.estimated_usd)).into(),
-        price_note: price_note(totals).into(),
-        unpriced: totals.is_some_and(|t| t.records > t.priced_records),
+        unestimated: totals
+            .filter(|t| t.unestimated_records != 0)
+            .map_or_else(Default::default, |t| {
+                format_count(Some(t.unestimated_records)).into()
+            }),
         incomplete: totals.is_some_and(|t| t.incomplete),
         input: token_count(totals.and_then(|total| total.fresh_input)).into(),
         output: token_count(totals.and_then(|total| total.output)).into(),
@@ -152,10 +162,6 @@ pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
 
 pub(super) fn record_count(value: Option<u64>) -> String {
     t::record_count(&format_count(value))
-}
-
-pub(super) fn row_count(count: u64) -> String {
-    t::row_count(&format_count(Some(count)))
 }
 
 /// Presentation scale for the main chart. All grid lines use one unit.
@@ -305,32 +311,8 @@ pub(super) fn date_text(bounds: DateBounds) -> String {
             start.format("%Y-%m-%d"),
             end.format("%Y-%m-%d")
         ),
-        _ => t::all_dates().to_owned(),
+        _ => t::all().to_owned(),
     }
-}
-
-pub(super) fn price_note(totals: Option<&Totals>) -> String {
-    let Some(totals) = totals else {
-        return String::new();
-    };
-    let missing = totals.records.saturating_sub(totals.priced_records);
-    if missing != 0 {
-        t::unpriced_count(format_count(Some(missing)))
-    } else if totals.recorded_cost_records > 0 {
-        t::includes_logged().into()
-    } else if totals.estimated_usd.is_some() {
-        t::api_estimate().into()
-    } else {
-        String::new()
-    }
-}
-
-pub(super) fn review_price_note(row: &Breakdown, use_luna: bool) -> Option<&'static str> {
-    (row.name == CODEX_AUTO_REVIEW_MODEL && row.totals.priced_records != 0).then_some(if use_luna {
-        t::luna_estimate()
-    } else {
-        t::free_estimate()
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -351,11 +333,7 @@ impl TrendBar {
     }
 
     pub(super) fn value_label(self, metric: Metric) -> String {
-        if metric == Metric::Cost && self.value.is_none() {
-            t::unpriced().to_owned()
-        } else {
-            metric.detail_value(self.value)
-        }
+        metric.detail_value(self.value)
     }
 
     pub(super) fn tooltip(self, metric: Metric) -> (String, String) {
@@ -372,12 +350,6 @@ pub(super) fn empty_trend(series: &[Period], metric: Metric) -> Option<&'static 
             .any(|point| metric.value(&point.totals).is_some())
     {
         Some(t::no_valid_samples())
-    } else if metric == Metric::Cost
-        && !series
-            .iter()
-            .any(|point| point.totals.estimated_usd.is_some())
-    {
-        Some(t::no_cost_trend())
     } else {
         None
     }
@@ -431,20 +403,18 @@ mod tests {
     }
 
     #[test]
-    fn counts_use_the_same_integer_forms_for_rows_and_records() {
+    fn record_counts_follow_language_and_number() {
         use litetoken::i18n::Language;
 
         for (n, label) in [(0, "0"), (1, "1"), (2, "2"), (1_001, "1,001")] {
             Language::SimplifiedChinese.activate();
-            assert_eq!(super::record_count(Some(n)), format!("{label} 条记录"));
-            assert_eq!(super::row_count(n), format!("{label} 条"));
+            assert_eq!(super::record_count(Some(n)), format!("{label} 条"));
             Language::English.activate();
             let plural = if n == 1 { "" } else { "s" };
             assert_eq!(
                 super::record_count(Some(n)),
                 format!("{label} record{plural}")
             );
-            assert_eq!(super::row_count(n), format!("{label} row{plural}"));
         }
         assert_eq!(super::record_count(None), "— records");
         Language::SimplifiedChinese.activate();

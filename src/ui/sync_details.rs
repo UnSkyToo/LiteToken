@@ -4,7 +4,7 @@ use litetoken::i18n::t;
 use crate::app::{SourceSync, SyncStatus};
 use crate::domain::{Source, SourceCoverages};
 
-use super::{DateBounds, Ui, view::date_text, with_ui};
+use super::{DateBounds, Report, Ui, sync_status, view::date_text, with_ui};
 
 pub(super) struct Details {
     dates: DateBounds,
@@ -23,6 +23,7 @@ pub(super) struct DetailsText {
     pub scope: String,
     pub status: &'static str,
     pub warning: bool,
+    pub recovery: &'static str,
     pub counts: String,
     pub checked: String,
     pub last_success: String,
@@ -100,33 +101,43 @@ fn duplicate_check(recent: &SourceSync) -> bool {
         && recent.last_success_at == Some(recent.checked_at)
 }
 
+fn scope_label(dates: DateBounds, sync: &SyncStatus, report: Option<&Report>) -> String {
+    // The finished check's summary already names the actual coverage. Keep the
+    // requested range for partial coverage, unbounded queries and errors.
+    if matches!(sync, SyncStatus::Finished(_))
+        && report.and_then(sync_status::coverage_dates) == Some(dates)
+    {
+        return String::new();
+    }
+    let mut scope = t::scope_dates(date_text(dates));
+    if sync.busy() {
+        scope.push_str(" · ");
+        scope.push_str(t::sync_imported());
+    }
+    scope
+}
+
 pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     let details = ui.sync_details.as_ref()?;
     let source = *Source::ALL.get(index)?;
     let (configured, recent) = ui.backend.source_sync(source);
-    let scope = date_text(details.dates);
-    // Errors and recovery instructions already appear in the global summary.
-    let mut scope = t::scope_dates(scope);
-    if ui.sync.busy() {
-        scope.push_str(" · ");
-        scope.push_str(t::sync_imported());
-    }
+    let scope = scope_label(details.dates, &ui.sync, ui.main.displayed_report());
     let counts = recent.as_ref().map(check_counts).unwrap_or_default();
     let (coverage, date_hint) = match &details.coverage {
         Coverage::Loading => (t::reading().into(), ""),
         Coverage::Ready(entries) => {
             let source_coverage = entries[index];
             if let Some((first, last)) = source_coverage.dates {
-                let hint = if details.dates.0.is_none() && details.dates.1.is_none() {
-                    ""
-                } else if source_coverage.in_range {
-                    t::range_has_usage()
-                } else {
+                let hint = if !source_coverage.in_range
+                    && (details.dates.0.is_some() || details.dates.1.is_some())
+                {
                     t::empty_range()
+                } else {
+                    ""
                 };
                 (date_text((Some(first), Some(last))), hint)
             } else {
-                (t::not_imported().into(), "")
+                (t::no_records().into(), "")
             }
         }
         Coverage::Unavailable => (t::database_error().into(), ""),
@@ -139,8 +150,9 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     };
     Some(DetailsText {
         scope,
-        status: recent.as_ref().map_or(t::never_checked(), check_status),
-        warning: recent.as_ref().is_some_and(has_warning),
+        status: recent.as_ref().map_or(t::source_unchecked(), check_status),
+        warning: recent.as_ref().is_some_and(|s| has_warning(s) || !s.found),
+        recovery: recent.as_ref().map_or("", recovery),
         counts,
         checked: if !matches!(
             ui.sync,
@@ -158,17 +170,41 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     })
 }
 
+fn recovery(recent: &SourceSync) -> &'static str {
+    if !recent.found {
+        t::fix_source_path()
+    } else if recent.io_errors > 0 {
+        t::fix_source_read()
+    } else if recent.conflicts > 0 {
+        t::fix_source_conflict()
+    } else if recent.skipped > 0 {
+        t::fix_source_skipped()
+    } else if recent.files == 0 {
+        t::fix_source_empty()
+    } else {
+        ""
+    }
+}
+
+pub(super) fn success_time(recent: &SourceSync) -> String {
+    if duplicate_check(recent) {
+        display_time(Some(recent.checked_at))
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn check_status(recent: &SourceSync) -> &'static str {
     if recent.io_errors != 0 {
         t::logs_error()
     } else if recent.conflicts != 0 {
         t::conflicts()
     } else if !recent.found {
-        t::path_missing()
-    } else if recent.files == 0 {
-        t::no_logs()
+        t::unavailable_path()
     } else if recent.skipped != 0 {
         t::some_skipped()
+    } else if recent.files == 0 {
+        t::no_logs()
     } else {
         t::checked()
     }
@@ -211,6 +247,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scope_is_omitted_only_when_the_summary_shows_the_same_bounds() {
+        use crate::domain::Period;
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let dates = (Some(day(15)), Some(day(21)));
+        let done = SyncStatus::Finished(Default::default());
+        let report = Report {
+            daily: [15, 21]
+                .map(|d| Period {
+                    date: day(d),
+                    totals: Default::default(),
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        assert!(scope_label(dates, &done, Some(&report)).is_empty());
+        for bounds in [
+            (None, None),
+            (Some(day(14)), dates.1),
+            (dates.0, Some(day(22))),
+        ] {
+            assert_eq!(
+                scope_label(bounds, &done, Some(&report)),
+                t::scope_dates(date_text(bounds))
+            );
+        }
+        assert!(!scope_label(dates, &done, None).is_empty());
+        assert!(!scope_label(dates, &done, Some(&Report::default())).is_empty());
+        assert!(!scope_label(dates, &SyncStatus::Failed, Some(&report)).is_empty());
+    }
+
+    #[test]
     fn only_an_identical_clean_check_is_redundant() {
         let mut row = SourceSync {
             paths: vec![],
@@ -224,6 +291,60 @@ mod tests {
             conflicts: 0,
         };
         assert!(duplicate_check(&row));
+        assert_eq!(success_time(&row), display_time(Some(42)));
+        assert!(recovery(&row).is_empty());
+        for language in [
+            litetoken::i18n::Language::English,
+            litetoken::i18n::Language::SimplifiedChinese,
+        ] {
+            language.activate();
+            for (issue, label, repair) in [
+                (
+                    SourceSync {
+                        files: 0,
+                        ..row.clone()
+                    },
+                    t::no_logs(),
+                    t::fix_source_empty(),
+                ),
+                (
+                    SourceSync {
+                        found: false,
+                        ..row.clone()
+                    },
+                    t::unavailable_path(),
+                    t::fix_source_path(),
+                ),
+                (
+                    SourceSync {
+                        skipped: 2,
+                        ..row.clone()
+                    },
+                    t::some_skipped(),
+                    t::fix_source_skipped(),
+                ),
+                (
+                    SourceSync {
+                        io_errors: 2,
+                        ..row.clone()
+                    },
+                    t::logs_error(),
+                    t::fix_source_read(),
+                ),
+                (
+                    SourceSync {
+                        conflicts: 2,
+                        ..row.clone()
+                    },
+                    t::conflicts(),
+                    t::fix_source_conflict(),
+                ),
+            ] {
+                assert_eq!(check_status(&issue), label);
+                assert_eq!(recovery(&issue), repair);
+                assert!(success_time(&issue).is_empty());
+            }
+        }
         assert_eq!(check_counts(&row), "检查 267 个文件（85 个压缩）");
         row.last_success_at = None;
         assert!(!duplicate_check(&row));
