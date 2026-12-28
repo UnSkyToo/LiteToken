@@ -329,10 +329,140 @@ fn query_latency() {
     }
 }
 
+fn build_session_fixture(path: &std::path::Path, records: usize, groups: usize, spread: bool) {
+    let mut writer = Store::open(path).unwrap();
+    writer.connection.execute("WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?1)
+             INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
+             SELECT 'codex',printf('%08d',i),i*60,'synthetic',-9223372036854775787,'60500000' FROM ids",[records as i64]).unwrap();
+    writer.connection.execute("INSERT INTO event_attribution SELECT source,event_key,printf('%032x',CASE WHEN ?1 THEN CAST(event_key AS INTEGER)%?2 ELSE CAST(event_key AS INTEGER)/40 END),NULL FROM usage_events",rusqlite::params![spread,groups as i64]).unwrap();
+    writer.refresh_rollups().unwrap();
+}
+
+// Process high-water marks only isolate the query when using an existing fixture
+// in a fresh process. The first invocation creates it without timing the writer.
+#[cfg(windows)]
+fn process_memory() -> [usize; 4] {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::GetCurrentProcess,
+    };
+    let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of_val(&info) as u32;
+    info.cb = size;
+    // SAFETY: the buffer has the specified size and belongs to this process.
+    assert_ne!(
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut info).cast(), size) },
+        0
+    );
+    [
+        info.WorkingSetSize,
+        info.PrivateUsage,
+        info.PeakWorkingSetSize,
+        info.PeakPagefileUsage,
+    ]
+}
+
+fn measure_session_pages(path: &std::path::Path, records: usize, groups: usize, spread: bool) {
+    use super::analysis::{Bucket, PAGE_SIZE, Selection, Sort};
+    let r = ReportReader::open(path).unwrap();
+    let start = Instant::now();
+    let (version, report) = r
+        .report_interruptible(&Query::default(), false, || false)
+        .unwrap()
+        .unwrap();
+    let overview = start.elapsed().as_micros();
+    assert_eq!(report.totals.total, Some(records as u64 * 21));
+    assert_eq!(
+        report.totals.estimated_usd,
+        Some(records as u128 * 60500000)
+    );
+    #[cfg(windows)]
+    let before = process_memory();
+    let times = [0, 1, 256, 1024].map(|page| {
+        let start = Instant::now();
+        let list = r
+            .analysis(
+                &Query::default(),
+                version,
+                &Selection {
+                    page,
+                    ..Default::default()
+                },
+                || false,
+            )
+            .unwrap()
+            .unwrap();
+        let elapsed = start.elapsed().as_micros();
+        #[cfg(windows)]
+        if page == 0 {
+            let after = process_memory();
+            eprintln!("memory(bytes) working/private/peaks before={before:?} after={after:?}");
+        }
+        assert_eq!(list.matched, report.totals);
+        assert_eq!(list.group_count, groups);
+        assert_eq!(list.rows.len(), PAGE_SIZE);
+        elapsed
+    });
+    eprintln!(
+        "records={records} groups={groups} interleaved={spread} overview(us)={overview} pages(us)={times:?}"
+    );
+    if spread && records == 500_000 {
+        // Check every position outside the timed interval. All amounts and
+        // counts tie, whereas last activity is in reverse selector order.
+        for sort in [Sort::Tokens, Sort::Cost, Sort::Recent] {
+            for page in 0..groups.div_ceil(PAGE_SIZE) {
+                let list = r
+                    .analysis(
+                        &Query::default(),
+                        version,
+                        &Selection {
+                            sort,
+                            page,
+                            ..Default::default()
+                        },
+                        || false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(list.page, page);
+                assert_eq!(list.group_count, groups);
+                assert_eq!(list.matched, report.totals);
+                assert_eq!(list.identified, report.totals);
+                assert_eq!(list.rows.len(), PAGE_SIZE.min(groups - page * PAGE_SIZE));
+                assert_eq!(list.has_next, (page + 1) * PAGE_SIZE < groups);
+                for (offset, entry) in list.rows.iter().enumerate() {
+                    let position = page * PAGE_SIZE + offset;
+                    let id = if sort == Sort::Recent {
+                        groups - 1 - position
+                    } else {
+                        position
+                    };
+                    assert_eq!(entry.key, Bucket::Known(format!("{id:032x}:codex")));
+                    assert_eq!(entry.first, Some(id as i64 * 60));
+                    assert_eq!(entry.last, Some((records - groups + id) as i64 * 60));
+                    assert_eq!(entry.totals.records, 40);
+                    assert_eq!(entry.totals.total, Some(840));
+                    assert_eq!(entry.totals.estimated_usd, Some(2_420_000_000));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "large synthetic sparse and contiguous session distributions"]
 fn interleaved_session_pages() {
-    use super::analysis::Selection;
+    if let Some(path) = std::env::var_os("LITETOKEN_SESSION_FIXTURE") {
+        let path = std::path::Path::new(&path);
+        if !path.try_exists().unwrap() {
+            std::fs::File::create_new(path).unwrap();
+            build_session_fixture(path, 500_000, 12_500, true);
+            eprintln!("Created session fixture. Measure in a fresh process.");
+        } else {
+            measure_session_pages(path, 500_000, 12_500, true);
+        }
+        return;
+    }
     for (records, groups, spread) in [
         (100000, 12288, true),
         (100000, 12289, true),
@@ -341,45 +471,7 @@ fn interleaved_session_pages() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("分组 性能.sqlite3");
-        let mut writer = Store::open(&path).unwrap();
-        writer.connection.execute("WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?1)
-             INSERT INTO usage_events(source,event_key,timestamp,model,total_tokens,recorded_cost_units)
-             SELECT 'codex',printf('%08d',i),i*60,'synthetic',-9223372036854775787,'60500000' FROM ids",[records]).unwrap();
-        writer.connection.execute("INSERT INTO event_attribution SELECT source,event_key,printf('%032x',CASE WHEN ?1 THEN CAST(event_key AS INTEGER)%?2 ELSE CAST(event_key AS INTEGER)/40 END),NULL FROM usage_events",rusqlite::params![spread,groups as i64]).unwrap();
-        writer.refresh_rollups().unwrap();
-        let r = ReportReader::open(&path).unwrap();
-        let start = Instant::now();
-        let (version, report) = r
-            .report_interruptible(&Query::default(), false, || false)
-            .unwrap()
-            .unwrap();
-        let overview = start.elapsed().as_micros();
-        assert_eq!(report.totals.total, Some(records as u64 * 21));
-        assert_eq!(
-            report.totals.estimated_usd,
-            Some(records as u128 * 60500000)
-        );
-        let times = [0, 1, 256, 1024].map(|page| {
-            let start = Instant::now();
-            let list = r
-                .analysis(
-                    &Query::default(),
-                    version,
-                    &Selection {
-                        page,
-                        ..Default::default()
-                    },
-                    || false,
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(list.matched, report.totals);
-            assert_eq!(list.group_count, groups);
-            assert_eq!(list.rows.len(), 7);
-            start.elapsed().as_micros()
-        });
-        eprintln!(
-            "records={records} groups={groups} interleaved={spread} overview(us)={overview} pages(us)={times:?}"
-        );
+        build_session_fixture(&path, records, groups, spread);
+        measure_session_pages(&path, records, groups, spread);
     }
 }

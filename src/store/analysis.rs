@@ -106,21 +106,10 @@ impl Bucket {
     }
 
     pub(crate) fn from_key(key: Option<&str>, source: &str) -> Self {
-        Self::with_buffer(key, source, &mut String::new())
-    }
-
-    fn with_buffer(key: Option<&str>, source: &str, buffer: &mut String) -> Self {
         match key {
             None => Self::Unknown,
             Some("") => Self::Conflict,
-            Some(value) => {
-                buffer.clear();
-                buffer.reserve(value.len() + 1 + source.len());
-                buffer.push_str(value);
-                buffer.push(':');
-                buffer.push_str(source);
-                Self::Known(std::mem::take(buffer))
-            }
+            Some(value) => Self::Known(format!("{value}:{source}")),
         }
     }
 
@@ -544,10 +533,11 @@ const MAX_LABEL_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 struct Groups {
     overflow: Option<Entry>,
-    indices: HashMap<Bucket, usize>,
+    indices: BTreeMap<String, HashMap<String, usize>>,
+    unknown: Option<usize>,
+    conflict: Option<usize>,
     bytes: usize,
-    last: usize,
-    lookup: String,
+    spill_buffer: Vec<u8>,
 }
 
 impl Groups {
@@ -566,38 +556,52 @@ impl Groups {
         key: Option<&str>,
         source: &str,
     ) -> rusqlite::Result<&'a mut Entry> {
-        if !rows
-            .get(self.last)
-            .is_some_and(|row| row.key.matches(key, source))
+        // Probe with borrowed fingerprints. Only new groups need a formatted
+        // selector. Missing and conflicting keys each span all tools.
+        let index = match key {
+            None => self.unknown,
+            Some("") => self.conflict,
+            Some(value) => self
+                .indices
+                .get(source)
+                .and_then(|map| map.get(value))
+                .copied(),
+        };
+        if let Some(index) = index {
+            return Ok(&mut rows[index]);
+        }
+        let bucket = Bucket::from_key(key, source);
+        let bytes = source.len()
+            + match &bucket {
+                Bucket::Known(value) => value.len(),
+                _ => 0,
+            };
+        if rows.len() >= MAX_GROUPS
+            || self.bytes.saturating_add(bytes) > MAX_LABEL_BYTES
+            || self.overflow.is_some()
         {
-            // Interleaved sessions rarely hit the last-row shortcut. Reuse
-            // the lookup string on a hit, without retaining extra groups.
-            let key = Bucket::with_buffer(key, source, &mut self.lookup);
-            if let Some(index) = self.indices.get(&key) {
-                if let Bucket::Known(buffer) = key {
-                    self.lookup = buffer;
-                }
-                self.last = *index;
-            } else {
-                let bytes = source.len()
-                    + match &key {
-                        Bucket::Known(value) => value.len(),
-                        _ => 0,
-                    };
-                if rows.len() >= MAX_GROUPS
-                    || self.bytes.saturating_add(bytes) > MAX_LABEL_BYTES
-                    || self.overflow.is_some()
-                {
-                    return self.spill(db, key, source);
-                }
-                self.bytes += bytes;
-                self.last = rows.len();
-                self.indices.insert(key.clone(), self.last);
-                rows.push(Entry::new(key, source));
+            return self.spill(db, bucket, source);
+        }
+        self.bytes += bytes;
+        let index = rows.len();
+        match key {
+            None => self.unknown = Some(index),
+            Some("") => self.conflict = Some(index),
+            Some(value) => {
+                self.indices
+                    .entry(source.to_owned())
+                    .or_default()
+                    .insert(value.to_owned(), index);
             }
         }
-        Ok(&mut rows[self.last])
+        // Avoid growing the vector to 16,384 entries just before spilling.
+        if rows.len() == rows.capacity() && rows.capacity() > MAX_GROUPS / 2 {
+            rows.reserve_exact(MAX_GROUPS - rows.len());
+        }
+        rows.push(Entry::new(bucket, source));
+        Ok(&mut rows[index])
     }
+
     fn count(entry: &Entry, result: &mut Analysis) {
         result.group_count += 1;
         merge_totals(&mut result.matched, &entry.totals);

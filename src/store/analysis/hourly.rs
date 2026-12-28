@@ -7,6 +7,8 @@ use chrono::Local;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
+mod sessions;
+
 // Only SINGLE_DIRECTORY reads this relation. Event-specific evidence still
 // joins main.event_attribution by its real (source, event_key) identity.
 pub(super) const OWNERS: &str = "event_attribution AS (
@@ -101,6 +103,9 @@ impl Scan<'_> {
             .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
         if raw.len() > MAX_RANGES {
             return Ok(Outcome::Events);
+        }
+        if self.selection.dimension == Dimension::Session && self.selection.directory.is_none() {
+            return self.sessions(db, result, groups, raw, hours, should_yield);
         }
         // Global evidence is the disjoint union of clean partitions and
         // actual links in every dirty hour, including dates outside this filter.

@@ -1537,3 +1537,129 @@ fn switch_sort_cancel_then_retry_spill() {
             .unwrap()
     );
 }
+
+#[test]
+fn ordered_session_scan_aligns_split_prices_late_links_and_dirty_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("交错 归属.sqlite3");
+    let mut store = Store::open(&path).unwrap();
+    let reader = ReportReader::open(&path).unwrap();
+    let query = Query::default();
+    let selection = Selection::default();
+    let db = &store.connection;
+    // The same owner has both sampled and unsampled rows, two review
+    // policies and an explicit zero. Several part-0 rows share an hour.
+    db.execute_batch(
+        "INSERT INTO usage_events(source,event_key,timestamp,model,recorded_cost_units)
+        VALUES ('codex','a',0,'codex-auto-review',NULL),
+               ('codex','b',1,'codex-auto-review',NULL),
+               ('codex','c',2,'codex-auto-review','0'),
+               ('claude','d',3,'same','100'),
+               ('codex','e',4,'same','200'),
+               ('codex','f',5,'other','300'),
+               ('codex','g',3601,'same','400'),
+               ('codex','h',7201,'same','500'),
+               ('codex','i',7202,'same','600');
+        INSERT INTO event_attribution SELECT source,event_key,'one',NULL FROM usage_events
+            WHERE event_key IN ('a','b','c','g','h');",
+    )
+    .unwrap();
+    db.execute("UPDATE usage_events SET input_tokens=?1,output_tokens=?2,cache_read_tokens=?2 WHERE event_key='a'",params![encode_count(Some(10)),encode_count(Some(0))]).unwrap();
+    assert_eq!(store.refresh_rollups().unwrap(), 3);
+    let db = &store.connection;
+    db.execute_batch(
+        "INSERT INTO event_attribution VALUES ('claude','d','one',NULL),
+                   ('codex','e','two',NULL), ('codex','f','',NULL);
+        UPDATE usage_events SET recorded_cost_units='950' WHERE event_key='g';",
+    )
+    .unwrap();
+    let scan = Scan {
+        query: &query,
+        selection: &selection,
+        version: read::snapshot_version(db, false).unwrap(),
+        infer: false,
+        workspace: false,
+    };
+    let mut partial = Analysis::default();
+    let result = scan
+        .hourly(db, &mut partial, &mut Groups::default(), &mut || false)
+        .unwrap();
+    assert!(matches!(result, hourly::Outcome::Complete(hours) if hours == BTreeSet::from([1])));
+    let cases = [false, true].map(|review| {
+        let page = load(&reader, &query, &selection, review);
+        assert_eq!(page.group_count, 5);
+        assert_eq!(page.matched.records, 9);
+        assert_eq!(page.identified.records, 7);
+        let one = page
+            .rows
+            .iter()
+            .find(|r| r.key == Bucket::Known("one:codex".into()))
+            .unwrap();
+        assert_eq!(
+            (one.first, one.last, one.totals.records),
+            (Some(0), Some(7201), 5)
+        );
+        assert_eq!(one.totals.cache_sample.input, 10);
+        assert_eq!(
+            one.totals.estimated_usd,
+            Some(if review { 2_001_450 } else { 1450 })
+        );
+        assert_eq!(one.totals.unestimated_records, u64::from(review));
+        page
+    });
+    // Losing an owner after earlier rows were counted must restart from
+    // events, without publishing a partial list or double-counting the prefix.
+    db.execute_batch("DELETE FROM report_owners WHERE hour=2 AND part>0")
+        .unwrap();
+    assert!(matches!(
+        scan.hourly(
+            db,
+            &mut Analysis::default(),
+            &mut Groups::default(),
+            &mut || false
+        )
+        .unwrap(),
+        hourly::Outcome::Events
+    ));
+    for (review, expected) in [false, true].into_iter().zip(&cases) {
+        same_list(&load(&reader, &query, &selection, review), expected);
+    }
+    db.execute_batch("DELETE FROM report_policy").unwrap();
+    for (review, expected) in [false, true].into_iter().zip(&cases) {
+        same_list(&load(&reader, &query, &selection, review), expected);
+    }
+}
+
+#[test]
+fn cancelling_an_ordered_session_scan_releases_both_cursors() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    store.connection.execute_batch("WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<511)
+        INSERT INTO usage_events(source,event_key,timestamp,model,recorded_cost_units)
+        SELECT 'codex',printf('%d',i),i*60,'model','1' FROM ids;
+        INSERT INTO event_attribution SELECT source,event_key,printf('%05d',event_key%80),NULL FROM usage_events;").unwrap();
+    store.refresh_rollups().unwrap();
+    let r = ReportReader::from_connection(store.connection);
+    let version = read::snapshot_version(&r.connection, false).unwrap();
+    let query = Query::default();
+    let selection = Selection::default();
+    let mut polls = 0;
+    assert!(
+        r.analysis(&query, version, &selection, || {
+            polls += 1;
+            polls == 4
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert!(r.connection.is_autocommit());
+    assert!(r.analysis_cache.borrow().is_none() && r.analysis_spill.borrow().is_none());
+    let page = load(&r, &query, &selection, false);
+    assert_eq!(
+        (
+            page.group_count,
+            page.matched.records,
+            page.matched.estimated_usd
+        ),
+        (80, 512, Some(512))
+    );
+}

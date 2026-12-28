@@ -338,22 +338,30 @@ fn insert_totals(
 }
 
 pub(super) fn hour_usage(row: &Row<'_>, luna: bool) -> rusqlite::Result<Option<(Totals, bool)>> {
-    let basis = row.get::<_, i64>(3)? & (CACHE_SAMPLE - 1);
+    usage_for_basis(row, row.get(3)?, luna)
+}
+
+pub(super) fn usage_for_basis(
+    row: &Row<'_>,
+    flags: i64,
+    luna: bool,
+) -> rusqlite::Result<Option<(Totals, bool)>> {
+    let basis = flags & (CACHE_SAMPLE - 1);
     if matches!((basis, luna), (REVIEW_FREE, true) | (REVIEW_LUNA, false)) {
         return Ok(None);
     }
     Ok(Some((
-        totals(row, basis)?,
+        totals(row, flags, basis)?,
         matches!(basis, REVIEW_FREE | REVIEW_LUNA),
     )))
 }
 
-fn totals(row: &Row<'_>, basis: i64) -> rusqlite::Result<Totals> {
+fn totals(row: &Row<'_>, flags: i64, basis: i64) -> rusqlite::Result<Totals> {
     let records = row.get::<_, i64>(4)? as u64;
     let cost = row.get_ref(11)?.as_str_or_null()?;
     let input = decode_count(row.get(5)?);
     let read = decode_count(row.get(9)?);
-    let cache_sample = if row.get::<_, i64>(3)? & CACHE_SAMPLE != 0 {
+    let cache_sample = if flags & CACHE_SAMPLE != 0 {
         CacheSample {
             input: input.unwrap_or_default().into(),
             read: read.unwrap_or_default().into(),
@@ -366,11 +374,7 @@ fn totals(row: &Row<'_>, basis: i64) -> rusqlite::Result<Totals> {
         cache_sample,
         records,
         recorded_cost_records: if basis == RECORDED { records } else { 0 },
-        unestimated_records: if row.get::<_, i64>(3)? & UNESTIMATED != 0 {
-            records
-        } else {
-            0
-        },
+        unestimated_records: if flags & UNESTIMATED != 0 { records } else { 0 },
         input,
         fresh_input: decode_count(row.get(6)?),
         output: decode_count(row.get(7)?),

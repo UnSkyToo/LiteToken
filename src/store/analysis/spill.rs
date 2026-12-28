@@ -13,8 +13,11 @@ pub(in crate::store) fn clear(db: &Connection) -> Result<()> {
     )
 }
 
-fn encode(entry: &Entry) -> Result<Vec<u8>> {
-    serde_json::to_vec(entry).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+fn encode<'a>(entry: &Entry, buffer: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+    buffer.clear();
+    serde_json::to_writer(&mut *buffer, entry)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    Ok(buffer)
 }
 fn decode(row: &rusqlite::Row<'_>) -> Result<Entry> {
     serde_json::from_slice(row.get_ref(0)?.as_blob()?).map_err(|e| {
@@ -31,10 +34,10 @@ fn key(bucket: &Bucket) -> (i64, &str) {
     }
 }
 
-fn append(db: &Connection, entry: &Entry) -> Result<()> {
+fn append(db: &Connection, entry: &Entry, buffer: &mut Vec<u8>) -> Result<()> {
     let (kind, name) = key(&entry.key);
     db.prepare_cached("INSERT INTO temp.list_parts VALUES(?,?,?)")?
-        .execute(params![kind, name, encode(entry)?])?;
+        .execute(params![kind, name, encode(entry, buffer)?])?;
     Ok(())
 }
 
@@ -51,7 +54,7 @@ impl Groups {
             if last.key == bucket {
                 return Ok(self.overflow.as_mut().unwrap());
             }
-            append(db, last)?;
+            append(db, last, &mut self.spill_buffer)?;
         } else {
             db.execute_batch("CREATE TEMP TABLE list_parts(kind INTEGER,name TEXT,data BLOB)")?;
         }
@@ -65,7 +68,10 @@ impl Groups {
         sort: Sort,
         should_yield: &mut impl FnMut() -> bool,
     ) -> Result<bool> {
-        append(db, &self.overflow.unwrap())?;
+        // No more lookups. Release the index before creating ranked values.
+        drop(self.indices);
+        let mut buffer = self.spill_buffer;
+        append(db, &self.overflow.unwrap(), &mut buffer)?;
         db.execute_batch("CREATE TEMP TABLE list_values(kind INTEGER,name TEXT,amount BLOB,tokens BLOB,last_at INTEGER,data BLOB);
             CREATE TEMP TABLE list_rank(position INTEGER PRIMARY KEY,id INTEGER NOT NULL)")?;
         {
@@ -82,7 +88,7 @@ impl Groups {
                     amount,
                     tokens,
                     entry.last,
-                    encode(&entry)?
+                    encode(&entry, &mut buffer)?
                 ])?;
                 Ok(())
             };

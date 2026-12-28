@@ -31,12 +31,16 @@ const DISTINCT_TOOLS: &str = "WITH RECURSIVE tools(app) AS (
     FROM tools WHERE app IS NOT NULL
 )";
 
+pub(super) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
 impl ReportReader {
     pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let connection = open_read_only(path)?;
         schema::require_current(&connection)?;
         schema::require_layout(&connection)?;
         Ok(Self::from_connection(connection))
