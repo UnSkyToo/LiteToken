@@ -2350,20 +2350,8 @@ fn single_fee_closes_when_its_detail_or_session_page_is_invalidated() {
     }
 }
 
-#[test]
-fn inline_charges_are_scoped_to_one_record_and_its_page() {
-    let app = app(1000, 600);
-    let w = app.window();
-    let mut page = details();
-    page.has_period = false;
-    page.summary = FilterSummaryView {
-        records: "28".into(),
-        tokens: "124.8万".into(),
-        cost: "$12.80".into(),
-        ..Default::default()
-    };
-    app.set_usage_details(page.clone());
-    let original = RecordFeeView {
+fn inline_charge_sample() -> RecordFeeView {
+    RecordFeeView {
         model: "claude-sonnet-4-6".into(),
         note: t::api_estimate().into(),
         counts: RecordCounts {
@@ -2389,7 +2377,126 @@ fn inline_charges_are_scoped_to_one_record_and_its_page() {
             .to_vec(),
         ),
         ..Default::default()
+    }
+}
+
+#[test]
+fn detail_focus_outline_survives_clipping_dividers_and_the_hovered_scrollbar() {
+    use slint::Model;
+    let app = app(1012, 620);
+    let w = app.window();
+    let mut page = details();
+    page.has_period = false;
+    page.summary = crate::ui::usage_details::summary_view(&Totals {
+        records: 24,
+        total: Some(160_800),
+        estimated_usd: Some(208_800_000_000),
+        cache_sample: crate::domain::CacheSample {
+            records: 24,
+            input: 141_600,
+            read: 108_000,
+        },
+        ..Default::default()
+    });
+    let mut records = page.rows.iter().collect::<Vec<_>>();
+    let mut first = records[1].clone();
+    first.time = records[0].time.clone();
+    first.session = "合成会话 · 核对长名称、缓存记录和各分项费用".into();
+    records[0] = first.clone();
+    page.rows = list(records);
+    let window = app.as_weak();
+    app.on_open_record_fee(move |index| {
+        let mut fee = inline_charge_sample();
+        fee.context = format!("{} · {} {}", first.tool, first.date, first.time).into();
+        fee.session = first.session.clone();
+        window.unwrap().invoke_show_record_fee(index, fee);
+    });
+    app.set_usage_details(page);
+    let appearance = app.global::<Appearance>();
+    appearance.set_system_palette(SystemPalette {
+        canvas: Color::from_rgb_u8(0, 0, 0),
+        ink: Color::from_rgb_u8(255, 255, 255),
+        selection: Color::from_rgb_u8(255, 255, 0),
+        selected_ink: Color::from_rgb_u8(0, 0, 0),
+    });
+    for (scale, width, height, theme) in [
+        (1.0_f32, 1012, 620, "wide"),
+        (1., 680, 520, "narrow"),
+        (1.5, 680, 520, "dark-150"),
+        (2., 680, 520, "contrast-200"),
+    ] {
+        let px = |n: f32| (n * scale).round() as usize;
+        appearance.set_dark(theme == "dark-150");
+        appearance.set_high_contrast(theme == "contrast-200");
+        w.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        w.set_size(PhysicalSize::new(
+            px(width as f32) as u32,
+            px(height as f32) as u32,
+        ));
+        w.take_snapshot().unwrap();
+        press(w, 65., 200.);
+        w.dispatch_event(WindowEvent::PointerExited);
+        capture_window(w, &format!("outline-{theme}"));
+        assert_eq!(app.get_inline_row(), 0);
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(width as f32 - 21., 224.),
+        });
+        capture_window(w, &format!("outline-hover-{theme}"));
+        let frame = w.take_snapshot().unwrap();
+        let stride = frame.width() as usize;
+        let color = appearance.get_accent();
+        let marked = |x: usize, y: usize| {
+            let p = frame.as_slice()[y * stride + x];
+            p.r.abs_diff(color.red()) <= 15
+                && p.g.abs_diff(color.green()) <= 15
+                && p.b.abs_diff(color.blue()) <= 15
+        };
+        // The header and outer frame can also be white in high contrast.
+        // Only the focus outline leaves a gap before the scrollbar track.
+        let edges = (px(163.)..px(245.))
+            .filter(|&y| {
+                !marked(stride - px(32.), y) && (px(30.)..stride - px(44.)).all(|x| marked(x, y))
+            })
+            .collect::<Vec<_>>();
+        let top = *edges
+            .first()
+            .unwrap_or_else(|| panic!("missing focus frame at {theme}"));
+        let bottom = *edges.last().unwrap();
+        assert!(
+            bottom - top >= px(if width == 680 { 40. } else { 34. }),
+            "missing bottom edge at {theme}: {edges:?}"
+        );
+        for y in top + px(9.)..bottom - px(9.) {
+            assert!(
+                (px(19.)..px(23.)).any(|x| marked(x, y)),
+                "left edge at {theme}, y={y}"
+            );
+            assert!(
+                (stride - px(37.)..stride - px(33.)).any(|x| marked(x, y)),
+                "right edge at {theme}, y={y}"
+            );
+        }
+        escape(w);
+        assert!(!app.get_record_fee_open());
+    }
+}
+
+#[test]
+fn inline_charges_are_scoped_to_one_record_and_its_page() {
+    let app = app(1000, 600);
+    let w = app.window();
+    let mut page = details();
+    page.has_period = false;
+    page.summary = FilterSummaryView {
+        records: "28".into(),
+        tokens: "124.8万".into(),
+        cost: "$12.80".into(),
+        ..Default::default()
     };
+    app.set_usage_details(page.clone());
+    let original = inline_charge_sample();
     let show = app.as_weak();
     let charge = original.clone();
     app.on_open_record_fee(move |index| {

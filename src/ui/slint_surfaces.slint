@@ -231,6 +231,28 @@ export component Rule inherits Rectangle {
     height: 1px;
 }
 
+// Keep the full hit target, but draw the highlight inside the rounded
+// viewport. Neither the divider nor the overlay scrollbar owns its pixels.
+export component TableRow inherits PressTarget {
+    in property <bool> expanded;
+    background: transparent;
+    border-width: 0px;
+
+    Rectangle {
+        x: 4px; y: 2px;
+        width: parent.width - 2 * self.x - DesktopStyle.table-scrollbar;
+        height: parent.height - 2 * self.y;
+        border-radius: 7px;
+        border-width: root.focused ? (Appearance.high-contrast ? 2px : 1px) : 0px;
+        border-color: Appearance.accent;
+        background: (root.expanded || root.down) && !Appearance.high-contrast ? Appearance.selection
+            : root.hovered ? SurfaceColors.hover : transparent;
+    }
+    if !root.focused && !root.expanded : Rule {
+        x: 10px; width: parent.width - 2 * self.x - DesktopStyle.table-scrollbar;
+        y: parent.height - self.height;
+    }
+}
 
 // Keep the standard combo's popup, keyboard navigation and accessible actions.
 export component FilterBox inherits Rectangle {

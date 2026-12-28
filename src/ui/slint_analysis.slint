@@ -6,7 +6,7 @@ import { CardCheckGlyph, ChevronGlyph, SortGlyph } from "slint_icons.slint";
 import { CompositionPanel, FeeView } from "slint_fees.slint";
 import { ComparisonPanel, ChangeMetric, ChangeView } from "slint_comparison.slint";
 import { Metric, UsageSummary } from "slint_usage_cards.slint";
-import { ActionButton, Caption, OptionCheck, Pager, Rule, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
+import { ActionButton, Caption, OptionCheck, Pager, SortHeading, StatusPane, TableHeading, TableRow } from "slint_surfaces.slint";
 import { InlineCharge, RecordFeeView } from "slint_usage_details.slint";
 
 export enum AnalysisSection { browser, composition, comparison }
@@ -118,8 +118,7 @@ component AnalysisCard inherits Rectangle {
     }
 }
 
-component BrowserRow inherits PressTarget {
-    in property <bool> expanded;
+component BrowserRow inherits TableRow {
     in property <bool> is-record;
     in property <bool> show-first;
     callback toggle-first();
@@ -133,7 +132,6 @@ component BrowserRow inherits PressTarget {
     in property <length> column-spacing;
     height: (root.compact ? 50px : 55px) + (root.show-first ? 22px : 0px);
     available: root.item.enabled;
-    background: (root.expanded || root.down) && !Appearance.high-contrast ? Appearance.selection : root.hovered ? SurfaceColors.hover : transparent;
     accessible-label: root.item.title + (root.item.short-id == "" ? "" : " · " + root.item.short-id)
         + " · " + root.item.tokens + (root.reviewing ? " · " + root.item.cost : " " + Strings.tokens + " · " + root.item.cost);
     accessible-description: Readout.join(root.is-record ? Readout.disclosure(Strings.record-cost, root.expanded) : "",
@@ -145,7 +143,7 @@ component BrowserRow inherits PressTarget {
     }
     HorizontalLayout {
         y: 0px; height: root.compact ? 50px : 55px;
-        padding-left: 10px; padding-right: 18px - root.column-spacing; spacing: root.column-spacing;
+        padding-left: 10px; padding-right: 18px - root.column-spacing + DesktopStyle.table-scrollbar; spacing: root.column-spacing;
         VerticalLayout {
             horizontal-stretch: 1; alignment: center; spacing: 2px;
             HorizontalLayout {
@@ -212,7 +210,6 @@ component BrowserRow inherits PressTarget {
         }
         Label { text: root.expanded ? "⌃" : root.item.enabled ? "›" : ""; color: Appearance.muted; font-size: 18px; width: 12px; horizontal-alignment: center; }
     }
-    Rule { x: 10px; width: parent.width - 20px; y: parent.height - 1px; }
 }
 
 export component AnalysisPanel inherits Rectangle {
@@ -501,7 +498,7 @@ export component AnalysisPanel inherits Rectangle {
                     }
                     TableHeading {
                         HorizontalLayout {
-                            padding-left: 10px; padding-right: 30px; spacing: root.column-spacing;
+                            padding-left: 10px; padding-right: 30px + DesktopStyle.table-scrollbar; spacing: root.column-spacing;
                             if !root.view.can-back && !root.view.reviewing : SegmentGroup {
                                 width: Appearance.english ? 137px : 106px; height: 30px; cross-axis-self-alignment: center;
                                 Choice { text: Strings.sessions; selected: !root.view.directory; chosen => { root.browse(false); } }

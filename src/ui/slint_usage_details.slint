@@ -1,9 +1,8 @@
 import { Strings } from "strings.slint";
 import { ScrollView } from "std-widgets.slint";
-import { Readout, DisplayText, Appearance, DesktopStyle, Label, Region, SurfaceColors } from "slint_controls.slint";
-import { PressTarget } from "slint_dashboard.slint";
+import { Readout, DisplayText, Appearance, DesktopStyle, Label, Region } from "slint_controls.slint";
 import { ChevronGlyph } from "slint_icons.slint";
-import { FilterBox, ActionButton, Caption, Pager, Rule, SortHeading, StatusPane, TableHeading } from "slint_surfaces.slint";
+import { FilterBox, ActionButton, Caption, Pager, Rule, SortHeading, StatusPane, TableHeading, TableRow } from "slint_surfaces.slint";
 
 export struct RecordCounts {
     input: string, output: string, cache-read: string, cache-write: string,
@@ -64,7 +63,7 @@ component DetailLine inherits HorizontalLayout {
     in property <int> sort;
     in property <bool> available;
     callback sort-by(int);
-    padding-left: 10px; padding-right: 10px;
+    padding-left: 10px; padding-right: 10px + DesktopStyle.table-scrollbar;
     spacing: root.stacked ? 6px : 10px;
     if root.heading : SortHeading {
         text: Strings.time; width: 80px; align-left: true; selected: root.sort == 0;
@@ -161,7 +160,7 @@ export component InlineCharge inherits Rectangle {
     accessible-label: DisplayText.labelled(Strings.record-cost,root.fee.total);
     accessible-description: Readout.join(root.fee.note,Readout.join(root.fee.context,Readout.join(root.fee.model,root.fee.session)));
     body := VerticalLayout {
-        width: root.width; padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 7px;
+        width: root.width; padding-left: 12px; padding-right: 12px + DesktopStyle.table-scrollbar; padding-top: 6px; padding-bottom: 7px;
         alignment: start; spacing: 3px;
         HorizontalLayout {
             height: max(24px, note.preferred-height); spacing: 12px;
@@ -355,10 +354,10 @@ export component UsageDetailsPanel inherits Rectangle {
                                 if self.expanded { rows.content-y = clamp(rows.content-y, -self.y, max(-self.y, rows.visible-height - self.y - self.height)); }
                             }
                             spacing: 0px;
-                            trigger := PressTarget {
+                            trigger := TableRow {
                                 height: columns.stacked ? 48px : 42px;
                                 available: !root.loading && !root.data.failed;
-                                background: (entry.expanded || self.down) && !Appearance.high-contrast ? Appearance.selection : self.hovered ? SurfaceColors.hover : transparent;
+                                expanded: entry.expanded;
                                 accessible-checkable: true; accessible-checked: entry.expanded;
                                 accessible-label: Readout.join(Readout.disclosure(Strings.record-cost, entry.expanded),
                                     DisplayText.pair(item.time, item.model));
@@ -377,7 +376,6 @@ export component UsageDetailsPanel inherits Rectangle {
                                     if self.focused { rows.content-y = clamp(rows.content-y, -entry.y, max(-entry.y, rows.visible-height - entry.y - self.height)); }
                                 }
                                 DetailLine { record: item; sort: root.data.sort; expanded: entry.expanded; has-sessions: root.data.has-sessions; }
-                                Rule { x: 10px; width: parent.width - 20px; y: parent.height - self.height; }
                             }
                             if entry.expanded : InlineCharge {
                                 fee: root.fee;
