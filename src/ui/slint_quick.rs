@@ -2,9 +2,7 @@ use chrono::Datelike;
 use litetoken::i18n::t;
 use std::cell::Cell;
 use std::mem::size_of_val;
-use std::time::Duration;
 
-use litetoken::reporting::period_buckets;
 use slint::winit_030::{
     EventResult, WinitWindowAccessor,
     winit::{
@@ -32,7 +30,7 @@ use super::Metric;
 use super::slint_main::{
     Appearance, QuickBar, QuickData, QuickPanel, apply_appearance, list, native_handle,
 };
-use super::view::{TrendBar, empty_trend, short_date, usage_summary};
+use super::view::{empty_trend, short_date, trend, usage_summary};
 use super::win32::{WM_CLOSE_QUICK, close_quick_on_blur, dpi, quick_window_rect, work_area};
 use super::{
     Action, DateBounds, Kind, Quick, Range, Surface, Ui, handle_action, request, sync_status,
@@ -104,7 +102,7 @@ pub(super) fn show(owner: HWND, anchor: RECT) -> Result<(), String> {
         return Err(format!("QuickPanel::show: {error}"));
     }
     if !attach_window(&popup, rect) {
-        wait_for_window(popup.as_weak(), rect, 20);
+        super::slint_main::retry_attach(popup.as_weak(), 20, move |view| attach_window(view, rect));
     }
     #[cfg(feature = "diagnostics")]
     litetoken::diagnostics::window(Kind::Quick, true);
@@ -179,17 +177,6 @@ fn dispatch(action: Action) {
             .unwrap_or(false)
         {
             handle_action(Kind::Quick, action);
-        }
-    });
-}
-
-fn wait_for_window(popup: slint::Weak<QuickPanel>, rect: RECT, attempts: u8) {
-    slint::Timer::single_shot(Duration::from_millis(20), move || {
-        let Some(view) = popup.upgrade() else {
-            return;
-        };
-        if !attach_window(&view, rect) && attempts > 1 {
-            wait_for_window(popup, rect, attempts - 1);
         }
     });
 }
@@ -317,37 +304,17 @@ fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds) {
     }
     let first = dates.0.unwrap_or(series[0].date);
     let last = dates.1.unwrap_or(series[series.len() - 1].date);
-    let points: Vec<_> = if data.hourly {
-        report
-            .hourly
-            .iter()
-            .map(|hour| {
-                (hour.records != 0).then(|| TrendBar {
-                    start: first,
-                    end: first,
-                    value: metric.value(hour),
-                })
-            })
-            .collect()
-    } else {
-        period_buckets(series, GroupBy::Day, dates, MAX_BARS)
-            .into_iter()
-            .map(|bucket| {
-                bucket.map(|bucket| TrendBar {
-                    start: bucket.start,
-                    end: bucket.end,
-                    value: metric.value(&bucket.totals),
-                })
-            })
-            .collect()
-    };
-    let best = points
-        .iter()
-        .enumerate()
-        .filter_map(|(i, point)| Some((i, point.as_ref()?.value?)))
-        .max_by_key(|&(_, value)| value);
-    data.peak_index = best.map_or(-1, |(i, _)| i as i32);
-    let peak = best.map_or(0, |(_, value)| value);
+    let trend = trend(
+        series,
+        data.hourly.then_some(report.hourly.as_slice()),
+        dates,
+        GroupBy::Day,
+        MAX_BARS,
+        metric,
+    );
+    let points = trend.bars;
+    data.peak_index = trend.peak_index;
+    let peak = trend.peak;
     data.peak = metric.tick(peak).into();
     data.zero = metric.tick(0).into();
     let middle = metric.tick(peak / 2);

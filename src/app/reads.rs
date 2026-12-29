@@ -371,13 +371,7 @@ impl Backend {
         page: &crate::domain::UsagePage,
         receipt: super::LabelReceipt,
     ) {
-        let mut visible = Visible::usage(page);
-        visible.receipt = receipt;
-        self.request_read(
-            ReadTarget::Labels(Slot::UsagePage, version, visible),
-            id,
-            Query::default(),
-        );
+        self.refresh_labels(Slot::UsagePage, id, version, Visible::usage(page), receipt);
     }
 
     pub fn refresh_analysis_labels(
@@ -388,10 +382,26 @@ impl Backend {
         page: &crate::store::analysis::Analysis,
         receipt: super::LabelReceipt,
     ) {
-        let mut visible = Visible::analysis(selection, page);
+        self.refresh_labels(
+            Slot::Analysis,
+            id,
+            version,
+            Visible::analysis(selection, page),
+            receipt,
+        );
+    }
+
+    fn refresh_labels(
+        &self,
+        slot: Slot,
+        id: u64,
+        version: ReportVersion,
+        mut visible: Visible,
+        receipt: super::LabelReceipt,
+    ) {
         visible.receipt = receipt;
         self.request_read(
-            ReadTarget::Labels(Slot::Analysis, version, visible),
+            ReadTarget::Labels(slot, version, visible),
             id,
             Query::default(),
         );

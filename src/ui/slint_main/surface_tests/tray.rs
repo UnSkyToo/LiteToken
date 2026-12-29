@@ -169,7 +169,8 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
                 .map(|(i, n)| {
                     let first = NaiveDate::from_ymd_opt(2026, 3, 24).unwrap();
                     let edge = |slot: usize| first + Days::new((slot * 274).div_ceil(32) as u64);
-                    let (date, value) = TrendBar {
+                    let (date, value) = crate::ui::view::TrendBar {
+                        sample_input: 0,
                         start: edge(i),
                         end: edge(i + 1).pred_opt().unwrap(),
                         value: Some(n as u128 * 10_000_000),

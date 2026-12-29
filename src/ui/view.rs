@@ -375,6 +375,52 @@ pub(super) struct TrendBar {
     pub start: NaiveDate,
     pub end: NaiveDate,
     pub value: Option<u128>,
+    pub sample_input: u128,
+}
+
+pub(super) struct Trend {
+    pub bars: Vec<Option<TrendBar>>,
+    pub peak: u128,
+    pub peak_index: i32,
+}
+
+pub(super) fn trend(
+    series: &[Period],
+    hours: Option<&[Totals]>,
+    dates: DateBounds,
+    group: GroupBy,
+    limit: usize,
+    metric: Metric,
+) -> Trend {
+    let bar = |start, end, totals: &Totals| TrendBar {
+        start,
+        end,
+        value: metric.value(totals),
+        sample_input: totals.cache_sample.input,
+    };
+    let bars: Vec<_> = if let Some(hours) = hours {
+        let day = dates.0.unwrap_or_else(|| series[0].date);
+        hours
+            .iter()
+            .map(|hour| (hour.records != 0).then(|| bar(day, day, hour)))
+            .collect()
+    } else {
+        litetoken::reporting::period_buckets(series, group, dates, limit)
+            .into_iter()
+            .map(|slot| slot.map(|bucket| bar(bucket.start, bucket.end, &bucket.totals)))
+            .collect()
+    };
+    // The latest measured value wins a tie, including a measured zero.
+    let best = bars
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| Some((slot.as_ref()?.value?, index)))
+        .max();
+    Trend {
+        bars,
+        peak: best.map_or(0, |(value, _)| value),
+        peak_index: best.map_or(-1, |(_, index)| index as i32),
+    }
 }
 
 impl TrendBar {

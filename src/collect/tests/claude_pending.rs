@@ -91,7 +91,7 @@ fn truncation_between_batches_aborts_before_checkpointing_an_incomplete_line() {
     let mut store = Store::open(&db).unwrap();
     let file = RolloutPath::new(Source::Claude, path.clone(), RolloutKind::Plain);
     let mut changed = false;
-    let result = scan_file(
+    let result = scan::plain(
         Source::Claude,
         &file,
         &RolloutCatalog::new(),

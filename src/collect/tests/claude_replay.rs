@@ -251,7 +251,7 @@ fn claude_inflight_replay_rejects_a_changed_prefix_but_allows_a_later_append() {
     let original = store.cursor(&file.key).unwrap();
     replace_claude_log(&log, &body(21), 2);
     let scan = |store: &mut Store, write: &dyn Fn()| {
-        scan_file(
+        scan::plain(
             Source::Claude,
             &file,
             &RolloutCatalog::new(),

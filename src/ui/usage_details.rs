@@ -25,8 +25,7 @@ pub(super) struct Details {
     summary_result: Option<Box<Totals>>,
     summary_failed: bool,
     summary_request: Option<u64>,
-    labels_id: Option<u64>,
-    receipt: litetoken::app::LabelReceipt,
+    pub(super) page_labels: super::PageLabels,
     number: usize,
     pending: Option<(u64, usize)>,
     failed: bool,
@@ -66,8 +65,7 @@ impl Details {
         // Page cursors are only meaningful for the report that supplied them.
         self.pending = None;
         self.close_summary();
-        self.labels_id = None;
-        self.receipt = Default::default();
+        self.page_labels = Default::default();
         if self.number != 0 {
             self.restarted = self.number > 1;
         }
@@ -112,8 +110,7 @@ impl Details {
             self.page = UsagePage::default();
             self.number = 0;
         }
-        self.labels_id = None;
-        self.receipt = Default::default();
+        self.page_labels = Default::default();
         self.pending = Some((id, number));
         self.failed = false;
     }
@@ -182,7 +179,7 @@ impl Details {
         self.pending = None;
         self.failed = true;
         if let Some(page) = page.filter(|page| number == 1 || !page.rows.is_empty()) {
-            self.labels_id = Some(id);
+            self.page_labels.request = Some(id);
             self.page = page;
             self.number = number;
             self.restarted &= number == 1;
@@ -195,16 +192,11 @@ impl Details {
     }
 
     pub(super) fn labels(&mut self, id: u64, labels: &litetoken::app::Labels) -> bool {
-        if self.labels_id != Some(id) {
+        if !self.page_labels.accept(id, labels) {
             return false;
         }
-        self.receipt = labels.receipt.clone();
         labels.apply_usage(&mut self.page);
         true
-    }
-
-    pub(super) fn recheck_labels(&mut self) {
-        self.receipt = Default::default();
     }
 
     pub(super) fn refresh_labels(
@@ -214,13 +206,12 @@ impl Details {
         version: crate::domain::ReportVersion,
         keep: bool,
     ) {
-        if self.labels_id.is_some() {
-            self.labels_id = Some(id);
+        if self.page_labels.request.is_some() {
+            let receipt = self.page_labels.refresh(id, keep);
             if !keep {
-                self.receipt = Default::default();
                 litetoken::app::Labels::default().apply_usage(&mut self.page);
             }
-            backend.refresh_usage_labels(id, version, &self.page, self.receipt.clone());
+            backend.refresh_usage_labels(id, version, &self.page, receipt);
         }
     }
 
@@ -983,7 +974,7 @@ mod tests {
         main.apply_report(query.clone(), Box::default(), Default::default());
         main.usage_details.open_at(None);
         main.usage_details.number = 3;
-        main.usage_details.labels_id = Some(7);
+        main.usage_details.page_labels.request = Some(7);
         assert!(main.retains_page(&query, Default::default()));
         main.apply_report(query.clone(), Box::default(), Default::default());
         assert_eq!(main.usage_details.number, 3);

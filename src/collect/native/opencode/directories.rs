@@ -33,15 +33,18 @@ pub(super) fn cwd(data: &[u8]) -> Option<String> {
 
 /// A current directory can supply a label for a known fingerprint. It can
 /// never assign usage, even when every session row agrees on one directory.
-pub(in crate::collect) fn directory_paths(
+pub(in crate::collect) fn resolve_labels(
     configured: &str,
+    wanted: &BTreeSet<&str>,
     directories: &BTreeSet<&str>,
+    mut offer_title: impl FnMut(&str, &str, Option<i64>, bool),
     mut offer_directory: impl FnMut(&str),
     mut should_yield: impl FnMut() -> bool,
 ) {
-    if directories.is_empty() || should_yield() {
+    if (directories.is_empty() && wanted.is_empty()) || should_yield() {
         return;
     }
+    let mut paths_needed = !directories.is_empty();
     let mut missing = directories.clone();
     let mut offer = |candidate: &str| {
         if missing.remove(fingerprint(Source::OpenCode, "directory", candidate).as_str()) {
@@ -56,12 +59,14 @@ pub(in crate::collect) fn directory_paths(
             let Ok(paths) = databases(&root, &mut stats) else {
                 continue;
             };
-            let messages = message_root(&root, configured, &paths);
-            (paths, Some(messages))
+            let messages = paths_needed.then(|| message_root(&root, configured, &paths));
+            (paths, messages)
         } else if is_json(&root) {
             (Vec::new(), Some(root))
-        } else {
+        } else if root.is_file() {
             (vec![root], None)
+        } else {
+            continue;
         };
 
         for path in paths {
@@ -71,17 +76,41 @@ pub(in crate::collect) fn directory_paths(
             let Ok(db) = open_database(&path, Some(std::time::Duration::ZERO)) else {
                 continue;
             };
+            // Titles can be newer in another layout or database, even if
+            // this snapshot resolves every directory on the page.
+            if !wanted.is_empty() {
+                for (name, v2) in [("session", false), ("session_v2", true)] {
+                    if should_yield() {
+                        return;
+                    }
+                    let _ = read_titles(
+                        &db,
+                        name,
+                        wanted,
+                        &mut should_yield,
+                        |key, title, updated| offer_title(key, title, updated, v2),
+                    );
+                }
+            }
+            if !paths_needed {
+                continue;
+            }
             // Try cheap session columns before looking for historical paths.
             // Each query is optional, including on old or partial databases.
             for name in ["session", "session_v2", "message"] {
-                if should_yield()
-                    || read_paths(&db, name, &mut offer, &mut should_yield).unwrap_or_default()
-                {
+                if should_yield() {
                     return;
+                }
+                if read_paths(&db, name, &mut offer, &mut should_yield).unwrap_or_default() {
+                    if wanted.is_empty() || should_yield() {
+                        return;
+                    }
+                    paths_needed = false;
+                    break;
                 }
             }
         }
-        if let Some(messages) = messages {
+        if paths_needed && let Some(messages) = messages {
             let mut visit = |path: PathBuf, _: &mut SourceStats| {
                 if should_yield()
                     || (is_json(&path) && json_cwd(&path).as_deref().is_some_and(&mut offer))
@@ -97,6 +126,44 @@ pub(in crate::collect) fn directory_paths(
             }
         }
     }
+}
+
+// Fetch a title only for a source-scoped fingerprint on the requested page.
+fn read_titles(
+    db: &Connection,
+    name: &'static str,
+    wanted: &BTreeSet<&str>,
+    should_yield: &mut impl FnMut() -> bool,
+    mut offer: impl FnMut(&str, &str, Option<i64>),
+) -> rusqlite::Result<()> {
+    if !table(db, name)? {
+        return Ok(());
+    }
+    let mut ids = db.prepare(&format!("SELECT id FROM {name}"))?;
+    let mut title = db
+        .prepare(&format!(
+            "SELECT title,time_updated FROM {name} WHERE id=?1"
+        ))
+        .or_else(|_| db.prepare(&format!("SELECT title,NULL FROM {name} WHERE id=?1")))?;
+    let mut rows = ids.query([])?;
+    while let Some(row) = rows.next()? {
+        if should_yield() {
+            break;
+        }
+        let Ok(id) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        let key = fingerprint(Source::OpenCode, "session", id);
+        if wanted.contains(key.as_str()) {
+            let _ = title.query_row([id], |row| {
+                if let Ok(value) = row.get_ref(0)?.as_str() {
+                    offer(&key, value, row.get(1).ok());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_paths(

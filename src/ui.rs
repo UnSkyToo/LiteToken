@@ -9,6 +9,7 @@ mod slint_main;
 mod slint_quick;
 mod sync_details;
 mod sync_status;
+mod updates;
 mod usage_details;
 mod view;
 mod win32;
@@ -26,6 +27,7 @@ use litetoken::i18n::{Language, t};
 
 use icon::AppIcons;
 use slint_main::Metric;
+use updates::drain_updates;
 pub use win32::run;
 use win32::{quit, tray_anchor};
 
@@ -54,6 +56,13 @@ impl Range {
             .iter()
             .position(|&range| range == self)
             .map_or(-1, |index| index as i32)
+    }
+
+    fn displayed(self, report: Option<&DisplayedReport>) -> DateBounds {
+        report.map_or_else(
+            || self.bounds(),
+            |shown| (shown.query.start, shown.query.end),
+        )
     }
 
     fn bounds(self) -> DateBounds {
@@ -121,6 +130,36 @@ impl Surface {
 
     fn failed(&self) -> bool {
         self.load == ReportLoad::Failed
+    }
+}
+
+// A late response may only label the page that asked for it. A manual
+// sync clears the evidence for reuse without cancelling that page.
+#[derive(Default)]
+struct PageLabels {
+    request: Option<u64>,
+    receipt: litetoken::app::LabelReceipt,
+}
+
+impl PageLabels {
+    fn accept(&mut self, id: u64, labels: &litetoken::app::Labels) -> bool {
+        if self.request != Some(id) {
+            return false;
+        }
+        self.receipt = labels.receipt.clone();
+        true
+    }
+
+    fn recheck(&mut self) {
+        self.receipt = Default::default();
+    }
+
+    fn refresh(&mut self, id: u64, keep: bool) -> litetoken::app::LabelReceipt {
+        self.request = Some(id);
+        if !keep {
+            self.recheck();
+        }
+        self.receipt.clone()
     }
 }
 
@@ -240,10 +279,7 @@ impl Main {
     }
 
     fn displayed_dates(&self) -> DateBounds {
-        self.report.as_ref().map_or_else(
-            || self.range.bounds(),
-            |shown| (shown.query.start, shown.query.end),
-        )
+        self.range.displayed(self.report.as_ref())
     }
 
     // Give the picker concrete endpoints without narrowing an All query.
@@ -388,10 +424,7 @@ impl Quick {
     }
 
     fn displayed_dates(&self) -> DateBounds {
-        self.report.as_ref().map_or_else(
-            || self.range.bounds(),
-            |shown| (shown.query.start, shown.query.end),
-        )
+        self.range.displayed(self.report.as_ref())
     }
 }
 
@@ -735,342 +768,6 @@ fn pin_rank(first: i32, last: i32, clock_hour: i32) {
     refresh(Kind::Main);
 }
 
-fn refresh_labels(ui: &mut Ui, keep: bool) {
-    let Some(report) = ui.main.report.as_ref() else {
-        return;
-    };
-    ui.next_request = ui.next_request.wrapping_add(1);
-    ui.main
-        .usage_details
-        .refresh_labels(&ui.backend, ui.next_request, report.version, keep);
-    if let Some(state) = ui.analysis.as_mut() {
-        ui.next_request = ui.next_request.wrapping_add(1);
-        state.refresh_labels(&ui.backend, ui.next_request, keep);
-    }
-}
-
-fn drain_updates() {
-    let mut sync_changed = false;
-    let mut settings_saved = None;
-    let mut tray_usage_ready = false;
-    let Some((surfaces, request_report, background, details_changed, usage_reload, usage_changed)) =
-        with_ui(|ui| {
-            let mut refresh = false;
-            let mut background = false;
-            let mut main_changed = false;
-            let mut quick_changed = false;
-            let mut details_changed = false;
-            let mut usage_reload = false;
-            let mut usage_changed = false;
-            let mut released = false;
-            while let Some(update) = ui.backend.try_recv() {
-                match update {
-                    Update::Report {
-                        request_id,
-                        query,
-                        report,
-                        version,
-                    } => {
-                        let soft = ui.main.refreshing == Some(request_id);
-                        if ui.is_open(Kind::Main)
-                            && (soft || ui.main.surface.load == ReportLoad::Pending(request_id))
-                        {
-                            ui.main.refreshing = None;
-                            #[cfg(feature = "diagnostics")]
-                            measurements::ready(Kind::Main, request_id);
-                            let keep = soft && ui.main.retains_page(&query, version);
-                            ui.main.apply_report(query, report, version);
-                            if keep {
-                                refresh_labels(ui, true);
-                            } else {
-                                ui.main.usage_details.cancel();
-                                ui.backend.cancel_usage_page();
-                                if let Some(pin) = &ui.main.pinned {
-                                    if ui
-                                        .main
-                                        .displayed_report()
-                                        .and_then(|r| {
-                                            r.detail_totals(
-                                                Some((pin.period.start, pin.period.end)),
-                                                pin.period.hour,
-                                            )
-                                        })
-                                        .is_some_and(|t| t.records > 0)
-                                    {
-                                        request_rank(ui, pin.period);
-                                    } else {
-                                        ui.main.clear_pin();
-                                    }
-                                }
-                                analysis::reload(ui);
-                                usage_reload = true;
-                            }
-                            main_changed = true;
-                        } else if ui.is_open(Kind::Quick)
-                            && ui.quick.surface.load == ReportLoad::Pending(request_id)
-                        {
-                            ui.quick.surface.load = ReportLoad::Idle;
-                            #[cfg(feature = "diagnostics")]
-                            measurements::ready(Kind::Quick, request_id);
-                            ui.quick.report = Some(DisplayedReport {
-                                version,
-                                query,
-                                data: report,
-                            });
-                            quick_changed = true;
-                        }
-                    }
-                    Update::ReportError { request_id } => {
-                        if ui.main.refreshing == Some(request_id) {
-                            ui.main.refreshing = None;
-                            ui.main.surface.load = ReportLoad::Failed;
-                            main_changed = true;
-                        }
-                        for (kind, changed) in [
-                            (Kind::Main, &mut main_changed),
-                            (Kind::Quick, &mut quick_changed),
-                        ] {
-                            if ui.is_open(kind)
-                                && ui.surface(kind).load == ReportLoad::Pending(request_id)
-                            {
-                                ui.surface(kind).load = ReportLoad::Failed;
-                                // Never relabel yesterday's cached totals as today's.
-                                if kind == Kind::Quick
-                                    && ui.quick.displayed_dates() != ui.quick.range.bounds()
-                                {
-                                    ui.quick.report = None;
-                                }
-                                *changed = true;
-                            }
-                        }
-                    }
-                    Update::Ranking { request_id, report } => {
-                        if let Some(pin) = &mut ui.main.pinned
-                            && pin.request == Some(request_id)
-                        {
-                            pin.request = None;
-                            pin.report = report;
-                            main_changed = true;
-                            usage_reload |= ui.main.usage_details.grouped();
-                        }
-                    }
-                    Update::Coverage {
-                        request_id,
-                        coverage,
-                    } => {
-                        if let Some(details) = ui.sync_details.as_mut()
-                            && details.request_id == request_id
-                        {
-                            details.coverage = coverage.map_or(
-                                sync_details::Coverage::Unavailable,
-                                sync_details::Coverage::Ready,
-                            );
-                            details_changed = true;
-                        }
-                    }
-                    Update::ReportStale { request_id } => {
-                        if ui.is_open(Kind::Main)
-                            && ui.main.usage_details.invalidate(request_id, ui.sync.busy())
-                        {
-                            // Do not loop over a changing database during a long
-                            // import. Its completion already refreshes the views.
-                            refresh |= !ui.sync.busy();
-                            usage_changed = true;
-                        }
-                    }
-                    Update::UsageSummary { request_id, totals } => {
-                        if ui.is_open(Kind::Main) {
-                            usage_changed |= ui
-                                .main
-                                .usage_details
-                                .apply_summary(request_id, totals.as_deref());
-                        }
-                    }
-                    Update::UsagePage { request_id, page } => {
-                        if ui.is_open(Kind::Main) {
-                            usage_changed |= ui.main.usage_details.apply(request_id, page);
-                        }
-                    }
-                    Update::Sync(status) => {
-                        // Manual refresh publishes one committed snapshot to
-                        // both windows before the slower historical check.
-                        if let SyncStatus::Progress {
-                            step: crate::app::SyncStep::Verifying,
-                            run: _run,
-                            ..
-                        } = &status
-                        {
-                            background = true;
-                            #[cfg(feature = "diagnostics")]
-                            for kind in [Kind::Main, Kind::Quick] {
-                                if ui.is_open(kind) {
-                                    measurements::manual_ready(kind, _run.started);
-                                }
-                            }
-                        }
-                        // All usage batches are committed before the directory
-                        // pass. The quick report can read dirty hours directly.
-                        let checking_links = |s: &SyncStatus| {
-                            matches!(
-                                s,
-                                SyncStatus::Progress {
-                                    step: crate::app::SyncStep::CodexLinks,
-                                    ..
-                                }
-                            )
-                        };
-                        if checking_links(&status) && !checking_links(&ui.sync) {
-                            tray_usage_ready = true;
-                            #[cfg(feature = "diagnostics")]
-                            if let SyncStatus::Progress { run, .. } = &status {
-                                measurements::tray_usage_ready(*run);
-                            }
-                        }
-                        let finished = matches!(
-                            status,
-                            SyncStatus::Finished(_)
-                                | SyncStatus::Failed
-                                | SyncStatus::IncompatibleDatabase
-                        );
-                        // A batch update must not rebuild the chart, reset its
-                        // hover state or recreate the tray and analysis models.
-                        let transition = ui.sync.busy() != status.busy() || !status.busy();
-                        details_changed |= ui.sync_details.is_some() && transition;
-                        ui.sync = status;
-                        sync_changed = true;
-                        background |= finished;
-                        main_changed |= transition;
-                        quick_changed |= transition;
-                    }
-                    Update::Labels {
-                        request_id,
-                        version,
-                        labels,
-                        ..
-                    } => {
-                        if ui.is_open(Kind::Main)
-                            && ui.main.surface.load == ReportLoad::Idle
-                            && ui
-                                .main
-                                .report
-                                .as_ref()
-                                .is_some_and(|r| r.version == version)
-                        {
-                            if ui.main.usage_details.labels(request_id, &labels) {
-                                usage_changed = true;
-                            } else if let Some(state) = ui.analysis.as_mut() {
-                                main_changed |= state.labels(request_id, labels);
-                            }
-                        }
-                    }
-                    Update::LabelSaved(saved) => {
-                        if saved {
-                            refresh_labels(ui, false);
-                        }
-                        if let Some(state) = ui.analysis.as_mut() {
-                            state.saved(saved);
-                        }
-                        main_changed = true;
-                    }
-                    Update::DirectoryReviewed(result) => {
-                        refresh |= result.is_ok();
-                        if let Some(state) = ui.analysis.as_mut() {
-                            state.reviewed(result);
-                        }
-                        main_changed = true;
-                    }
-                    Update::Analysis { request_id, result } => {
-                        if let Some(state) = ui.analysis.as_mut() {
-                            refresh |= state.apply(request_id, result) && !ui.sync.busy();
-                            main_changed = true;
-                        }
-                    }
-                    Update::DataFinished(result) => {
-                        ui.data.active = false;
-                        ui.data.notice = Some(result);
-                        main_changed = true;
-                    }
-                    Update::ReportCacheReleased => {
-                        #[cfg(feature = "diagnostics")]
-                        litetoken::diagnostics::cache_released();
-                        released = true;
-                    }
-                    Update::SettingsFinished {
-                        request_id,
-                        saved,
-                        pricing_changed,
-                    } => {
-                        refresh |= pricing_changed;
-                        if ui.settings_write == SettingsWrite::Saving(request_id) {
-                            settings_saved = Some((saved, ui.backend.language()));
-                            if saved {
-                                ui.settings_write = SettingsWrite::Idle;
-                                refresh_labels(ui, false);
-                            } else {
-                                // The editor stays open and owns the retry message.
-                                ui.settings_write = SettingsWrite::Failed(request_id);
-                            }
-                            main_changed = true;
-                            quick_changed = true;
-                        }
-                    }
-                }
-            }
-            // A reopen, or a newer close with its own timer, invalidates an
-            // outstanding idle notification. Never evict an active import.
-            if released && !ui.has_open_report_window() && !ui.report_cache_timer.running() {
-                if ui.sync.busy() {
-                    ui.schedule_report_cache_release();
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    litetoken::diagnostics::trim(win32::release_idle_pages);
-                    #[cfg(not(feature = "diagnostics"))]
-                    win32::release_idle_pages();
-                }
-            }
-            (
-                [(Kind::Main, main_changed), (Kind::Quick, quick_changed)],
-                refresh || background,
-                background && !refresh,
-                details_changed,
-                usage_reload,
-                usage_changed,
-            )
-        })
-    else {
-        return;
-    };
-    // Finishing the editor borrows Ui again. Keep a rejected draft on screen.
-    if let Some((saved, language)) = settings_saved {
-        if saved {
-            display_language(language);
-        }
-        if let Some(window) = slint_main::main_window() {
-            window.invoke_finish_settings_save(saved);
-        }
-    }
-    // A full main refresh already binds the details and open data settings.
-    let main_refreshed = request_report || surfaces[0].1;
-    for (kind, changed) in surfaces {
-        if request_report || (kind == Kind::Quick && tray_usage_ready) {
-            request_view(kind, background);
-        } else if changed {
-            refresh(kind);
-        }
-    }
-    if sync_changed {
-        slint_main::refresh_sync_feedback();
-    }
-    if details_changed && !request_report {
-        slint_main::refresh_sync_details();
-    }
-    if usage_reload && (!request_report || background) {
-        usage_details::first_page();
-    } else if usage_changed && !main_refreshed {
-        slint_main::refresh_usage_details();
-    }
-}
-
 // Only the UI thread previews the draft. File jobs retain the saved language.
 fn display_language(language: Language) {
     if language == Language::current() {
@@ -1104,9 +801,9 @@ fn handle_action(kind: Kind, action: Action) {
                 if ui.sync.busy() {
                     return;
                 }
-                ui.main.usage_details.recheck_labels();
+                ui.main.usage_details.page_labels.recheck();
                 if let Some(state) = ui.analysis.as_mut() {
-                    state.recheck_labels();
+                    state.page_labels.recheck();
                 }
                 ui.backend.sync(true);
             });

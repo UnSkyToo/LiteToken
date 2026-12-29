@@ -1,0 +1,198 @@
+import { Strings } from "strings.slint";
+import { DisplayText, Readout, Appearance, Choice, DesktopStyle, Label, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { ActionButton, Caption, ReportHint, StatusPane } from "slint_surfaces.slint";
+import { PressTarget, Tab } from "slint_dashboard.slint";
+import { Metric, UsageSummary } from "slint_usage_cards.slint";
+import { ChangeView } from "slint_comparison.slint";
+import { AnalysisView } from "slint_analysis.slint";
+import { FeeView } from "slint_fees.slint";
+
+export struct PlotBar {
+    ratio: float, label: string, detail: string, interval: string, amount: string,
+    present: bool, unavailable: bool, selected: bool, start-day: int, end-day: int,
+}
+export struct RankingCapacity { with-pager: int, without-pager: int }
+export struct CalendarCell { column: int, row: int, label: string, detail: string, intensity: float, inside: bool, has-records: bool, day: int }
+export struct RankingRow { key: string, title: string, note: string, primary: string, secondary: string, ratio: float, selected: bool }
+export struct OverviewData {
+    period: int, range-caption: string, source-index: int, model-index: int,
+    sources: [string], models: [string], summary: UsageSummary,
+    pending: bool, busy: bool, status: string, hint: ReportHint, stale: bool, config-error: bool,
+    metric: Metric, calendar: bool, group: int, unit: string,
+    has-hours: bool, hourly: bool, today-note: string, peak-label: string,
+    bars: [PlotBar], initial-index: int, axis-labels: [string], check-label: string, check-minute: int,
+    plot-start: string, plot-end: string, plot-empty: string,
+    days: [CalendarCell], calendar-title: string, can-prev: bool, can-next: bool,
+    activity: string, sync-warning: string, sync-failed: bool,
+    rank-scope: string, rank-day: int, rank-pending: bool, rank-failed: bool,
+    ranks: [RankingRow], by-model: bool, page: string, can-back: bool, can-forward: bool,
+    fees: FeeView,
+    comparison: ChangeView,
+    analysis: AnalysisView,
+}
+
+component ReadingValue inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    Caption { x: 0px; y: 0px; width: parent.width; height: 18px; text: root.title; font-size: 12px; }
+    Label {
+        x: 0px; y: 19px; width: parent.width; height: 23px;
+        text: root.value; font-weight: 600;
+        font-size: min(15px, max(11px, floor(15 * root.width / max(1px, measure.preferred-width)) * 1px));
+    }
+    measure := Label { visible: false; font-size: 15px; font-weight: 600; text: root.value; }
+}
+
+export component TrendReading inherits PressTarget {
+    in property <PlotBar> bar;
+    in property <string> metric;
+    accessible-label: Strings.details + " · " + bar.detail;
+    background: root.hovered ? SurfaceColors.thumb : DesktopStyle.inset;
+    border-radius: 9px;
+    border-width: root.focused || Appearance.high-contrast ? 1px : 0px;
+    border-color: root.focused ? Appearance.accent : Appearance.ink;
+    HorizontalLayout {
+        padding-left: root.width < 435px ? 10px : 16px;
+        padding-right: 12px; padding-top: 9px; padding-bottom: 9px;
+        spacing: root.width < 435px ? 8px : 16px;
+        ReadingValue {
+            // Keep the second column stationary as the inspected value changes.
+            width: min(root.width * 0.4, (root.width - 106px) * 0.56);
+            title: root.bar.selected ? Strings.peak-period : Strings.selected-period; value: root.bar.interval;
+        }
+        ReadingValue {
+            horizontal-stretch: 2;
+            title: root.metric; value: root.bar.amount;
+        }
+        Label {
+            width: 68px; text: Strings.details + "  ›";
+            font-size: 13px; font-weight: 500; horizontal-alignment: right;
+            color: root.available ? Appearance.accent : Appearance.muted;
+        }
+    }
+}
+
+export component RankingPanel inherits Region {
+    in property <OverviewData> data;
+    in property <bool> active;
+    in property <string> metric-name;
+    callback select-ranking(bool);
+    callback clear-pin();
+    callback choose-rank(string);
+    callback retry-report();
+    callback page-step(int);
+    out property <RankingCapacity> capacity: {
+        with-pager: floor((root.pager-top - 6px - root.rows-top) / root.rows-step),
+        without-pager: floor((root.height - 12px - root.rows-top) / root.rows-step),
+    };
+
+    property <length> rows-top: 62px;
+    property <length> rows-step: 53px;
+    property <length> display-step: self.has-pages ? self.rows-step :
+        clamp((self.height - self.rows-top - 12px) / max(root.data.ranks.length, 1), self.rows-step, 72px);
+    property <length> pager-top: self.height - 38px;
+    property <bool> has-pages: root.data.page != "";
+    SegmentGroup {
+        x: 12px; y: 10px; width: Appearance.english ? 114px : 104px; height: 30px;
+        Choice { text: Strings.model; selected: root.data.by-model; chosen => { root.select-ranking(true); } }
+        Choice { text: Strings.tool; selected: !root.data.by-model; chosen => { root.select-ranking(false); } }
+    }
+    if root.data.rank-scope != "" : Tab {
+        x: parent.width - self.width - 8px; y: 9px; width: min(164px,parent.width - 136px); height: 32px;
+        text: root.data.rank-scope + "  ×"; emphasis: true;
+        accessible-label: Strings.clear-pin + " · " + root.data.rank-scope;
+        activate => { root.clear-pin(); }
+    }
+    Caption {
+        x: 16px; y: 42px; height: 19px; width: parent.width - 32px;
+        text: root.data.metric == Metric.cache ? DisplayText.pair(Strings.cache-rate,Strings.sorted-desc) :
+            root.data.by-model && root.data.metric != Metric.records ? Strings.rates-usd : DisplayText.pair(root.metric-name, Strings.sorted-desc);
+        font-size: 11.5px;
+    }
+    Rectangle {
+        x: 14px;
+        y: root.rows-top;
+        width: parent.width - 28px;
+        height: max(0px, (root.has-pages ? root.pager-top - 6px : root.height - 12px) - self.y);
+        clip: true;
+        if root.data.rank-failed && !root.data.pending && !root.data.stale : StatusPane {
+            on-region: true; warning: true;
+            title: Strings.load-failed-for(Strings.ranking);
+            action: Strings.retry-report;
+            activate => { root.retry-report(); }
+        }
+        if root.data.ranks.length == 0 && (!root.data.rank-failed || root.data.pending || root.data.stale) : Caption {
+            horizontal-alignment: center;
+            text: root.data.rank-pending || root.data.hint.working || root.data.pending ? Strings.reading : Strings.no-records;
+            accessible-role: text;
+            accessible-label: Readout.join(root.metric-name, self.text);
+        }
+        for row[index] in root.data.ranks : Rectangle {
+            x: 0px;
+            y: index * root.display-step;
+            width: parent.width;
+            height: root.display-step - 1px;
+            property <length> row-pad: (root.display-step - 46px) / 2;
+            property <length> note-y: self.row-pad + 20px;
+            border-radius: 6px;
+            border-width: rank-focus.has-focus ? 1px : 0px;
+            border-color: Appearance.accent;
+            background: entry.has-hover || rank-focus.has-focus ? SurfaceColors.hover : transparent;
+            accessible-role: button;
+            accessible-enabled: rank-focus.enabled;
+            accessible-label: root.data.rank-scope != "" ? Readout.join(Strings.details, row.title) : row.selected ? Strings.unfilter-model + row.title :
+                Readout.join(Strings.select(root.data.by-model ? Strings.model : Strings.tool), row.title);
+            accessible-description: Readout.join(
+                root.data.metric == Metric.cache ? Readout.join(DisplayText.labelled(Strings.cache-rate, row.primary), row.secondary)
+                : root.data.metric == Metric.cost ? Strings.ranked-cost(row.primary, row.secondary)
+                : Strings.ranked-usage(root.data.metric == Metric.records ? row.primary : row.primary + " " + Strings.tokens, row.secondary),
+                row.note);
+            accessible-action-default => { if rank-focus.enabled { root.choose-rank(row.key); } }
+            Label {
+                x: 4px; y: parent.row-pad; width: parent.width - 101px; height: 20px;
+                text: row.title; font-size: 13px; font-weight: 600;
+                color: row.selected || entry.has-hover || rank-focus.has-focus ? Appearance.accent : Appearance.ink;
+            }
+            Label { x: parent.width - 94px; y: parent.row-pad; width: 90px; height: 20px; text: row.primary; font-family: "Segoe UI"; font-size: 13px; font-weight: 600; horizontal-alignment: right; }
+            Label { x: 4px; y: parent.note-y; width: parent.width - 101px; height: 17px; text: row.note; font-size: 11px; color: Appearance.muted; }
+            Label { x: parent.width - 94px; y: parent.note-y; width: 90px; height: 17px; text: row.secondary; font-family: "Segoe UI"; font-size: 12px; color: Appearance.muted; horizontal-alignment: right; }
+            Rectangle {
+                x: 4px;
+                y: parent.note-y + 21px;
+                width: parent.width - 8px;
+                height: 4px;
+                border-radius: 2px;
+                background: SurfaceColors.grid;
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * row.ratio;
+                    height: parent.height;
+                    border-radius: 1.5px;
+                    background: entry.has-hover || rank-focus.has-focus || index == 0 ? Appearance.bar : SurfaceColors.graph;
+                    animate width { duration: 150ms; enabled: Appearance.motion-enabled; }
+                }
+            }
+            rank-focus := FocusScope {
+                enabled: root.active && !root.data.pending && !root.data.stale;
+                key-pressed(event) => {
+                    if event.text == Key.Return || event.text == " " {
+                        root.choose-rank(row.key);
+                        accept
+                    } else { reject }
+                }
+            }
+            entry := TouchArea { enabled: rank-focus.enabled; mouse-cursor: pointer; clicked => { root.choose-rank(row.key); } }
+        }
+    }
+    if root.has-pages : Rectangle { x: 16px; y: root.pager-top - 6px; width: parent.width - 32px; height: 1px; background: Appearance.border; }
+    if root.has-pages : HorizontalLayout {
+        x: 14px;
+        y: root.pager-top;
+        width: parent.width - 28px;
+        height: 30px;
+        spacing: 5px;
+        Label { text: root.data.page; color: Appearance.muted; font-size: 12px; horizontal-stretch: 1; horizontal-alignment: right; }
+        ActionButton { text: "‹"; on-region: true; accessible-label: Readout.join(Strings.ranking, Strings.prev-page); available: root.data.can-back; width: 30px; activate => { root.page-step(-1); } }
+        ActionButton { text: "›"; on-region: true; accessible-label: Readout.join(Strings.ranking, Strings.next-page); available: root.data.can-forward; width: 30px; activate => { root.page-step(1); } }
+    }
+}

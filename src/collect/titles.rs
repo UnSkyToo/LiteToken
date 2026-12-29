@@ -311,9 +311,10 @@ impl<'a> Names<'a> {
             ),
             Source::OpenCode => {
                 let mut ranks = BTreeMap::new();
-                super::native::opencode::session_titles(
+                super::native::opencode::resolve_labels(
                     configured,
                     &self.wanted,
+                    &self.directories,
                     |key, value, updated, v2| {
                         let rank = (updated, v2);
                         if ranks.get(key).is_none_or(|prior| rank >= *prior)
@@ -323,11 +324,6 @@ impl<'a> Names<'a> {
                             self.found.insert(key.to_owned(), (true, name));
                         }
                     },
-                    &mut *should_yield,
-                );
-                super::native::opencode::directory_paths(
-                    configured,
-                    &self.directories,
                     directory,
                     should_yield,
                 );

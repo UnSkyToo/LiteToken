@@ -97,11 +97,12 @@ fn overview_cache_hours_preserve_missing_samples_and_drill_to_the_right_slot() {
             totals: t.clone(),
         })
         .collect();
-    let totals = period_buckets(&series, GroupBy::Day, (Some(day), Some(day)), 1)
-        .pop()
-        .unwrap()
-        .unwrap()
-        .totals;
+    let totals =
+        litetoken::reporting::period_buckets(&series, GroupBy::Day, (Some(day), Some(day)), 1)
+            .pop()
+            .unwrap()
+            .unwrap()
+            .totals;
     let models = [
         "gpt-5.4",
         "claude-sonnet-4-6",

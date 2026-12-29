@@ -2,6 +2,7 @@ use super::*;
 use crate::domain::Query;
 use rusqlite::params;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const A: &str = r"C:\合成 样本\仓库\子项目";
 const B: &str = r"\\server\工作树\目录 B";
@@ -110,13 +111,58 @@ fn labels(path: &Path, directories: &[&str]) -> BTreeSet<String> {
         .map(|cwd| fingerprint(Source::OpenCode, "directory", cwd))
         .collect();
     let mut paths = BTreeSet::new();
-    directory_paths(
+    resolve_labels(
         path.to_str().unwrap(),
+        &BTreeSet::new(),
         &keys.iter().map(String::as_str).collect(),
+        |_, _, _, _| panic!("unexpected title"),
         |cwd| assert!(paths.insert(cwd.to_owned())),
         || false,
     );
     paths
+}
+
+#[test]
+fn resolving_a_directory_keeps_titles_from_later_databases() {
+    let root = tempfile::tempdir().unwrap();
+    for (file, table, updated) in [
+        ("opencode-a.db", "session", 1),
+        ("opencode.db", "session_v2", 2),
+    ] {
+        let db = Connection::open(root.path().join(file)).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TABLE {table}(id TEXT, title TEXT, time_updated INTEGER, directory TEXT)"
+        ))
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO {table} VALUES('s',?1,?2,?3)"),
+            params![table, updated, A],
+        )
+        .unwrap();
+    }
+    let session = fingerprint(Source::OpenCode, "session", "s");
+    let path = fingerprint(Source::OpenCode, "directory", A);
+    let mut titles = Vec::new();
+    let mut directories = Vec::new();
+    resolve_labels(
+        root.path().to_str().unwrap(),
+        &BTreeSet::from([session.as_str()]),
+        &BTreeSet::from([path.as_str()]),
+        |key, title, updated, v2| {
+            assert_eq!(key, session);
+            titles.push((title.to_owned(), updated, v2));
+        },
+        |cwd| directories.push(cwd.to_owned()),
+        || false,
+    );
+    assert_eq!(directories, [A]);
+    assert_eq!(
+        titles,
+        [
+            ("session".into(), Some(1), false),
+            ("session_v2".into(), Some(2), true)
+        ]
+    );
 }
 
 #[test]
@@ -162,9 +208,11 @@ fn mixed_layout_uses_only_historical_message_cwd_and_preserves_v2_revision() {
         labels(&path, &["/moved"]),
         BTreeSet::from(["/moved".into()])
     );
-    directory_paths(
+    resolve_labels(
         path.to_str().unwrap(),
+        &BTreeSet::new(),
         &BTreeSet::from([expected(Some(A)).directory.as_deref().unwrap()]),
+        |_, _, _, _| panic!("unexpected title"),
         |_| panic!("cancelled"),
         || true,
     );
