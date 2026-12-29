@@ -304,6 +304,16 @@ fn only_verified_kv_commits_may_skip_the_message_stream() {
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
         CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
         CREATE TABLE kv(k TEXT PRIMARY KEY,v INTEGER); INSERT INTO kv VALUES ('tick',0);").unwrap();
+    // A missing dbstat would silently force full message scans even on
+    // systems that can verify WAL boundaries.
+    let leaves: i64 = db
+        .query_row(
+            "SELECT count(*) FROM dbstat('main') WHERE name='kv' AND pagetype='leaf'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaves, 1);
     let message = |n| {
         json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
             .to_string()

@@ -57,6 +57,8 @@ cargo build --release --locked
 
 构建产物为 `target/release/LiteToken.exe`。SQLite、图标、Slint 界面和中英文资源编译进同一文件，字体由 Windows 提供。文件版本、产品版本和「关于」中的版本号取自 [Cargo.toml](Cargo.toml)。Slint 授权信息见「关于」。
 
+生成普通版便携包时，在仓库根目录运行 `python scripts/package_release.py`。脚本使用 Python 3 标准库，确认 Release 目录只有一个 `LiteToken.exe`。检测到诊断版的试用标记时，脚本会停止并保留已有 ZIP。普通版使用 Deflate 最高压缩级别打包，解压内容与原文件逐字节一致后才写入 `target/LiteToken.zip`。
+
 默认构建不包含试用诊断。只有通过 `cargo build --release --locked --features diagnostics` 构建的[诊断版](docs/usage.md#可选的本地诊断)会在首次启动后进行 14 天本地采样。诊断包文件名包含 `-diagnostics-`，请和普通版分开保存。
 
 包体积、内存、空闲 CPU 和桌面响应的理想目标与发布上限见[性能验收标准](docs/PLAN.md#性能验收标准)。大库查询按[查询基准](docs/PLAN.md#查询基准)单独核对。

@@ -117,14 +117,14 @@ pub(crate) fn synchronize_cached(
     paths: &SourcePaths,
     verify_contents: bool,
     cache: &mut SyncCache,
-    progress: impl FnMut(SyncStep, usize),
+    mut progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     let pass = if verify_contents {
         Pass::Full
     } else {
         Pass::Incremental
     };
-    run_pass(store, paths, pass, cache, progress)
+    run_pass(store, paths, pass, cache, &mut progress)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -139,15 +139,17 @@ pub(crate) fn preview_usage(
     paths: &SourcePaths,
     cache: &mut SyncCache,
 ) -> rusqlite::Result<SyncStats> {
-    run_pass(store, paths, Pass::Preview, cache, |_, _| {})
+    run_pass(store, paths, Pass::Preview, cache, &mut |_, _| {})
 }
 
+// Share the scan across the preview and reporting callbacks. Only the
+// throttled progress notifications need dynamic dispatch.
 fn run_pass(
     store: &mut Store,
     paths: &SourcePaths,
     pass: Pass,
     cache: &mut SyncCache,
-    progress: impl FnMut(SyncStep, usize),
+    progress: &mut dyn FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     if pass == Pass::Full {
         // Check every source and reconstruct the overlay. Only validated
@@ -173,7 +175,7 @@ fn scan_sources(
     pass: Pass,
     cache: &mut SyncCache,
     mut reader: Option<native::opencode::Prefetch<'_>>,
-    mut progress: impl FnMut(SyncStep, usize),
+    progress: &mut dyn FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
         verify_contents: pass == Pass::Full,

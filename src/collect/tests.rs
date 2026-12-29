@@ -301,6 +301,32 @@ fn codex_archive_keeps_plain_event_keys_across_moves_and_materialization() {
 }
 
 #[test]
+fn codex_reads_archives_written_by_the_full_zstd_encoder() {
+    // Four synthetic frames made by unmodified Zstd 1.6 at levels 1, 3, 15
+    // and 19. Generating these with the cache encoder would only exercise fast.
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("rollout 多帧.jsonl.zst");
+    fs::write(
+        &path,
+        include_bytes!("../../tests/fixtures/codex-multiframe.jsonl.zst"),
+    )
+    .unwrap();
+    let mut paths = absent_sources(temp.path());
+    paths.codex = path.display().to_string();
+    let mut store = Store::open(&temp.path().join("usage.db")).unwrap();
+    for expected in [1024, 0] {
+        let stats = synchronize_with_verification(&mut store, &paths, true, |_, _| {}).unwrap();
+        let codex = &stats[1];
+        assert_eq!(
+            (codex.changes, codex.skipped, codex.io_errors),
+            (expected, 0, 0)
+        );
+        let totals = store.report(&Query::default()).unwrap().totals;
+        assert_eq!((totals.records, totals.total), (1024, Some(1024 * 220)));
+    }
+}
+
+#[test]
 fn codex_archive_retries_truncated_frames_without_committing_their_prefix() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("rollout 合成.jsonl.zst");
