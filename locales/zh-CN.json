@@ -249,6 +249,8 @@
     "attribution": "归属",
     "attribution_coverage": "归属覆盖 {0}",
     "attribution_evidence": "归属依据",
+    "average_cost": "平均每条 {0}",
+    "average_tokens": "平均每条 {0} Token",
     "back_link": "‹  返回",
     "back_to": "返回{0}",
     "breakdown": "构成",

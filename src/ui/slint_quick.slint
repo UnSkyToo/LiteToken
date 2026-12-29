@@ -1,7 +1,7 @@
 import { Strings } from "strings.slint";
 import { AppIcon, PressTarget, SyncButton, SettingsButton } from "slint_dashboard.slint";
 import { OpenWindowGlyph, PowerGlyph } from "slint_icons.slint";
-import { Appearance, DisplayText, Label, SurfaceColors } from "slint_controls.slint";
+import { Appearance, DisplayText, Label, Panel, SurfaceColors } from "slint_controls.slint";
 import { Metric, UsageCards, UsageSummary } from "slint_usage_cards.slint";
 import { ReportAction, ReportHint, Caption } from "slint_surfaces.slint";
 
@@ -318,5 +318,17 @@ export component QuickPanel inherits Window {
         TrayCommand { text: Strings.open-main; width: 105px; activate => { root.open-main(); } }
         Rectangle { horizontal-stretch: 1; }
         TrayCommand { text: Strings.quit; exit: true; width: 66px; activate => { root.quit(); } }
+    }
+    if metrics.help != "" : Panel {
+        x: metrics.x; width: metrics.width;
+        height: detail.preferred-height + 16px;
+        property <length> below: metrics.y + metrics.height + 4px;
+        y: self.below + self.height <= commands.y ? self.below : max(0px, metrics.y - self.height - 4px);
+        border-width: 1px; border-color: Appearance.high-contrast ? Appearance.ink : SurfaceColors.shadow;
+        drop-shadow-color: SurfaceColors.shadow; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
+        detail := Label {
+            x: 10px; width: parent.width - 20px;
+            text: metrics.help; font-size: 12px; wrap: word-wrap;
+        }
     }
 }

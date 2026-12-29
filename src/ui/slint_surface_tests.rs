@@ -32,6 +32,8 @@ fn app(width: u32, height: u32) -> Overview {
             total_unit: "万".into(),
             spent: "$12.80".into(),
             records: "28".into(),
+            average_cost: "$0.457".into(),
+            average_tokens: "4.5万".into(),
             incomplete: false,
             input: "36.2万".into(),
             output: "18.8万".into(),
@@ -182,7 +184,7 @@ fn unavailable_metrics_preserve_usage_and_zero_values() {
 }
 
 #[test]
-fn overview_context_help_waits_for_hover_and_disappears_on_exit() {
+fn usage_card_help_waits_for_hover_and_disappears_on_exit() {
     use slint::platform::{Platform, WindowAdapter, update_timers_and_animations};
 
     struct Clock(Rc<Cell<u64>>);
@@ -222,6 +224,83 @@ fn overview_context_help_waits_for_hover_and_disappears_on_exit() {
         w.dispatch_event(WindowEvent::PointerExited);
         assert!(frame().as_bytes() == rest.as_bytes());
     }
+
+    // The tray's two rows stay put even when all four details change.
+    let tray = QuickPanel::new().unwrap();
+    let w = tray.window();
+    w.set_size(PhysicalSize::new(344, 436));
+    w.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let mut data = QuickData {
+        summary: large_summary(),
+        ..Default::default()
+    };
+    tray.set_data(data.clone());
+    let frame = || {
+        update_timers_and_animations();
+        w.take_snapshot().unwrap()
+    };
+    let rest = frame();
+    data.summary.input = "2.0万".into();
+    data.summary.average_cost = "$0.009".into();
+    data.summary.average_tokens = "1,000".into();
+    data.summary.cache_write = "0".into();
+    tray.set_data(data.clone());
+    assert!(frame().as_bytes() == rest.as_bytes());
+    for (x, y, name) in [
+        (60., 132., "tray-token-help"),
+        (230., 132., "tray-fee-help"),
+        (60., 210., "tray-record-help"),
+        (230., 210., "tray-cache-help"),
+    ] {
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(x, y),
+        });
+        let hovered = frame();
+        time.set(time.get() + 500);
+        let explanation = frame();
+        let chart = 250 * 344..390 * 344;
+        assert!(
+            hovered.as_slice()[chart.clone()] != explanation.as_slice()[chart],
+            "{name}"
+        );
+        capture_window(w, name);
+        w.dispatch_event(WindowEvent::PointerExited);
+        assert!(frame().as_bytes() == rest.as_bytes());
+    }
+    data.summary.unestimated = "3".into();
+    tray.set_data(data);
+    assert!(frame().as_bytes() != rest.as_bytes());
+    capture_window(w, "tray-unpriced");
+}
+
+#[test]
+fn overview_keeps_all_four_details_in_the_third_row() {
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let mut data = ui.get_data();
+    let first = w.take_snapshot().unwrap();
+    data.summary.input = "1111.5万".into();
+    data.summary.average_cost = "$0.600".into();
+    data.summary.average_tokens = "5.0万".into();
+    data.summary.cache_write = "0".into();
+    ui.set_data(data.clone());
+    let changed = w.take_snapshot().unwrap();
+    let stride = first.width() as usize;
+    let changed_row = |left: usize, y: usize| {
+        let start = y * stride + left;
+        first.as_slice()[start..start + 170] != changed.as_slice()[start..start + 170]
+    };
+    for left in [28, 300, 570, 790] {
+        assert!(!(98..156).any(|y| changed_row(left, y)));
+        assert!((158..180).any(|y| changed_row(left, y)));
+    }
+    data.summary.unestimated = "3".into();
+    ui.set_data(data.clone());
+    let warning = w.take_snapshot().unwrap();
+    data.summary.average_cost = "$1.000".into();
+    ui.set_data(data);
+    assert!(warning.as_bytes() == w.take_snapshot().unwrap().as_bytes());
+    capture_window(w, "overview-unpriced");
 }
 
 #[test]
@@ -1491,6 +1570,8 @@ fn large_summary() -> UsageSummary {
         total: "244.2".into(),
         total_unit: "亿".into(),
         records: "98,124".into(),
+        average_cost: "$0.158".into(),
+        average_tokens: "24.9万".into(),
         cache_records: "95,400".into(),
         cache_rate: "96.9%".into(),
         spent: "$15,482.16".into(),

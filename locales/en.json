@@ -259,6 +259,8 @@
     "attribution": "Matches",
     "attribution_coverage": "Matched {0}",
     "attribution_evidence": "How usage is matched",
+    "average_cost": "{0} per record",
+    "average_tokens": "{0} tokens/record",
     "back_link": "‹  Back",
     "back_to": "Back to {0}",
     "breakdown": "Breakdown",

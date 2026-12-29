@@ -72,13 +72,39 @@ pub(super) fn analysis_tokens(value: Option<u64>) -> String {
     format!("{}.{:02}{unit}", hundredths / 100, hundredths % 100)
 }
 
+fn cost_per_record(amount: u128, records: u64) -> String {
+    // Keep sub-cent averages distinct from both free and unpriced records.
+    let step = u128::from(records) * (UNITS_PER_USD / 1_000);
+    if amount == 0 {
+        return usd(Some(0));
+    }
+    if amount < step {
+        return "<$0.001".into();
+    }
+    let mills = amount / step + u128::from(amount % step >= step / 2);
+    format!("${}.{:03}", mills / 1_000, mills % 1_000)
+}
+
 pub(super) fn usage_summary(totals: Option<&Totals>) -> UsageSummary {
     let (number, unit) = token_parts(totals.and_then(|total| total.total));
+    let populated = totals.filter(|t| t.records != 0);
     UsageSummary {
         total: number.into(),
         total_unit: unit.into(),
         records: format_count(totals.map(|total| total.records)).into(),
         spent: usd(totals.and_then(|total| total.estimated_usd)).into(),
+        average_cost: populated
+            .filter(|t| t.unestimated_records == 0)
+            .and_then(|t| {
+                t.estimated_usd
+                    .map(|amount| cost_per_record(amount, t.records))
+            })
+            .unwrap_or_else(|| "—".into())
+            .into(),
+        average_tokens: populated
+            .filter(|t| !t.incomplete)
+            .and_then(|t| t.total.map(|count| token_ratio_parts(count, t.records)))
+            .map_or_else(|| "—".into(), |(number, unit)| (number + unit).into()),
         unestimated: totals
             .filter(|t| t.unestimated_records != 0)
             .map_or_else(Default::default, |t| {
@@ -143,12 +169,29 @@ fn scale(value: u128) -> Option<&'static (u128, &'static str)> {
 }
 
 pub(super) fn token_parts(value: Option<u64>) -> (String, &'static str) {
+    value.map_or_else(
+        || (format_count(None), ""),
+        |count| token_ratio_parts(count, 1),
+    )
+}
+
+// Scale the exact ratio before rounding, including at unit boundaries.
+fn token_ratio_parts(count: u64, records: u64) -> (String, &'static str) {
     let units = t::compact_units();
-    let Some(count) = value.filter(|&count| u128::from(count) >= units[0].0) else {
-        return (format_count(value), "");
-    };
+    let count = u128::from(count);
+    let records = u128::from(records);
+    if count != 0 && count < records {
+        return ("<1".into(), "");
+    }
+    if count < units[0].0 * records {
+        return (
+            format_count(Some(((count + records / 2) / records) as u64)),
+            "",
+        );
+    }
     for (index, &(factor, unit)) in units.iter().enumerate() {
-        let tenths = (u128::from(count) * 10 + factor / 2) / factor;
+        let step = factor * records;
+        let tenths = (count * 10 + step / 2) / step;
         // Carry 1000.0K into 1.0M (or the corresponding Chinese scale).
         if units
             .get(index + 1)
@@ -373,7 +416,56 @@ pub(super) fn model_name(name: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{FULL_RATE, Metric, TrendAxis, UNITS_PER_USD, token_count};
+    use super::{FULL_RATE, Metric, Totals, TrendAxis, UNITS_PER_USD, token_count, usage_summary};
+
+    #[test]
+    fn per_record_averages_use_unrounded_totals_and_all_records() {
+        let mut totals = Totals {
+            records: 9_932,
+            total: Some(2_570_000_000),
+            estimated_usd: Some(126_049 * UNITS_PER_USD / 100),
+            ..Default::default()
+        };
+        totals.cache_sample.records = 1;
+        let summary = usage_summary(Some(&totals));
+        assert_eq!(summary.average_cost, "$0.127");
+        assert_eq!(summary.average_tokens, "25.9万");
+
+        // 28,999 / 2 is just below the 1.45万 rounding boundary.
+        totals.records = 2;
+        totals.total = Some(28_999);
+        totals.estimated_usd = Some(UNITS_PER_USD / 200);
+        let summary = usage_summary(Some(&totals));
+        assert_eq!(summary.average_cost, "$0.003");
+        assert_eq!(summary.average_tokens, "1.4万");
+        totals.incomplete = true;
+        totals.estimated_usd = Some(1);
+        let partial = usage_summary(Some(&totals));
+        assert_eq!(partial.average_cost, "<$0.001");
+        assert_eq!(partial.average_tokens, "—");
+        totals.incomplete = false;
+        totals.unestimated_records = 1;
+        let partial = usage_summary(Some(&totals));
+        assert_eq!(partial.average_cost, "—");
+        assert_eq!(partial.average_tokens, "1.4万");
+    }
+
+    #[test]
+    fn averages_distinguish_missing_values_from_zero() {
+        let mut totals = Totals {
+            total: Some(0),
+            estimated_usd: Some(0),
+            ..Default::default()
+        };
+        for summary in [usage_summary(None), usage_summary(Some(&totals))] {
+            assert_eq!(summary.average_cost, "—");
+            assert_eq!(summary.average_tokens, "—");
+        }
+        totals.records = 1;
+        let zero = usage_summary(Some(&totals));
+        assert_eq!(zero.average_cost, "$0.00");
+        assert_eq!(zero.average_tokens, "0");
+    }
 
     #[test]
     fn labels_and_compact_session_ids_use_the_active_language() {
