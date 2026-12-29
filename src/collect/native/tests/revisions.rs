@@ -295,6 +295,19 @@ fn gemini_mixed_envelopes_cannot_revise_usage_or_manufacture_cache_misses() {
     }
 }
 
+fn wal_message(input: u64) -> String {
+    json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":input,"output":1}})
+        .to_string()
+}
+
+fn insert_wal_message(db: &Connection) {
+    db.execute(
+        "INSERT INTO message VALUES ('1','s',1000,2000,?)",
+        [wal_message(10)],
+    )
+    .unwrap();
+}
+
 #[test]
 fn only_verified_kv_commits_may_skip_the_message_stream() {
     use super::opencode::metrics::STREAMS;
@@ -314,15 +327,7 @@ fn only_verified_kv_commits_may_skip_the_message_stream() {
         )
         .unwrap();
     assert_eq!(leaves, 1);
-    let message = |n| {
-        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
-            .to_string()
-    };
-    db.execute(
-        "INSERT INTO message VALUES ('1','s',1000,2000,?)",
-        [message(10)],
-    )
-    .unwrap();
+    insert_wal_message(&db);
     let mut store = Store::open(&dir.path().join("用量.db")).unwrap();
     let mut watch = None;
     let mut check = |full, changes, expected| {
@@ -357,7 +362,7 @@ fn only_verified_kv_commits_may_skip_the_message_stream() {
     }
     db.execute_batch("BEGIN IMMEDIATE; UPDATE kv SET v=3;")
         .unwrap();
-    db.execute("UPDATE message SET data=?", [message(20)])
+    db.execute("UPDATE message SET data=?", [wal_message(20)])
         .unwrap();
     check(false, 0, 11);
     db.execute_batch("COMMIT; UPDATE kv SET v=4;").unwrap();
@@ -367,7 +372,7 @@ fn only_verified_kv_commits_may_skip_the_message_stream() {
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); UPDATE kv SET v=6;")
         .unwrap();
     assert_eq!(check(false, 0, 21).1, 1);
-    db.execute("UPDATE message SET data=?", [message(7)])
+    db.execute("UPDATE message SET data=?", [wal_message(7)])
         .unwrap();
     check(false, 1, 8);
     assert_eq!(check(true, 0, 8).1, 1);
@@ -380,15 +385,7 @@ fn live_watch_releases_read_snapshots_and_rechecks_commits_and_replacements() {
     let db = Connection::open(&path).unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
         CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
-    let message = |n| {
-        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
-            .to_string()
-    };
-    db.execute(
-        "INSERT INTO message VALUES ('1','s',1000,2000,?)",
-        [message(10)],
-    )
-    .unwrap();
+    insert_wal_message(&db);
     let mut store = Store::open(&dir.path().join("用量.db")).unwrap();
     let mut watch = None;
     let mut read = |watch: &mut Option<opencode::WalWatch>, verify_contents| {
@@ -411,7 +408,7 @@ fn live_watch_releases_read_snapshots_and_rechecks_commits_and_replacements() {
     assert_eq!(read(&mut watch, true), (1, Some(11)));
     assert_eq!(read(&mut watch, false), (0, Some(11)));
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    db.execute("UPDATE message SET data=?", [message(20)])
+    db.execute("UPDATE message SET data=?", [wal_message(20)])
         .unwrap();
     assert_eq!(read(&mut watch, false), (0, Some(11)));
     db.execute_batch("COMMIT").unwrap();
@@ -422,7 +419,7 @@ fn live_watch_releases_read_snapshots_and_rechecks_commits_and_replacements() {
             .unwrap(),
         0
     );
-    db.execute("UPDATE message SET data=?", [message(8)])
+    db.execute("UPDATE message SET data=?", [wal_message(8)])
         .unwrap();
     assert_eq!(read(&mut watch, false), (1, Some(9)));
     assert_eq!(read(&mut watch, true), (0, Some(9)));
@@ -440,22 +437,18 @@ fn dual_layout_boundary_and_uncommitted_wal_match_clean_full_verification() {
     upstream.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
         CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
         CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);").unwrap();
-    let body = |n| {
-        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
-            .to_string()
-    };
     upstream
         .execute(
             "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<258)
         INSERT INTO message SELECT printf('%04d',i),'s',1000,2000,? FROM ids",
-            [body(10)],
+            [wal_message(10)],
         )
         .unwrap();
     // The two physical rows for one message straddle a 256-row boundary.
     upstream
         .execute(
             "INSERT INTO session_message VALUES('0256','s','assistant',1000,2000,?)",
-            [body(10)],
+            [wal_message(10)],
         )
         .unwrap();
     let source = Source::OpenCode;
@@ -484,7 +477,7 @@ fn dual_layout_boundary_and_uncommitted_wal_match_clean_full_verification() {
     upstream
         .execute(
             "UPDATE session_message SET data=? WHERE id='0256'",
-            [body(20)],
+            [wal_message(20)],
         )
         .unwrap();
     assert_eq!(scan(&mut store, false), (0, 258, Some(2838)));
@@ -494,7 +487,7 @@ fn dual_layout_boundary_and_uncommitted_wal_match_clean_full_verification() {
     upstream
         .execute(
             "UPDATE message SET data=?,time_updated=3000 WHERE id='0256'",
-            [body(5)],
+            [wal_message(5)],
         )
         .unwrap();
     assert_eq!(scan(&mut store, false), (257, 258, Some(2833)));
@@ -514,15 +507,11 @@ fn opencode_titles_skip_decoding_but_an_equal_revision_inside_a_live_wal_does_no
         CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
         CREATE TABLE session(id TEXT PRIMARY KEY,title TEXT);
         INSERT INTO session VALUES('s','旧标题');").unwrap();
-    let body = |n| {
-        json!({"role":"assistant","time":{"completed":2000},"tokens":{"input":n,"output":1}})
-            .to_string()
-    };
     upstream
         .execute(
             "WITH RECURSIVE ids(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<1024)
         INSERT INTO message SELECT printf('%04d',i),'s',1000,2000,? FROM ids",
-            [body(10)],
+            [wal_message(10)],
         )
         .unwrap();
     let usage = dir.path().join("usage.db");
@@ -542,7 +531,10 @@ fn opencode_titles_skip_decoding_but_an_equal_revision_inside_a_live_wal_does_no
         .execute_batch("UPDATE session SET title='新标题'; BEGIN IMMEDIATE")
         .unwrap();
     upstream
-        .execute("UPDATE message SET data=? WHERE id='0340'", [body(20)])
+        .execute(
+            "UPDATE message SET data=? WHERE id='0340'",
+            [wal_message(20)],
+        )
         .unwrap();
     assert_eq!(scan(), (0, 0, Some(11264)));
     upstream.execute_batch("COMMIT").unwrap();
@@ -550,14 +542,14 @@ fn opencode_titles_skip_decoding_but_an_equal_revision_inside_a_live_wal_does_no
     upstream
         .execute(
             "INSERT INTO message VALUES('1025','s',1000,2000,?)",
-            [body(11)],
+            [wal_message(11)],
         )
         .unwrap();
     assert_eq!(scan(), (1, 1, Some(11286)));
     upstream
         .execute(
             "UPDATE message SET data=?,time_updated=500 WHERE id='0340'",
-            [body(15)],
+            [wal_message(15)],
         )
         .unwrap();
     assert_eq!(scan(), (256, 1, Some(11281)));

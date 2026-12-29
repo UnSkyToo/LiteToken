@@ -1,10 +1,7 @@
 use super::*;
 
 fn scan(db: &Path, log: &Path, total: u64) -> SourceStats {
-    let paths = SourcePaths {
-        claude: log.display().to_string(),
-        ..absent_sources(db.parent().unwrap())
-    };
+    let paths = claude_paths(db.parent().unwrap(), log);
     let mut store = Store::open(db).unwrap();
     let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
     assert_eq!(stats[0].io_errors, 0);
@@ -156,10 +153,7 @@ fn interrupted_scan_resumes_the_unread_batch_with_an_unchanged_file_stamp() {
     let tail = format!("{}\n", claude("b", 12));
     replace_claude_log(&log, &format!("{prefix}{tail}"), 1);
     let key = file_key(Source::Claude, &log);
-    let paths = SourcePaths {
-        claude: log.display().to_string(),
-        ..absent_sources(temp.path())
-    };
+    let paths = claude_paths(temp.path(), &log);
     let mut store = Store::open(&db).unwrap();
     let connection = rusqlite::Connection::open(&db).unwrap();
     connection
@@ -264,10 +258,7 @@ fn missing_fields_can_decrease_on_append_and_rollback_with_the_cursor() {
          BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;",
             )
             .unwrap();
-        let paths = SourcePaths {
-            claude: log.display().to_string(),
-            ..absent_sources(temp.path())
-        };
+        let paths = claude_paths(temp.path(), &log);
         assert!(synchronize(&mut store, &paths, |_, _| {}).is_err());
         assert_eq!(
             store.report(&Query::default()).unwrap().totals.total,

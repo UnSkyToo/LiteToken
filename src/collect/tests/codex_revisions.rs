@@ -15,10 +15,7 @@ fn snapshot(thread: &str, id: &str, input: u64) -> Value {
             "output_tokens":0,"cached_input_tokens":0}}}})
 }
 fn scan(db: &Path, dir: &Path) -> (Totals, u64) {
-    let paths = SourcePaths {
-        codex: dir.display().to_string(),
-        ..absent_sources(dir)
-    };
+    let paths = codex_paths(dir, dir);
     let mut store = Store::open(db).unwrap();
     let stats = synchronize_with_verification(&mut store, &paths, true, |_, _| {}).unwrap();
     assert_eq!(stats[1].io_errors, 0);
@@ -69,10 +66,7 @@ fn interrupted_replay_still_corrects_the_remaining_responses_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("usage.db");
     let log = dir.path().join("改写 重试.jsonl");
-    let paths = SourcePaths {
-        codex: log.display().to_string(),
-        ..absent_sources(dir.path())
-    };
+    let paths = codex_paths(dir.path(), &log);
     let prefix = |input| {
         let mut rows = format!("{}\n", header("root"));
         for n in 0..BATCH_EVENTS {
@@ -250,10 +244,7 @@ fn restore_rejects_broken_state_and_wrong_offset_but_accepts_a_thread_named_veri
         snapshot("verified", "m", 10)
     )
     .unwrap();
-    let paths = SourcePaths {
-        codex: log.display().to_string(),
-        ..absent_sources(dir.path())
-    };
+    let paths = codex_paths(dir.path(), &log);
     let mut store = Store::open(&db).unwrap();
     assert_eq!(
         synchronize(&mut store, &paths, |_, _| {}).unwrap()[1].io_errors,
