@@ -5,7 +5,7 @@ LiteToken 在 Windows 11 x64 上统计 AI 编程工具的 Token 用量和预估�
 ## 快速开始
 
 1. 解压便携 ZIP，双击 `LiteToken.exe`。首次启动会自动导入可访问的历史记录，同步期间可查看已入库的用量。
-2. 在「概览」点快捷范围或点击日期自选起止日期，再选择工具和模型。点指标卡切换趋势和排行。点趋势柱或日历中的日期，排行就只看这个时段。点时段旁的「明细」核对记录，点一条记录就地核对计价依据、精确金额、适用单价和小计。需要导出 CSV 时，打开「设置 → 数据」，在「导出 CSV」中单独选择日期。要找出用量变化的原因，在[分析页](docs/usage.md#分析页)查看「排行」「构成」或「对比」。
+2. [主窗口](docs/usage.md#主窗口)默认显示今天的用量。选择日期、工具和模型，点指标卡切换趋势和排行。点趋势柱或日历日期可查看该时段的明细。要了解变化原因，在[分析页](docs/usage.md#分析页)查看「排行」「构成」或「对比」。
 3. 关闭主窗口后程序留在托盘。单击或右键点击图标打开浮窗，双击打开主窗口。要完全退出，在浮窗中点「退出」。找不到图标时，展开任务栏的隐藏图标区。
 
 在「设置 → 常规 → 语言」点选「简体中文」或「English」即可预览。点击右上角的「保存并返回」或「Save & return」保留选择。默认使用简体中文。
@@ -14,7 +14,7 @@ Open **设置 → 常规 → 语言** and select **English** to preview the inte
 
 首次打开没有看到记录时，可按[趋势区的提示](docs/usage.md#趋势图没有数据时)检查数据来源、切换日期或清除工具和模型筛选。报表读取失败时可单独重试，不需要重新导入。
 
-首版的数据库格式和小时汇总策略均为 1。用量库位于 `%LOCALAPPDATA%\LiteToken\litetoken.sqlite3`。如果本地库只有小时汇总表多出字段，程序会从已有用量重建汇总。其他结构差异会阻止打开，原文件保持不变。恢复备份要求结构完全匹配。详见[备份与恢复](docs/usage.md#备份与恢复)。
+用量库位于 `%LOCALAPPDATA%\LiteToken\litetoken.sqlite3`。导出 CSV、迁移数据或处理数据库格式不兼容，见[数据管理](docs/usage.md#数据管理)。
 
 ## 数据来源
 
@@ -28,9 +28,9 @@ Open **设置 → 常规 → 语言** and select **English** to preview the inte
 | Gemini CLI | `.gemini\tmp` 下各项目的 `chats` 及 `session-` 开头的 JSON、JSONL | `GEMINI_CLI_HOME` |
 | Antigravity | `.gemini` 下 `antigravity-cli`、`antigravity`、`antigravity-acp`、`antigravity-ide` 各自的 `brain` 目录中的 `transcript_full.jsonl` | — |
 
-五个来源都支持在会话列表、明细和单条费用中查看已识别的会话名。同步时会为在线来源补齐可核实的归属。工作目录中标有「按工作区推断」的记录来自 Gemini CLI 项目标记或 Antigravity 工作区，关闭「含推断」可只看直接确认的目录。详见[归属依据和限制](docs/attribution-study.md)。
+五个来源都支持显示已识别的会话名。要区分日志直接记录和工作区推断的目录，见[归属依据和限制](docs/attribution-study.md)。
 
-打开托盘浮窗时会检查增量。点顶栏的刷新图标会先增量同步，更新主窗口和浮窗的 Token 和预估费用，再在后台执行全量校验。常驻时每隔 15 分钟检查增量。首次使用或距离上次成功全量校验满 24 小时，程序会自动全量校验。点刷新图标右侧的检查时间，再点「同步历史」，可查看最近两类检查的耗时和下次校验时间。详见[同步与设置](docs/usage.md#同步与设置)。用量库和设置保存在 `%LOCALAPPDATA%\LiteToken`。
+打开托盘浮窗时会检查增量。点顶栏的刷新图标可立即同步，点旁边的检查时间可查看[同步详情与历史](docs/usage.md#同步与设置)。
 
 ## 使用指南
 
@@ -63,4 +63,4 @@ cargo build --release --locked
 
 包体积、内存、空闲 CPU 和桌面响应的理想目标与发布上限见[性能验收标准](docs/PLAN.md#性能验收标准)。大库查询按[查询基准](docs/PLAN.md#查询基准)单独核对。
 
-[开发计划与验收](docs/PLAN.md) · [产品路线图](docs/product-roadmap.md) · [架构与统计口径](docs/architecture.md) · [归属规则与验证](docs/attribution-study.md) · [Git 提交规范](docs/git-commit-convention.md)
+[开发计划与验收](docs/PLAN.md) · [验收基线](docs/validation-baselines.md) · [产品路线图](docs/product-roadmap.md) · [架构与统计口径](docs/architecture.md) · [归属规则与验证](docs/attribution-study.md) · [Git 提交规范](docs/git-commit-convention.md)
