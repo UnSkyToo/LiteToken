@@ -165,7 +165,7 @@ impl Main {
     fn new() -> Self {
         Self {
             surface: Surface::default(),
-            range: Range::Week,
+            range: Range::Today,
             source: None,
             model: None,
             group: GroupBy::Day,
@@ -302,6 +302,15 @@ impl Main {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_starts_on_today_with_a_single_day_query() {
+        let main = Main::new();
+        assert_eq!(main.range, Range::Today);
+        let query = main.query();
+        assert!(query.start.is_some());
+        assert_eq!(query.start, query.end);
+    }
 
     #[test]
     fn all_dates_show_the_covered_days_without_binding_the_query() {
