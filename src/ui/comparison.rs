@@ -9,6 +9,7 @@ use crate::domain::{
     Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Source, Totals, app_label,
 };
 use litetoken::i18n::t;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 fn bounds(p: &ComparisonPeriod) -> String {
@@ -191,6 +192,10 @@ pub(super) fn report_view(
             label_value(t::previous(), period_caption(&pair.previous, years)),
         )
     };
+    // Align the additive metrics once per dimension. Cache rates need
+    // their own intersection of sampled rows, before matching by name.
+    let groups = OnceCell::new();
+    let metric = |metric| metric_view(pair, metric, issue, &shown.data.totals, &groups);
     ChangeView {
         periods: periods.into(),
         sync_issue,
@@ -199,10 +204,10 @@ pub(super) fn report_view(
         scope: scope.into(),
         current: current.into(),
         previous: previous.into(),
-        tokens: metric_view(pair, Metric::Tokens, issue, &shown.data.totals),
-        records: metric_view(pair, Metric::Records, issue, &shown.data.totals),
-        cost: metric_view(pair, Metric::Cost, issue, &shown.data.totals),
-        cache: metric_view(pair, Metric::Cache, issue, &shown.data.totals),
+        tokens: metric(Metric::Tokens),
+        records: metric(Metric::Records),
+        cost: metric(Metric::Cost),
+        cache: metric(Metric::Cache),
     }
 }
 
@@ -273,11 +278,26 @@ fn exact(metric: Metric, n: u128) -> String {
         Metric::Cache => rate_text(n),
     }
 }
-fn metric_view(
-    pair: &PeriodComparison,
+
+type Pairs<'a> = BTreeMap<&'a str, (Option<&'a Totals>, Option<&'a Totals>)>;
+
+fn align<'a>(current: &'a [Breakdown], previous: &'a [Breakdown]) -> Pairs<'a> {
+    let mut groups = Pairs::new();
+    for row in current {
+        groups.insert(&row.name, (Some(&row.totals), None));
+    }
+    for row in previous {
+        groups.entry(&row.name).or_default().1 = Some(&row.totals);
+    }
+    groups
+}
+
+fn metric_view<'a>(
+    pair: &'a PeriodComparison,
     metric: Metric,
     problem: &str,
     shown: &Totals,
+    groups: &OnceCell<(Pairs<'a>, Pairs<'a>)>,
 ) -> ChangeMetric {
     let a = &pair.current.totals;
     let b = &pair.previous.totals;
@@ -376,20 +396,14 @@ fn metric_view(
         result.source_note = source_note.into();
         return result;
     }
-    let models = contributors(
-        metric,
-        &pair.current.models,
-        &pair.previous.models,
-        (now, old),
-        true,
-    );
-    let sources = contributors(
-        metric,
-        &pair.current.sources,
-        &pair.previous.sources,
-        (now, old),
-        false,
-    );
+    let (by_model, by_source) = groups.get_or_init(|| {
+        (
+            align(&pair.current.models, &pair.previous.models),
+            align(&pair.current.sources, &pair.previous.sources),
+        )
+    });
+    let models = contributors(metric, by_model, (now, old), true);
+    let sources = contributors(metric, by_source, (now, old), false);
     if let (Some(models), Some(sources)) = (models, sources) {
         result.summary = delta(metric, now, old).into();
         result.relative = relative(now, old).into();
@@ -464,30 +478,26 @@ fn rate_changes(
 
 fn contributors(
     metric: Metric,
-    current: &[Breakdown],
-    previous: &[Breakdown],
+    groups: &Pairs<'_>,
     expected: (u128, u128),
     model: bool,
 ) -> Option<Vec<ChangeItem>> {
-    let mut values = BTreeMap::new();
+    // An absent group contributes zero. A present group without a value
+    // invalidates the comparison, even if the other period is empty.
+    let value = |group: Option<&Totals>| group.map_or(Some(0), |row| metric.value(row));
     let mut check = (0u128, 0u128);
-    for r in current {
-        let v = metric.value(&r.totals)?;
-        check.0 = check.0.checked_add(v)?;
-        values.insert(r.name.as_str(), (v, 0u128, true));
-    }
-    for r in previous {
-        let v = metric.value(&r.totals)?;
-        check.1 = check.1.checked_add(v)?;
-        values.entry(r.name.as_str()).or_default().1 = v;
+    let mut rows = Vec::new();
+    for (&name, &(current, previous)) in groups {
+        let (a, b) = (value(current)?, value(previous)?);
+        check.0 = check.0.checked_add(a)?;
+        check.1 = check.1.checked_add(b)?;
+        if a != b {
+            rows.push((name, (a, b, current.is_some())));
+        }
     }
     if check != expected {
         return None;
     }
-    let mut rows = values
-        .into_iter()
-        .filter(|(_, (a, b, _))| a != b)
-        .collect::<Vec<_>>();
     rows.sort_unstable_by_key(|(name, (a, b, _))| (std::cmp::Reverse(a.abs_diff(*b)), *name));
     let rest = (rows.len() > 5).then(|| {
         rows[5..]
@@ -544,6 +554,15 @@ fn contributors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metric_view(
+        pair: &PeriodComparison,
+        metric: Metric,
+        problem: &str,
+        shown: &Totals,
+    ) -> ChangeMetric {
+        super::metric_view(pair, metric, problem, shown, &OnceCell::new())
+    }
     #[test]
     fn signed_percentage_points_preserve_small_nonzero_changes_in_both_languages() {
         use litetoken::i18n::Language;
@@ -981,8 +1000,7 @@ mod tests {
         let usd = crate::pricing::UNITS_PER_USD;
         let rows = contributors(
             Metric::Cost,
-            &[row("A", 12)],
-            &[row("A", 4), row("B", 2)],
+            &align(&[row("A", 12)], &[row("A", 4), row("B", 2)]),
             (12 * usd, 6 * usd),
             true,
         )
@@ -994,10 +1012,10 @@ mod tests {
         assert_eq!(rows[1].change.as_str(), "−$2.00");
         assert!(!rows[1].can_browse);
         let many = ["A", "B", "C", "D", "E", "F"].map(|name| row(name, 1));
-        let top = contributors(Metric::Cost, &many, &[], (6 * usd, 0), true).unwrap();
+        let top = contributors(Metric::Cost, &align(&many, &[]), (6 * usd, 0), true).unwrap();
         assert_eq!(top.len(), 6);
         assert!(top[4].can_browse);
         assert!(!top[5].can_browse);
-        assert!(contributors(Metric::Cost, &[row("A", 12)], &[], (0, 0), true).is_none());
+        assert!(contributors(Metric::Cost, &align(&[row("A", 12)], &[]), (0, 0), true).is_none());
     }
 }

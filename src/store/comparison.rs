@@ -1,8 +1,9 @@
 //! Both periods share the overview's filtered event stream.
 use chrono::{Days, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone};
 
-use crate::domain::{ComparisonPeriod, ComparisonStatus, GroupBy, PeriodComparison, Query, Totals};
-use crate::reporting::ReportBuilder;
+use crate::domain::{ComparisonPeriod, ComparisonStatus, PeriodComparison, Query, Totals};
+use crate::reporting::Groups;
+use std::collections::BTreeSet;
 
 use ComparisonStatus::*;
 
@@ -16,7 +17,8 @@ struct Window {
     end: NaiveDateTime,
     from: i64,
     until: i64,
-    usage: ReportBuilder,
+    usage: Groups,
+    covered: BTreeSet<NaiveDate>,
 }
 
 impl Window {
@@ -40,15 +42,16 @@ impl Window {
             end,
             from: Self::bound(start, tz)?,
             until: Self::bound(end, tz)?,
-            usage: ReportBuilder::default(),
+            usage: Groups::default(),
+            covered: BTreeSet::new(),
         })
     }
 
     fn finish(self, tz: &impl TimeZone) -> (ComparisonPeriod, bool) {
-        let report = self.usage.finish(GroupBy::Day, Vec::new(), Vec::new());
+        let (totals, models, sources) = self.usage.finish();
         let days = (self.end.date() - self.start.date()).num_days()
             + i64::from(self.end.time() != NaiveTime::MIN);
-        let missing = report.daily.len() as i64 != days;
+        let missing = self.covered.len() as i64 != days;
         (
             ComparisonPeriod {
                 start: self.start,
@@ -59,9 +62,9 @@ impl Window {
                     .timestamp_opt(self.until, 0)
                     .single()
                     .and_then(|t| t.naive_utc().checked_add_offset(t.offset().fix())),
-                totals: report.totals,
-                models: report.models,
-                sources: report.sources,
+                totals,
+                models,
+                sources,
             },
             missing,
         )
@@ -121,7 +124,8 @@ impl Windows {
         if !(period.from..period.until).contains(&timestamp) {
             return;
         }
-        period.usage.add(date, app, model, totals, false);
+        period.covered.insert(date);
+        period.usage.add(app, model, totals);
     }
 
     pub(super) fn finish(

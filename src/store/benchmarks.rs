@@ -104,13 +104,37 @@ fn query_latency() {
             a[1]
         });
         if limit == 500_000 {
+            // Read identical rows in alternating order. The tray must be
+            // able to draw the same trend without a second daily vector.
+            let mut samples = [Vec::new(), Vec::new()];
+            for compact in [false, true, true, false].repeat(3) {
+                let started = Instant::now();
+                let (_, tray) = reader
+                    .tray_report_interruptible(&query, false, compact, || false)
+                    .unwrap()
+                    .unwrap();
+                samples[usize::from(compact)].push(started.elapsed().as_micros());
+                assert_eq!(tray.totals, reference.totals);
+                assert_eq!(tray.sources, reference.sources);
+                assert_eq!(tray.trend(), reference.series);
+                assert_eq!(tray.series.is_empty(), compact);
+                assert_eq!(tray.model_names.is_empty(), compact);
+            }
+            let times = samples.map(|mut times| {
+                times.sort_unstable();
+                (times[2] + times[3]) / 2
+            });
+            eprintln!(
+                "records={limit} tray full/compact(us)={times:?} avoided daily bytes={}",
+                std::mem::size_of_val(reference.series.as_slice())
+            );
             // The new panels are separate from the default dashboard. Report
             // the full grouping cost rather than hiding it in the overview.
             let mut week = today.clone();
             week.start = this_day.checked_sub_days(chrono::Days::new(6));
             let begin = Instant::now();
             let (version, compare) = reader
-                .comparison_report_interruptible(&week, false, || false)
+                .comparison_report_interruptible(&week, false, false, || false)
                 .unwrap()
                 .unwrap();
             let elapsed = begin.elapsed().as_micros();

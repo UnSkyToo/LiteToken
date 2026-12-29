@@ -308,7 +308,7 @@ pub(super) fn report_view(quick: &Quick) -> QuickData {
 }
 
 fn fill_chart(data: &mut QuickData, report: &Report, dates: DateBounds) {
-    let series = &report.series;
+    let series = report.trend();
     let metric = data.metric;
     data.hourly = report.hourly.len() == 24;
     if let Some(empty) = empty_trend(series, metric) {

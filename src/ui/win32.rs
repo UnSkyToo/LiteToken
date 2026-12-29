@@ -81,7 +81,7 @@ pub fn run() -> Result<(), String> {
             return Err(t::starting().into());
         }
 
-        let backend = Backend::open()?;
+        let backend = Backend::open()?.with_desktop_reports();
         // Only the process holding the desktop mutex can start a trial.
         #[cfg(feature = "diagnostics")]
         let _diagnostics = litetoken::diagnostics::start(backend.data_directory());

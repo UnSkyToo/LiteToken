@@ -837,7 +837,7 @@ fn fee_view(main: &Main, sync: &SyncStatus) -> FeeView {
 
 fn fill_plot(state: &mut OverviewData, main: &Main) {
     let report = main.displayed_report();
-    let points = report.map_or(&[][..], |report| &report.series[..]);
+    let points = report.map_or(&[][..], |report| report.trend());
     let hours = report.map_or(&[][..], |report| &report.hourly[..]);
     state.has_hours = hours.len() == 24;
     state.hourly = state.has_hours && main.prefer_hours;
@@ -1044,34 +1044,41 @@ fn ranking_page(main: &Main, capacity: &RankingCapacity) -> (usize, usize, usize
 }
 
 fn fill_ranking(state: &mut OverviewData, main: &Main, capacity: RankingCapacity) {
-    let mut rows: Vec<_> = main.ranking_rows().iter().collect();
-    rows.sort_unstable_by(|a, b| {
-        main.metric
-            .value(&b.totals)
-            .cmp(&main.metric.value(&a.totals))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    // The report already orders both dimensions by descending Token count
+    // and then by name. Other metrics need an index, never cloned rows.
+    let rows = main.ranking_rows();
+    let order = if main.metric == Metric::Tokens {
+        None
+    } else {
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            main.metric
+                .value(&rows[b].totals)
+                .cmp(&main.metric.value(&rows[a].totals))
+                .then_with(|| rows[a].name.cmp(&rows[b].name))
+        });
+        Some(order)
+    };
+    let ordered = |index: usize| &rows[order.as_ref().map_or(index, |v| v[index])];
     let (page, pages, page_size) = ranking_page(main, &capacity);
     if pages > 1 {
         state.page = t::page_of(page + 1, pages).into();
         state.can_back = page > 0;
         state.can_forward = page + 1 < pages;
     }
-    let peak = rows
-        .first()
-        .and_then(|row| main.metric.value(&row.totals))
-        .unwrap_or(0)
-        .max(1);
     let peak = if main.metric == Metric::Cache {
         FULL_RATE
+    } else if rows.is_empty() {
+        1
     } else {
-        peak
+        main.metric.value(&ordered(0).totals).unwrap_or(0).max(1)
     };
     state.ranks = list(
-        rows.into_iter()
+        (0..rows.len())
             .skip(page * page_size)
             .take(page_size)
-            .map(|row| {
+            .map(|index| {
+                let row = ordered(index);
                 let title = if main.rank == Rank::Models {
                     model_name(&row.name)
                 } else {

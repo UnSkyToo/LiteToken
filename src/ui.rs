@@ -1049,6 +1049,8 @@ fn drain_updates() {
             window.invoke_finish_settings_save(saved);
         }
     }
+    // A full main refresh already binds the details and open data settings.
+    let main_refreshed = request_report || surfaces[0].1;
     for (kind, changed) in surfaces {
         if request_report || (kind == Kind::Quick && tray_usage_ready) {
             request_view(kind, background);
@@ -1064,7 +1066,7 @@ fn drain_updates() {
     }
     if usage_reload && (!request_report || background) {
         usage_details::first_page();
-    } else if usage_changed {
+    } else if usage_changed && !main_refreshed {
         slint_main::refresh_usage_details();
     }
 }

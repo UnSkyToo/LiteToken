@@ -10,7 +10,7 @@ use crate::domain::{
     UsageOptions, UsagePage, UsagePosition, UsagePrice,
 };
 use crate::pricing::usage_price;
-use crate::reporting::{ReportBuilder, event_totals, merge_totals};
+use crate::reporting::{Projection, ReportBuilder, event_totals, merge_totals};
 
 pub(super) enum ReportMode {
     Standard,
@@ -66,19 +66,20 @@ impl ReportReader {
         &self,
         query: &Query,
         codex_review_luna: bool,
+        compact: bool,
         should_yield: impl FnMut() -> bool,
     ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
-        let mode = if query.start.is_some() && query.start == query.end {
-            ReportMode::Tray
-        } else {
-            ReportMode::Standard
-        };
         report_snapshot(
             &self.connection,
             query,
             &Local,
             codex_review_luna,
-            mode,
+            ReportMode::Tray,
+            if compact {
+                Projection::Tray
+            } else {
+                Projection::Full
+            },
             should_yield,
         )
     }
@@ -95,6 +96,7 @@ impl ReportReader {
             &Local,
             codex_review_luna,
             ReportMode::Standard,
+            Projection::Full,
             should_yield,
         )
     }
@@ -103,6 +105,7 @@ impl ReportReader {
         &self,
         query: &Query,
         codex_review_luna: bool,
+        compact: bool,
         should_yield: impl FnMut() -> bool,
     ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
         report_snapshot(
@@ -111,6 +114,11 @@ impl ReportReader {
             &Local,
             codex_review_luna,
             ReportMode::Compare(Local::now().naive_local()),
+            if compact {
+                Projection::Overview
+            } else {
+                Projection::Full
+            },
             should_yield,
         )
     }
@@ -183,11 +191,16 @@ impl ReportReader {
         query: &Query,
         hour: Option<u32>,
         review_luna: bool,
+        compact: bool,
         mut should_yield: impl FnMut() -> bool,
     ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
         let snapshot = self.connection.unchecked_transaction()?;
         let version = snapshot_version(&snapshot, review_luna)?;
-        let mut builder = ReportBuilder::default();
+        let mut builder = ReportBuilder::new(if compact {
+            Projection::Ranking
+        } else {
+            Projection::Full
+        });
         let usage = rollups::Read::Usage {
             review_luna,
             by_hour: hour.is_some(),
@@ -208,7 +221,7 @@ impl ReportReader {
             return Ok(None);
         }
         snapshot.commit()?;
-        Ok(Some((version, builder.finish(query.group, vec![], vec![]))))
+        Ok(Some((version, builder.finish(query.group))))
     }
 
     pub(crate) fn detail_summary(
@@ -331,6 +344,7 @@ pub(super) fn report_in_timezone(
         timezone,
         codex_review_luna,
         ReportMode::Standard,
+        Projection::Full,
         || false,
     )
     .map(|report| report.expect("uninterrupted report").1)
@@ -397,6 +411,7 @@ pub(super) fn report_snapshot(
     timezone: &impl TimeZone,
     codex_review_luna: bool,
     mode: ReportMode,
+    projection: Projection,
     should_yield: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
     // Keep historical precedence, local events, and filter options on one WAL snapshot.
@@ -408,6 +423,7 @@ pub(super) fn report_snapshot(
         timezone,
         codex_review_luna,
         mode,
+        projection,
         should_yield,
     )?;
     snapshot.commit()?;
@@ -428,6 +444,7 @@ pub(super) fn read_report(
         timezone,
         codex_review_luna,
         ReportMode::Standard,
+        Projection::Full,
         should_yield,
     )
 }
@@ -438,6 +455,7 @@ fn read_range(
     timezone: &impl TimeZone,
     codex_review_luna: bool,
     mode: ReportMode,
+    projection: Projection,
     mut should_yield: impl FnMut() -> bool,
 ) -> rusqlite::Result<Option<Report>> {
     if should_yield() {
@@ -472,7 +490,7 @@ fn read_range(
     if (query.source.is_some() || query.model.is_some()) && should_yield() {
         return Ok(None);
     }
-    let mut result = ReportBuilder::default();
+    let mut result = ReportBuilder::new(projection);
     let include = |date, timestamp, app: &str, model: &str, totals: &Totals, review| {
         if let Some(pair) = &mut windows {
             pair.add(date, timestamp, app, model, totals);
@@ -503,8 +521,11 @@ fn read_range(
     if should_yield() {
         return Ok(None);
     }
-    let (model_names, source_names) = available_names(connection, query.source.as_deref())?;
-    let mut report = result.finish(query.group, model_names, source_names);
+    let mut report = result.finish(query.group);
+    if projection != Projection::Tray {
+        (report.model_names, report.source_names) =
+            available_names(connection, query.source.as_deref())?;
+    }
     report.hourly = hourly;
     if let Some(comparison) = comparison {
         report.comparison = Some(Box::new(Windows::finish(comparison, timezone)));

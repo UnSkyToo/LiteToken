@@ -47,6 +47,7 @@ impl ReadTarget {
 }
 
 struct ReadRequest {
+    desktop: bool,
     target: ReadTarget,
     id: u64,
     query: Query,
@@ -57,6 +58,7 @@ struct ReadRequest {
 impl ReadRequest {
     fn new(target: ReadTarget, id: u64, query: Query) -> Self {
         Self {
+            desktop: false,
             target,
             id,
             query,
@@ -96,7 +98,7 @@ impl ReadRequest {
         let request_id = self.id;
         Ok(match &self.target {
             ReadTarget::Ranking(hour, expected) => reader
-                .ranking(&self.query, *hour, review_luna, should_yield)?
+                .ranking(&self.query, *hour, review_luna, self.desktop, should_yield)?
                 .map(|(version, report)| Update::Ranking {
                     request_id,
                     report: (version == *expected).then(|| Box::new(report)),
@@ -118,12 +120,18 @@ impl ReadRequest {
                 }),
             ReadTarget::Labels(..) => unreachable!(),
             ReadTarget::Refresh | ReadTarget::Report(_) => match self.target.slot() {
-                Slot::Report(ReportTarget::Main) => {
-                    reader.comparison_report_interruptible(&self.query, review_luna, should_yield)
-                }
-                Slot::Report(ReportTarget::Quick) => {
-                    reader.tray_report_interruptible(&self.query, review_luna, should_yield)
-                }
+                Slot::Report(ReportTarget::Main) => reader.comparison_report_interruptible(
+                    &self.query,
+                    review_luna,
+                    self.desktop,
+                    should_yield,
+                ),
+                Slot::Report(ReportTarget::Quick) => reader.tray_report_interruptible(
+                    &self.query,
+                    review_luna,
+                    self.desktop,
+                    should_yield,
+                ),
                 _ => unreachable!(),
             }?
             .map(|(version, report)| Update::Report {
@@ -449,10 +457,10 @@ impl Backend {
     }
 
     fn request_read(&self, target: ReadTarget, request_id: u64, query: Query) {
-        self.reports
-            .lock()
-            .unwrap()
-            .push(ReadRequest::new(target, request_id, query));
+        self.reports.lock().unwrap().push(ReadRequest {
+            desktop: self.desktop_reports,
+            ..ReadRequest::new(target, request_id, query)
+        });
         // A queued wakeup is enough for all pending reads.
         let _ = self.report_ready.try_send(());
     }
@@ -675,6 +683,21 @@ mod tests {
             report
         };
         let subset = rank(Some(10), query.clone()).unwrap();
+        let mut projected =
+            ReadRequest::new(ReadTarget::Ranking(Some(10), version), 3, query.clone());
+        projected.desktop = true;
+        let Some(Update::Ranking {
+            report: Some(light),
+            ..
+        }) = projected.execute(&reader, false, || false).unwrap()
+        else {
+            panic!("missing desktop ranking")
+        };
+        assert_eq!(light.totals, subset.totals);
+        assert_eq!(light.models, subset.models);
+        assert_eq!(light.sources, subset.sources);
+        assert!(light.daily.is_empty() && light.series.is_empty());
+        assert!(!subset.daily.is_empty());
         assert_eq!(subset.totals.total, Some(12));
         assert_eq!(subset.models.len(), 2);
         assert_eq!(subset.sources[0].totals.records, 3);

@@ -1,6 +1,7 @@
 use super::*;
-use crate::domain::{Cursor, Report, Source, Tokens, UsageEvent};
+use crate::domain::{Cursor, GroupBy, Report, Source, Tokens, UsageEvent};
 use crate::pricing::{CODEX_AUTO_REVIEW_MODEL, UNITS_PER_USD};
+use crate::reporting::Projection;
 use crate::store::{
     ReportReader, Store,
     read::{ReportMode, report_snapshot},
@@ -40,6 +41,7 @@ fn report(store: &Store, query: &Query, now: NaiveDateTime, luna: bool) -> Repor
         &Utc,
         luna,
         ReportMode::Compare(now),
+        Projection::Full,
         || false,
     )
     .unwrap()
@@ -128,6 +130,7 @@ fn calendar_windows_ignore_bucketing_and_use_local_dates() {
                 &tz,
                 false,
                 ReportMode::Compare(now),
+                Projection::Full,
                 || false,
             )
             .unwrap()
@@ -185,7 +188,7 @@ fn main_reader_fixes_one_snapshot_and_review_policy_and_can_cancel() {
         event("later", midnight + 1, 3, Some(2)),
     ]);
     let (first, mut report) = reader
-        .comparison_report_interruptible(&q, false, || {
+        .comparison_report_interruptible(&q, false, false, || {
             if let Some(rows) = append.take() {
                 writer
                     .apply_batch("append", &Cursor::default(), &rows)
@@ -205,7 +208,7 @@ fn main_reader_fixes_one_snapshot_and_review_policy_and_can_cancel() {
     let mut checks = 0;
     assert!(
         reader
-            .comparison_report_interruptible(&q, true, || {
+            .comparison_report_interruptible(&q, true, false, || {
                 checks += 1;
                 checks == 2
             })
@@ -213,7 +216,7 @@ fn main_reader_fixes_one_snapshot_and_review_policy_and_can_cancel() {
             .is_none()
     );
     let (second, mut report) = reader
-        .comparison_report_interruptible(&q, true, || false)
+        .comparison_report_interruptible(&q, true, false, || false)
         .unwrap()
         .unwrap();
     let cmp = report.comparison.take().unwrap();

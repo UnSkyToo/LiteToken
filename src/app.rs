@@ -42,6 +42,7 @@ pub struct SyncSnapshot {
 }
 
 pub struct Backend {
+    desktop_reports: bool,
     data: data::Files,
     preferences: PreferenceWriter,
     requests: SyncRequests,
@@ -188,6 +189,7 @@ impl Backend {
             })
             .map_err(|_| t::sync_thread_error().to_owned())?;
         Ok(Self {
+            desktop_reports: false,
             data,
             preferences,
             requests,
@@ -197,6 +199,14 @@ impl Backend {
             settings,
             wake,
         })
+    }
+
+    /// Opt in to the fields consumed by the desktop. Day charts use
+    /// Report::trend(), tray reads omit filters, models and fee breakdowns,
+    /// and pinned rankings contain only totals and breakdowns.
+    pub fn with_desktop_reports(mut self) -> Self {
+        self.desktop_reports = true;
+        self
     }
 
     pub fn paths(&self) -> SourcePaths {

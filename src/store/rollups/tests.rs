@@ -139,7 +139,89 @@ fn previous_policy_cannot_reuse_stale_totals_for_an_unnamed_model() {
 }
 
 #[test]
+fn desktop_report_projections_keep_the_same_numbers_and_time_buckets() {
+    use crate::reporting::Projection;
+    use crate::store::read::{ReportMode, report_snapshot};
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    let start = NaiveDate::from_ymd_opt(2025, 12, 27).unwrap();
+    let end = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+    let now = end.and_hms_opt(15, 42, 0).unwrap();
+    let rows: Vec<_> = (-10..10)
+        .map(|offset| {
+            let at = start.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() + offset * 86_400;
+            let model = if offset % 2 == 0 {
+                CODEX_AUTO_REVIEW_MODEL
+            } else {
+                "unknown-test-model"
+            };
+            let mut row = event(&offset.to_string(), at, model);
+            if offset % 3 == 0 {
+                row.tokens.cache_read = None;
+            }
+            if offset % 5 == 0 {
+                row.recorded_cost = Some(0);
+            }
+            row
+        })
+        .collect();
+    store
+        .apply_batch("fixture", &Cursor::default(), &rows)
+        .unwrap();
+    for maintained in [false, true] {
+        if maintained {
+            store.refresh_rollups().unwrap();
+        }
+        for group in [GroupBy::Day, GroupBy::Week, GroupBy::Month] {
+            let query = Query {
+                start: Some(start),
+                end: Some(end),
+                group,
+                ..Default::default()
+            };
+            for luna in [false, true] {
+                let read = |mode, projection| {
+                    report_snapshot(
+                        &store.connection,
+                        &query,
+                        &Utc,
+                        luna,
+                        mode,
+                        projection,
+                        || false,
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                let (version, full) = read(ReportMode::Compare(now), Projection::Full);
+                let (overview_version, mut main) =
+                    read(ReportMode::Compare(now), Projection::Overview);
+                let (tray_version, tray) = read(ReportMode::Tray, Projection::Tray);
+                assert_eq!(version, overview_version);
+                assert_eq!(version, tray_version);
+                assert_eq!(tray.totals, full.totals);
+                assert_eq!(tray.sources, full.sources);
+                assert_eq!(tray.daily, full.daily);
+                assert_eq!(tray.trend(), full.series);
+                assert_eq!(main.trend(), full.series);
+                if group == GroupBy::Day {
+                    assert!(main.series.is_empty() && tray.series.is_empty());
+                    main.series.clone_from(&main.daily);
+                }
+                assert_eq!(main, full);
+                assert!(
+                    tray.models.is_empty()
+                        && tray.model_names.is_empty()
+                        && tray.source_names.is_empty()
+                );
+                assert!(tray.comparison.is_none() && tray.hourly.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn tray_local_hours_match_the_day_before_and_after_maintenance() {
+    use crate::reporting::Projection;
     use crate::store::read::{ReportMode, report_snapshot};
 
     let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
@@ -171,26 +253,46 @@ fn tray_local_hours_match_the_day_before_and_after_maintenance() {
                 store.refresh_rollups().unwrap();
             }
             for luna in [false, true] {
-                let (_, tray) =
-                    report_snapshot(&store.connection, &q, &tz, luna, ReportMode::Tray, || false)
-                        .unwrap()
-                        .unwrap();
+                let (_, tray) = report_snapshot(
+                    &store.connection,
+                    &q,
+                    &tz,
+                    luna,
+                    ReportMode::Tray,
+                    Projection::Tray,
+                    || false,
+                )
+                .unwrap()
+                .unwrap();
                 let (_, main) = report_snapshot(
                     &store.connection,
                     &q,
                     &tz,
                     luna,
                     ReportMode::Compare(day.and_hms_opt(14, 20, 0).unwrap()),
+                    Projection::Overview,
                     || false,
                 )
                 .unwrap()
                 .unwrap();
                 assert_eq!(main.hourly, tray.hourly);
                 assert_eq!(main.totals, tray.totals);
-                assert_eq!(main.comparison.unwrap().current.totals.records, 3);
+                assert_eq!(main.comparison.as_ref().unwrap().current.totals.records, 3);
                 let plain = report_in_timezone(&store.connection, &q, &tz, luna).unwrap();
                 assert!(plain.hourly.is_empty());
                 assert_eq!(tray.totals, plain.totals);
+                assert_eq!(tray.daily, plain.daily);
+                assert_eq!(tray.sources, plain.sources);
+                assert_eq!(tray.trend(), plain.series);
+                assert_eq!(main.trend(), plain.series);
+                assert_eq!(main.models, plain.models);
+                assert_eq!(main.model_names, plain.model_names);
+                assert!(main.series.is_empty() && tray.series.is_empty());
+                assert!(
+                    tray.model_names.is_empty()
+                        && tray.source_names.is_empty()
+                        && tray.models.is_empty()
+                );
                 assert_eq!(tray.hourly.len(), 24);
                 assert_eq!(tray.hourly[0].total, Some(24));
                 assert_eq!(

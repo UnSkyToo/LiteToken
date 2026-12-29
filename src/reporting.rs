@@ -51,16 +51,60 @@ pub(crate) fn event_totals(tokens: Tokens, reported_read: bool, price: &UsagePri
     }
 }
 
+/// Projections share counting and price rules. Full preserves the public
+/// report shape for callers that read the raw vectors directly.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Projection {
+    #[default]
+    Full,
+    Overview,
+    Tray,
+    Ranking,
+}
+
 #[derive(Default)]
-pub(crate) struct ReportBuilder {
+pub(crate) struct Groups {
     totals: Totals,
-    daily: BTreeMap<NaiveDate, Totals>,
     models: BTreeMap<String, Totals>,
     sources: BTreeMap<String, Totals>,
+}
+
+impl Groups {
+    pub(crate) fn add(&mut self, app: &str, model: &str, usage: &Totals) {
+        self.add_source(app, usage);
+        add_breakdown(&mut self.models, model, usage);
+    }
+
+    fn add_source(&mut self, app: &str, usage: &Totals) {
+        merge_totals(&mut self.totals, usage);
+        add_breakdown(&mut self.sources, app, usage);
+    }
+
+    pub(crate) fn finish(self) -> (Totals, Vec<Breakdown>, Vec<Breakdown>) {
+        (
+            self.totals,
+            breakdowns(self.models),
+            breakdowns(self.sources),
+        )
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReportBuilder {
+    groups: Groups,
+    daily: BTreeMap<NaiveDate, Totals>,
     fees: FeeDetails,
+    projection: Projection,
 }
 
 impl ReportBuilder {
+    pub(crate) fn new(projection: Projection) -> Self {
+        Self {
+            projection,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn add(
         &mut self,
         date: NaiveDate,
@@ -69,10 +113,19 @@ impl ReportBuilder {
         usage: &Totals,
         is_review: bool,
     ) {
-        merge_totals(&mut self.totals, usage);
+        if self.projection == Projection::Tray {
+            // Diagnostic reports still reconcile per-source totals.
+            self.groups.add_source(app, usage);
+        } else {
+            self.groups.add(app, model, usage);
+        }
+        if self.projection == Projection::Ranking {
+            return;
+        }
         merge_totals(self.daily.entry(date).or_default(), usage);
-        add_breakdown(&mut self.models, model, usage);
-        add_breakdown(&mut self.sources, app, usage);
+        if self.projection == Projection::Tray {
+            return;
+        }
         if let Some(amount) = usage.estimated_usd {
             let subtotal = if is_review {
                 self.fees.review_records = self.fees.review_records.saturating_add(usage.records);
@@ -86,41 +139,46 @@ impl ReportBuilder {
         }
     }
 
-    pub(crate) fn finish(
-        self,
-        group: GroupBy,
-        model_names: Vec<String>,
-        source_names: Vec<String>,
-    ) -> Report {
+    pub(crate) fn finish(self, group: GroupBy) -> Report {
         let daily = periods(self.daily);
-        let series = if group == GroupBy::Day {
-            daily.clone()
-        } else {
-            let mut grouped = BTreeMap::new();
-            for day in &daily {
-                merge_totals(
-                    grouped.entry(group.period_start(day.date)).or_default(),
-                    &day.totals,
-                );
+        let series = match group {
+            GroupBy::Day if self.projection == Projection::Full => daily.clone(),
+            GroupBy::Day => Vec::new(),
+            _ => {
+                let mut grouped = BTreeMap::new();
+                for day in &daily {
+                    merge_totals(
+                        grouped.entry(group.period_start(day.date)).or_default(),
+                        &day.totals,
+                    );
+                }
+                periods(grouped)
             }
-            periods(grouped)
         };
+        let (totals, models, sources) = self.groups.finish();
         Report {
-            comparison: None,
-            hourly: Vec::new(),
-            totals: self.totals,
+            totals,
             series,
             daily,
-            models: breakdowns(self.models),
-            sources: breakdowns(self.sources),
-            model_names,
-            source_names,
+            models,
+            sources,
             fees: self.fees,
+            ..Report::default()
         }
     }
 }
 
 impl Report {
+    /// Desktop day charts reuse the daily totals. Weekly and monthly charts
+    /// carry a separate series while the calendar keeps the original dates.
+    pub fn trend(&self) -> &[Period] {
+        if self.series.is_empty() {
+            &self.daily
+        } else {
+            &self.series
+        }
+    }
+
     /// Sum the displayed snapshot within a detail drill-down. A report's
     /// daily buckets keep the original totals even when chart bars are grouped.
     pub fn detail_totals(
