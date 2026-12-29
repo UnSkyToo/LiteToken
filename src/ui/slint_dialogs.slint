@@ -1,8 +1,8 @@
 import { Strings } from "strings.slint";
-import { AboutSlint, LineEdit } from "std-widgets.slint";
-import { DisplayText, Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
+import { AboutSlint, LineEdit, ScrollView } from "std-widgets.slint";
+import { DisplayText, Readout, Appearance, Choice, DesktopStyle, Label, Panel, Region, SegmentGroup, SurfaceColors } from "slint_controls.slint";
 import { PressTarget, Wordmark } from "slint_dashboard.slint";
-import { BackGlyph, DatabaseGlyph, FolderGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
+import { BackGlyph, ChevronGlyph, DatabaseGlyph, FolderGlyph, MonitorGlyph, PaletteCheckGlyph } from "slint_icons.slint";
 import { ActionButton, Caption, OptionCheck, Rule, Sheet } from "slint_surfaces.slint";
 import { DataAction, DataView, DataFiles, FileStatus } from "slint_data.slint";
 
@@ -137,10 +137,37 @@ export global SettingsDraft {
     }
 }
 
+component MetricGuide inherits Rectangle {
+    private property <bool> narrow: root.width < 540px;
+    height: definitions.preferred-height;
+    background: DesktopStyle.inset; border-radius: 8px;
+    definitions := VerticalLayout {
+        padding: root.narrow ? 10px : 12px;
+        spacing: root.narrow ? 5px : 8px;
+        for item in [
+            { name: Strings.total-tokens, text: Strings.tokens-explanation },
+            { name: Strings.est-cost, text: Strings.cost-explanation },
+            { name: Strings.total-records, text: Strings.records-explanation },
+            { name: Strings.cache-rate, text: Strings.cache-explanation }
+        ] : HorizontalLayout {
+            spacing: 10px;
+            Label {
+                text: item.name; width: Appearance.english ? 100px : 88px;
+                font-size: 12px; font-weight: 600; vertical-alignment: top;
+            }
+            Caption {
+                text: item.text; horizontal-stretch: 1; height: self.preferred-height; wrap: word-wrap;
+                accessible-role: text; accessible-label: Readout.join(item.name, item.text);
+            }
+        }
+    }
+}
+
 component SourceSettings inherits Region {
     in property <bool> compact;
     in property <bool> review-enabled;
     callback save();
+    private property <bool> guide-open;
     private property <length> row-height: root.compact ? 32px : 34px;
     height: form.preferred-height;
     form := VerticalLayout {
@@ -159,12 +186,28 @@ component SourceSettings inherits Region {
         PathField { height: root.row-height; caption: "Antigravity"; value <=> SettingsDraft.antigravity-path; submit => { root.save(); } }
         Rule { }
         HorizontalLayout {
-            height: 28px; alignment: start;
+            height: 28px;
             OptionCheck {
                 text: Strings.use-luna; checked: SettingsDraft.review; available: root.review-enabled;
                 toggled(on) => { SettingsDraft.review = on; }
             }
+            Rectangle { horizontal-stretch: 1; }
+            guide := PressTarget {
+                width: guide-title.preferred-width + 36px;
+                accessible-label: Readout.disclosure(Strings.metric-guide, root.guide-open);
+                accessible-checkable: true; accessible-checked: root.guide-open;
+                background: self.hovered || self.focused ? DesktopStyle.inset : transparent;
+                activate => { root.guide-open = !root.guide-open; }
+                guide-title := Label {
+                    x: 8px; text: Strings.metric-guide; font-size: 12px; color: Appearance.accent;
+                }
+                ChevronGlyph {
+                    x: parent.width - self.width - 8px; y: (parent.height - self.height) / 2;
+                    up: root.guide-open; stroke: Appearance.accent;
+                }
+            }
         }
+        if root.guide-open : MetricGuide { }
     }
 }
 
@@ -309,17 +352,22 @@ export component SettingsEditor inherits Rectangle {
                     }
                     if root.page != SettingsPage.data : Rectangle { vertical-stretch: 1; }
                 }
-                if root.page == SettingsPage.data : Rectangle {
+                if root.page == SettingsPage.data : data-scroll := ScrollView {
                     width: body.width - navigation.width - body.spacing;
+                    content-width: self.visible-width;
+                    content-height: files.y + files.height;
+                    changed content-height => {
+                        self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+                    }
                     sources := SourceSettings {
-                        x: 0px; y: 0px; width: parent.width;
-                        compact: parent.height < 480px;
+                        x: 0px; y: 0px; width: data-scroll.visible-width;
+                        compact: data-scroll.visible-height < 480px;
                         review-enabled: root.review-enabled;
                         save => { root.save(); }
                     }
-                    DataFiles {
-                        x: 0px; y: sources.height + DesktopStyle.gutter; width: parent.width;
-                        height: min(208px, parent.height - self.y);
+                    files := DataFiles {
+                        x: 0px; y: sources.height + DesktopStyle.gutter; width: data-scroll.visible-width;
+                        height: clamp(data-scroll.visible-height - self.y, 158px, 208px);
                         view: root.file-data;
                         from-analysis: root.from-analysis;
                         editing-dates: root.editing-dates;

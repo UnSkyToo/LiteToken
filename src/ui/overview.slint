@@ -1065,14 +1065,6 @@ export component Overview inherits OverviewWindow {
         open-record(index) => { root.toggle-fee(index); }
     }
 
-    if root.overview-open && cards.help != ""
-        && !root.sync-details-view.open && !root.editor-open : Panel {
-        width: min(390px, root.width - 2 * root.margin); height: Appearance.english ? 104px : 82px;
-        x: root.margin + min(cards.help-x, max(0px, cards.width - self.width));
-        y: root.body-y + report.y + cards.help-y + scroll.content-y + 3px;
-        drop-shadow-color: SurfaceColors.shadow; drop-shadow-blur: 9px; drop-shadow-offset-y: 2px;
-        Label { x: 14px; width: parent.width - 28px; text: cards.help; font-size: 12px; wrap: word-wrap; }
-    }
     if root.overview-open && root.show-comparison && comparison.available && comparison.description != "" && (comparison.hovered || comparison.focused) : Panel {
         x: root.margin;
         y: root.body-y + report.y + comparison.y + scroll.content-y - self.height - 3px;

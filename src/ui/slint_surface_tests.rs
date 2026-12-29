@@ -184,7 +184,7 @@ fn unavailable_metrics_preserve_usage_and_zero_values() {
 }
 
 #[test]
-fn usage_card_help_waits_for_hover_and_disappears_on_exit() {
+fn usage_cards_highlight_without_covering_the_report_on_hover() {
     use slint::platform::{Platform, WindowAdapter, update_timers_and_animations};
 
     struct Clock(Rc<Cell<u64>>);
@@ -207,22 +207,30 @@ fn usage_card_help_waits_for_hover_and_disappears_on_exit() {
         summary: large_summary(),
         ..Default::default()
     });
-    let frame = || {
+    let frame = |w: &slint::Window| {
         update_timers_and_animations();
         w.take_snapshot().unwrap()
     };
-    let rest = frame();
-    for (x, y, name) in [(420., 129., "fee-help"), (945., 126., "cache-help")] {
+    let hover = |w: &slint::Window, x, y, selectable, chart_top: usize| {
+        let rest = frame(w);
         w.dispatch_event(WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(x, y),
         });
-        let hovered = frame();
-        time.set(time.get() + 500);
-        let explanation = frame();
-        assert!(hovered.as_bytes() != explanation.as_bytes());
-        capture_window(w, name);
+        let hovered = frame(w);
+        assert_eq!(hovered.as_bytes() != rest.as_bytes(), selectable);
+        time.set(time.get() + 1_000);
+        let settled = frame(w);
+        let chart = chart_top * rest.width() as usize..;
+        assert!(rest.as_slice()[chart.clone()] == settled.as_slice()[chart]);
+        assert!(
+            hovered.as_bytes() == settled.as_bytes(),
+            "hover at {x}, {y}"
+        );
         w.dispatch_event(WindowEvent::PointerExited);
-        assert!(frame().as_bytes() == rest.as_bytes());
+        assert!(frame(w).as_bytes() == rest.as_bytes());
+    };
+    for x in [110., 420., 720., 945.] {
+        hover(w, x, 129., true, 186);
     }
 
     // The tray's two rows stay put even when all four details change.
@@ -235,41 +243,25 @@ fn usage_card_help_waits_for_hover_and_disappears_on_exit() {
         ..Default::default()
     };
     tray.set_data(data.clone());
-    let frame = || {
-        update_timers_and_animations();
-        w.take_snapshot().unwrap()
-    };
-    let rest = frame();
+    let rest = frame(w);
     data.summary.input = "2.0万".into();
     data.summary.average_cost = "$0.009".into();
     data.summary.average_tokens = "1,000".into();
     data.summary.cache_write = "0".into();
     tray.set_data(data.clone());
-    assert!(frame().as_bytes() == rest.as_bytes());
-    for (x, y, name) in [
-        (60., 132., "tray-token-help"),
-        (230., 132., "tray-fee-help"),
-        (60., 210., "tray-record-help"),
-        (230., 210., "tray-cache-help"),
+    assert!(frame(w).as_bytes() == rest.as_bytes());
+    for (x, y, selectable) in [
+        (60., 132., true),
+        (230., 132., true),
+        (60., 210., true),
+        (230., 210., false),
     ] {
-        w.dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(x, y),
-        });
-        let hovered = frame();
-        time.set(time.get() + 500);
-        let explanation = frame();
-        let chart = 250 * 344..390 * 344;
-        assert!(
-            hovered.as_slice()[chart.clone()] != explanation.as_slice()[chart],
-            "{name}"
-        );
-        capture_window(w, name);
-        w.dispatch_event(WindowEvent::PointerExited);
-        assert!(frame().as_bytes() == rest.as_bytes());
+        hover(w, x, y, selectable, 246);
     }
     data.summary.unestimated = "3".into();
     tray.set_data(data);
-    assert!(frame().as_bytes() != rest.as_bytes());
+    assert!(frame(w).as_bytes() != rest.as_bytes());
+    hover(w, 193., 109., true, 246);
     capture_window(w, "tray-unpriced");
 }
 
@@ -3136,6 +3128,111 @@ fn language_previews_immediately_and_tracks_the_saved_choice_across_retries() {
     apply_appearance(app.global::<Appearance>());
     assert!(!app.global::<Appearance>().get_english());
     assert!(!app.get_editor_open());
+}
+
+#[test]
+fn metric_guide_expands_in_data_settings_without_changing_the_draft() {
+    let ui = app(1000, 600);
+    let w = ui.window();
+    let mut data = ui.get_data();
+    data.fees.review_enabled = true;
+    ui.set_data(data);
+    ui.set_file_data(DataView {
+        size: "42.91 MiB".into(),
+        period: "2026-12-15  —  2026-12-21".into(),
+        report_status: ExportStatus::Ready,
+        details_status: ExportStatus::Ready,
+        shared_scope: true,
+        ..Default::default()
+    });
+    ui.on_save_settings(|_, _, _, _| panic!("reading the guide must not save settings"));
+    for (width, height, y, english) in [
+        (1000, 600, 340., false),
+        (680, 520, 305., false),
+        (680, 520, 305., true),
+    ] {
+        w.set_size(PhysicalSize::new(width, height));
+        ui.global::<Appearance>().set_english(english);
+        ui.invoke_settings(SettingsPage::Data);
+        let label = if english { "en" } else { "zh" };
+        let stride = width as usize;
+        // Compare the definitions, excluding the toggle, scroll bar and file panels.
+        let definitions = || {
+            w.dispatch_event(WindowEvent::PointerExited);
+            let frame = w.take_snapshot().unwrap();
+            frame
+                .as_slice()
+                .chunks_exact(stride)
+                .skip(y as usize + 32)
+                .take(76)
+                .flat_map(|row| row[202..stride - 40].iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let collapsed = definitions();
+        capture_window(w, &format!("guide-{label}-{width}-closed"));
+        let toggle = || press(w, width as f32 - 80., y);
+        toggle();
+        let expanded = definitions();
+        assert!(collapsed != expanded);
+        assert!(!ui.get_settings_dirty());
+        capture_window(w, &format!("guide-{label}-{width}-open"));
+        toggle(); // The button must stay under the pointer as the guide opens.
+        assert!(collapsed == definitions());
+        // Find the guide's focus ring without depending on the number of path controls.
+        let title = (y as usize - 12) * stride + stride - 100;
+        let before = w.take_snapshot().unwrap();
+        assert!((0..20).any(|_| {
+            settings_key(w, Key::Tab);
+            let focused = w.take_snapshot().unwrap();
+            focused.as_slice()[title..title + 45] != before.as_slice()[title..title + 45]
+        }));
+        settings_key(w, " ");
+        assert!(!ui.get_settings_dirty());
+        assert!(expanded == definitions(), "{label} {width}");
+        settings_key(w, Key::Return);
+        assert!(collapsed == definitions());
+        toggle();
+        w.take_snapshot().unwrap();
+        escape(w);
+        assert!(!ui.get_editor_open());
+        w.take_snapshot().unwrap();
+        ui.invoke_settings(SettingsPage::Data);
+        assert!(collapsed == definitions());
+        escape(w);
+        w.take_snapshot().unwrap();
+    }
+}
+
+#[test]
+fn narrow_data_settings_keep_file_actions_reachable_below_the_guide() {
+    let ui = app(680, 520);
+    let w = ui.window();
+    ui.global::<Appearance>().set_dark(true);
+    let action = Rc::new(Cell::new(None));
+    let out = action.clone();
+    ui.on_data_action(move |kind| out.set(Some(kind)));
+    for scale_factor in [1., 1.5, 2.] {
+        w.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+        w.set_size(PhysicalSize::new(
+            (680. * scale_factor) as u32,
+            (520. * scale_factor) as u32,
+        ));
+        ui.invoke_settings(SettingsPage::Data);
+        w.take_snapshot().unwrap();
+        press(w, 600., 305.);
+        capture_window(w, &format!("guide-dark-{scale_factor}"));
+        w.dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(340., 395.),
+            delta_x: 0.,
+            delta_y: -500.,
+        });
+        capture_window(w, &format!("guide-files-{scale_factor}"));
+        press(w, 480., 474.);
+        assert_eq!(action.take(), Some(DataAction::Backup));
+        assert!(!ui.get_settings_dirty());
+        escape(w);
+        w.take_snapshot().unwrap();
+    }
 }
 
 #[test]
