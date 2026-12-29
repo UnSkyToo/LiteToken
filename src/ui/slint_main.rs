@@ -430,9 +430,10 @@ pub(super) fn refresh_sync_details() {
             .sync_details
             .as_ref()
             .and_then(|details| {
-                let text = sync_details::view(ui, details.tool_index)?;
-                let history = ui.backend.sync_history();
-                let recent = Source::ALL.map(|source| ui.backend.source_sync(source).1);
+                let snapshot = ui.backend.sync_snapshot();
+                let text = sync_details::view(ui, details, &snapshot)?;
+                let history = snapshot.history;
+                let recent = &snapshot.sources;
                 Some(SyncDetailsView {
                     open: true,
                     tool_index: details.tool_index as i32,
@@ -1003,11 +1004,8 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
     } else {
         peak
     };
-    let mut day = month;
-    let weekday = month.weekday().num_days_from_monday();
     let mut cells = Vec::with_capacity(31);
-    while day.month() == month.month() {
-        let index = (weekday + day.day() - 1) as i32;
+    for (day, row, column) in super::view::month_cells(month) {
         let totals = points
             .binary_search_by_key(&day, |point| point.date)
             .ok()
@@ -1017,8 +1015,8 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
             .and_then(|totals| main.metric.value(totals))
             .unwrap_or(0);
         cells.push(CalendarCell {
-            column: index % 7,
-            row: index / 7,
+            column,
+            row,
             label: day.day().to_string().into(),
             detail: format!(
                 "{} · {}",
@@ -1034,10 +1032,6 @@ fn fill_calendar(state: &mut OverviewData, main: &Main) {
             has_records: totals.is_some(),
             day: day.num_days_from_ce(),
         });
-        let Some(next) = day.succ_opt() else {
-            break;
-        };
-        day = next;
     }
     state.days = list(cells);
 }

@@ -177,24 +177,10 @@ impl UsageBatch<'_> {
         if stored.as_ref() != Some(event) {
             return Ok(());
         }
-        if let Some(r) = response {
-            let observed = self
-                .0
-                .prepare_cached(
-                    "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
-                        cache_read_tokens,cache_write_tokens,cache_write_extended_tokens
-                 FROM codex_response_observations
-                 WHERE observation_key=?1 AND origin=?2 AND ordinal=?3 AND response_id=?4
-                   AND explicit_thread=1",
-                )?
-                .query_row(
-                    params![r.observation_key(), r.thread, r.ordinal as i64, r.id],
-                    |row| read_rollout_event(Source::Codex, row),
-                )
-                .optional()?;
-            if observed.as_ref() != Some(event) {
-                return Ok(());
-            }
+        if let Some(r) = response
+            && !self.matches_codex_response(r, event)?
+        {
+            return Ok(());
         }
         let kind = if response.is_some() { 3 } else { 2 };
         self.0

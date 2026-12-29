@@ -2,7 +2,7 @@
 //! the requested list. Inferences are evaluated when reading.
 use super::{Analysis, Bucket, Dimension, Groups, Inference, SINGLE_DIRECTORY, Scan, read};
 use crate::reporting::merge_totals;
-use crate::store::rollups;
+use crate::store::rollups::{self, MAX_RANGES};
 use chrono::Local;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -19,7 +19,6 @@ pub(super) const OWNERS: &str = "event_attribution AS (
     JOIN main.event_attribution a USING(source,event_key)
     WHERE u.timestamp BETWEEN d.hour*3600 AND d.hour*3600+3599
 )";
-const MAX_RANGES: usize = 256;
 
 pub(super) enum Outcome {
     Complete(BTreeSet<i64>),
@@ -29,13 +28,13 @@ pub(super) enum Outcome {
 
 fn complete_owners(db: &Connection) -> rusqlite::Result<bool> {
     db.prepare_cached(
-        "SELECT NOT EXISTS(SELECT 1 FROM report_dirty LIMIT 1 OFFSET 256)
+        "SELECT NOT EXISTS(SELECT 1 FROM report_dirty LIMIT 1 OFFSET ?1)
             AND NOT EXISTS(SELECT 1 FROM report_dirty WHERE hour NOT BETWEEN -2562047788015214 AND 2562047788015214)
             AND NOT EXISTS(SELECT 1 FROM report_hourly WHERE basis=-1 AND hour NOT IN report_dirty)
             AND NOT EXISTS(SELECT 1 FROM report_owners WHERE (mixed_session OR mixed_directory
                  OR (linked<>0 AND linked<>events)) AND hour NOT IN report_dirty)",
     )?
-    .query_row([], |r| r.get(0))
+    .query_row([MAX_RANGES as i64], |r| r.get(0))
 }
 
 impl Scan<'_> {
@@ -63,17 +62,19 @@ impl Scan<'_> {
              FROM codex_recovery AS r CROSS JOIN usage_events AS u
              ON u.source='codex' AND u.event_key=r.event_key
              WHERE ?4 AND r.kind=4 AND r.session_key || ':codex'=?1
-               AND timestamp BETWEEN ?5 AND ?6 LIMIT 257",
+               AND timestamp BETWEEN ?5 AND ?6 LIMIT ?7",
         )?;
+        let [first, last] = rollups::hour_bounds(bounds);
         let mut ranges = stmt
             .query_map(
                 rusqlite::params![
                     session,
-                    bounds.0.div_euclid(3600),
-                    bounds.1.div_euclid(3600),
+                    first,
+                    last,
                     self.infer,
                     bounds.0,
-                    bounds.1
+                    bounds.1,
+                    MAX_RANGES as i64 + 1
                 ],
                 |r| Ok(rollups::limits(r.get(0)?)),
             )?
@@ -92,18 +93,11 @@ impl Scan<'_> {
         should_yield: &mut impl FnMut() -> bool,
     ) -> rusqlite::Result<Outcome> {
         let bounds = read::timestamp_bounds(self.query);
-        let hours = [bounds.0.div_euclid(3600), bounds.1.div_euclid(3600)];
+        let hours = rollups::hour_bounds(bounds);
+        let Some(mut raw) = rollups::dirty_hours(db, hours)? else {
+            return Ok(Outcome::Events);
+        };
         let interior = super::interior(bounds);
-        if !rollups::current(db)? {
-            return Ok(Outcome::Events);
-        }
-        let mut raw = db
-            .prepare_cached("SELECT hour FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 257")?
-            .query_map(hours, |r| r.get(0))?
-            .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
-        if raw.len() > MAX_RANGES {
-            return Ok(Outcome::Events);
-        }
         if self.selection.dimension == Dimension::Session && self.selection.directory.is_none() {
             return self.sessions(db, result, groups, raw, hours, should_yield);
         }
@@ -138,12 +132,13 @@ impl Scan<'_> {
                      LEFT JOIN main.event_attribution USING(source,event_key)
                      {SINGLE_DIRECTORY}
                      WHERE directory_key IS NULL AND sole_directory IS NULL
-                       AND timestamp BETWEEN ?1 AND ?2 LIMIT 257"
+                       AND timestamp BETWEEN ?1 AND ?2 LIMIT ?4"
                 ))?;
                 let mut rows = candidates.query(rusqlite::params![
                     bounds.0,
                     bounds.1,
-                    !self.selection.exclude_agents
+                    !self.selection.exclude_agents,
+                    MAX_RANGES as i64 + 1
                 ])?;
                 while let Some(row) = rows.next()? {
                     if should_yield() {

@@ -346,6 +346,18 @@ pub fn short_date(date: NaiveDate) -> String {
     format!("{}/{}", date.month(), date.day())
 }
 
+/// Calendar slots are Monday-based in both the picker and the overview.
+pub(super) fn month_cells(first: NaiveDate) -> impl Iterator<Item = (NaiveDate, i32, i32)> {
+    debug_assert_eq!(first.day(), 1);
+    let offset = first.weekday().num_days_from_monday();
+    std::iter::successors(Some(first), NaiveDate::succ_opt)
+        .take_while(move |date| date.month() == first.month())
+        .map(move |date| {
+            let slot = (offset + date.day0()) as i32;
+            (date, slot / 7, slot % 7)
+        })
+}
+
 pub(super) fn date_text(bounds: DateBounds) -> String {
     match bounds {
         (Some(start), Some(end)) if start == end => start.format("%Y-%m-%d").to_string(),

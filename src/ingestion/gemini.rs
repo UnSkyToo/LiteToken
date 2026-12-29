@@ -1,6 +1,7 @@
 //! Gemini has ordered updates inside one file. Across files the message time
 //! identifies usage, not an edit. The format and the observed content change
 //! are our only revision evidence. A digest breaks ties, never dates them.
+use super::{extend_hash, hash_bytes};
 use crate::domain::{Tokens, UsageEvent};
 
 // The original digest and revision policy treated an omitted cached
@@ -13,13 +14,8 @@ fn revision_tokens(mut tokens: Tokens) -> Tokens {
 }
 
 // Include the model in the fingerprint to detect model-only edits.
-fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    })
-}
 pub(crate) fn projection(event: &UsageEvent) -> i64 {
-    let mut hash = extend_hash(0xcbf29ce484222325, &event.timestamp.to_le_bytes());
+    let mut hash = hash_bytes(&event.timestamp.to_le_bytes());
     let tokens = revision_tokens(event.tokens);
     for count in [
         tokens.input,
@@ -95,7 +91,7 @@ pub(crate) struct Decision {
 impl Decision {
     pub fn consider(&mut self, candidate: Observation) {
         if let (Some(name), Some(revision)) = (&candidate.event.model, candidate.model_revision) {
-            let digest = extend_hash(0xcbf29ce484222325, name.as_bytes());
+            let digest = hash_bytes(name.as_bytes());
             match &self.model {
                 Some((best, ..)) if revision < *best => {}
                 Some((best, raw, hash, known)) if revision == *best => {

@@ -18,6 +18,32 @@ struct Observation {
     event: UsageEvent,
 }
 
+impl UsageBatch<'_> {
+    // Inference and history recovery must verify the same explicit response
+    // against the observations in the transaction publishing the hint.
+    pub(super) fn matches_codex_response(
+        &self,
+        r: &CodexResponse,
+        event: &UsageEvent,
+    ) -> rusqlite::Result<bool> {
+        let observed = self
+            .0
+            .prepare_cached(
+                "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
+                        cache_read_tokens,cache_write_tokens,cache_write_extended_tokens
+                 FROM codex_response_observations
+                 WHERE observation_key=?1 AND origin=?2 AND ordinal=?3 AND response_id=?4
+                   AND explicit_thread=1",
+            )?
+            .query_row(
+                params![r.observation_key(), r.thread, r.ordinal as i64, r.id],
+                |row| read_rollout_event(Source::Codex, row),
+            )
+            .optional()?;
+        Ok(observed.as_ref() == Some(event))
+    }
+}
+
 impl Store {
     pub(crate) fn codex_replay_conflicts(&self) -> rusqlite::Result<u64> {
         self.connection

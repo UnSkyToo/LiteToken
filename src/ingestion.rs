@@ -8,6 +8,20 @@ pub(crate) mod gemini;
 pub(crate) mod lineage;
 pub(crate) use file_id::file_id;
 
+// Stored rollout prefixes and Gemini projections use the same FNV-1a
+// update. Each caller owns the byte layout of its persisted fingerprint.
+pub(crate) const HASH_OFFSET: u64 = 0xcbf29ce484222325;
+
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    extend_hash(HASH_OFFSET, bytes)
+}
+
+pub(crate) fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 // Preserve the format tier ahead of the observation time in the stored revision.
 pub(crate) const GEMINI_JSONL_PRIORITY: i64 = 1 << 62;
 
@@ -156,6 +170,14 @@ pub(crate) fn monotonic_merge(prior: Tokens, next: Tokens) -> Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_fingerprints_do_not_depend_on_chunk_boundaries() {
+        let expected = 0x8594_4171_f739_67e8;
+        assert_eq!(hash_bytes(b"foobar"), expected);
+        assert_eq!(extend_hash(hash_bytes(b"foo"), b"bar"), expected);
+        assert_eq!(hash_bytes(b""), HASH_OFFSET);
+    }
 
     #[test]
     fn a_newer_snapshot_cannot_outrank_a_jsonl_record() {

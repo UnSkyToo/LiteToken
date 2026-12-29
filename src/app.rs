@@ -34,6 +34,13 @@ const BACKGROUND_SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DATABASE_NAME: &str = "litetoken.sqlite3";
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// The selected source, its peers and the history come from one settings lock.
+pub struct SyncSnapshot {
+    pub paths: SourcePaths,
+    pub sources: [Option<SourceSync>; Source::ALL.len()],
+    pub history: SyncHistory,
+}
+
 pub struct Backend {
     data: data::Files,
     preferences: PreferenceWriter,
@@ -239,6 +246,15 @@ impl Backend {
             settings.preferences.paths.get(source).to_owned(),
             settings.sync.source_sync.get(source.id()).cloned(),
         )
+    }
+
+    pub fn sync_snapshot(&self) -> SyncSnapshot {
+        let state = self.settings.lock().unwrap();
+        SyncSnapshot {
+            paths: state.preferences.paths.clone(),
+            sources: Source::ALL.map(|source| state.sync.source_sync.get(source.id()).cloned()),
+            history: state.sync.history,
+        }
     }
 
     pub fn sync_history(&self) -> SyncHistory {

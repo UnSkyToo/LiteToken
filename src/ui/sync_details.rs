@@ -117,10 +117,15 @@ fn scope_label(dates: DateBounds, sync: &SyncStatus, report: Option<&Report>) ->
     scope
 }
 
-pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
-    let details = ui.sync_details.as_ref()?;
+pub(super) fn view(
+    ui: &Ui,
+    details: &Details,
+    snapshot: &crate::app::SyncSnapshot,
+) -> Option<DetailsText> {
+    let index = details.tool_index;
     let source = *Source::ALL.get(index)?;
-    let (configured, recent) = ui.backend.source_sync(source);
+    let configured = snapshot.paths.get(source);
+    let recent = &snapshot.sources[index];
     let scope = scope_label(details.dates, &ui.sync, ui.main.displayed_report());
     let counts = recent.as_ref().map(check_counts).unwrap_or_default();
     let (coverage, date_hint) = match &details.coverage {
@@ -142,11 +147,11 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
         }
         Coverage::Unavailable => (t::database_error().into(), ""),
     };
-    let paths = match &recent {
+    let paths = match recent {
         Some(stats) if !stats.paths.is_empty() => stats.paths.join("\n"),
         Some(_) => t::paths_unknown().into(),
         None if configured.is_empty() => t::auto_detect().into(),
-        None => configured,
+        None => configured.to_owned(),
     };
     Some(DetailsText {
         scope,
@@ -170,19 +175,41 @@ pub(super) fn view(ui: &Ui, index: usize) -> Option<DetailsText> {
     })
 }
 
-fn recovery(recent: &SourceSync) -> &'static str {
+// A failure to access the configured root can set both !found and io_errors.
+// Lead with the path/permissions remedy while keeping all counters visible.
+pub(super) enum SourceState {
+    Unavailable,
+    ReadError(u64),
+    Conflict(u64),
+    Empty,
+    Skipped(u64),
+    Checked,
+}
+
+pub(super) fn source_state(recent: &SourceSync) -> SourceState {
     if !recent.found {
-        t::fix_source_path()
-    } else if recent.io_errors > 0 {
-        t::fix_source_read()
-    } else if recent.conflicts > 0 {
-        t::fix_source_conflict()
-    } else if recent.skipped > 0 {
-        t::fix_source_skipped()
+        SourceState::Unavailable
+    } else if recent.io_errors != 0 {
+        SourceState::ReadError(recent.io_errors)
+    } else if recent.conflicts != 0 {
+        SourceState::Conflict(recent.conflicts)
     } else if recent.files == 0 {
-        t::fix_source_empty()
+        SourceState::Empty
+    } else if recent.skipped != 0 {
+        SourceState::Skipped(recent.skipped)
     } else {
-        ""
+        SourceState::Checked
+    }
+}
+
+fn recovery(recent: &SourceSync) -> &'static str {
+    match source_state(recent) {
+        SourceState::Unavailable => t::fix_source_path(),
+        SourceState::ReadError(_) => t::fix_source_read(),
+        SourceState::Conflict(_) => t::fix_source_conflict(),
+        SourceState::Empty => t::fix_source_empty(),
+        SourceState::Skipped(_) => t::fix_source_skipped(),
+        SourceState::Checked => "",
     }
 }
 
@@ -195,18 +222,13 @@ pub(super) fn success_time(recent: &SourceSync) -> String {
 }
 
 pub(super) fn check_status(recent: &SourceSync) -> &'static str {
-    if recent.io_errors != 0 {
-        t::logs_error()
-    } else if recent.conflicts != 0 {
-        t::conflicts()
-    } else if !recent.found {
-        t::unavailable_path()
-    } else if recent.skipped != 0 {
-        t::some_skipped()
-    } else if recent.files == 0 {
-        t::no_logs()
-    } else {
-        t::checked()
+    match source_state(recent) {
+        SourceState::Unavailable => t::unavailable_path(),
+        SourceState::ReadError(_) => t::logs_error(),
+        SourceState::Conflict(_) => t::conflicts(),
+        SourceState::Empty => t::no_logs(),
+        SourceState::Skipped(_) => t::some_skipped(),
+        SourceState::Checked => t::checked(),
     }
 }
 
@@ -299,6 +321,16 @@ mod tests {
         ] {
             language.activate();
             for (issue, label, repair) in [
+                (
+                    SourceSync {
+                        found: false,
+                        files: 0,
+                        io_errors: 1,
+                        ..row.clone()
+                    },
+                    t::unavailable_path(),
+                    t::fix_source_path(),
+                ),
                 (
                     SourceSync {
                         files: 0,

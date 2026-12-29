@@ -117,9 +117,10 @@ fn read_page(
     let mut ranges = hours
         .as_mut()
         .map(|statement| {
+            let [first, last] = rollups::hour_bounds(bounds);
             statement.query(rusqlite::params![
-                bounds.0.div_euclid(3600),
-                bounds.1.div_euclid(3600),
+                first,
+                last,
                 cursor.and_then(|c| c.value).map(u128::to_be_bytes),
             ])
         })
@@ -268,7 +269,7 @@ fn price_hours(
             .prepare_cached(
                 "SELECT 1 FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 1 OFFSET 256",
             )?
-            .exists([bounds.0.div_euclid(3600), bounds.1.div_euclid(3600)])?
+            .exists(rollups::hour_bounds(bounds))?
     {
         return Ok(None);
     }

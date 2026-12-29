@@ -1,7 +1,7 @@
 //! UTC hours are disposable projections, never an independent usage source.
 //! Dirty markers are written by the event triggers. A reader can use the
 //! original records before, during or after maintenance on the single writer.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 
@@ -40,6 +40,29 @@ fn policy() -> String {
 pub(super) fn current(db: &Connection) -> rusqlite::Result<bool> {
     db.prepare_cached("SELECT EXISTS(SELECT 1 FROM report_policy WHERE singleton=1 AND policy=?1)")?
         .query_row([policy()], |r| r.get(0))
+}
+
+// Probe one extra dirty hour to decide when scanning the events is cheaper.
+pub(super) const MAX_RANGES: usize = 256;
+
+pub(super) fn hour_bounds((start, end): (i64, i64)) -> [i64; 2] {
+    [start.div_euclid(3600), end.div_euclid(3600)]
+}
+
+pub(super) fn dirty_hours(
+    db: &Connection,
+    hours: [i64; 2],
+) -> rusqlite::Result<Option<BTreeSet<i64>>> {
+    if !current(db)? {
+        return Ok(None);
+    }
+    let raw = db
+        .prepare_cached("SELECT hour FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT ?3")?
+        .query_map(params![hours[0], hours[1], MAX_RANGES as i64 + 1], |row| {
+            row.get(0)
+        })?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    Ok((raw.len() <= MAX_RANGES).then_some(raw))
 }
 
 pub(super) fn limits(hour: i64) -> (i64, i64) {

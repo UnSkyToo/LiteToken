@@ -1,4 +1,4 @@
-use chrono::{Datelike, Days, Months, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate};
 use litetoken::i18n::{Language, t};
 use slint::ComponentHandle;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -111,23 +111,13 @@ pub(super) fn hook_controls(window: &Overview) {
 
 fn calendar(date: NaiveDate, selected: Option<NaiveDate>) -> DateCalendar {
     let month = date.with_day(1).unwrap();
-    let start_column = month.weekday().num_days_from_monday() as i32;
-    let days = (0..31)
-        .map_while(|offset| {
-            month
-                .checked_add_days(Days::new(offset))
-                .filter(|date| date.month() == month.month())
-        })
-        .enumerate()
-        .map(|(index, date)| {
-            let slot = start_column + index as i32;
-            DateChoice {
-                row: slot / 7,
-                column: slot % 7,
-                date: date.to_string().into(),
-                day: date.day().to_string().into(),
-                selected: selected == Some(date),
-            }
+    let days = super::view::month_cells(month)
+        .map(|(date, row, column)| DateChoice {
+            row,
+            column,
+            date: date.to_string().into(),
+            day: date.day().to_string().into(),
+            selected: selected == Some(date),
         })
         .collect();
     DateCalendar {

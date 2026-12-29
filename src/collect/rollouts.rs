@@ -5,11 +5,9 @@ use std::path::{Path, PathBuf};
 
 pub(super) use crate::ingestion::{cursor::Fingerprint, file_id};
 
-use super::{
-    HASH_OFFSET, RolloutKind, ScanError, archive_decoder, extend_hash, file_key, hash_bytes,
-    rollout_name,
-};
+use super::{RolloutKind, ScanError, archive_decoder, file_key, hash_bytes, rollout_name};
 use crate::domain::Source;
+use crate::ingestion::{HASH_OFFSET, extend_hash};
 use crate::store::{RolloutIdentity, SavedRollout, Store, UsageBatch};
 
 pub(super) struct RolloutPath {

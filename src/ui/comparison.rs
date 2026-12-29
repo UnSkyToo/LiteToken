@@ -80,20 +80,20 @@ fn source_warning(
         {
             continue;
         }
-        let reason = match recent(tool) {
+        use super::sync_details::{SourceState, source_state};
+        let reason = match recent(tool).as_ref().map(source_state) {
             None => t::none_yet().to_string(),
-            Some(row) if !row.found => t::sources_missing().to_string(),
-            Some(row) if row.io_errors > 0 => t::read_errors(row.io_errors),
-            Some(row) if row.conflicts > 0 => t::source_conflicts(row.conflicts),
-            Some(row) if row.files == 0 => t::no_logs().to_string(),
-            Some(row) => {
-                if row.skipped != 0 {
-                    first.get_or_insert(index);
-                    skipped += u128::from(row.skipped);
-                    tools += 1;
-                }
+            Some(SourceState::Unavailable) => t::sources_missing().to_string(),
+            Some(SourceState::ReadError(n)) => t::read_errors(n),
+            Some(SourceState::Conflict(n)) => t::source_conflicts(n),
+            Some(SourceState::Empty) => t::no_logs().to_string(),
+            Some(SourceState::Skipped(n)) => {
+                first.get_or_insert(index);
+                skipped += u128::from(n);
+                tools += 1;
                 continue;
             }
+            Some(SourceState::Checked) => continue,
         };
         return Some(SourceWarning::Blocked(
             index,

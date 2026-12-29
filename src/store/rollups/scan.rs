@@ -1,6 +1,6 @@
 //! Plan reads inside the caller's WAL snapshot. The query can use just raw
 //! events, just complete hours, or disjoint ranges from both.
-use super::{RAW, current, hour_usage, limits};
+use super::{RAW, dirty_hours, hour_bounds, hour_usage, limits};
 use crate::domain::{Query, Totals};
 use crate::store::read::{
     EVENT_COLUMNS, event_usage, filter_events, filter_names, in_range, local_date,
@@ -30,20 +30,10 @@ impl Read {
         if small_source_model(db, query)? {
             return Ok(Plan::Selected);
         }
-        if !current(db)? {
-            return Ok(Plan::Events);
-        }
-        let (start, end) = timestamp_bounds(query);
-        let bounds = [start.div_euclid(3600), end.div_euclid(3600)];
-        // During a bulk import prefer one scan to thousands of short reads.
-        let raw = db
-            .prepare_cached("SELECT hour FROM report_dirty WHERE hour BETWEEN ?1 AND ?2 LIMIT 257")?
-            .query_map(bounds, |r| r.get(0))?
-            .collect::<rusqlite::Result<BTreeSet<i64>>>()?;
-        Ok(if raw.len() <= 256 {
-            Plan::Hourly { bounds, raw }
-        } else {
-            Plan::Events
+        let bounds = hour_bounds(timestamp_bounds(query));
+        Ok(match dirty_hours(db, bounds)? {
+            Some(raw) => Plan::Hourly { bounds, raw },
+            None => Plan::Events,
         })
     }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::adapters::Parser;
 use crate::domain::{Cursor, Source, SourcePaths};
-use crate::ingestion::IngestRecord;
+use crate::ingestion::{IngestRecord, hash_bytes};
 use crate::store::Store;
 
 mod change;
@@ -37,7 +37,6 @@ const BATCH_BYTES: u64 = 4 * 1024 * 1024;
 const GUARD_BYTES: u64 = 1024;
 const READ_BUFFER: usize = 64 * 1024;
 const ZSTD_WINDOW_LOG: u32 = 23;
-const HASH_OFFSET: u64 = 0xcbf29ce484222325;
 
 #[derive(Default)]
 pub(crate) struct SourceStats {
@@ -1017,16 +1016,6 @@ fn guard(
 fn time_stamp(time: Option<SystemTime>) -> u128 {
     time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |elapsed| elapsed.as_nanos())
-}
-
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    extend_hash(HASH_OFFSET, bytes)
-}
-
-fn extend_hash(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-    })
 }
 
 #[cfg(test)]

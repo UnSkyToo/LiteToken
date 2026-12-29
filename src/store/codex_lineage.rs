@@ -230,23 +230,10 @@ impl Store {
             CREATE TEMP TABLE next_reviews AS SELECT * FROM codex_review LIMIT 0;",
         )?;
         for (key, hint) in recovery.events {
-            if let Some(r) = hint.response {
-                let observed = tx
-                    .prepare_cached(
-                        "SELECT event_key,timestamp,model,input_tokens,output_tokens,total_tokens,
-                        cache_read_tokens,cache_write_tokens,cache_write_extended_tokens
-                     FROM codex_response_observations
-                     WHERE observation_key=?1 AND origin=?2 AND ordinal=?3 AND response_id=?4
-                        AND explicit_thread=1",
-                    )?
-                    .query_row(
-                        params![r.observation_key(), r.thread, r.ordinal as i64, r.id],
-                        |row| read_rollout_event(Source::Codex, row),
-                    )
-                    .optional()?;
-                if observed.as_ref() != Some(&hint.event) {
-                    continue;
-                }
+            if let Some(r) = &hint.response
+                && !batch.matches_codex_response(r, &hint.event)?
+            {
+                continue;
             }
             tx.prepare_cached("INSERT INTO next_recovery VALUES(?1,?2,?3,?4)")?
                 .execute(params![key, hint.session, hint.directory, hint.kind])?;

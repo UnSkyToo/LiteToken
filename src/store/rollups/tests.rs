@@ -8,6 +8,25 @@ use crate::store::{
 use chrono::{FixedOffset, NaiveDate, TimeZone, Utc};
 use std::path::Path;
 
+#[test]
+fn dirty_hour_budget_is_inclusive_and_scoped_to_the_query() {
+    let mut store = Store::open(Path::new(":memory:")).unwrap();
+    store.refresh_rollups().unwrap();
+    let db = &store.connection;
+    db.execute_batch(
+        "WITH RECURSIVE hours(h) AS (VALUES(-1) UNION ALL SELECT h+1 FROM hours WHERE h<255)
+         INSERT INTO report_dirty SELECT h FROM hours",
+    )
+    .unwrap();
+    let range = hour_bounds((-1, 255 * 3600 - 1));
+    let hours = dirty_hours(db, range).unwrap().unwrap();
+    assert_eq!(hours.len(), 256);
+    assert!(hours.contains(&-1) && hours.contains(&254));
+    assert!(dirty_hours(db, [-1, 255]).unwrap().is_none());
+    db.execute("DELETE FROM report_policy", []).unwrap();
+    assert!(dirty_hours(db, range).unwrap().is_none());
+}
+
 fn event(key: &str, timestamp: i64, model: &str) -> UsageEvent {
     UsageEvent {
         source: Source::Codex,
