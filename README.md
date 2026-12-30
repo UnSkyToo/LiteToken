@@ -1,66 +1,129 @@
-# LiteToken
+<h1 align="center">
+  <img src="docs/images/litetoken.png" width="64" height="64" alt=""><br>
+  LiteToken
+</h1>
 
-LiteToken 在 Windows 11 x64 上统计 AI 编程工具的 Token 用量和预估费用。它以只读方式访问本机日志和数据库，无需登录，可离线使用。从系统托盘可以快速查看今日用量，在主窗口可以按模型、工作目录和会话分析费用变化。
+<p align="center">
+  <strong>Track token usage and estimated costs from the Windows system tray.</strong><br>
+  Claude Code · Codex CLI · OpenCode · Gemini CLI · Antigravity
+</p>
 
-## 快速开始
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> &nbsp; | &nbsp;
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="LICENSE">MIT</a>
+</p>
 
-1. 解压便携 ZIP，双击 `LiteToken.exe`。首次启动会自动导入可访问的历史记录，同步期间可查看已入库的用量。
-2. [主窗口](docs/usage.md#主窗口)默认显示今天的用量。选择日期、工具和模型，点指标卡切换趋势和排行。点趋势柱或日历日期可查看该时段的明细。要了解变化原因，在[分析页](docs/usage.md#分析页)查看「排行」「构成」或「对比」。
-3. 关闭主窗口后程序留在托盘。单击或右键点击图标打开浮窗，双击打开主窗口。要完全退出，在浮窗中点「退出」。找不到图标时，展开任务栏的隐藏图标区。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-en-dark.png">
+    <img src="docs/images/overview-en-light.png" width="100%" alt="LiteToken overview showing 30 days of usage, a spike on December 18, and five models ranked by tokens">
+  </picture>
+  <br>
+  <sub>30 days of synthetic usage · <a href="docs/images/overview-en-light.png">Light</a> · <a href="docs/images/overview-en-dark.png">Dark</a></sub>
+</p>
 
-在「设置 → 常规 → 语言」点选「简体中文」或「English」即可预览。点击右上角的「保存并返回」或「Save & return」保留选择。默认使用简体中文。
+## Quick start
 
-Open **设置 → 常规 → 语言** and select **English** to preview the interface immediately. Click **Save & return** to keep it.
+LiteToken is a single portable executable for **Windows 11 x64**. It reads local logs and databases without changing them. No account, API key or internet connection is required.
 
-首次打开没有看到记录时，可按[趋势区的提示](docs/usage.md#趋势图没有数据时)检查数据来源、切换日期或清除工具和模型筛选。报表读取失败时可单独重试，不需要重新导入。
+1. [Build from source](#build-from-source) or unzip the portable package, `LiteToken.zip`. Run `LiteToken.exe` to import your usage history.
+2. The app opens in Simplified Chinese. Go to **设置 → 常规 → 语言**, choose **English**, then click **Save & return**.
+3. **Overview** starts on **Today**. Select **30 days** to see earlier activity. If the chart is still empty, check your [data sources](#data-sources).
 
-用量库位于 `%LOCALAPPDATA%\LiteToken\litetoken.sqlite3`。导出 CSV、迁移数据或处理数据库格式不兼容，见[数据管理](docs/usage.md#数据管理)。
+<table>
+  <tr>
+    <td width="34%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/tray-en-dark.png">
+        <img src="docs/images/tray-en-light.png" width="300" alt="Tray panel showing 26.6 million tokens, estimated cost, record count and a 79.6% cache hit rate">
+      </picture>
+      <br>
+      <sub><a href="docs/images/tray-en-light.png">Light</a> · <a href="docs/images/tray-en-dark.png">Dark</a></sub>
+    </td>
+    <td>
+      <p><strong>Check usage</strong><br>
+      Close the main window to keep LiteToken in the tray. Click or right-click its blue icon to refresh your totals.</p>
+      <p><strong>Investigate a spike</strong><br>
+      Click a bar to pin a day. Choose <strong>Open app</strong> to see that day’s model rankings and inspect individual records.</p>
+      <p><strong>Reopen or quit</strong><br>
+      Double-click the icon to reopen the main window. Choose <strong>Quit</strong> in the tray panel to exit.</p>
+    </td>
+  </tr>
+</table>
 
-## 数据来源
+## What drove the cost increase?
 
-下表列出相对于 `%USERPROFILE%` 的默认位置。在「设置 → 数据」的「Token 数据源」中，五个路径框留空时都显示「自动查找目录」。也可手动指定目录或文件。修改路径会保留已导入的用量。同一页还可设置 [Codex 自动审查费用](docs/usage.md#明细与费用)。
+In this example, estimated costs rose **$4.67** compared with the previous 30 days. Claude Sonnet 4.6 accounted for the largest increase at **$7.74**. GPT-5.4 led in token usage and its cost **fell by $3.80**.
 
-| 工具 | 默认位置与格式 | 可用环境变量 |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/compare-en-dark.png">
+    <img src="docs/images/compare-en-light.png" width="100%" alt="Comparison by model showing estimated costs rising from $27.56 to $32.23 over two consecutive 30-day periods">
+  </picture>
+  <br>
+  <sub>Estimated cost by model · <a href="docs/images/compare-en-light.png">Light</a> · <a href="docs/images/compare-en-dark.png">Dark</a></sub>
+</p>
+
+- In **Analysis → Compare**, select estimated cost and group by model or tool. Expand a row and choose **Analyze this period** to rank the associated sessions or folders by cost.
+- **Analysis → Breakdown** separates fresh input, cache reads, cache writes and output. The cache hit rate shows what share of eligible input tokens came from cache.
+- Expand a record in **Details** to see how LiteToken calculated the amount. Use **Export CSV** to check the numbers in a spreadsheet.
+
+LiteToken uses valid costs from the logs first, then built-in USD rates. If an exact rate is missing, it can use a fallback model from the same provider. Unpriced records keep their tokens and count as $0 with a warning. Check your provider’s bill for actual charges.
+
+## Data sources
+
+Open **Settings → Data** to see which paths LiteToken checked. Leave a path blank for automatic discovery, or use **Browse…** to select a folder or file. You can also paste a path. Saving a new path keeps previously imported usage.
+
+<details>
+<summary><strong>Default locations, file formats and environment variables</strong></summary>
+
+Paths are relative to `%USERPROFILE%`.
+
+| Tool | Default location and format | Environment variables |
 | --- | --- | --- |
-| Claude Code | `.claude\projects` 下的 JSONL | `CLAUDE_CONFIG_DIR` |
-| Codex CLI | `.codex\sessions` 和 `.codex\archived_sessions` 下的 `.jsonl`、`.jsonl.zst` | `CODEX_HOME` |
-| OpenCode | `.local\share\opencode` 下的 SQLite 数据库和 `storage\message` 中的旧 JSON | `XDG_DATA_HOME`、`OPENCODE_DB` |
-| Gemini CLI | `.gemini\tmp` 下各项目的 `chats` 及 `session-` 开头的 JSON、JSONL | `GEMINI_CLI_HOME` |
-| Antigravity | `.gemini` 下 `antigravity-cli`、`antigravity`、`antigravity-acp`、`antigravity-ide` 各自的 `brain` 目录中的 `transcript_full.jsonl` | — |
+| Claude Code | JSONL under `.claude\projects` | `CLAUDE_CONFIG_DIR` |
+| Codex CLI | `.jsonl` and `.jsonl.zst` under `.codex\sessions` and `.codex\archived_sessions` | `CODEX_HOME` |
+| OpenCode | SQLite databases under `.local\share\opencode` and legacy JSON under `storage\message` | `XDG_DATA_HOME`, `OPENCODE_DB` |
+| Gemini CLI | Project `chats` folders and `session-*` JSON or JSONL files under `.gemini\tmp` | `GEMINI_CLI_HOME` |
+| Antigravity | `transcript_full.jsonl` under `.gemini\<product>\brain` | — |
 
-五个来源都支持显示已识别的会话名。要区分日志直接记录和工作区推断的目录，见[归属依据和限制](docs/attribution-study.md)。
+Antigravity product folders include `antigravity`, `antigravity-cli`, `antigravity-acp` and `antigravity-ide`. For Codex, select a session log or folder. History and index files do not contain token counts.
 
-打开托盘浮窗时会检查增量。点顶栏的刷新图标可立即同步，点旁边的检查时间可查看[同步详情与历史](docs/usage.md#同步与设置)。
+</details>
 
-## 使用指南
+Click the last check time to see **sync history**. Under **Settings → Data**, you can export daily totals, back up or restore the database, and configure pricing for Codex auto-reviews.
 
-| 想了解什么 | 从哪里看 |
-| --- | --- |
-| 怎样在托盘查看缓存命中率和用量趋势？ | [托盘浮窗](docs/usage.md#托盘浮窗) |
-| 哪个模型或工具让费用上升了？ | [周期对比与变化来源](docs/usage.md#周期对比与变化来源) |
-| 单条用量如何计价？缓存命中率怎么算？ | [明细与费用](docs/usage.md#明细与费用) |
-| 哪些模型可以估价？缓存读写单价是多少？ | [模型与参考单价](docs/pricing.md) |
-| 如何找到刚聊过的会话、查看高消耗会话或核对推断的目录？ | [会话与工作目录](docs/usage.md#会话与工作目录) |
-| 为什么有些记录没同步？ | [同步与设置](docs/usage.md#同步与设置) |
-| 如何导出当前筛选结果或迁移历史？ | [数据管理](docs/usage.md#数据管理) |
+LiteToken stores usage in `%LOCALAPPDATA%\LiteToken\litetoken.sqlite3`. It looks up session names and working folders locally as needed. Their original text stays out of the database, backups and CSV exports. Backups can contain identifiers and directory fingerprints.
 
-费用以美元显示，优先采用日志中的有效金额，其余按内置参考费率估算。缺少型号或费率时，优先采用可识别厂商的[低价参考模型](docs/pricing.md#缺少型号时)。仍无法估算的记录按 0 美元计，保留原有 Token，汇总会标明这类记录的数量。展开单条可核对[零费用的原因](docs/pricing.md#零金额与估价失败)。实际扣费以使用渠道的账单为准。
+## Build from source
 
-## 构建与开发
-
-在 Windows 11 x64 上安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK，在仓库根目录执行以下命令。
+Install the Rust MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK on Windows 11 x64. Run these commands from the repository root.
 
 ```powershell
 cargo test --locked
 cargo build --release --locked
 ```
 
-构建产物为 `target/release/LiteToken.exe`。SQLite、图标、Slint 界面和中英文资源编译进同一文件，字体由 Windows 提供。文件版本、产品版本和「关于」中的版本号取自 [Cargo.toml](Cargo.toml)。Slint 授权信息见「关于」。
+The build produces `target/release/LiteToken.exe` with SQLite, the Slint UI and both languages built in. Windows supplies the fonts.
 
-生成普通版便携包时，在仓库根目录运行 `python scripts/package_release.py`。脚本使用 Python 3 标准库，确认 Release 目录只有一个 `LiteToken.exe`。检测到诊断版的试用标记时，脚本会停止并保留已有 ZIP。普通版使用 Deflate 最高压缩级别打包，解压内容与原文件逐字节一致后才写入 `target/LiteToken.zip`。
+<details>
+<summary><strong>Portable ZIP and optional diagnostics</strong></summary>
 
-默认构建不包含试用诊断。只有通过 `cargo build --release --locked --features diagnostics` 构建的[诊断版](docs/usage.md#可选的本地诊断)会在首次启动后进行 14 天本地采样。诊断包文件名包含 `-diagnostics-`，请和普通版分开保存。
+Run `python scripts/package_release.py` with Python 3 to create `target/LiteToken.zip`. The script checks that `LiteToken.exe` is the only executable in the release directory and verifies the packaged copy byte for byte.
 
-包体积、内存、空闲 CPU 和桌面响应的理想目标与发布上限见[性能验收标准](docs/PLAN.md#性能验收标准)。大库查询按[查询基准](docs/PLAN.md#查询基准)单独核对。
+The standard build excludes diagnostics. To build the separate 14-day local diagnostics trial, run `cargo build --release --locked --features diagnostics`. The standard packaging script rejects diagnostics builds.
 
-[开发计划与验收](docs/PLAN.md) · [验收基线](docs/validation-baselines.md) · [产品路线图](docs/product-roadmap.md) · [架构与统计口径](docs/architecture.md) · [归属规则与验证](docs/attribution-study.md) · [Git 提交规范](docs/git-commit-convention.md)
+</details>
+
+## Documentation
+
+The detailed guides are in Simplified Chinese.
+
+- [User guide](docs/usage.md) · [Session and folder attribution](docs/attribution-study.md) · [Model pricing](docs/pricing.md)
+- [Architecture](docs/architecture.md) · [Roadmap](docs/product-roadmap.md) · [Development plan](docs/PLAN.md) · [Validation baselines](docs/validation-baselines.md) · [Commit guidelines](docs/git-commit-convention.md)
+
+## License
+
+LiteToken is released under the [MIT License](LICENSE). Third-party components retain their own licenses. The desktop UI uses Slint under its [Royalty-free License 2.0](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md), with attribution in **Settings → General → About**. The bundled copy of Parley is available under [Apache-2.0](vendor/parley/LICENSE-APACHE) or [MIT](vendor/parley/LICENSE-MIT).

@@ -2,6 +2,7 @@
 name = "litetoken"
 version = "0.9.17"
 edition = "2024"
+license = "MIT"
 autobins = false
 
 [[bin]]
