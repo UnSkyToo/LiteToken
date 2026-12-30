@@ -191,6 +191,117 @@ fn detail_focus_outline_survives_clipping_dividers_and_the_hovered_scrollbar() {
 }
 
 #[test]
+fn closing_sync_details_preserves_the_expanded_charge_underneath() {
+    let app = app(1000, 600);
+    let w = app.window();
+    let mut page = details();
+    page.has_period = false;
+    page.summary = FilterSummaryView {
+        records: "28".into(),
+        tokens: "124.8万".into(),
+        cost: "$12.80".into(),
+        rate: "60.0%".into(),
+        ..Default::default()
+    };
+    app.set_usage_details(page);
+    let weak = app.as_weak();
+    app.on_open_record_fee(move |i| {
+        weak.unwrap()
+            .invoke_show_record_fee(i, inline_charge_sample())
+    });
+    app.set_sync_tools(list(Source::ALL.iter().map(|s| s.label().into()).collect()));
+    let weak = app.as_weak();
+    app.on_sync_details(move || {
+        weak.unwrap().set_sync_details_view(SyncDetailsView {
+            open: true,
+            tool_status: list(vec!["检查完成".into(); 5]),
+            tool_warning: list(vec![false; 5]),
+            tool_success: list(vec!["2026-12-21 14:32:00".into(); 5]),
+            ..Default::default()
+        })
+    });
+    let weak = app.as_weak();
+    app.on_close_sync_details(move || {
+        weak.unwrap()
+            .set_sync_details_view(SyncDetailsView::default())
+    });
+    w.take_snapshot().unwrap();
+    press(w, 401., 221.);
+    w.dispatch_event(WindowEvent::PointerExited);
+    capture_window(w, "close-charge");
+    let original = w.take_snapshot().unwrap();
+    assert_eq!(app.get_inline_row(), 1);
+    press(w, 826., 23.);
+    w.dispatch_event(WindowEvent::PointerExited);
+    capture_window(w, "close-sync");
+    assert!(app.get_sync_details_view().open && app.get_record_fee_open());
+    assert!(app.invoke_dismiss_dialog());
+    capture_window(w, "close-first");
+    assert!(!app.get_sync_details_view().open);
+    assert_eq!(app.get_inline_row(), 1);
+    let returned = w.take_snapshot().unwrap();
+    // Compare the focus ring and the expanded record, excluding the animated scrollbar.
+    for y in 211..470 {
+        let row = 1000 * y + 20..1000 * y + 966;
+        assert!(
+            returned.as_slice()[row.clone()] == original.as_slice()[row],
+            "row at y={y}"
+        );
+    }
+    assert!(app.invoke_dismiss_dialog());
+    capture_window(w, "close-second");
+    assert!(!app.get_record_fee_open() && app.get_usage_details().open);
+    assert!(!app.invoke_dismiss_dialog());
+    // The collapsed row is still the keyboard target.
+    key_and_render(w, Key::Return);
+    assert_eq!(app.get_inline_row(), 1);
+    for method in ["escape", "button", "settings"] {
+        press(w, 826., 23.);
+        w.take_snapshot().unwrap();
+        assert!(app.get_sync_details_view().open);
+        match method {
+            "escape" => key_and_render(w, Key::Escape),
+            "button" => press(w, 948., 81.),
+            _ => {
+                press(w, 790., 375.);
+                w.take_snapshot().unwrap();
+                assert!(app.get_data_settings_open());
+                assert!(app.invoke_dismiss_dialog());
+                capture_window(w, "close-settings");
+                assert!(!app.get_editor_open() && app.get_sync_details_view().open);
+                assert_eq!(app.get_inline_row(), 1);
+                assert!(app.invoke_dismiss_dialog());
+            }
+        }
+        w.take_snapshot().unwrap();
+        assert!(!app.get_sync_details_view().open, "{method}");
+        assert_eq!(app.get_inline_row(), 1, "{method}");
+    }
+    for _ in 0..3 {
+        key_and_render(w, Key::DownArrow);
+    }
+    let scrolled = w.take_snapshot().unwrap();
+    assert!(scrolled.as_slice()[260000..310000] != original.as_slice()[260000..310000]);
+    press(w, 826., 23.);
+    w.take_snapshot().unwrap();
+    assert!(app.invoke_dismiss_dialog());
+    w.dispatch_event(WindowEvent::PointerExited);
+    let restored = w.take_snapshot().unwrap();
+    for y in 170..540 {
+        let row = 1000 * y + 20..1000 * y + 966;
+        assert!(
+            scrolled.as_slice()[row.clone()] == restored.as_slice()[row],
+            "scroll at y={y}"
+        );
+    }
+    key_and_render(w, Key::Return);
+    assert!(
+        !app.get_record_fee_open(),
+        "Enter must still operate on the expanded row"
+    );
+}
+
+#[test]
 fn inline_charges_are_scoped_to_one_record_and_its_page() {
     let app = app(1000, 600);
     let w = app.window();

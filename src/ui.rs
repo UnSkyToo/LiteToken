@@ -810,7 +810,17 @@ fn handle_action(kind: Kind, action: Action) {
         }
         Action::SyncDetails => {
             if kind == Kind::Quick {
-                activate_main(with_ui(|ui| (ui.quick.range, ui.quick.metric)));
+                // Inspecting sync must not replace the report or restart its page.
+                if let Some(hwnd) =
+                    with_ui(|ui| ui.is_open(Kind::Main).then_some(ui.main.surface.hwnd)).flatten()
+                {
+                    slint_quick::close();
+                    if !hwnd.is_null() {
+                        win32::restore_main(hwnd);
+                    }
+                } else {
+                    activate_main(None);
+                }
             }
             sync_details::open();
             slint_main::refresh_sync_details();

@@ -204,7 +204,7 @@ export component InlineCharge inherits Rectangle {
 export component UsageDetailsPanel inherits Rectangle {
     in property <bool> covered;
     changed covered => {
-        if !root.covered { keys.focus(); }
+        if !root.covered && root.active-index < 0 { keys.focus(); }
     }
     in property <UsageDetailsView> data;
     in property <bool> report-pending;
@@ -356,6 +356,7 @@ export component UsageDetailsPanel inherits Rectangle {
                             spacing: 0px;
                             trigger := TableRow {
                                 height: columns.stacked ? 48px : 42px;
+                                covered: root.covered;
                                 available: !root.loading && !root.data.failed;
                                 expanded: entry.expanded;
                                 accessible-checkable: true; accessible-checked: entry.expanded;
@@ -373,7 +374,8 @@ export component UsageDetailsPanel inherits Rectangle {
                                     root.open-record(index);
                                 }
                                 changed focused => {
-                                    if self.focused { rows.content-y = clamp(rows.content-y, -entry.y, max(-entry.y, rows.visible-height - entry.y - self.height)); }
+                                    // Returning from a sheet should not scroll an expanded charge back to its header.
+                                    if self.focused && !entry.expanded { rows.content-y = clamp(rows.content-y, -entry.y, max(-entry.y, rows.visible-height - entry.y - self.height)); }
                                 }
                                 DetailLine { record: item; sort: root.data.sort; expanded: entry.expanded; has-sessions: root.data.has-sessions; }
                             }

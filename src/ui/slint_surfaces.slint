@@ -235,6 +235,10 @@ export component Rule inherits Rectangle {
 // viewport. Neither the divider nor the overlay scrollbar owns its pixels.
 export component TableRow inherits PressTarget {
     in property <bool> expanded;
+    in property <bool> covered;
+    changed covered => {
+        if !root.covered && root.expanded && root.available { root.regain-focus(); }
+    }
     background: transparent;
     border-width: 0px;
 

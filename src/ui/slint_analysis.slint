@@ -221,7 +221,10 @@ export component AnalysisPanel inherits Rectangle {
     callback open-record(int);
     callback collapse();
     in property <bool> covered;
-    changed covered => { if root.covered { root.show-scope = false; root.show-evidence = false; } else { keys.focus(); } }
+    changed covered => {
+        if root.covered { root.show-scope = false; root.show-evidence = false; }
+        else if root.active-index < 0 { keys.focus(); }
+    }
     in property <AnalysisView> view;
     in-out property <AnalysisSection> section;
     in property <ChangeView> comparison;
@@ -582,6 +585,7 @@ export component AnalysisPanel inherits Rectangle {
                                             if self.expanded || root.first-index == i { list.content-y = clamp(list.content-y, -self.y, max(-self.y, list.visible-height - self.y - self.height)); }
                                         }
                                         trigger := BrowserRow {
+                                            covered: root.covered;
                                             show-first: root.first-index == i;
                                             toggle-first => { root.first-index = self.show-first ? -1 : i; }
                                             available: row.enabled && !root.blocked;
@@ -596,7 +600,7 @@ export component AnalysisPanel inherits Rectangle {
                                                 } else { root.navigate(10 + i); }
                                             }
                                             changed focused => {
-                                                if self.focused { list.content-y = clamp(list.content-y, -entry.y, max(-entry.y, list.visible-height - entry.y - self.height)); }
+                                                if self.focused && !entry.expanded { list.content-y = clamp(list.content-y, -entry.y, max(-entry.y, list.visible-height - entry.y - self.height)); }
                                             }
                                         }
                                         if entry.expanded : InlineCharge { fee: root.fee; }

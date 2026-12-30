@@ -243,7 +243,9 @@ export component Overview inherits OverviewWindow {
 
     public function open-editor(kind: EditorKind) {
         if root.editor-open { return; }
-        if root.inline-row >= 0 { root.close-record-fee(); }
+        if root.record-fee-open && !root.sync-details-view.open {
+            root.close-record-fee();
+        }
         root.editor-kind = kind;
         if kind == EditorKind.settings {
             SettingsDraft.begin(root.source-inputs, root.settings-theme, root.settings-review-luna);
@@ -311,11 +313,12 @@ export component Overview inherits OverviewWindow {
         root.record-fee = { model: "", context: "", session: "", total: "", note: "", parts: [], counts: { input: "", output: "", cache-read: "", cache-write: "" } };
     }
 
-    // Treat a native close request like the dialog's own close control.
+    // Dismiss only the frontmost layer. The inline charge belongs to
+    // the page underneath the sync sheet and must survive its dismissal.
     public function dismiss-dialog() -> bool {
         if root.editor-open { root.close-editor(); }
-        else if root.record-fee-open { root.close-record-fee(); }
         else if root.sync-details-view.open { root.dismiss-sync-details(false); }
+        else if root.record-fee-open { root.close-record-fee(); }
         else { return false; }
         return true;
     }

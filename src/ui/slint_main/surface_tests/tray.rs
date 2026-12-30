@@ -145,6 +145,8 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     tray.on_quit(move || out.set(9));
     let out = pressed.clone();
     tray.on_settings(move || out.set(10));
+    let out = pressed.clone();
+    tray.on_sync_details(move || out.set(11));
     let check = |x, y, expected| {
         press(window, x, y);
         assert_eq!(pressed.replace(-1), expected, "coordinate {x},{y}");
@@ -241,6 +243,7 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
         check(244., 211., -1);
         check(253., 133., 6);
         check(165., 25., 7);
+        check(233., 25., 11);
         check(294., 412., 9);
         check(319., 25., 10);
     }
@@ -251,6 +254,7 @@ fn tray_switches_period_and_metric_and_keeps_all_actions_reachable() {
     tray.global::<Appearance>().set_dark(true);
     capture_window(window, "tray-all-dark");
     check(165., 23., -1);
+    check(233., 23., 11);
     data.busy = false;
     data.activity = "日志读取异常".into();
     tray.set_data(data);
