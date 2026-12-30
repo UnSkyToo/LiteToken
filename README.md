@@ -68,13 +68,13 @@ In this example, estimated costs rose **$4.67** compared with the previous 30 da
 
 - In **Analysis → Compare**, select estimated cost and group by model or tool. Expand a row and choose **Analyze this period** to rank the associated sessions or folders by cost.
 - **Analysis → Breakdown** separates fresh input, cache reads, cache writes and output. The cache hit rate shows what share of eligible input tokens came from cache.
-- Expand a record in **Details** to see how LiteToken calculated the amount. Use **Export CSV** to check the numbers in a spreadsheet.
+- Expand a record in **Details** to see how LiteToken calculated the amount. To check the numbers in a spreadsheet, use **Settings → Data → Export CSV**.
 
 LiteToken uses valid costs from the logs first, then built-in USD rates. If an exact rate is missing, it can use a fallback model from the same provider. Unpriced records keep their tokens and count as $0 with a warning. Check your provider’s bill for actual charges.
 
 ## Data sources
 
-Open **Settings → Data** to see which paths LiteToken checked. Leave a path blank for automatic discovery, or use **Browse…** to select a folder or file. You can also paste a path. Saving a new path keeps previously imported usage.
+Click the last check time, expand a tool and select **Paths checked** to see where LiteToken looked. In **Settings → Data**, leave the path blank for automatic discovery or enter a folder or file path. Click **Save & return** to apply the change. Previously imported usage stays available.
 
 <details>
 <summary><strong>Default locations, file formats and environment variables</strong></summary>
