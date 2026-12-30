@@ -97,18 +97,16 @@ impl Details {
         self.open && self.group.is_some()
     }
 
+    // A new scope/sort starts at page one. Paging back to page one uses
+    // a cursor and must keep the old page and summary until the reply.
+    fn begin_first(&mut self, id: u64) {
+        self.cancel();
+        self.begin(id, 1);
+    }
+
     fn begin(&mut self, id: u64, number: usize) {
-        if number == 1 || self.summary_request.is_some() || self.summary_failed {
+        if self.summary_request.is_some() || self.summary_failed {
             self.close_summary();
-        }
-        // A sort or period change can supersede an in-flight page.
-        // Do not display the previous rows under the new headings.
-        if number == 1 {
-            if self.number > 0 {
-                self.restarted = self.number > 1;
-            }
-            self.page = UsagePage::default();
-            self.number = 0;
         }
         self.page_labels = Default::default();
         self.pending = Some((id, number));
@@ -178,13 +176,14 @@ impl Details {
         }
         self.pending = None;
         self.failed = true;
-        if let Some(page) = page.filter(|page| number == 1 || !page.rows.is_empty()) {
+        let first = number == 1 && self.number == 0;
+        if let Some(page) = page.filter(|page| first || !page.rows.is_empty()) {
             self.page_labels.request = Some(id);
             self.page = page;
             self.number = number;
             self.restarted &= number == 1;
             self.failed = false;
-        } else if number == 1 {
+        } else if first {
             self.page = UsagePage::default();
             self.number = 1;
         }
@@ -386,8 +385,8 @@ fn request(position: UsagePosition, number: usize) {
             if details.grouped() && ui.main.pinned.as_ref().is_some_and(|p| p.request.is_some()) {
                 return true;
             }
-            details.begin(id, number);
-            if number == 1 {
+            if matches!(position, UsagePosition::FirstAt(_)) {
+                details.begin_first(id);
                 details.summary_result = if let Some((model, key)) = &details.group {
                     if let Some(rank) = ui.main.pinned.as_ref().and_then(|p| p.report.as_ref()) {
                         let list = if *model { &rank.models } else { &rank.sources };
@@ -406,6 +405,8 @@ fn request(position: UsagePosition, number: usize) {
                         .detail_totals(details.period, details.options.local_hour)
                         .map(Box::new)
                 };
+            } else {
+                details.begin(id, number);
             }
             ui.backend.request_usage_page(
                 id,
@@ -793,7 +794,7 @@ mod tests {
         d.close_summary();
         assert!(!d.apply_summary(2, Some(&Totals::default())));
         assert!(d.begin_summary(3));
-        d.begin(4, 1);
+        d.begin_first(4);
         assert!(d.summary().records.is_empty() && !d.apply_summary(3, None));
         d.apply(4, Some(UsagePage::default()));
         assert!(d.begin_summary(5));
@@ -902,13 +903,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn opencode_row_and_fee_share_alias_title_and_short_id_fallback() {
+    fn opencode_record() -> UsageDetail {
         use crate::domain::{UsageCursor, UsagePrice, UsageSession};
-        use slint::Model;
-        let mut main = Main::new();
-        main.usage_details.open_at(None);
-        main.usage_details.page.rows.push(UsageDetail {
+        UsageDetail {
             cursor: UsageCursor {
                 source: "opencode".into(),
                 event_key: "message:1:s:m".into(),
@@ -935,7 +932,50 @@ mod tests {
                 amount: 0,
                 rates: None,
             },
-        });
+        }
+    }
+
+    #[test]
+    fn previous_cursor_to_page_one_keeps_the_summary_and_has_no_scope_reset() {
+        let mut main = Main::new();
+        let d = &mut main.usage_details;
+        d.open_at(None);
+        d.number = 2;
+        d.page.has_previous = true;
+        d.page.rows.push(opencode_record());
+        d.summary_result = Some(Box::new(Totals {
+            records: 13,
+            ..Default::default()
+        }));
+        let (cursor, target) = d.step(-1).unwrap();
+        assert!(matches!(cursor, UsagePosition::Previous(_)));
+        assert_eq!(target, 1);
+        d.begin(1, target);
+        assert_eq!(d.number, 2);
+        assert_eq!(d.summary().records, "13");
+        assert!(d.step(-1).is_none());
+        assert!(d.apply(1, None));
+        assert!(d.failed && d.number == 2 && d.page.rows.len() == 1);
+        d.begin(2, target);
+        assert!(d.apply(
+            2,
+            Some(UsagePage {
+                rows: (0..12).map(|_| opencode_record()).collect(),
+                has_next: true,
+                ..Default::default()
+            })
+        ));
+        assert_eq!(d.number, 1);
+        assert_eq!(d.summary().records, "13");
+        assert!(view(&main).notice.is_empty());
+    }
+
+    #[test]
+    fn opencode_row_and_fee_share_alias_title_and_short_id_fallback() {
+        use slint::Model;
+        let mut main = Main::new();
+        main.usage_details.open_at(None);
+        main.usage_details.page.rows.push(opencode_record());
         let check = |main: &Main, alias: Option<&str>, expected: &str| {
             let lookup = |key: &str| {
                 assert_eq!(key, "abcd1234ef:opencode");
@@ -992,7 +1032,7 @@ mod tests {
         details.number = 2;
         details.page.has_previous = true;
         details.begin(11, 3);
-        details.begin(12, 1);
+        details.begin_first(12);
         assert!(!details.page.has_previous);
         assert!(!details.apply(11, None));
         assert!(details.selected_query(&Query::default()).is_none());
@@ -1093,10 +1133,10 @@ mod tests {
         main.usage_details.number = 2;
         main.usage_details.pending = Some((9, 3));
         assert!(main.usage_details.invalidate(9, false));
-        main.usage_details.begin(10, 1);
+        main.usage_details.begin_first(10);
         main.usage_details.apply(10, Some(UsagePage::default()));
         assert_eq!(view(&main).notice, t::scope_reset());
-        main.usage_details.begin(11, 1);
+        main.usage_details.begin_first(11);
         main.usage_details.apply(11, Some(UsagePage::default()));
         assert!(view(&main).notice.is_empty());
         main.usage_details.leave();
