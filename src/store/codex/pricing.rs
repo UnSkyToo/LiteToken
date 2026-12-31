@@ -112,7 +112,7 @@ fn has_named_evidence(record: &ModelProof) -> bool {
 
 // Names are compared within a single evidence tier. A bare ID cannot
 // contradict a qualified spelling, or reconcile two distinct vendors.
-// Preserve the ordinal writer's lexical tie-break among explicit choices.
+// Only equivalent spellings may share a price.
 fn choose(names: Vec<&str>) -> (Option<String>, bool) {
     let explicit = names
         .iter()
@@ -131,10 +131,11 @@ fn choose(names: Vec<&str>) -> (Option<String>, bool) {
     let Some(first) = choices.clone().min() else {
         return (None, false);
     };
-    (
-        Some(first.to_owned()),
-        choices.any(|name| !name.eq_ignore_ascii_case(first)),
-    )
+    if choices.any(|name| !name.eq_ignore_ascii_case(first)) {
+        (None, true)
+    } else {
+        (Some(first.to_owned()), false)
+    }
 }
 
 fn decide(
@@ -144,7 +145,9 @@ fn decide(
 ) -> Option<(Option<String>, bool)> {
     let primary = claims
         .iter()
-        .filter(|c| c.primary() && c.matches(event))
+        // Pricing requires one complete matching report. A model from
+        // another copy cannot fill a gap in the final usage counters.
+        .filter(|c| c.primary() && c.timestamp == event.timestamp && c.tokens == event.tokens)
         .collect::<Vec<_>>();
     if primary.is_empty() {
         return None;
@@ -192,11 +195,12 @@ fn decide(
         return Some(choose(hints));
     }
     let context = select(ModelSource::Context);
-    Some(choose(if context.is_empty() {
-        select(ModelSource::Provider)
-    } else {
-        context
-    }))
+    if !context.is_empty() {
+        return Some(choose(context));
+    }
+    // Provider claims remain useful for detecting disputes and verifying
+    // legacy projections, but cannot establish a model for charging.
+    Some((None, choose(select(ModelSource::Provider)).1))
 }
 
 impl ResponseProof {
@@ -361,7 +365,7 @@ impl<'a> Prices<'a> {
                             || (!replacing && basis.source != ModelSource::Reported))
                     {
                         unattributed.clone_from(&old.model);
-                    } else if !replacing && old.model.is_some() {
+                    } else if !replacing {
                         // The projection may already include an anonymous
                         // model or larger counters. Recover the named source
                         // before the incoming row merges into its observation.
@@ -370,11 +374,15 @@ impl<'a> Prices<'a> {
                         } else {
                             batch.single_ordinal_report(key)?
                         };
-                        let mut saved = ModelClaim::stored_report(raw.as_ref().unwrap_or(old));
-                        if !origin.is_empty() && origin != proof.origin {
-                            saved.carried_from = Some(origin);
+                        if let Some(report) =
+                            raw.as_ref().or_else(|| old.model.as_ref().map(|_| old))
+                        {
+                            let mut saved = ModelClaim::stored_report(report);
+                            if !origin.is_empty() && origin != proof.origin {
+                                saved.carried_from = Some(origin);
+                            }
+                            prior = Some(saved);
                         }
-                        prior = Some(saved);
                     }
                 } else if basis.source == ModelSource::Reported {
                     return Ok(());

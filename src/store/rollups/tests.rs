@@ -805,20 +805,17 @@ fn failed_quotes_follow_the_filtered_snapshot_and_review_rule_across_cache_and_r
             let query = Query::default();
             let report = report_in_timezone(&store.connection, &query, &Utc, luna).unwrap();
             let totals = &report.totals;
-            // One logged trillionth plus one input token each at the vendor
-            // default and (only when selected) the Luna review rate.
-            assert_eq!(
-                totals.estimated_usd,
-                Some(if luna { 400_001 } else { 200_001 })
-            );
-            assert_eq!(totals.unestimated_records, if luna { 3 } else { 2 });
+            // The unlisted vendor model has no quote. Only the logged
+            // trillionth and the optional Luna review rate contribute.
+            assert_eq!(totals.estimated_usd, Some(if luna { 200_001 } else { 1 }));
+            assert_eq!(totals.unestimated_records, if luna { 4 } else { 3 });
             assert_eq!(totals.recorded_cost_records, 2);
-            assert_eq!(report.fees.reference_usd, Some(200_000));
+            assert_eq!(report.fees.reference_usd, Some(0));
             assert_eq!(report.fees.review_usd, Some(if luna { 200_000 } else { 0 }));
             for (hour, model, missing, amount) in [
-                (0, None, 1, if luna { 400_001 } else { 200_001 }),
+                (0, None, 2, if luna { 200_001 } else { 1 }),
                 (0, Some("gpt-5.4"), 1, 1),
-                (0, Some("openai/future"), 0, 200_000),
+                (0, Some("openai/future"), 1, 0),
                 (1, None, if luna { 2 } else { 1 }, 0),
                 (1, Some(CODEX_AUTO_REVIEW_MODEL), u64::from(luna), 0),
             ] {

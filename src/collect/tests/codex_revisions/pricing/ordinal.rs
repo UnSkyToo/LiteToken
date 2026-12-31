@@ -104,12 +104,12 @@ fn ordinal_three_replica_prices_survive_reordering_and_restart() {
                 )
                 .unwrap();
             for (key, label, conflict) in &expected {
-                let (model, disputed): (String, bool) = query
+                let (model, disputed): (Option<String>, bool) = query
                     .query_row([key], |r| Ok((r.get(0)?, r.get(1)?)))
                     .unwrap();
                 assert_eq!(
-                    (model.as_str(), disputed),
-                    ("gpt-5.4", *conflict),
+                    (model.as_deref(), disputed),
+                    ((!*conflict).then_some("gpt-5.4"), *conflict),
                     "{mode} {label} pass={pass}"
                 );
             }
@@ -120,7 +120,7 @@ fn ordinal_three_replica_prices_survive_reordering_and_restart() {
                     totals.estimated_usd,
                     conflicts
                 ),
-                (30, Some(30_000_030), Some(30 * 2_500_015_000_000), 18),
+                (30, Some(30_000_030), Some(12 * 2_500_015_000_000), 18),
                 "{mode} pass={pass}"
             );
         }
@@ -153,7 +153,7 @@ fn delayed_ordinal_hint_can_be_withdrawn_and_replaced() {
             (Some("gpt-5.4".into()), 0, Some(2_500_015_000_000))
         );
         replace(&file, &[start(None)]);
-        assert_eq!(result(root), (Some(LUNA.into()), 0, Some(200_001_200_000)));
+        assert_eq!(result(root), (None, 0, Some(0)));
         append(&file, &[price_hint("gpt-5.5")]);
         assert_eq!(
             result(root),
@@ -172,7 +172,7 @@ fn ordinal_three_replica_withdrawal_preserves_the_remaining_reports() {
             append(&path(kind), &[start(Some("openai")), replica(kind)]);
             result(root);
         }
-        let disputed = (Some("gpt-5.4".into()), 1, Some(2_500_015_000_000));
+        let disputed = (None, 1, Some(0));
         assert_eq!(result(root), disputed);
         let offline = root.join("offline");
         fs::rename(path(removed), &offline).unwrap();
@@ -370,10 +370,7 @@ fn ordinal_direct_conflict_ends_when_the_anonymous_observation_detaches() {
             anonymous(7, Some("gpt-5.4")),
         ],
     );
-    assert_eq!(
-        result(root),
-        (Some("gpt-5.4".into()), 1, Some(2_500_015_000_000))
-    );
+    assert_eq!(result(root), (None, 1, Some(0)));
     let mut other = main_row(Some(7), None);
     other["payload"]["response_id"] = json!("another");
     append(&log, &[other]);
@@ -441,12 +438,7 @@ fn ordinal_replica_decodes_follow_final_assignments() {
                     row["payload"]["response_id"] = json!(format!("other{i}"));
                 }
                 append(&root.join("other.jsonl"), &named);
-                sample(
-                    "detached",
-                    180,
-                    60 * (80_000_000 + 2 * 3_200_000),
-                    &mut measurements,
-                );
+                sample("detached", 180, 60 * 80_000_000, &mut measurements);
             }
             assert_eq!(scan(&db, root).1, 0);
             assert_eq!(crate::store::ResponseIndex::take_decodes(), 0);

@@ -385,6 +385,7 @@ impl UsageBatch<'_> {
                 .map(|index| index.lookup(&event, layout))
                 .unwrap_or_default();
             Ok(Observation {
+                rank_only_cost: false,
                 unverified_model: origins
                     .as_ref()
                     .is_none_or(|index| index.limited || !index.checked(&event, layout))
@@ -424,6 +425,7 @@ impl UsageBatch<'_> {
             // Identical stored values can have changed provenance (e.g.
             // an explicit Luna ID replacing a provider-only fallback).
             if saved == 0
+                && !(item.layout == 2 && e.recorded_cost.is_some())
                 && indexes.verified
                 && current.checked(e, item.layout)
                 && current.lookup(e, item.layout) == item.provenance

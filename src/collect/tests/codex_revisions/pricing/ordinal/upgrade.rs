@@ -118,7 +118,7 @@ fn upgrade_uses_bound_observations_without_requiring_a_snapshot() {
             let fresh = result(root);
             assert_eq!(
                 (fresh.0.as_deref(), fresh.1),
-                (Some(expected), conflicts),
+                ((conflicts == 0).then_some(expected), conflicts),
                 "fresh {case} reverse={reverse}"
             );
             restore_interim(root, false, named.is_some(), previous);
@@ -132,7 +132,7 @@ fn upgrade_uses_bound_observations_without_requiring_a_snapshot() {
                     |_, _| {},
                 )
                 .unwrap();
-                let model: String = Connection::open(db)
+                let model: Option<String> = Connection::open(db)
                     .unwrap()
                     .query_row(
                         "SELECT model FROM usage_events WHERE event_key='response:4:root:r'",
@@ -143,14 +143,21 @@ fn upgrade_uses_bound_observations_without_requiring_a_snapshot() {
                 let totals = store.report(&Query::default()).unwrap().totals;
                 assert_eq!(
                     (
-                        model.as_str(),
+                        model.as_deref(),
                         stats[1].io_errors,
                         stats[1].conflicts,
                         stats[1].codex_price_checks,
                         totals.total,
                         totals.estimated_usd
                     ),
-                    (expected, 0, conflicts, checks, Some(1_000_001), fresh.2),
+                    (
+                        (conflicts == 0).then_some(expected),
+                        0,
+                        conflicts,
+                        checks,
+                        Some(1_000_001),
+                        fresh.2
+                    ),
                     "{case} reverse={reverse} full={full}"
                 );
             }
@@ -252,11 +259,7 @@ fn upgrade_rechecks_withdrawn_prices_before_reusing_or_extending_the_prefix() {
                 assert_eq!(totals.total, Some(if hint { 1_000_012 } else { 1_000_001 }));
                 assert_eq!(
                     totals.estimated_usd,
-                    Some(if hint {
-                        5_000_070_000_000
-                    } else {
-                        200_001_200_000
-                    }),
+                    Some(if hint { 5_000_070_000_000 } else { 0 }),
                     "{ordinal:?} hint={hint} full={full}"
                 );
             }
@@ -341,7 +344,7 @@ fn upgrade_commits_the_repaired_price_and_cursor_together() {
     connection
         .execute_batch("DROP TRIGGER fail_upgrade")
         .unwrap();
-    assert_eq!(result(root), (Some(LUNA.into()), 0, Some(200_001_200_000)));
+    assert_eq!(result(root), (None, 0, Some(0)));
 }
 
 #[test]

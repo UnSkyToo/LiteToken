@@ -205,7 +205,7 @@
     "workspace": "工作区",
     "year_month": "{0} 年 {1} 月",
     "yesterday": "昨天",
-    "zero_failed": "无法估价，按零计入",
+    "zero_failed": "未估价，按零计入",
     "zero_logged": "日志实报为零",
     "zero_policy": "自动审查按设置计零费用",
     "zero_quoted": "按有效单价计算为零"
@@ -249,7 +249,7 @@
     "tokens": "Token",
     "tray_tip": "LiteToken · 用量",
     "unchanged": "持平",
-    "unestimated_count": "{0} 条无法估价，按零计入",
+    "unestimated_count": "{0} 条未估价，按零计入",
     "updating": "更新中",
     "usage": "用量"
   },
@@ -425,7 +425,7 @@
     "trend": "趋势",
     "trend_keys": "趋势，左右键查看时段",
     "tue": "二",
-    "unestimated_short": "无法估价 {0} 条",
+    "unestimated_short": "未估价 {0} 条",
     "unfilter_model": "取消模型筛选 ",
     "unsaved_changes": "未保存",
     "unsaved_sections": "未保存 · {0}",

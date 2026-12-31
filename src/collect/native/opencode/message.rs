@@ -243,6 +243,7 @@ impl Message<'_> {
         };
         Ok(Some(Observation {
             event,
+            rank_only_cost: false,
             provenance,
             unverified_model: false,
             layout: if !from_db {

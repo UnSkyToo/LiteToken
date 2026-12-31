@@ -563,7 +563,11 @@ impl CodexState {
         let reported = text(&payload.model)
             .filter(|name| !name.eq_ignore_ascii_case("unknown"))
             .or_else(|| text(&row.model).filter(|name| !name.eq_ignore_ascii_case("unknown")));
-        let name = reported.or_else(|| local.then_some(self.model.as_deref()).flatten());
+        let context = self
+            .before_snapshot
+            .as_ref()
+            .map_or(self.model.as_deref(), |before| before.model.as_deref());
+        let name = reported.or_else(|| local.then_some(context).flatten());
         let fallback = if payload.model_provider.is_some() {
             provider_default(payload)
         } else if self.thread.as_deref() == Some(thread) && !self.is_inherited(row) {
@@ -573,16 +577,6 @@ impl CodexState {
         };
         let source = if reported.is_some() {
             ModelSource::Reported
-        } else if local
-            && let Some(before) = self
-                .before_snapshot
-                .as_ref()
-                .filter(|s| Some(s.id.as_str()) == id)
-        {
-            ModelSource::BeforeSnapshot {
-                context: before.model.is_some(),
-                model: crate::pricing::model_with_vendor(before.model.as_deref(), fallback),
-            }
         } else if name.is_some() {
             ModelSource::Context
         } else {
@@ -600,7 +594,11 @@ impl CodexState {
                 source: Source::Codex,
                 key,
                 timestamp: time.timestamp(),
-                model: crate::pricing::model_with_vendor(name, fallback),
+                model: if id.is_some() || name.is_some() {
+                    crate::pricing::model_with_vendor(name, fallback)
+                } else {
+                    None
+                },
                 tokens: usage,
                 recorded_cost: None,
                 revision: None,
@@ -750,19 +748,17 @@ impl CodexState {
                         .is_none_or(|(a, b)| a == b)
             })
             .map(|raw| basis(ModelSource::Snapshot { implicit }, time, raw));
-        if covered {
-            if evidence.is_none() {
-                return Ok(None);
-            }
-        } else if let Some(name) = model.filter(|name| !name.eq_ignore_ascii_case("unknown")) {
-            if self.before_snapshot.as_ref().map(|s| s.id.as_str()) != response_id {
-                self.before_snapshot = response_id.map(|id| SnapshotContext {
-                    id: id.to_owned(),
-                    model: self.model.take(),
-                });
-            }
-            self.model = Some(name.to_owned());
+        if covered && evidence.is_none() {
+            return Ok(None);
         }
+        // A token_count describes its own request, never a model switch.
+        let name = model
+            .filter(|m| !m.eq_ignore_ascii_case("unknown"))
+            .or_else(|| {
+                self.before_snapshot
+                    .as_ref()
+                    .map_or(self.model.as_deref(), |before| before.model.as_deref())
+            });
         let thread = self.thread.as_deref().unwrap_or(namespace);
         let key = if let Some(id) = response_id {
             scoped_key("response", thread, id)
@@ -779,18 +775,16 @@ impl CodexState {
                 source: Source::Codex,
                 key,
                 timestamp: time.timestamp(),
-                model: crate::pricing::model_with_vendor(
-                    if covered {
-                        model
-                    } else {
-                        self.model.as_deref()
-                    },
-                    if payload.model_provider.is_some() {
-                        provider_default(payload)
-                    } else {
-                        self.fallback_model.as_deref()
-                    },
-                ),
+                model: name.and_then(|name| {
+                    crate::pricing::model_with_vendor(
+                        Some(name),
+                        if payload.model_provider.is_some() {
+                            provider_default(payload)
+                        } else {
+                            self.fallback_model.as_deref()
+                        },
+                    )
+                }),
                 tokens: usage,
                 recorded_cost: None,
                 revision: None,

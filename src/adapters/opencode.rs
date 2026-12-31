@@ -40,6 +40,9 @@ impl Provenance {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Observation {
     pub(crate) event: UsageEvent,
+    // Only the transient reader and prefetch spool need this distinction.
+    // The existing observation table retains its original ranking inputs.
+    pub(crate) rank_only_cost: bool,
     pub(crate) layout: u8,
     pub(crate) attribution: Attribution,
     pub(crate) provenance: Provenance,
@@ -66,6 +69,7 @@ impl Observation {
         // precede cross-file ranking. New model evidence remains separate.
         best.tokens.cache_read = best.tokens.cache_read.or(peer.tokens.cache_read);
         let inherit_cost = best.recorded_cost.is_none();
+        self.rank_only_cost |= inherit_cost && peer.recorded_cost.is_some();
         best.recorded_cost = best.recorded_cost.or(peer.recorded_cost);
         let free = other.provenance.zero_route == ZeroRoute::Free;
         if free && self.provenance.excludes_free_route() {
@@ -161,6 +165,7 @@ impl Fields {
 
 pub(crate) struct Observations {
     winner: Observation,
+    stored_winner: bool,
     fields: Fields,
     conflicting_counts: bool,
 }
@@ -171,6 +176,7 @@ impl Observations {
         fields.observe(&incoming);
         Self {
             winner: incoming,
+            stored_winner: false,
             fields,
             conflicting_counts: false,
         }
@@ -181,6 +187,7 @@ impl Observations {
         self.fields.observe(&other);
         if other.rank() > self.winner.rank() {
             self.winner = other;
+            self.stored_winner = true;
         }
     }
 
@@ -201,13 +208,30 @@ impl Observations {
     }
 
     pub(crate) fn needs_published_fields(&self) -> bool {
-        self.fields.unverified.is_some()
+        (self.stored_winner && self.winner.layout == 2 && self.winner.event.recorded_cost.is_some())
+            || self.fields.unverified.is_some()
             || (self.fields.cost.is_some() && !self.fields.verified_cost)
     }
 
     pub(crate) fn finish(self, published: Option<&UsageEvent>) -> (UsageEvent, bool) {
         let mut event = self.winner.event;
         let fields = self.fields;
+        // A stored V2 ranking amount can have come from V1. When another
+        // database is being scanned, only retain an already published match.
+        if self.winner.rank_only_cost
+            || (self.stored_winner
+                && self.winner.layout == 2
+                && !published.is_some_and(|old| {
+                    old.revision == event.revision
+                        && compatible(old, &event)
+                        && old.recorded_cost == event.recorded_cost
+                }))
+        {
+            event.recorded_cost = None;
+        }
+        if self.winner.provenance.reference {
+            event.model = None;
+        }
         // A legacy observation can retain an existing value and dispute a
         // different name. It cannot establish a new direct ID or log price.
         if let Some(old) =
@@ -240,28 +264,6 @@ impl Observations {
                 .model
                 .as_deref()
                 .is_some_and(|id| !agrees_with_reference(fields.reference.as_deref(), id));
-        if !model_conflict {
-            if let Some(name) = fields.model
-                && (event.model.is_none()
-                    || self.winner.provenance.reference
-                    || event.model.as_ref() == Some(&name) && fields.reference.is_some())
-            {
-                // A bare opaque ID and the only confirmed vendor can be
-                // reported by different copies, whichever won the rank.
-                event.model =
-                    crate::pricing::model_with_vendor(Some(&name), fields.reference.as_deref());
-            }
-            if event.recorded_cost.is_none()
-                && fields.verified_cost
-                && !fields.cost_conflict
-                && (fields.cost != Some(0)
-                    || self.winner.provenance.zero_route == ZeroRoute::Compatible
-                        && fields.free_id.is_some()
-                        && event.model == fields.free_id)
-            {
-                event.recorded_cost = fields.cost;
-            }
-        }
         if fields.zero_read && event.tokens.cache_read.is_none() {
             event.tokens.cache_read = Some(0);
         }

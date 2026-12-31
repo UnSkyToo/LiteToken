@@ -126,7 +126,7 @@ fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
         .split(',')
         .collect();
     assert_eq!(zero[16], "0.000000000000");
-    assert_eq!(zero[18], "0.000000000000");
+    assert_eq!(&zero[17..21], &["", "", "", ""]);
     assert_eq!(&zero[21..], &["0", "10", "3", "1"]);
     assert!(csv(&db, &dest, &query, expected, ExportKind::Daily).is_err());
     assert_eq!(fs::read_to_string(dest).unwrap(), result);
@@ -141,10 +141,7 @@ fn details_span_pages_and_preserve_text_and_precision_without_identifiers() {
         result.lines().next().unwrap().split(',').count()
     );
     assert_eq!(cols[7], "\"unlisted\"");
-    assert_eq!(
-        &cols[16..21],
-        &["0.000000000000", "", "0.000000000000", "", ""]
-    );
+    assert_eq!(&cols[16..21], &["0.000000000000", "", "", "", ""]);
     assert_eq!(&cols[21..], &["0", "10", "3", "1"]);
 }
 

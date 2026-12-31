@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 
 use super::{ReportReader, read};
 use crate::{
-    domain::{ExportKind, PriceBasis, Query, ReportVersion, Totals, UsagePrice},
+    domain::{ExportKind, PriceBasis, Query, ReportVersion, Totals, UsagePrice, ZeroReason},
     pricing::UNITS_PER_USD,
     reporting::merge_totals,
 };
@@ -271,6 +271,11 @@ impl Entry {
             let sum = self.extended.unwrap_or_default().checked_add(value);
             self.totals.incomplete |= sum.is_none();
             self.extended = Some(sum.unwrap_or(u64::MAX));
+        }
+        // An unavailable quote contributes zero to the total but has no
+        // price subtotal. A recorded free event retains an explicit zero.
+        if price.zero_reason() == Some(ZeroReason::EstimateFailed) {
+            return;
         }
         let subtotal = match price.basis {
             PriceBasis::Recorded => &mut self.recorded,

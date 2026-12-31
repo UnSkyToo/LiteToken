@@ -70,7 +70,7 @@ In this example, estimated costs rose **$4.67** compared with the previous 30 da
 - **Analysis → Breakdown** separates fresh input, cache reads, cache writes and output. The cache hit rate shows what share of eligible input tokens came from cache.
 - Expand a record in **Details** to see how LiteToken calculated the amount. To check the numbers in a spreadsheet, use **Settings → Data → Export CSV**.
 
-LiteToken uses valid costs from the logs first, then built-in USD rates. If an exact rate is missing, it can use a fallback model from the same provider. Unpriced records keep their tokens and count as $0 with a warning. Check your provider’s bill for actual charges.
+LiteToken uses each record’s logged cost or the published rates for its identified model. Unpriced records keep their tokens and count as $0 with a warning. Check your provider’s bill for actual charges.
 
 ## Data sources
 

@@ -47,17 +47,17 @@ fn opencode_dictionary_shrink_readmits_an_excluded_model_on_the_first_scan() {
             (0, 0, 0, Some(19000))
         );
         let view = Connection::open(&db).unwrap();
-        let (name, fallback): (String, i64) = view
+        let (name, fallback): (Option<String>, i64) = view
             .query_row(
                 "SELECT (SELECT model FROM usage_events WHERE event_key='message:1:s:m999'),
-             count(*) FROM usage_events WHERE model='gpt-5.6-luna'",
+             count(*) FROM usage_events WHERE model IS NULL",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         (stats.changes, totals.recorded_cost_records, name, fallback)
     };
-    assert_eq!(full(), (1900, 1900, "gpt-5.6-luna".into(), 411));
+    assert_eq!(full(), (1900, 0, None, 1900));
     assert_eq!(full().0, 0);
     let saved = dir.path().join("before-shrink.sqlite");
     backup::create(&db, &saved).unwrap();
@@ -65,9 +65,9 @@ fn opencode_dictionary_shrink_readmits_an_excluded_model_on_the_first_scan() {
         .execute_batch("DELETE FROM message WHERE id<>'m999'")
         .unwrap();
     let real = format!("gpt-00999{}", "z".repeat(120));
-    assert_eq!(full(), (1900, 1, real.clone(), 1899));
+    assert_eq!(full(), (0, 0, None, 1900));
     for _ in 0..2 {
-        assert_eq!(full(), (0, 1, real.clone(), 1899));
+        assert_eq!(full(), (0, 0, None, 1900));
     }
 
     // Reuse the saturated snapshot with staged prefetch. One historical
@@ -99,12 +99,12 @@ fn opencode_dictionary_shrink_readmits_an_excluded_model_on_the_first_scan() {
         );
         assert_eq!(
             (stats.changes, stats.conflicts),
-            (if pass == 0 { 1899 } else { 0 }, 0)
+            (if pass == 0 { 1 } else { 0 }, 0)
         );
         let totals = report(&store, SOURCE).totals;
         assert_eq!(
             (totals.total, totals.recorded_cost_records),
-            (Some(19000), 3)
+            (Some(19000), 1)
         );
         let proof =
             MessageProof::read(&store.cursor(&file_key(SOURCE, &a)).unwrap().unwrap()).unwrap();
@@ -117,17 +117,20 @@ fn opencode_dictionary_shrink_readmits_an_excluded_model_on_the_first_scan() {
     assert_eq!(collect(SOURCE, &b, &mut store).conflicts, 1);
     let view = Connection::open(&saved).unwrap();
     for (id, expected, amount) in [
-        (
-            "m0",
-            format!("gpt-00000{}", "z".repeat(120)),
-            "1000000000000",
-        ),
-        ("m1", "big-pickle".into(), "0"),
-        ("m999", real, "1000000000000"),
+        ("m0", None, None),
+        ("m1", Some("big-pickle"), Some("0")),
+        ("m999", None, None),
     ] {
-        let row:(String,String)=view.query_row("SELECT model,recorded_cost_units FROM usage_events WHERE event_key='message:1:s:'||?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(row, (expected, amount.to_owned()), "{id}");
+        let row:(Option<String>,Option<String>)=view.query_row("SELECT model,recorded_cost_units FROM usage_events WHERE event_key='message:1:s:'||?1",[id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(
+            (row.0.as_deref(), row.1.as_deref()),
+            (expected, amount),
+            "{id}"
+        );
     }
+    // The conflict index still retains the once-excluded secondary name.
+    let state = store.cursor(&file_key(SOURCE, &a)).unwrap().unwrap().state;
+    assert!(state.contains(&real));
 }
 
 #[test]
@@ -171,30 +174,25 @@ fn opencode_oversized_secondary_dictionary_keeps_references_in_both_orders() {
                 .unwrap();
                 assert_eq!((stats.conflicts, stats.skipped, stats.io_errors), (0, 0, 0));
             };
-            let verify = |amount: Option<u32>| {
+            let verify = |_amount: Option<u32>| {
                 let reader = Connection::open(&db).unwrap();
-                let (model,cost):(String,Option<String>)=reader.query_row(
+                let (model,cost):(Option<String>,Option<String>)=reader.query_row(
                 "SELECT model,recorded_cost_units FROM usage_events WHERE event_key='message:1:s:m'",
                 [],|row| Ok((row.get(0)?,row.get(1)?))).unwrap();
-                assert_eq!(
-                    (model.as_str(), cost),
-                    (
-                        "gpt-5.4",
-                        amount.map(|a| (u128::from(a) * 1_000_000_000_000).to_string())
-                    ),
-                    "{db:?}"
-                );
+                assert_eq!((model, cost), (None, None), "{db:?}");
                 let totals = report(&Store::open(&db).unwrap(), SOURCE).totals;
                 assert_eq!(
                     (totals.total, totals.recorded_cost_records),
-                    (Some(35000), u64::from(amount.is_some()))
+                    (Some(35000), 0)
                 );
                 reader
                     .prepare(
                         "SELECT model,count(*) FROM usage_events GROUP BY model ORDER BY model",
                     )
                     .unwrap()
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                    .query_map([], |r| {
+                        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+                    })
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap()
@@ -240,6 +238,7 @@ fn opencode_dense_checkpoint_keeps_all_references_and_secondary_models() {
         ..Default::default()
     };
     let mut row = Observation {
+        rank_only_cost: false,
         event: UsageEvent {
             key: "message:1:s:m".into(),
             source: SOURCE,
@@ -411,7 +410,7 @@ fn opencode_sixteen_thousand_references_match_in_both_orders_after_full_replay()
             let direct: i64 = Connection::open(&db)
                 .unwrap()
                 .query_row(
-                    "SELECT count(*) FROM usage_events WHERE model='gpt-5.4'",
+                    "SELECT count(*) FROM usage_events WHERE model IS NULL",
                     [],
                     |row| row.get(0),
                 )
@@ -423,7 +422,8 @@ fn opencode_sixteen_thousand_references_match_in_both_orders_after_full_replay()
             );
             let totals = report(&store, SOURCE).totals;
             assert_eq!(totals.total, Some(160000));
-            assert_eq!(totals.estimated_usd, Some(600_000_000_000));
+            assert_eq!(totals.unestimated_records, 16000);
+            assert_eq!(totals.estimated_usd, Some(0));
         }
     }
     // The last key was outside the old JSON budget. Restore without
@@ -434,10 +434,10 @@ fn opencode_sixteen_thousand_references_match_in_both_orders_after_full_replay()
     backup::create(&original, &copy).unwrap();
     backup::stage_restore(&restored, &copy).unwrap();
     backup::apply_pending(&restored).unwrap();
-    let scan_last = |path: &Path, model: &str, conflicts: u64| {
+    let scan_last = |path: &Path, model: Option<&str>, conflicts: u64| {
         let mut store = Store::open(&restored).unwrap();
         let stats = collect(SOURCE, path, &mut store);
-        let last: String = Connection::open(&restored)
+        let last: Option<String> = Connection::open(&restored)
             .unwrap()
             .query_row(
                 "SELECT model FROM usage_events WHERE event_key='message:1:s:m15999'",
@@ -447,7 +447,7 @@ fn opencode_sixteen_thousand_references_match_in_both_orders_after_full_replay()
             .unwrap();
         assert_eq!(
             (
-                last.as_str(),
+                last.as_deref(),
                 stats.conflicts,
                 stats.skipped,
                 stats.io_errors
@@ -462,24 +462,24 @@ fn opencode_sixteen_thousand_references_match_in_both_orders_after_full_replay()
         "UPDATE message SET data=json_set(data,'$.modelID','gpt-5.5') WHERE id='m15999'",
     )
     .unwrap();
-    scan_last(&a, "gpt-5.5", 0);
+    scan_last(&a, None, 0);
     v2.execute_batch("UPDATE session_message SET data=json_set(data,'$.modelID','gpt-5.6-luna') WHERE id='m15999'").unwrap();
-    scan_last(&b, "gpt-5.6-luna", 1);
+    scan_last(&b, Some("gpt-5.6-luna"), 1);
     v2.execute_batch(
         "UPDATE session_message SET data=json_remove(data,'$.modelID') WHERE id='m15999'",
     )
     .unwrap();
-    scan_last(&b, "gpt-5.5", 0);
+    scan_last(&b, None, 0);
     v2.execute_batch("DELETE FROM session_message WHERE id='m15999'")
         .unwrap();
-    scan_last(&b, "gpt-5.5", 0);
+    scan_last(&b, None, 0);
     v1.execute_batch(
         "UPDATE message SET data=json_set(data,'$.modelID','gpt-5.4') WHERE id='m15999'",
     )
     .unwrap();
-    scan_last(&a, "gpt-5.4", 0);
+    scan_last(&a, None, 0);
     v1.execute_batch("UPDATE message SET time_updated=5000,data=json_set(data,'$.modelID','gpt-5.5') WHERE id='m15999'").unwrap();
-    scan_last(&a, "gpt-5.5", 0);
+    scan_last(&a, Some("gpt-5.5"), 0);
     // Removing an observation from the backup must invalidate its mapping
     // instead of shifting the remaining provenance onto a different row.
     Connection::open(&copy)
@@ -533,7 +533,7 @@ fn check_interrupted_copy(dir: &Path, a: &Path, usage: &Path, count: usize) {
         let direct: i64 = Connection::open(&restored)
             .unwrap()
             .query_row(
-                "SELECT count(*) FROM usage_events WHERE model='gpt-5.4'",
+                "SELECT count(*) FROM usage_events WHERE model IS NULL",
                 [],
                 |row| row.get(0),
             )
@@ -548,15 +548,7 @@ fn check_interrupted_copy(dir: &Path, a: &Path, usage: &Path, count: usize) {
                 totals.total,
                 totals.estimated_usd
             ),
-            (
-                0,
-                0,
-                0,
-                count as i64,
-                count as u64,
-                Some(10 * count as u64),
-                Some(count as u128 * 1_000_000_000_000)
-            ),
+            (0, 0, 0, count as i64, 0, Some(10 * count as u64), Some(0)),
             "{path:?}"
         );
         if path == a {
@@ -752,19 +744,25 @@ fn opencode_cross_database_cost_survives_restart_and_restore() {
     for (index, order) in [[&a, &b], [&b, &a]].into_iter().enumerate() {
         let db = dir.path().join(format!("用量 {index}.db"));
         collect(SOURCE, order[0], &mut Store::open(&db).unwrap());
-        check(&db, order[1], model, Some(1), 10, 0);
+        check(&db, order[1], model, None, 10, 0);
+        assert_eq!(
+            report(&Store::open(&db).unwrap(), SOURCE)
+                .totals
+                .estimated_usd,
+            Some(37_500_000)
+        );
         let copy = dir.path().join(format!("backup{index}.db"));
         let restored = dir.path().join(format!("restore{index}.db"));
         backup::create(&db, &copy).unwrap();
         backup::stage_restore(&restored, &copy).unwrap();
         backup::apply_pending(&restored).unwrap();
-        check(&restored, &b, model, Some(1), 10, 0);
-        check(&restored, dir.path(), model, Some(1), 10, 0);
+        check(&restored, &b, model, None, 10, 0);
+        check(&restored, dir.path(), model, None, 10, 0);
     }
 }
 
 #[test]
-fn opencode_direct_model_beats_only_a_verified_fallback() {
+fn opencode_only_the_winning_direct_model_is_priced() {
     for (kind, layouts) in [("json", [0, 0]), ("sqlite", [1, 2]), ("dual", [1, 2])] {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join(format!("{kind}-a.{kind}"));
@@ -784,13 +782,13 @@ fn opencode_direct_model_beats_only_a_verified_fallback() {
         for (index, order) in [[&a, &b], [&b, &a]].into_iter().enumerate() {
             let db = dir.path().join(format!("{kind}-{index}.db"));
             collect(SOURCE, order[0], &mut Store::open(&db).unwrap());
-            check(&db, order[1], model, None, 1_000_001, 0);
-            check(&db, &b, model, None, 1_000_001, 0);
+            check(&db, order[1], None, None, 1_000_001, 0);
+            check(&db, &b, None, None, 1_000_001, 0);
             assert_eq!(
                 report(&Store::open(&db).unwrap(), SOURCE)
                     .totals
                     .estimated_usd,
-                Some(2_500_015_000_000)
+                Some(0)
             );
             // The same display name can be an explicit ID after a rewrite.
             fallback["modelID"] = json!("gpt-5.6-luna");
@@ -805,13 +803,13 @@ fn opencode_direct_model_beats_only_a_verified_fallback() {
             );
             fallback["modelID"] = Value::Null;
             put(&b, layouts[1], &fallback);
-            check(&db, &b, model, None, 1_000_001, 0);
+            check(&db, &b, None, None, 1_000_001, 0);
         }
     }
 }
 
 #[test]
-fn opencode_opaque_model_keeps_only_a_unique_compatible_provider() {
+fn opencode_opaque_model_does_not_borrow_a_provider() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a.json");
     let b = dir.path().join("b.json");
@@ -823,27 +821,20 @@ fn opencode_opaque_model_keeps_only_a_unique_compatible_provider() {
     put(&a, 0, &provider);
     provider["providerID"] = json!("anthropic");
     put(&c, 0, &provider);
-    for (name, qualified) in [
-        ("custom", "openai/custom"),
-        ("zz-custom", "openai/zz-custom"),
-    ] {
+    for name in ["custom", "zz-custom"] {
+        let expected = (name != "custom").then_some(name);
         row["modelID"] = json!(name);
         put(&b, 0, &row);
         for (i, paths) in [[&a, &b], [&b, &a]].into_iter().enumerate() {
             let db = dir.path().join(format!("{name}-{i}.sqlite"));
             collect(SOURCE, paths[0], &mut Store::open(&db).unwrap());
-            check(&db, paths[1], Some(qualified), None, 1_000_000, 0);
+            check(&db, paths[1], expected, None, 1_000_000, 0);
             let totals = report(&Store::open(&db).unwrap(), SOURCE).totals;
             assert_eq!(
                 (totals.estimated_usd, totals.unestimated_records),
-                (Some(200_000_000_000), 0)
+                (Some(0), 1)
             );
-            let original = if name == "custom" {
-                "gpt-5.6-luna"
-            } else {
-                name
-            };
-            check(&db, &c, Some(original), None, 1_000_000, 1);
+            check(&db, &c, expected, None, 1_000_000, 1);
         }
     }
 }
@@ -942,7 +933,7 @@ fn opencode_legacy_row_requires_its_own_replay_in_either_file_order() {
             scan(&restored, &b, true, None);
             donor["modelID"] = json!("gpt-5.6-luna");
             put(&a, 1, &donor);
-            scan(&restored, &a, false, Some("gpt-5.6-luna"));
+            scan(&restored, &a, false, None);
             donor["modelID"] = Value::Null;
             put(&a, 1, &donor);
             scan(&restored, root, true, None);
@@ -952,7 +943,7 @@ fn opencode_legacy_row_requires_its_own_replay_in_either_file_order() {
 
 #[test]
 fn opencode_legacy_offline_donor_cannot_create_new_reported_fields() {
-    for (case, id, provider, cost, online) in [
+    for (case, id, provider, cost, _online) in [
         ("reference", None, Some("openai"), None, None),
         (
             "literal",
@@ -1007,14 +998,14 @@ fn opencode_legacy_offline_donor_cannot_create_new_reported_fields() {
                 .estimated_usd,
             Some(0)
         );
-        check(&restored, &a, online, cost, 1_000_001, 0);
-        check(&restored, &b, online, cost, 1_000_001, 0);
+        check(&restored, &a, None, None, 1_000_001, 0);
+        check(&restored, &b, None, None, 1_000_001, 0);
     }
 }
 
 #[test]
 fn opencode_legacy_json_keeps_the_paid_winner_when_either_file_is_offline() {
-    for (case, first, initial) in [("donor-away", 1, None), ("winner-away", 0, Some("gpt-5.4"))] {
+    for (case, first) in [("donor-away", 1), ("winner-away", 0)] {
         let dir = tempfile::tempdir().unwrap();
         let files = [dir.path().join("a.json"), dir.path().join("b.json")];
         let db = dir.path().join(format!("{case}.sqlite"));
@@ -1028,8 +1019,8 @@ fn opencode_legacy_json_keeps_the_paid_winner_when_either_file_is_offline() {
              UPDATE usage_events SET model=NULL;",
             )
             .unwrap();
-        check(&db, &files[first], initial, Some(2), 10, 0);
-        check(&db, &files[1 - first], Some("gpt-5.4"), Some(2), 10, 0);
+        check(&db, &files[first], None, Some(2), 10, 0);
+        check(&db, &files[1 - first], None, Some(2), 10, 0);
     }
 }
 
@@ -1042,10 +1033,10 @@ fn opencode_missing_proof_keeps_published_model_and_cost_on_matching_usage() {
     let model = Some("gpt-5.4");
     put(&a, 1, &message(model, Some(1)));
     put(&b, 2, &message(None, None));
-    check(&db, dir.path(), model, Some(1), 10, 0);
+    check(&db, dir.path(), None, None, 10, 0);
     Connection::open(&db)
         .unwrap()
-        .execute_batch("DELETE FROM sync_cursors")
+        .execute_batch("UPDATE usage_events SET model='gpt-5.4', recorded_cost_units='1000000000000'; DELETE FROM sync_cursors")
         .unwrap();
     check(&db, &b, model, Some(1), 10, 0);
     let mut newer = message(None, None);
@@ -1066,7 +1057,7 @@ fn opencode_legacy_reference_name_needs_its_source_to_return() {
         put(&a, layout, &fallback);
         let model = Some("gpt-5.4");
         put(&b, if layout == 0 { 0 } else { 1 }, &message(model, None));
-        check(&db, &a, Some("gpt-5.6-luna"), None, 10, 0);
+        check(&db, &a, None, None, 10, 0);
         // Remove just the optional proof to reproduce a legacy checkpoint.
         let sql = if layout == 0 {
             "UPDATE sync_cursors SET state=json_remove(state,'$.origins')"
@@ -1075,8 +1066,8 @@ fn opencode_legacy_reference_name_needs_its_source_to_return() {
         };
         Connection::open(&db).unwrap().execute_batch(sql).unwrap();
         check(&db, &b, Some("gpt-5.6-luna"), None, 10, 1);
-        check(&db, &a, model, None, 10, 0);
-        check(&db, &b, model, None, 10, 0);
+        check(&db, &a, None, None, 10, 0);
+        check(&db, &b, None, None, 10, 0);
     }
 }
 
@@ -1088,7 +1079,7 @@ fn opencode_dual_layout_model_does_not_promote_the_winning_counts() {
     let db = dir.path().join("usage.db");
     put(&a, 1, &message(Some("gpt-5.4"), None));
     put(&a, 2, &message(None, None));
-    check(&db, &a, Some("gpt-5.4"), None, 10, 0);
+    check(&db, &a, None, None, 10, 0);
     let mut small = message(Some("custom"), None);
     small["tokens"]["input"] = json!(1);
     put(&b, 2, &small);
@@ -1175,16 +1166,22 @@ fn opencode_cross_database_zero_stays_on_its_reported_route() {
                     .path()
                     .join(format!("{provider}-{id}-{explicit}-{layout}-{i}.sqlite"));
                 collect(SOURCE, order[0], &mut Store::open(&db).unwrap());
-                let model = if layout == 2 { Some(id) } else { receiver };
-                let cost = (layout == 2 || conflict == 0).then_some(0);
+                let model = if layout == 2 {
+                    Some(id)
+                } else if explicit {
+                    receiver
+                } else {
+                    None
+                };
+                let cost = (layout == 2).then_some(0);
                 check(&db, order[1], model, cost, 1_000_001, conflict);
                 check(&db, dir.path(), model, cost, 1_000_001, conflict);
-                if model == Some("gpt-5.6-luna") {
+                if model.is_none() {
                     assert_eq!(
                         report(&Store::open(&db).unwrap(), SOURCE)
                             .totals
                             .estimated_usd,
-                        Some(200_001_200_000)
+                        Some(0)
                     );
                 }
             }
@@ -1202,7 +1199,7 @@ fn opencode_cross_database_zero_stays_on_its_reported_route() {
 }
 
 #[test]
-fn opencode_same_database_keeps_legacy_zero_without_inventing_a_foreign_model() {
+fn opencode_same_database_uses_only_the_selected_rows_cost() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("opencode.db");
     let db = dir.path().join("usage.sqlite");
@@ -1212,10 +1209,10 @@ fn opencode_same_database_keeps_legacy_zero_without_inventing_a_foreign_model() 
     other["providerID"] = json!("openai");
     put(&source, 1, &free);
     put(&source, 2, &other);
-    check(&db, &source, Some("gpt-5.6-luna"), Some(0), 10, 0);
+    check(&db, &source, None, None, 10, 0);
     other["cost"] = json!(2);
     put(&source, 2, &other);
-    check(&db, &source, Some("gpt-5.6-luna"), Some(2), 10, 0);
+    check(&db, &source, None, Some(2), 10, 0);
 }
 
 #[test]
@@ -1234,7 +1231,7 @@ fn opencode_zero_rechecks_legacy_route_proof_and_leaves_positive_costs_alone() {
         let winner = if layout == 0 {
             Some("big-pickle")
         } else {
-            Some("gpt-5.6-luna")
+            None
         };
         let cost = (layout == 0).then_some(0);
         collect(SOURCE, &a, &mut Store::open(&db).unwrap());
@@ -1252,7 +1249,14 @@ fn opencode_zero_rechecks_legacy_route_proof_and_leaves_positive_costs_alone() {
         donor["modelID"] = json!("abc");
         donor["cost"] = json!(1);
         put(&a, if layout == 0 { 0 } else { 1 }, &donor);
-        check(&db, &a, Some("openai/abc"), Some(1), 10, 0);
+        check(
+            &db,
+            &a,
+            (layout == 0).then_some("abc"),
+            (layout == 0).then_some(1),
+            10,
+            0,
+        );
     }
 }
 
@@ -1272,8 +1276,8 @@ fn opencode_replica_cost_requires_an_exact_free_route_for_zero() {
     {
         let mut donor = message(Some(id), Some(0));
         donor["providerID"] = json!(provider);
-        put(&a, 1, &donor);
-        put(&b, 2, &message(None, None));
+        put(&a, 2, &donor);
+        put(&b, 1, &message(None, None));
         check(
             &dir.path().join(format!("usage-{index}.sqlite")),
             dir.path(),
@@ -1319,21 +1323,21 @@ fn opencode_prefetch_keeps_secondary_fields_out_of_rank_across_batches() {
             .apply(path, &mut store, &mut stats, &mut watch)
             .unwrap()
     );
-    assert_eq!(stats.changes, BATCH_EVENTS + 1);
+    assert_eq!(stats.changes, BATCH_EVENTS);
     let saved = || {
         Connection::open(&db).unwrap().query_row(
         "SELECT model, recorded_cost_units FROM usage_events WHERE event_key='message:1:s:m'",[],
-        |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<String>>(1)?))
+        |row| Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Option<String>>(1)?))
     ).unwrap()
     };
-    assert_eq!(saved(), ("gpt-5.4".into(), None));
+    assert_eq!(saved(), (None, None));
     drop(store);
     let mut peer = message(Some("custom"), None);
     peer["tokens"]["input"] = json!(1);
     put(&b, 2, &peer);
     let mut store = Store::open(&db).unwrap();
     assert_eq!(collect(SOURCE, &b, &mut store).conflicts, 1);
-    assert_eq!(saved(), ("custom".into(), None));
+    assert_eq!(saved(), (Some("custom".into()), None));
     assert_eq!(
         report(&store, SOURCE).totals.total,
         Some(BATCH_EVENTS as u64 * 10 + 2)
@@ -1362,7 +1366,14 @@ fn opencode_original_dual_layout_cost_and_zero_still_rank_before_other_databases
         for (index, order) in [[&a, &b], [&b, &a]].into_iter().enumerate() {
             let db = dir.path().join(format!("{case}-{index}.db"));
             collect(SOURCE, order[0], &mut Store::open(&db).unwrap());
-            check(&db, order[1], model, Some(a_cost), 100, 1);
+            check(
+                &db,
+                order[1],
+                model,
+                (case == "cache").then_some(a_cost),
+                100,
+                1,
+            );
         }
     }
 }

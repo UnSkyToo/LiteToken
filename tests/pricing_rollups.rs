@@ -78,7 +78,7 @@ fn cost_summaries_match_events_and_survive_restart() -> rusqlite::Result<()> {
 
     let db = Connection::open(&path)?;
     let policy: String = db.query_row("SELECT policy FROM report_policy", [], |r| r.get(0))?;
-    assert_eq!(policy, format!("1:{PRICE_TABLE_DATE}:3"));
+    assert_eq!(policy, format!("1:{PRICE_TABLE_DATE}:4"));
     for table in ["report_hourly", "report_overview"] {
         let query = format!("SELECT sum(records),sum(CAST(cost_units AS INTEGER)) FROM {table}");
         let row: (i64, i64) = db.query_row(&query, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -91,6 +91,18 @@ fn cost_summaries_match_events_and_survive_restart() -> rusqlite::Result<()> {
     }
     let high: Vec<u8> = db.query_row("SELECT high FROM report_price_ranges", [], |r| r.get(0))?;
     assert_eq!(high, 5_460_000_000u128.to_be_bytes());
+    // A cache from the vendor fallback policy cannot price current reports.
+    db.execute(
+        "UPDATE report_policy SET policy=?1",
+        [format!("1:{PRICE_TABLE_DATE}:3")],
+    )?;
+    db.execute_batch(
+        "UPDATE report_hourly SET cost_units='999';
+         UPDATE report_overview SET cost_units='999';",
+    )?;
+    assert_eq!(store.report(&Query::default())?.totals, expected);
+    assert_eq!(store.refresh_rollups()?, 1);
+    assert_eq!(store.report(&Query::default())?.totals, expected);
     drop(db);
     drop(store);
     let mut reopened = Store::open(&path)?;

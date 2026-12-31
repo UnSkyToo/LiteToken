@@ -1,12 +1,12 @@
 use super::*;
 
-const HISTORICAL: (&str, u128) = ("gpt-5.4", 2_500_015_000_000);
-const REFERENCE: (&str, u128) = (LUNA, 200_001_200_000);
+const HISTORICAL: (Option<&str>, u128) = (Some("gpt-5.4"), 2_500_015_000_000);
+const REFERENCE: (Option<&str>, u128) = (None, 0);
 
-fn report(root: &Path, expected: (&str, u128), case: &str) {
+fn report(root: &Path, expected: (Option<&str>, u128), case: &str) {
     assert_eq!(
         result(root),
-        (Some(expected.0.to_owned()), 0, Some(expected.1)),
+        (expected.0.map(str::to_owned), 0, Some(expected.1)),
         "{case}"
     );
 }
@@ -92,10 +92,10 @@ fn legacy_price_cannot_discard_an_offline_or_unverifiable_third_report() {
             fs::rename(&c, &hidden).unwrap();
             fs::rename(&small, &hold).unwrap();
             let case = format!("ordinal={ordinal:?} third={third}");
-            let check = |expected: (&str, u128)| {
+            let check = |expected: (Option<&str>, u128)| {
                 let db = root.join("usage.db");
                 let (_, conflicts) = scan(&db, root);
-                let model: String = Connection::open(db)
+                let model: Option<String> = Connection::open(db)
                     .unwrap()
                     .query_row(
                         "SELECT model FROM usage_events WHERE event_key='response:4:root:r'",
@@ -103,7 +103,7 @@ fn legacy_price_cannot_discard_an_offline_or_unverifiable_third_report() {
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!((model.as_str(), conflicts), (expected.0, 0), "{case}");
+                assert_eq!((model.as_deref(), conflicts), (expected.0, 0), "{case}");
             };
             check(HISTORICAL);
             fs::rename(&hold, &small).unwrap();
@@ -214,5 +214,9 @@ fn verified_large_copy_can_supply_a_matching_snapshot_after_rejoining() {
     append(&full, &[price_hint("gpt-5.5")]);
     report(root, HISTORICAL, "unresolved history");
     fs::rename(hold, &small).unwrap();
-    report(root, ("gpt-5.5", 5_000_030_000_000), "matching snapshot");
+    report(
+        root,
+        (Some("gpt-5.5"), 5_000_030_000_000),
+        "matching snapshot",
+    );
 }

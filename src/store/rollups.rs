@@ -31,10 +31,9 @@ const UNESTIMATED: i64 = 8;
 // zero remains available for explicitly late links to unassigned events.
 pub(super) const PART_SHIFT: u32 = 4;
 
-// Keep the first release at policy 1. Rate changes invalidate summaries
-// independently through the price table date.
+// Revision 4 discards totals previously quoted at another model's rate.
 fn policy() -> String {
-    format!("1:{PRICE_TABLE_DATE}:3")
+    format!("1:{PRICE_TABLE_DATE}:4")
 }
 
 pub(super) fn current(db: &Connection) -> rusqlite::Result<bool> {

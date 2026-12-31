@@ -393,8 +393,9 @@ fn replays_refine_a_stable_event_and_the_cursor_survives_reopen() {
             cache_read: Some(2),
             cache_write: None,
             records: 2,
-            unestimated_records: 1,
-            estimated_usd: Some(3_120_000),
+            // Neither synthetic model has a published rate.
+            unestimated_records: 2,
+            estimated_usd: Some(0),
             incomplete: false,
             ..Totals::default()
         }

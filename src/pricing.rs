@@ -12,10 +12,10 @@ pub use crate::domain::{PriceBasis, Rates, UsagePrice};
 
 mod catalog;
 pub use catalog::model_rates;
+use catalog::published_rates;
 pub(crate) use catalog::{
     model_provider_default, model_with_vendor, opencode_console_rates, provider_default,
 };
-use catalog::{published_rates, vendor_rates};
 
 // Cache the rule, never a prior event's result. Missing or conflicting
 // counts on one event must not affect the next event for the same model.
@@ -43,14 +43,12 @@ impl PriceRule {
         }
         Self {
             basis: PriceBasis::Reference,
-            rates: model_rates(model).or_else(|| vendor_rates(model)),
+            rates: model_rates(model),
         }
     }
 
-    fn apply(self, model: &str, tokens: Tokens) -> UsagePrice {
-        let priced = self
-            .rates
-            .and_then(|rates| rates.quote(tokens, || vendor_rates(model)));
+    fn apply(self, tokens: Tokens) -> UsagePrice {
+        let priced = self.rates.and_then(|rates| rates.quote(tokens));
         UsagePrice {
             basis: self.basis,
             amount: priced.map_or(0, |(amount, _)| amount),
@@ -74,7 +72,7 @@ pub(crate) fn usage_price(
         };
     }
     let name = model.unwrap_or_default();
-    PriceRule::new(source, name, codex_review_luna).apply(name, tokens)
+    PriceRule::new(source, name, codex_review_luna).apply(tokens)
 }
 
 #[derive(Default)]
@@ -108,36 +106,28 @@ impl PagePricing {
             && self.source == source
             && self.model == name
         {
-            return rule.apply(name, tokens);
+            return rule.apply(tokens);
         }
         let rule = PriceRule::new(source, name, self.review_luna);
         source.clone_into(&mut self.source);
         name.clone_into(&mut self.model);
         self.rule = Some(rule);
-        rule.apply(name, tokens)
+        rule.apply(tokens)
     }
 }
 
 impl Rates {
-    // Only a missing rate can justify retrying with a different rate card.
-    // Invalid counts and arithmetic overflow end the calculation immediately.
-    fn quote(
-        self,
-        tokens: Tokens,
-        fallback: impl FnOnce() -> Option<Self>,
-    ) -> Option<(u128, Self)> {
-        for rates in std::iter::once(self).chain(std::iter::once_with(fallback).flatten()) {
-            let parts = rates.components(tokens)?;
-            if parts.iter().any(|&(count, rate)| count > 0 && rate == 0) {
-                continue;
-            }
-            let amount = parts
-                .into_iter()
-                .map(|(count, rate)| u128::from(count) * u128::from(rate))
-                .try_fold(0u128, u128::checked_add)?;
-            return Some((amount, rates));
+    // A used component without a price makes this quote unavailable.
+    fn quote(self, tokens: Tokens) -> Option<(u128, Self)> {
+        let parts = self.components(tokens)?;
+        if parts.iter().any(|&(count, rate)| count > 0 && rate == 0) {
+            return None;
         }
-        None
+        let amount = parts
+            .into_iter()
+            .map(|(count, rate)| u128::from(count) * u128::from(rate))
+            .try_fold(0u128, u128::checked_add)?;
+        Some((amount, self))
     }
 
     /// (Token count, rate) for input, output, cache read, standard write, and extended write.
@@ -213,7 +203,7 @@ mod tests {
 
     impl Rates {
         fn estimate(self, tokens: Tokens) -> Option<u128> {
-            self.quote(tokens, || None).map(|(amount, _)| amount)
+            self.quote(tokens).map(|(amount, _)| amount)
         }
     }
 
@@ -602,7 +592,7 @@ mod tests {
                 Some(EstimateFailed),
                 0,
             ),
-            ("OpenAI/new", one, None, false, None, 200_000),
+            ("OpenAI/new", one, None, false, Some(EstimateFailed), 0),
             (model, one, Some(1), false, None, 1),
         ] {
             let price = usage_price("codex", Some(id), tokens, logged, luna);
@@ -619,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_costs_use_vendor_defaults_then_zero_and_never_cache_a_row_failure() {
+    fn effective_costs_require_a_matching_rate_and_never_cache_a_row_failure() {
         let tokens = Tokens {
             input: Some(1_000_000),
             output: Some(0),
@@ -628,10 +618,10 @@ mod tests {
         };
         let mut page = PagePricing::new(false);
         for (id, amount) in [
-            ("OpenAI/unlisted", 200_000_000_000),
-            ("gpt-future", 200_000_000_000),
-            ("claude-new", 100_000_000_000),
-            ("google/gemini-next", 300_000_000_000),
+            ("OpenAI/unlisted", 0),
+            ("gpt-future", 0),
+            ("claude-new", 0),
+            ("google/gemini-next", 0),
             ("proxy/gpt-future", 0),
             ("custom-model", 0),
             ("gpt-5.4", 2_500_000_000_000),
@@ -655,15 +645,18 @@ mod tests {
             }
             assert_eq!(page.price("codex", Some(id), tokens, Some(907)).amount, 907);
         }
-        // The exact GPT-5.4 reference lacks a cache write price. Use the
-        // entire Luna rate card for that row, then return to the exact rate.
+        // GPT-5.4 lacks a cache write price. A later row can still be priced.
         let writes = Tokens {
             cache_write: Some(1_000_000),
             ..tokens
         };
         let price = page.price("codex", Some("gpt-5.4"), writes, None);
-        assert_eq!(price.amount, 250_000_000_000);
-        assert_eq!(price.rates, model_rates("gpt-5.6-luna"));
+        assert_eq!(price.amount, 0);
+        assert_eq!(price.rates, None);
+        assert_eq!(
+            price.zero_reason(),
+            Some(crate::domain::ZeroReason::EstimateFailed)
+        );
         assert_eq!(
             page.price("codex", Some("gpt-5.4"), tokens, None).amount,
             2_500_000_000_000

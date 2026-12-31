@@ -54,17 +54,12 @@ fn vendor_namespace(id: &str) -> Option<&str> {
     Some(vendor)
 }
 
-pub(super) fn vendor_rates(model: &str) -> Option<Rates> {
-    published_rates(model_provider_default(model)?)
-}
-
 pub(crate) fn model_provider_default(model: &str) -> Option<&'static str> {
     let lower = model.trim().to_ascii_lowercase();
     provider_default(vendor_namespace(&lower)?)
 }
 
-// The event table stores a model ID, not a provider column. Keep the vendor
-// on an opaque, unlisted ID only when losing it would lose the fallback rate.
+// Preserve the namespace for grouping an opaque ID. It cannot authorize a rate.
 pub(crate) fn model_with_vendor(model: Option<&str>, fallback: Option<&str>) -> Option<String> {
     let Some(id) = model else {
         return fallback.map(str::to_owned);
@@ -74,7 +69,6 @@ pub(crate) fn model_with_vendor(model: Option<&str>, fallback: Option<&str>) -> 
         && !id.contains('/')
         && vendor_namespace(id).is_none()
         && model_rates(id).is_none()
-        && vendor_rates(id).is_none()
     {
         return Some(format!("{vendor}/{id}"));
     }

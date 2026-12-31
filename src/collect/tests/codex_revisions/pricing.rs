@@ -155,11 +155,7 @@ fn bare_model_cannot_erase_disagreeing_vendors() {
             append(&log, &[snap]);
             result(dir.path());
         }
-        assert_eq!(
-            result(dir.path()),
-            (Some("anthropic/alpha".into()), 1, Some(100_000_500_000)),
-            "{order:?}"
-        );
+        assert_eq!(result(dir.path()), (None, 1, Some(0)), "{order:?}");
     }
 }
 
@@ -192,10 +188,7 @@ fn competing_reports_end_only_when_the_owner_replays_without_the_response() {
                 let (a, b) = competing_files(root, ordinal, reverse);
                 let offline = root.join("offline");
                 fs::rename(&a, &offline).unwrap();
-                assert_eq!(
-                    result(root),
-                    (Some("gpt-5.4".into()), 1, Some(2_500_015_000_000))
-                );
+                assert_eq!(result(root), (None, 1, Some(0)));
                 fs::rename(&offline, &a).unwrap();
                 let mut rows = vec![start(None)];
                 if other {
@@ -241,14 +234,7 @@ fn use_legacy_prefixes(root: &Path) {
 fn verified_primary_replay_can_withdraw_its_reported_model() {
     for ordinal in [None, Some(7)] {
         for (original, provider, hint, expected, units, amount) in [
-            (
-                "gpt-5.4",
-                Some("openai"),
-                None,
-                Some(LUNA),
-                200_001_200_000,
-                "0.200001200000",
-            ),
+            ("gpt-5.4", Some("openai"), None, None, 0, "0.000000000000"),
             (
                 "gpt-5.4",
                 Some("openai"),
@@ -408,11 +394,7 @@ fn competing_reports_preserve_offline_legacy_model_until_its_owner_returns() {
                 fs::rename(&offline, &a).unwrap();
                 assert_eq!(result(root), expected, "online {case}");
                 replace(&a, &[start(None)]);
-                let fallback = if provider.is_some() {
-                    (Some(LUNA.to_owned()), 0, Some(200_001_200_000))
-                } else {
-                    (None, 0, Some(0))
-                };
+                let fallback = (None, 0, Some(0));
                 assert_eq!(result(root), fallback, "withdraw {case}");
                 append(if c.exists() { &c } else { &b }, &weak);
                 assert_eq!(result(root), fallback, "repeat {case}");
@@ -455,10 +437,7 @@ fn competing_reports_verified_provider_explains_legacy_price_in_either_order() {
                 (Some("gpt-5.5".to_owned()), 0, Some(5_000_030_000_000))
             );
             replace(&hinted, &rows[..2]);
-            assert_eq!(
-                result(root),
-                (Some(LUNA.to_owned()), 0, Some(200_001_200_000))
-            );
+            assert_eq!(result(root), (None, 0, Some(0)));
             append(&hinted, &[price_hint("gpt-5.4")]);
             assert_eq!(result(root), matched);
         }
@@ -476,7 +455,7 @@ fn competing_reports_survive_upgrade_from_unpriced_shared_prefixes() {
             for pass in 0..2 {
                 assert_eq!(
                     result(root),
-                    (Some("gpt-5.4".into()), 1, Some(2_500_015_000_000)),
+                    (None, 1, Some(0)),
                     "{ordinal:?} reverse={reverse} pass={pass}"
                 );
             }
@@ -524,15 +503,15 @@ fn reprice_only_the_source_that_was_rewritten() {
             let other = dir.path().join("副本.jsonl");
             let offline = dir.path().join("offline");
             for (step, (hint, expected, conflicts)) in [
-                (Some("gpt-5.4"), "gpt-5.4", 0),
-                (Some("gpt-5.4"), "gpt-5.4", 0),
+                (Some("gpt-5.4"), Some("gpt-5.4"), 0),
+                (Some("gpt-5.4"), Some("gpt-5.4"), 0),
                 (
                     Some("gpt-5.5"),
-                    if peer { "gpt-5.4" } else { "gpt-5.5" },
+                    if peer { None } else { Some("gpt-5.5") },
                     u64::from(peer),
                 ),
-                (None, if peer { "gpt-5.4" } else { LUNA }, 0),
-                (None, LUNA, 0),
+                (None, peer.then_some("gpt-5.4"), 0),
+                (None, None, 0),
             ]
             .into_iter()
             .enumerate()
@@ -562,7 +541,7 @@ fn reprice_only_the_source_that_was_rewritten() {
                 let current = result(dir.path());
                 assert_eq!(
                     (current.0.as_deref(), current.1),
-                    (Some(expected), conflicts),
+                    (expected, conflicts),
                     "{ordinal:?} {peer} {step}"
                 );
                 assert_eq!(current, result(dir.path()));
@@ -574,16 +553,16 @@ fn reprice_only_the_source_that_was_rewritten() {
 #[test]
 fn only_compatible_model_evidence_can_price_the_final_counts() {
     for (case, expected) in [
-        ("subsecond", LUNA),
-        ("reasoning", LUNA),
-        ("small", LUNA),
-        ("no-cache", "gpt-5.4"),
-        ("context", "gpt-5.4"),
-        ("earlier", "gpt-5.4"),
-        ("earlier-small", LUNA),
-        ("earlier-context", "gpt-5.5"),
-        ("unknown", "gpt-5.4"),
-        ("direct-luna", LUNA),
+        ("subsecond", None),
+        ("reasoning", None),
+        ("small", None),
+        ("no-cache", Some("gpt-5.4")),
+        ("context", Some("gpt-5.4")),
+        ("earlier", Some("gpt-5.4")),
+        ("earlier-small", None),
+        ("earlier-context", Some("gpt-5.5")),
+        ("unknown", Some("gpt-5.4")),
+        ("direct-luna", Some(LUNA)),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("main.jsonl");
@@ -638,7 +617,7 @@ fn only_compatible_model_evidence_can_price_the_final_counts() {
             append(&log, &[snap]);
         }
         let (model, conflicts, _) = result(dir.path());
-        assert_eq!((model.as_deref(), conflicts), (Some(expected), 0), "{case}");
+        assert_eq!((model.as_deref(), conflicts), (expected, 0), "{case}");
     }
 }
 
@@ -667,10 +646,7 @@ fn legacy_prefix_and_backup_restore_keep_later_hints_retractable() {
     backup::stage_restore(&db, &file).unwrap();
     backup::apply_pending(&db).unwrap();
     replace(&log, &rows[..2]);
-    assert_eq!(
-        result(dir.path()),
-        (Some(LUNA.into()), 0, Some(200_001_200_000))
-    );
+    assert_eq!(result(dir.path()), (None, 0, Some(0)));
 }
 
 #[test]
@@ -718,7 +694,7 @@ fn another_numbered_response_and_batch_boundary_preserve_the_projected_price() {
 }
 
 #[test]
-fn equal_direct_reports_keep_the_ordinal_tiebreak_and_retract_conflicts() {
+fn conflicting_direct_reports_are_unpriced_until_resolved() {
     for reverse in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("direct.jsonl");
@@ -732,10 +708,7 @@ fn equal_direct_reports_keep_the_ordinal_tiebreak_and_retract_conflicts() {
         append(&log, &[start(None), reports[0].clone()]);
         result(dir.path());
         append(&log, &reports[1..]);
-        assert_eq!(
-            result(dir.path()),
-            (Some("gpt-5.4".into()), 1, Some(2_500_015_000_000))
-        );
+        assert_eq!(result(dir.path()), (None, 1, Some(0)));
         replace(&log, &[start(None), main_row(Some(7), Some("gpt-5.5"))]);
         assert_eq!(
             result(dir.path()),
@@ -792,7 +765,7 @@ fn inferred_model_does_not_change_the_right_to_revise_a_unique_slot() {
 }
 
 #[test]
-fn optional_cache_fields_cannot_demote_the_reported_model() {
+fn pricing_requires_matching_cache_fields_on_the_report_itself() {
     for (a, b) in [
         (None, Some(7)),
         (Some(7), None),
@@ -836,16 +809,42 @@ fn optional_cache_fields_cannot_demote_the_reported_model() {
                     }
                     assert_eq!(
                         result(dir.path()),
-                        (
-                            Some("gpt-5.4".into()),
-                            0,
-                            Some(2_500_015_000_000 - read * 2_250_000)
-                        ),
+                        (None, 0, Some(0)),
                         "{a:?} {b:?} reverse={reverse} read={read} step={step}"
                     );
                 }
             }
         }
+    }
+}
+
+#[test]
+fn pricing_never_borrows_a_model_from_another_response() {
+    for context in [None, Some("gpt-5.5")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut head = start(Some("openai"));
+        head["payload"]["model"] = json!(context);
+        let mut other = price_hint("gpt-5.4");
+        other["payload"]["response_id"] = json!("different");
+        append(
+            &dir.path().join("usage.jsonl"),
+            &[head, other, main_row(None, None)],
+        );
+        let db = dir.path().join("usage.db");
+        let (totals, conflicts) = scan(&db, dir.path());
+        let model: Option<String> = Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT model FROM usage_events WHERE event_key='response:4:root:r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (model.as_deref(), totals.records, totals.total, conflicts),
+            (context, 2, Some(2_000_002), 0)
+        );
+        assert_eq!(totals.unestimated_records, u64::from(context.is_none()));
     }
 }
 
@@ -882,12 +881,7 @@ fn replica_decodes_follow_sources_and_batches() {
                     totals.estimated_usd,
                     conflicts
                 ),
-                (
-                    count as u64,
-                    Some(count as u64 * 11),
-                    Some(count as u128 * 3_200_000),
-                    0
-                )
+                (count as u64, Some(count as u64 * 11), Some(0), 0)
             );
             assert_eq!(scan(&db, dir.path()), (totals, 0));
             assert_eq!(crate::store::ResponseIndex::take_decodes(), 0);
@@ -932,10 +926,7 @@ fn replica_decodes_bound_oversized_offline_evidence() {
     append(&source, &rows);
     let expected = scan(&db, root);
     assert_eq!(expected.1, 1);
-    assert_eq!(
-        expected.0.estimated_usd,
-        Some(10 * 3_200_000 + 40_000_000 + 80_000_000)
-    );
+    assert_eq!(expected.0.estimated_usd, Some(80_000_000));
     let key = file_key(Source::Codex, &source);
     let cursor = Store::open(&db).unwrap().cursor(&key).unwrap().unwrap();
     assert!(

@@ -37,8 +37,8 @@ pub enum ZeroReason {
 }
 
 impl UsagePrice {
-    // Only a successful quote retains its actual (possibly vendor fallback)
-    // rates. Recorded amounts and the free review policy need no rate card.
+    // Only a successful quote retains its rates. Recorded amounts and the
+    // free review policy need no rate card.
     pub fn zero_reason(&self) -> Option<ZeroReason> {
         match (self.basis, self.rates) {
             (PriceBasis::Recorded, _) => (self.amount == 0).then_some(ZeroReason::Logged),
