@@ -15,6 +15,7 @@ use crate::ingestion::{
 
 pub(crate) mod inference;
 pub(crate) mod lineage;
+pub(crate) mod oversized;
 
 const RESPONSE_SNAPSHOT_WINDOW_MS: i64 = 2000;
 const SNAPSHOT_SOURCE_LIMIT: usize = 8;

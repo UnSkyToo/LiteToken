@@ -1,6 +1,7 @@
 //! Bounded plain and compressed input. Only complete lines may advance a batch.
 use super::{BATCH_BYTES, BATCH_EVENTS, GUARD_BYTES, MAX_LINE, ScanError, ZSTD_WINDOW_LOG};
 use crate::adapters::Parser;
+use crate::adapters::codex::oversized::Projection;
 use crate::ingestion::{IngestRecord, cursor::Fingerprint, hash_bytes};
 use std::{
     fs::File,
@@ -73,9 +74,17 @@ pub(super) fn scan_lines<R: BufRead>(
     let mut line = Vec::with_capacity(4096);
     let mut events = Vec::with_capacity(BATCH_EVENTS);
     let mut skipped = 0;
-    while let Some((len, oversized)) = read_line(reader, &mut line, size - offset)? {
+    let mut projection = parser.is_codex().then(Projection::default);
+    while let Some((len, oversized)) =
+        read_line_with_projection(reader, &mut line, size - offset, projection.as_mut())?
+    {
         if oversized {
-            skipped += 1;
+            if !projection
+                .as_mut()
+                .is_some_and(|p| std::mem::take(p).irrelevant())
+            {
+                skipped += 1;
+            }
         } else {
             match parser.parse_ingest_line(offset, &line) {
                 Ok(Some(event)) => events.push(event),
@@ -104,6 +113,15 @@ pub(super) fn read_line(
     line: &mut Vec<u8>,
     remaining: u64,
 ) -> io::Result<Option<(u64, bool)>> {
+    read_line_with_projection(reader, line, remaining, None)
+}
+
+fn read_line_with_projection(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    remaining: u64,
+    mut projection: Option<&mut Projection>,
+) -> io::Result<Option<(u64, bool)>> {
     line.clear();
     let mut bytes = 0;
     while bytes < remaining {
@@ -117,6 +135,13 @@ pub(super) fn read_line(
         bytes += length as u64;
         if bytes <= MAX_LINE as u64 {
             line.extend_from_slice(&buffer[..length]);
+        } else if let Some(p) = projection.as_deref_mut() {
+            // Start only on overflow. Include the entire crossing chunk
+            // without adding it to the normal parser's bounded buffer.
+            if bytes - length as u64 <= MAX_LINE as u64 {
+                p.push(line, MAX_LINE);
+            }
+            p.push(&buffer[..length], MAX_LINE);
         }
         reader.consume(length);
         if newline.is_some() {

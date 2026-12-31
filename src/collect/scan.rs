@@ -123,7 +123,7 @@ pub(super) fn plain(
             )
         {
             let mut parser = Parser::new(source, "", parser_state(source, &cursor));
-            parser.record_skips(u64::from(bad));
+            parser.set_prefix_skipped(bad);
             cursor.state = match &verified {
                 Some(proof) => proof.save(&parser),
                 None => super::versioned_checkpoint(source, &parser, cursor.offset).state,
@@ -541,7 +541,7 @@ pub(super) fn archive(
             && let Some(mut receipt) = saved
         {
             let mut parser = Parser::new(Source::Codex, "", parser_state(Source::Codex, &cursor));
-            parser.record_skips(u64::from(bad));
+            parser.set_prefix_skipped(bad);
             receipt.change = before.as_deref().map(change::verified);
             checks.renew(store, file_key, cursor, receipt.save(&parser))?;
         }

@@ -8,6 +8,7 @@ mod claude_pending;
 mod claude_replay;
 mod codex_archives;
 mod codex_inference;
+mod codex_long_lines;
 mod codex_revisions;
 mod session_names;
 

@@ -41,6 +41,8 @@ impl std::error::Error for ParseError {}
 struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     prefix_skipped: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_skips_checked: bool,
     claude: Option<ClaudeFragment>,
     codex: CodexState,
     used_file_namespace: bool,
@@ -167,8 +169,17 @@ impl Parser {
         .expect("serialize verified parser state")
     }
 
+    pub(crate) fn is_codex(&self) -> bool {
+        self.source == Source::Codex
+    }
+
+    pub(crate) fn set_prefix_skipped(&mut self, bad: bool) {
+        self.state.prefix_skipped = Some(bad);
+        self.state.codex_skips_checked = bad && self.is_codex();
+    }
+
     pub(crate) fn record_skips(&mut self, skipped: u64) {
-        *self.state.prefix_skipped.get_or_insert(false) |= skipped != 0;
+        self.set_prefix_skipped(self.state.prefix_skipped == Some(true) || skipped != 0);
     }
 
     #[cfg(test)]
@@ -182,6 +193,8 @@ impl Parser {
         #[derive(Deserialize)]
         struct Saved {
             prefix_skipped: Option<bool>,
+            #[serde(default)]
+            codex_skips_checked: bool,
             codex: CodexState,
             claude: Option<ClaudeFragment>,
             #[serde(rename = "used_file_namespace")]
@@ -214,7 +227,12 @@ impl Parser {
             Source::Claude => state.codex.valid_checkpoint(),
             _ => false,
         };
-        valid.then_some(state.prefix_skipped).ok_or(())
+        // Old positive Codex flags include every oversized line. Recheck
+        // only those prefixes once, retaining clean and non-Codex proofs.
+        let skips = state
+            .prefix_skipped
+            .filter(|&bad| !bad || source != Source::Codex || state.codex_skips_checked);
+        valid.then_some(skips).ok_or(())
     }
 
     pub fn parse_line(
