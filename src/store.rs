@@ -16,6 +16,7 @@ mod comparison;
 mod details;
 pub mod export;
 mod native;
+mod queries;
 mod read;
 mod rollouts;
 mod rollups;
@@ -23,6 +24,7 @@ mod schema;
 mod workspaces;
 mod write;
 
+pub(crate) use queries::ReportView;
 use read::report_in_timezone;
 pub(crate) use rollouts::{RolloutIdentity, SavedRollout};
 

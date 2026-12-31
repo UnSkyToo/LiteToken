@@ -1,13 +1,25 @@
-use std::env;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::{fs, path::Path, time::UNIX_EPOCH};
 
 use crate::adapters::Parser;
 use crate::domain::{Cursor, Source, SourcePaths};
-use crate::ingestion::{IngestRecord, hash_bytes};
+use crate::ingestion::hash_bytes;
 use crate::store::Store;
+
+mod files;
+mod stream;
+use files::{
+    RolloutKind, file_key, is_reparse_point, metadata, rollout_kind, rollout_name, roots,
+    visit_directory,
+};
+use stream::{
+    archive_decoder, archive_digest, archive_info, archive_stamp, complete_line_end, guard,
+    read_line, scan_lines, time_stamp,
+};
 
 mod change;
 mod claude;
@@ -306,147 +318,6 @@ fn scan_sources(
     Ok(result)
 }
 
-fn roots(source: Source, path: &str) -> Vec<PathBuf> {
-    let configured = path.trim();
-    let home = if configured.is_empty() {
-        let (variable, fallback) = match source {
-            Source::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-            Source::Codex => ("CODEX_HOME", ".codex"),
-            _ => return Vec::new(),
-        };
-        env::var_os(variable)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("USERPROFILE").map(|value| PathBuf::from(value).join(fallback)))
-    } else {
-        Some(PathBuf::from(configured))
-    };
-    let Some(home) = home else {
-        return Vec::new();
-    };
-    let defaults: &[&str] = match source {
-        Source::Claude => &["projects"],
-        Source::Codex => &["sessions", "archived_sessions"],
-        _ => return Vec::new(),
-    };
-    let candidate_roots: Vec<_> = defaults.iter().map(|name| home.join(name)).collect();
-    if configured.is_empty() || candidate_roots.iter().any(|path| path.is_dir()) {
-        candidate_roots
-    } else {
-        vec![home]
-    }
-}
-
-fn metadata(path: &Path, stats: &mut SourceStats) -> Option<fs::Metadata> {
-    match fs::metadata(path) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => {
-            stats.io_errors += 1;
-            None
-        }
-    }
-}
-
-fn visit_directory(
-    path: &Path,
-    stats: &mut SourceStats,
-    discover: &mut impl FnMut(PathBuf, &mut SourceStats) -> rusqlite::Result<()>,
-) -> rusqlite::Result<()> {
-    let Ok(entries) = fs::read_dir(path) else {
-        stats.io_errors += 1;
-        return Ok(());
-    };
-    let mut folders = vec![entries];
-    while let Some(entries) = folders.last_mut() {
-        let Some(entry) = entries.next() else {
-            folders.pop();
-            continue;
-        };
-        let Ok(entry) = entry else {
-            stats.io_errors += 1;
-            continue;
-        };
-        match entry.file_type() {
-            Ok(kind) if kind.is_file() => {
-                discover(entry.path(), stats)?;
-            }
-            Ok(kind) if kind.is_dir() && folders.len() < 64 => {
-                match entry.metadata() {
-                    Ok(metadata) if is_reparse_point(&metadata) => continue,
-                    Ok(_) => {}
-                    Err(_) => {
-                        stats.io_errors += 1;
-                        continue;
-                    }
-                }
-                match fs::read_dir(entry.path()) {
-                    Ok(children) => folders.push(children),
-                    Err(_) => stats.io_errors += 1,
-                }
-            }
-            Ok(kind) if kind.is_dir() => stats.io_errors += 1,
-            Ok(_) => {}
-            Err(_) => stats.io_errors += 1,
-        }
-    }
-    Ok(())
-}
-
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT includes junctions, which can form directory cycles.
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RolloutKind {
-    Plain,
-    Compressed,
-}
-
-fn rollout_kind(source: Source, path: &Path) -> Option<RolloutKind> {
-    let extension = path.extension()?;
-    let (kind, plain_name) = if extension.eq_ignore_ascii_case("jsonl") {
-        (RolloutKind::Plain, path.file_name()?)
-    } else if source == Source::Codex && extension.eq_ignore_ascii_case("zst") {
-        let name = path.file_stem()?;
-        if !Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
-        {
-            return None;
-        }
-        (RolloutKind::Compressed, name)
-    } else {
-        return None;
-    };
-    (source != Source::Codex
-        || !(plain_name.eq_ignore_ascii_case("history.jsonl")
-            || plain_name.eq_ignore_ascii_case("session_index.jsonl")))
-    .then_some(kind)
-}
-
-fn rollout_name(path: &Path, kind: RolloutKind) -> std::ffi::OsString {
-    let name = match kind {
-        RolloutKind::Plain => path.file_name(),
-        RolloutKind::Compressed => path.file_stem(),
-    };
-    let name = name.unwrap_or_default();
-    if cfg!(windows) {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_owned()
-    }
-}
-
 fn visit_file(
     source: Source,
     file: &RolloutPath,
@@ -492,93 +363,6 @@ impl From<rusqlite::Error> for ScanError {
     }
 }
 
-fn complete_line_end(
-    reader: &mut (impl Read + Seek),
-    committed: u64,
-    size: u64,
-) -> io::Result<u64> {
-    let mut buffer = [0; 4096];
-    let mut end = size;
-    while end > committed {
-        let length = (end - committed).min(buffer.len() as u64) as usize;
-        let start = end - length as u64;
-        reader.seek(SeekFrom::Start(start))?;
-        reader.read_exact(&mut buffer[..length])?;
-        if let Some(newline) = memchr::memrchr(b'\n', &buffer[..length]) {
-            return Ok(start + newline as u64 + 1);
-        }
-        end = start;
-    }
-    Ok(committed)
-}
-
-fn archive_digest(
-    file: &File,
-    size: u64,
-    requested: Option<u64>,
-) -> Result<Option<Fingerprint>, ScanError> {
-    let decoder = archive_decoder(file, size)?;
-    let fingerprint = Fingerprint::default().read(decoder.take(requested.unwrap_or(u64::MAX)))?;
-    Ok(requested
-        .is_none_or(|length| length == fingerprint.length())
-        .then_some(fingerprint))
-}
-
-fn archive_decoder(mut file: &File, size: u64) -> Result<impl Read + '_, ScanError> {
-    if size == 0 {
-        return Err(ScanError::File);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut decoder = zstd::stream::read::Decoder::new(file.take(size))?;
-    decoder.window_log_max(ZSTD_WINDOW_LOG)?;
-    Ok(decoder)
-}
-
-fn archive_stamp(file: &File) -> io::Result<String> {
-    archive_info(file).map(|(_, stamp)| stamp)
-}
-
-fn archive_info(mut file: &File) -> io::Result<(u64, String)> {
-    let metadata = file.metadata()?;
-    let size = metadata.len();
-    let physical = guard(&mut file, size, metadata.created().ok())?;
-    let modified = time_stamp(metadata.modified().ok());
-    Ok((size, format!("{size:x}:{modified:x}:{physical}")))
-}
-
-fn scan_lines<R: BufRead>(
-    reader: &mut R,
-    size: u64,
-    mut parser: Parser,
-    mut offset: u64,
-    mut batch: impl FnMut(&mut R, u64, &Parser, &[IngestRecord], u64) -> Result<(), ScanError>,
-) -> Result<(u64, Parser), ScanError> {
-    let mut batch_start = offset;
-    let mut line = Vec::with_capacity(4096);
-    let mut events = Vec::with_capacity(BATCH_EVENTS);
-    let mut skipped = 0;
-    while let Some((len, oversized)) = read_line(reader, &mut line, size - offset)? {
-        if oversized {
-            skipped += 1;
-        } else {
-            match parser.parse_ingest_line(offset, &line) {
-                Ok(Some(event)) => events.push(event),
-                Ok(None) => {}
-                Err(_) => skipped += 1,
-            }
-        }
-        offset += len;
-        if events.len() >= BATCH_EVENTS || offset - batch_start >= BATCH_BYTES {
-            batch(reader, offset, &parser, &events, skipped)?;
-            batch_start = offset;
-            events.clear();
-            skipped = 0;
-        }
-    }
-    batch(reader, offset, &parser, &events, skipped)?;
-    Ok((offset, parser))
-}
-
 fn versioned_checkpoint(source: Source, parser: &Parser, offset: u64) -> Cursor {
     Cursor {
         offset,
@@ -589,74 +373,6 @@ fn versioned_checkpoint(source: Source, parser: &Parser, offset: u64) -> Cursor 
 
 fn parser_state(source: Source, cursor: &Cursor) -> Option<&str> {
     cursor.state.strip_prefix(rollout_cursor_prefix(source))
-}
-
-fn file_key(source: Source, path: &Path) -> String {
-    let canonical = if matches!(source, Source::Claude | Source::Codex) {
-        fs::canonicalize(path).ok()
-    } else {
-        None
-    };
-    path_key(source, canonical.as_deref().unwrap_or(path))
-}
-
-fn path_key(source: Source, path: &Path) -> String {
-    format!(
-        "{}:{:016x}",
-        source.id(),
-        hash_bytes(path.as_os_str().as_encoded_bytes())
-    )
-}
-
-// Only newline-terminated records may advance a checkpoint. Long rows are consumed
-// without unbounded allocation and become diagnostics only after their newline arrives.
-fn read_line(
-    reader: &mut impl BufRead,
-    line: &mut Vec<u8>,
-    remaining: u64,
-) -> io::Result<Option<(u64, bool)>> {
-    line.clear();
-    let mut bytes = 0;
-    while bytes < remaining {
-        let buffer = reader.fill_buf()?;
-        let usable = (remaining - bytes).min(buffer.len() as u64) as usize;
-        if usable == 0 {
-            break;
-        }
-        let newline = memchr::memchr(b'\n', &buffer[..usable]);
-        let length = newline.map_or(usable, |index| index + 1);
-        bytes += length as u64;
-        if bytes <= MAX_LINE as u64 {
-            line.extend_from_slice(&buffer[..length]);
-        }
-        reader.consume(length);
-        if newline.is_some() {
-            return Ok(Some((bytes, bytes > MAX_LINE as u64)));
-        }
-    }
-    Ok(None)
-}
-
-fn guard(
-    reader: &mut (impl Read + Seek),
-    offset: u64,
-    created: Option<SystemTime>,
-) -> io::Result<String> {
-    let mut buffer = [0; GUARD_BYTES as usize];
-    let length = offset.min(GUARD_BYTES) as usize;
-    reader.seek(SeekFrom::Start(0))?;
-    reader.read_exact(&mut buffer[..length])?;
-    let head = hash_bytes(&buffer[..length]);
-    reader.seek(SeekFrom::Start(offset - length as u64))?;
-    reader.read_exact(&mut buffer[..length])?;
-    let tail = hash_bytes(&buffer[..length]);
-    let created = time_stamp(created);
-    Ok(format!("{created:x}:{head:016x}:{tail:016x}"))
-}
-
-fn time_stamp(time: Option<SystemTime>) -> u128 {
-    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |elapsed| elapsed.as_nanos())
 }
 
 #[cfg(test)]

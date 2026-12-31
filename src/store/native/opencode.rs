@@ -1,8 +1,9 @@
 //! A file timestamp says when to look, never which message to publish.
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::domain::{Source, Tokens, UsageEvent};
-use crate::ingestion::{IngestEvent, counter_values};
+use crate::adapters::opencode::{Observations, compatible};
+use crate::domain::{Source, UsageEvent};
+use crate::ingestion::IngestEvent;
 use crate::store::{
     Store, UsageBatch, encode_count, rollouts::read_rollout_event, write::EventWriter,
 };
@@ -25,31 +26,6 @@ fn read(row: &Row<'_>) -> rusqlite::Result<UsageEvent> {
         .transpose()?;
     event.revision = row.get(10)?;
     Ok(event)
-}
-
-fn compatible(a: &UsageEvent, b: &UsageEvent) -> bool {
-    let counts = |t: Tokens| Tokens {
-        cache_read: Some(t.cache_read.unwrap_or(0)),
-        ..t
-    };
-    a.timestamp == b.timestamp && counts(a.tokens) == counts(b.tokens)
-}
-
-// Prefer a whole observation. Use stable content, never directory traversal,
-// file mtimes or a sum of components from disagreeing messages, to break ties.
-fn rank(event: &UsageEvent, layout: u8) -> impl Ord + '_ {
-    let t = event.tokens;
-    (
-        layout,
-        t.total.is_some(),
-        event.recorded_cost.is_some(),
-        event.model.is_some(),
-        t.total,
-        counter_values(t),
-        event.recorded_cost,
-        &event.model,
-        event.timestamp,
-    )
 }
 
 impl UsageBatch<'_> {
@@ -106,26 +82,14 @@ impl UsageBatch<'_> {
                 continue;
             }
             let mut rows = peers.query(params![e.key, e.revision])?;
-            let mut winner = (e.clone(), *layout);
-            let mut conflict = false;
-            let mut model = None;
-            let mut cost = None;
+            let mut candidates = Observations::new(e, *layout);
             while let Some(row) = rows.next()? {
                 let other = read(row)?;
                 let layout = row.get(11)?;
-                conflict |= !compatible(&other, e);
-                if let Some(name) = &other.model {
-                    conflict |= model.get_or_insert_with(|| name.clone()) != name;
-                }
-                if let Some(amount) = other.recorded_cost {
-                    conflict |= *cost.get_or_insert(amount) != amount;
-                }
-                if rank(&other, layout) > rank(&winner.0, winner.1) {
-                    winner = (other, layout);
-                }
+                candidates.observe(other, layout);
             }
             drop(rows);
-            let mut winner = winner.0;
+            let (mut winner, conflict) = candidates.finish();
             if conflict {
                 self.0
                     .prepare_cached("INSERT OR IGNORE INTO opencode_conflicts VALUES (?1)")?

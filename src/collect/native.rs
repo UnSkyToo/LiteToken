@@ -9,8 +9,9 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use chrono::DateTime;
-use serde::{Deserialize, Serialize};
+mod batch;
+use crate::adapters::fields::{cache_read, date_time, disjoint_tokens, usable_model};
+use batch::{Batch, Edit};
 
 #[cfg(not(test))]
 use super::change::stamp as change_stamp;
@@ -20,12 +21,14 @@ use super::{
     rollouts::{Fingerprint, file_id},
     time_stamp, visit_directory,
 };
-use crate::domain::{Cursor, Source, Tokens, UsageEvent};
+#[cfg(test)]
+use crate::domain::Tokens;
+use crate::domain::{Cursor, Source};
 use crate::ingestion::GeminiFormat;
 use crate::ingestion::cursor::{
     ANTIGRAVITY_STATE, JSONL_V1, LogState, MAX_BLOCKS, MessageProof, SnapshotState,
 };
-use crate::store::{Store, UsageBatch};
+use crate::store::Store;
 #[cfg(test)]
 use tests::incremental::change_stamp;
 
@@ -579,170 +582,6 @@ fn revision_for_file(file: &File) -> io::Result<i64> {
     Ok(i64::try_from(nanos / 1_000).unwrap_or(i64::MAX))
 }
 
-#[derive(Serialize, Deserialize)]
-enum Edit {
-    Revise(UsageEvent, i64, Option<String>),
-    KeepModel(String),
-    Backfill(String, String),
-    Session(usize, String),
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Chunk {
-    events: Vec<UsageEvent>,
-    edits: Vec<Edit>,
-}
-impl Chunk {
-    fn publish(
-        self,
-        tx: &UsageBatch<'_>,
-        key: &str,
-        gemini: bool,
-        models: &mut bool,
-    ) -> rusqlite::Result<usize> {
-        if gemini {
-            tx.stage_gemini(&self.events)?;
-            return Ok(0);
-        }
-        let mut changes = 0;
-        for edit in self.edits {
-            match edit {
-                Edit::Revise(event, revision, prior) => {
-                    if !*models {
-                        tx.begin_step_models()?;
-                        *models = true;
-                    }
-                    tx.stage_step_model(key, &event, revision, prior.as_deref())?;
-                }
-                Edit::KeepModel(event) => {
-                    if *models {
-                        tx.keep_step_model(&event)?;
-                    }
-                }
-                Edit::Backfill(event, session) => tx.backfill_step_session(&event, &session)?,
-                Edit::Session(index, id) => tx.record_step_session(
-                    self.events
-                        .get(index)
-                        .ok_or(rusqlite::Error::InvalidQuery)?,
-                    &id,
-                )?,
-            }
-        }
-        if !self.events.is_empty() {
-            // All model corrections concern the verified prefix. Publish
-            // them before the first new response in the appended suffix.
-            if std::mem::take(models) {
-                changes += tx.publish_step_models()?;
-            }
-            changes += tx.write_from(&self.events, Some(key))?;
-        }
-        Ok(changes)
-    }
-}
-
-struct Batch<'a> {
-    store: &'a mut Store,
-    stats: &'a mut SourceStats,
-    progress: &'a mut dyn FnMut(&SourceStats),
-    key: String,
-    chunk: Chunk,
-    staged: super::staging::Spool,
-    buffered_bytes: usize,
-    binding: Option<(String, String)>,
-    json_message: Option<crate::ingestion::IngestEvent>,
-    observe_gemini: Option<(String, String)>,
-    gemini: gemini::Scope,
-    gemini_append: bool,
-}
-
-impl<'a> Batch<'a> {
-    fn new(
-        store: &'a mut Store,
-        stats: &'a mut SourceStats,
-        progress: &'a mut dyn FnMut(&SourceStats),
-        key: String,
-    ) -> Self {
-        Self {
-            store,
-            stats,
-            progress,
-            key,
-            chunk: Chunk::default(),
-            staged: Default::default(),
-            buffered_bytes: 0,
-            binding: None,
-            json_message: None,
-            observe_gemini: None,
-            gemini: Default::default(),
-            gemini_append: false,
-        }
-    }
-    fn push(&mut self, event: UsageEvent) -> Result<(), ScanError> {
-        self.buffered_bytes += event.key.len() + event.model.as_ref().map_or(0, String::len);
-        self.chunk.events.push(event);
-        self.flush_if_full()
-    }
-    fn edit(&mut self, edit: Edit) -> Result<(), ScanError> {
-        self.buffered_bytes += match &edit {
-            Edit::Revise(e, _, prior) => {
-                e.key.len()
-                    + e.model.as_ref().map_or(0, String::len)
-                    + prior.as_ref().map_or(0, String::len)
-            }
-            Edit::KeepModel(key) => key.len(),
-            Edit::Backfill(k, s) => k.len() + s.len(),
-            _ => unreachable!(),
-        };
-        self.chunk.edits.push(edit);
-        self.flush_if_full()
-    }
-    fn flush_if_full(&mut self) -> Result<(), ScanError> {
-        if self.chunk.events.len() >= BATCH_EVENTS
-            || self.chunk.edits.len() >= BATCH_EVENTS
-            || self.buffered_bytes >= BATCH_BYTES as usize
-        {
-            self.staged.push(&self.chunk)?;
-            self.chunk = Chunk::default();
-            self.buffered_bytes = 0;
-            (self.progress)(self.stats);
-        }
-        Ok(())
-    }
-    fn skip(&mut self) {
-        self.stats.skipped += 1;
-    }
-    fn finish(mut self, path: &Path, cursor: Cursor) -> Result<(), ScanError> {
-        let tx = self.store.begin_batch()?;
-        if let Some((alias, file)) = &self.binding {
-            tx.bind_gemini_location(alias, file)?;
-        }
-        let mut changes = 0;
-        let mut models = false;
-        let mut publish = |chunk: Chunk| {
-            changes += chunk.publish(&tx, &self.key, self.observe_gemini.is_some(), &mut models)?;
-            Ok(())
-        };
-        self.staged.replay(&mut publish)?;
-        publish(self.chunk)?;
-        if models {
-            changes += tx.publish_step_models()?;
-        }
-        if let Some((file, alias)) = &self.observe_gemini {
-            self.gemini
-                .resolve(path, &tx, file, alias, self.gemini_append)?;
-            changes +=
-                tx.publish_gemini(file, alias, &self.gemini.attribution(), self.gemini_append)?;
-        }
-        if let Some(record) = self.json_message {
-            changes += tx.write_opencode(&self.key, &[(record, 0)])?;
-        }
-        tx.commit(&self.key, &cursor)?;
-        self.stats.changes += changes;
-        (self.progress)(self.stats);
-        Ok(())
-    }
-}
-
 fn lines(
     reader: &mut impl BufRead,
     length: u64,
@@ -764,49 +603,4 @@ fn lines(
         offset += bytes;
     }
     Ok(offset)
-}
-
-fn date_time(ts: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(ts)
-        .ok()
-        .map(|ts| ts.timestamp())
-}
-
-fn usable_model(model: &str) -> Option<&str> {
-    let model = model.trim();
-    (!model.is_empty() && !model.eq_ignore_ascii_case("unknown")).then_some(model)
-}
-
-// Absence is distinct from a measured zero. Keep rejecting malformed
-// present fields (including null) as the former u64 decoder did.
-fn cache_read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
-    u64::deserialize(d).map(Some)
-}
-
-fn disjoint_tokens(
-    fresh: Option<u64>,
-    output: Option<u64>,
-    read: Option<u64>,
-    write: u64,
-) -> Option<Tokens> {
-    let input = match fresh {
-        Some(fresh) => Some(
-            fresh
-                .checked_add(read.unwrap_or_default())?
-                .checked_add(write)?,
-        ),
-        None => None,
-    };
-    let total = match (input, output) {
-        (Some(input), Some(output)) => Some(input.checked_add(output)?),
-        _ => None,
-    };
-    Some(Tokens {
-        input,
-        output,
-        total,
-        cache_read: read,
-        cache_write: Some(write),
-        ..Tokens::default()
-    })
 }

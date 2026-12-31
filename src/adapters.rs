@@ -1,15 +1,19 @@
 pub(crate) mod claude;
 pub(crate) mod codex;
+pub(crate) mod fields;
+pub(crate) mod opencode;
+use fields::{count, decode, event_time, json_error, raw_counts, sum_known, text};
 
 use claude::ClaudeFragment;
 use codex::CodexState;
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::domain::{Source, Tokens, UsageEvent};
+#[cfg(test)]
+use crate::domain::Tokens;
+use crate::domain::{Source, UsageEvent};
 use crate::ingestion::{Evidence, IngestRecord, has_usage, scoped_key};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,73 +296,6 @@ pub(crate) fn directory_path(object: &str) -> Option<String> {
         return None;
     }
     Some(path)
-}
-
-fn text(field: &Option<String>) -> Option<&str> {
-    field
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn json_error(error: serde_json::Error) -> ParseError {
-    if error.is_data() {
-        ParseError::Record
-    } else {
-        ParseError::Json
-    }
-}
-
-fn decode<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<Option<T>, ParseError> {
-    raw.map(|raw| {
-        if !raw.get().starts_with('{') {
-            return Err(ParseError::Record);
-        }
-        serde_json::from_str(raw.get()).map_err(json_error)
-    })
-    .transpose()
-}
-
-fn count(value: Option<i64>) -> Result<Option<u64>, ParseError> {
-    value
-        .map(|value| u64::try_from(value).map_err(|_| ParseError::Tokens))
-        .transpose()
-}
-
-fn raw_counts(raw: &RawValue) -> Result<(Tokens, UsageCounters), ParseError> {
-    if !raw.get().starts_with('{') {
-        return Err(ParseError::Record);
-    }
-    let counts: UsageCounters = serde_json::from_str(raw.get()).map_err(|_| ParseError::Tokens)?;
-    let usage = Tokens {
-        input: count(counts.input_tokens)?,
-        output: count(counts.output_tokens)?,
-        total: count(counts.total_tokens)?,
-        cache_read: count(counts.cache_read_input_tokens)?,
-        cache_write: count(counts.cache_creation_input_tokens)?,
-        cache_write_extended: None,
-    };
-    Ok((usage, counts))
-}
-
-fn sum_known(values: &[Option<u64>]) -> Result<Option<u64>, ParseError> {
-    let mut sum = 0_u64;
-    for value in values {
-        let Some(value) = value else { return Ok(None) };
-        sum = sum
-            .checked_add(*value)
-            .filter(|sum| *sum <= i64::MAX as u64)
-            .ok_or(ParseError::Tokens)?;
-    }
-    Ok(Some(sum))
-}
-
-fn event_time(row: &Option<String>, payload: &Option<String>) -> Result<DateTime<Utc>, ParseError> {
-    text(row)
-        .or_else(|| text(payload))
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|time| time.to_utc())
-        .ok_or(ParseError::Timestamp)
 }
 
 #[cfg(test)]

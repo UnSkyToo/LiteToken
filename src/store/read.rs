@@ -1,16 +1,21 @@
 //! Read-only SQL and snapshot boundaries for overview, tray and details.
 use std::{collections::BTreeSet, path::Path};
 
-use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike};
+#[cfg(not(windows))]
+use chrono::Local;
+use chrono::{NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use rusqlite::{Connection, OpenFlags, Row, ToSql};
 
-use super::{ReportReader, comparison::Windows, decode_count, details, rollups, schema};
+use super::{comparison::Windows, decode_count, rollups, schema};
 use crate::domain::{
     Query, Report, ReportVersion, Source, SourceCoverage, SourceCoverages, Tokens, Totals,
-    UsageOptions, UsagePage, UsagePosition, UsagePrice,
+    UsageOptions, UsagePrice,
 };
 use crate::pricing::usage_price;
 use crate::reporting::{Projection, ReportBuilder, event_totals, merge_totals};
+
+mod time;
+pub(super) use time::{detail_time, in_range, local_date, local_date_and_offset, timestamp_bounds};
 
 pub(super) enum ReportMode {
     Standard,
@@ -36,218 +41,6 @@ pub(super) fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-}
-
-impl ReportReader {
-    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
-        let connection = open_read_only(path)?;
-        schema::require_current(&connection)?;
-        schema::require_layout(&connection)?;
-        Ok(Self::from_connection(connection))
-    }
-
-    pub(super) fn from_connection(connection: Connection) -> Self {
-        Self {
-            connection,
-            analysis_spill: Default::default(),
-            analysis_cache: Default::default(),
-        }
-    }
-
-    pub(crate) fn matches_version(&self, expected: ReportVersion) -> bool {
-        snapshot_version(&self.connection, expected.review_luna) == Ok(expected)
-    }
-
-    pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
-        self.connection.get_interrupt_handle()
-    }
-
-    pub(crate) fn tray_report_interruptible(
-        &self,
-        query: &Query,
-        codex_review_luna: bool,
-        compact: bool,
-        should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
-        report_snapshot(
-            &self.connection,
-            query,
-            &Local,
-            codex_review_luna,
-            ReportMode::Tray,
-            if compact {
-                Projection::Tray
-            } else {
-                Projection::Full
-            },
-            should_yield,
-        )
-    }
-
-    pub(crate) fn report_interruptible(
-        &self,
-        query: &Query,
-        codex_review_luna: bool,
-        should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
-        report_snapshot(
-            &self.connection,
-            query,
-            &Local,
-            codex_review_luna,
-            ReportMode::Standard,
-            Projection::Full,
-            should_yield,
-        )
-    }
-
-    pub(crate) fn comparison_report_interruptible(
-        &self,
-        query: &Query,
-        codex_review_luna: bool,
-        compact: bool,
-        should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
-        report_snapshot(
-            &self.connection,
-            query,
-            &Local,
-            codex_review_luna,
-            ReportMode::Compare(Local::now().naive_local()),
-            if compact {
-                Projection::Overview
-            } else {
-                Projection::Full
-            },
-            should_yield,
-        )
-    }
-
-    pub(crate) fn coverage_interruptible(
-        &self,
-        dates: &Query,
-        should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<SourceCoverages>> {
-        coverage_in_timezone(&self.connection, dates, &Local, should_yield)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn report(
-        &self,
-        query: &Query,
-        codex_review_luna: bool,
-    ) -> rusqlite::Result<Report> {
-        report_in_timezone(&self.connection, query, &Local, codex_review_luna)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn coverage(&self, dates: &Query) -> rusqlite::Result<SourceCoverages> {
-        self.coverage_interruptible(dates, || false)
-            .map(|c| c.expect("uninterrupted coverage"))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn usage_page(
-        &self,
-        query: &Query,
-        options: UsageOptions,
-        position: &UsagePosition,
-        codex_review_luna: bool,
-    ) -> rusqlite::Result<UsagePage> {
-        details::page(
-            &self.connection,
-            query,
-            &Local,
-            options,
-            position,
-            codex_review_luna,
-        )
-    }
-
-    pub(crate) fn usage_page_interruptible(
-        &self,
-        query: &Query,
-        options: UsageOptions,
-        position: &UsagePosition,
-        codex_review_luna: bool,
-        should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<UsagePage>> {
-        details::page_interruptible(
-            &self.connection,
-            query,
-            &Local,
-            options,
-            position,
-            codex_review_luna,
-            should_yield,
-        )
-    }
-
-    // The chart may represent a local hour (including both DST folds), a
-    // calendar day, or several whole buckets. Reuse the same usage scan as
-    // the detail summary; never group a page of individual records.
-    pub(crate) fn ranking(
-        &self,
-        query: &Query,
-        hour: Option<u32>,
-        review_luna: bool,
-        compact: bool,
-        mut should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<(ReportVersion, Report)>> {
-        let snapshot = self.connection.unchecked_transaction()?;
-        let version = snapshot_version(&snapshot, review_luna)?;
-        let mut builder = ReportBuilder::new(if compact {
-            Projection::Ranking
-        } else {
-            Projection::Full
-        });
-        let usage = rollups::Read::Usage {
-            review_luna,
-            by_hour: hour.is_some(),
-        };
-        if !usage.visit(
-            &snapshot,
-            query,
-            &Local,
-            &[],
-            &mut should_yield,
-            |date, timestamp, app, model, part, review| {
-                if hour.is_none() || detail_time(&Local, timestamp, query, hour).is_some() {
-                    builder.add(date, app, model, part, review);
-                }
-            },
-        )? || should_yield()
-        {
-            return Ok(None);
-        }
-        snapshot.commit()?;
-        Ok(Some((version, builder.finish(query.group))))
-    }
-
-    pub(crate) fn detail_summary(
-        &self,
-        query: &Query,
-        options: UsageOptions,
-        review_luna: bool,
-        should_yield: impl FnMut() -> bool,
-    ) -> rusqlite::Result<Option<(ReportVersion, Totals)>> {
-        detail_summary_in_timezone(
-            &self.connection,
-            query,
-            options,
-            &Local,
-            review_luna,
-            should_yield,
-        )
-    }
-
-    pub(crate) fn release_cache(&self) {
-        self.analysis_cache.take();
-        self.analysis_spill.take();
-        let _ = super::analysis::spill::clear(&self.connection);
-        self.connection.flush_prepared_statement_cache();
-        let _ = self.connection.release_memory();
-    }
 }
 
 // Unlike pagination, this read does not sort, load labels or collect rows.
@@ -682,54 +475,4 @@ fn available_names(
         model_names.into_iter().collect(),
         source_names.into_iter().collect(),
     ))
-}
-
-pub(super) fn in_range(query: &Query, date: NaiveDate) -> bool {
-    query.start.is_none_or(|start| date >= start) && query.end.is_none_or(|end| date <= end)
-}
-
-pub(super) fn timestamp_bounds(query: &Query) -> (i64, i64) {
-    const DAY_SECONDS: i64 = 86_400;
-    let midnight = |date: NaiveDate| date.and_time(NaiveTime::MIN).and_utc().timestamp();
-    // UTC offsets fit inside one day. Keep an envelope for the index, then check the local date.
-    let earliest = query
-        .start
-        .map_or(i64::MIN, |date| midnight(date) - DAY_SECONDS);
-    let latest = query
-        .end
-        .map_or(i64::MAX, |date| midnight(date) + 2 * DAY_SECONDS - 1);
-    (earliest, latest)
-}
-
-// A local hour can be split across UTC hours, repeated, or skipped altogether.
-// Use the same local civil time for the on-screen page and every exported row.
-pub(super) fn detail_time(
-    timezone: &impl TimeZone,
-    timestamp: i64,
-    query: &Query,
-    hour: Option<u32>,
-) -> Option<(NaiveDate, chrono::FixedOffset)> {
-    let (local, offset) = local_clock(timezone, timestamp)?;
-    (in_range(query, local.date()) && hour.is_none_or(|h| h == local.hour()))
-        .then_some((local.date(), offset))
-}
-
-pub(super) fn local_date(timezone: &impl TimeZone, timestamp: i64) -> Option<NaiveDate> {
-    local_date_and_offset(timezone, timestamp).map(|(day, _)| day)
-}
-
-pub(super) fn local_date_and_offset(
-    timezone: &impl TimeZone,
-    timestamp: i64,
-) -> Option<(NaiveDate, chrono::FixedOffset)> {
-    local_clock(timezone, timestamp).map(|(local, offset)| (local.date(), offset))
-}
-
-fn local_clock(
-    timezone: &impl TimeZone,
-    timestamp: i64,
-) -> Option<(NaiveDateTime, chrono::FixedOffset)> {
-    let instant = timezone.timestamp_opt(timestamp, 0).single()?;
-    let offset = instant.offset().fix();
-    Some((instant.naive_utc().checked_add_offset(offset)?, offset))
 }

@@ -256,11 +256,7 @@ pub(super) fn transcript(
             &row.session_id
         };
         if !session_id.is_empty() {
-            batch.buffered_bytes += session_id.len();
-            batch.chunk.edits.push(Edit::Session(
-                batch.chunk.events.len(),
-                session_id.to_owned(),
-            ));
+            batch.step_session(session_id);
         }
         batch.push(event)
     })
