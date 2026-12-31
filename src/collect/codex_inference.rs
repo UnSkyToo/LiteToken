@@ -17,33 +17,39 @@ pub(super) fn sync(
     store: &mut Store,
     registry: Option<Registry>,
     files: &[RolloutPath],
+    epoch: i64,
     progress: &mut impl FnMut(),
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<bool> {
     let mut cached = store.codex_inference_files()?;
     if registry.is_none() && cached.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut complete = registry.is_some();
     for entry in files {
         let Some(registry) = &registry else {
             break;
         };
         let owner = registry.owner(&entry.path);
-        let Some(cursor) = store.read_cursor(&entry.key)? else {
+        let Some(cursor) = entry.link_cursor(store)? else {
+            complete = false;
             continue;
         };
         match refresh(
             store,
             entry,
             owner,
-            &cursor,
+            cursor,
             cached.get(&entry.key).map(String::as_str),
+            epoch,
             &mut *progress,
         ) {
             Ok(()) => {
                 cached.remove(&entry.key);
             }
             Err(ScanError::Database(e)) => return Err(e),
-            Err(ScanError::File | ScanError::Changed) => {
+            Err(ScanError::Changed) => return Ok(false),
+            Err(ScanError::File) => {
+                complete = false;
                 // A rotated, unreadable or invalid prefix cannot continue
                 // supplying hints from a previous copy at the same path.
             }
@@ -51,14 +57,16 @@ pub(super) fn sync(
         progress();
     }
     if !cached.is_empty() {
-        let batch = store.begin_batch()?;
+        let Some(batch) = store.codex_evidence_batch(epoch)? else {
+            return Ok(false);
+        };
         let mut changed = false;
         for key in cached.keys() {
             changed |= batch.clear_inference_file(key)?;
         }
         batch.commit_inference(None, changed)?;
     }
-    Ok(())
+    Ok(complete)
 }
 
 pub(super) fn stamp(file: &File) -> std::io::Result<String> {
@@ -79,6 +87,7 @@ fn refresh(
     owner: Option<&Owner>,
     cursor: &Cursor,
     previous: Option<&str>,
+    epoch: i64,
     progress: impl FnMut(),
 ) -> Result<(), ScanError> {
     let signature = |before: &str| {
@@ -130,7 +139,11 @@ fn refresh(
     if stamp(&file)? != before {
         return Err(ScanError::File);
     }
-    let batch = store.begin_batch()?;
+    // Conflicting turn contexts survive retirement of a single file.
+    // Reject stale positions before the first staged context is applied.
+    let Some(batch) = store.codex_evidence_batch(epoch)? else {
+        return Err(ScanError::Changed);
+    };
     let mut added = false;
     staged.replay(|proof: Proof| {
         added |= batch.codex_proof(proof)?;

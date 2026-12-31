@@ -281,6 +281,8 @@ impl UsageBatch<'_> {
         self.finish()?;
         if let Some(version) = version {
             observed.committed(key, version, cursor.offset, &cursor.state, &cursor.guard);
+        } else {
+            observed.invalidate();
         }
         Ok(true)
     }

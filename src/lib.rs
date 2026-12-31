@@ -9,4 +9,5 @@ pub mod i18n;
 mod ingestion;
 pub mod pricing;
 pub mod reporting;
+mod sqlite_proof;
 pub mod store;

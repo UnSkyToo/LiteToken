@@ -31,6 +31,10 @@ pub(crate) struct ResponseIndex {
     pub(super) pending_prices: Option<HashSet<String>>,
     pub(super) attached_ordinals: Option<HashMap<String, std::collections::BTreeSet<String>>>,
     loaded: bool,
+    // A bounded negative filter across scans, including offline cursors.
+    // A hit (including a collision) always falls back to the original SQL
+    // lookup and complete, ordered evidence. Never reuse a price or count.
+    possible: Option<(i64, HashSet<u64>)>,
     files: HashMap<String, Vec<String>>,
     sources: HashMap<String, Vec<String>>,
     cached: Vec<(String, usize, ResponseProof)>,
@@ -45,6 +49,29 @@ thread_local! {
 }
 
 impl ResponseIndex {
+    pub(crate) fn resume(version: i64, keys: Option<HashSet<u64>>) -> Self {
+        Self {
+            possible: keys.map(|set| (version, set)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn filter(self) -> Option<HashSet<u64>> {
+        const LIMIT: usize = 65_536;
+        let mut keys = if self.loaded {
+            HashSet::new()
+        } else {
+            self.possible?.1
+        };
+        for key in self.sources.keys() {
+            if keys.len() >= LIMIT {
+                return None;
+            }
+            keys.insert(crate::ingestion::hash_bytes(key.as_bytes()));
+        }
+        Some(keys)
+    }
+
     #[cfg(test)]
     pub(crate) fn take_decodes() -> usize {
         DECODES.take()
@@ -148,7 +175,7 @@ impl ResponseIndex {
         {
             pending.remove(file);
         }
-        if self.loaded {
+        if self.loaded || self.possible.is_some() {
             self.replace(file, proof);
         }
     }
@@ -196,6 +223,17 @@ impl ResponseIndex {
         mut matches: impl FnMut(&ResponseProof) -> bool,
     ) -> rusqlite::Result<bool> {
         if !self.loaded {
+            if let Some((version, keys)) = &self.possible
+                && !keys.contains(&crate::ingestion::hash_bytes(id.as_bytes()))
+                && !self.sources.contains_key(id)
+                && *version == super::super::cursor::version(&batch.0)?
+            {
+                return Ok(false);
+            }
+            // The committed rows already include new peers from this scan.
+            self.possible = None;
+            self.sources.clear();
+            self.files.clear();
             let mut statement = batch.0.prepare_cached(
                 "SELECT byte_offset,state,guard,cursor_key FROM sync_cursors
                  WHERE cursor_key GLOB 'codex:*' AND

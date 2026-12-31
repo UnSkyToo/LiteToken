@@ -85,7 +85,7 @@ pub(super) fn plain(
 ) -> Result<(), ScanError> {
     let path = &entry.path;
     let file_key = entry.key.as_str();
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let size = metadata.len();
     let created = metadata.created().ok();
@@ -96,6 +96,18 @@ pub(super) fn plain(
         stamp: change::stamp(&file),
     };
     let stamp = &snapshot.stamp;
+    if source == Source::Codex
+        && !stats.verify_contents
+        && checks
+            .checkpoints
+            .reuse(store, entry, stamp.as_deref(), |saved| {
+                Ok(saved.offset == size
+                    && guard(&mut file, size, created)? == saved.guard
+                    && change::stamp(&file) == *stamp)
+            })?
+    {
+        return Ok(());
+    }
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Plain)?;
     let mut reader = BufReader::with_capacity(READ_BUFFER, file);
     let mut cursor = store.cursor(file_key)?.unwrap_or_default();
@@ -210,7 +222,17 @@ pub(super) fn plain(
             && change::reusable(prior, now)
             && change::stamp(reader.get_ref()) == *stamp
         {
-            entry.confirm(now, prefix);
+            entry.confirm(now, prefix, &cursor);
+            if !reused_skips
+                && !saved.replay
+                && rollout.untracked()
+                && responses.as_ref().is_some_and(|p| p.pricing_checked)
+                && !negative_review
+            {
+                checks
+                    .checkpoints
+                    .remember(file_key, &cursor, prefix, prior);
+            }
             if negative_review {
                 let parser = Parser::new(source, "", parser_state(source, &cursor));
                 let state = Verified { responses, ..saved }.save(&parser);
@@ -282,7 +304,7 @@ pub(super) fn plain(
                     && cursor.offset == size
                     && let Some(now) = stamp
                 {
-                    entry.confirm(now, actual);
+                    entry.confirm(now, actual, &cursor);
                 }
             } else if cursor.offset == size
                 && let Some(now) = stamp
@@ -300,7 +322,7 @@ pub(super) fn plain(
                     ..saved
                 }
                 .save(&parser);
-                entry.confirm(now, actual);
+                entry.confirm(now, actual, &cursor);
                 checks.renew(store, file_key, cursor, state)?;
                 stats.reused_skips |= reused_skips;
                 return Ok(());
@@ -459,7 +481,7 @@ pub(super) fn plain(
                 snapshot.commit(batch, file_key, &cursor, reader.digest)?;
                 checks.responses.committed(file_key, &responses);
                 if confirmed && let Some(mark) = stamp {
-                    entry.confirm(mark, reader.digest);
+                    entry.confirm(mark, reader.digest, &cursor);
                 }
                 stats.changes += changes;
                 saved_offset = offset;
@@ -486,6 +508,15 @@ pub(super) fn archive(
     let before = change::stamp(&file);
     let (size, stamp) = archive_info(&file)?;
     let complete_guard = format!("zstd:complete:{stamp}");
+    if !stats.verify_contents
+        && checks
+            .checkpoints
+            .reuse(store, entry, before.as_deref(), |saved| {
+                Ok(saved.guard == complete_guard && change::stamp(&file) == before)
+            })?
+    {
+        return Ok(());
+    }
     let mut rollout = RolloutFile::open(store, &file, file_key, path, RolloutKind::Compressed)?;
     let cursor = store.cursor(file_key)?.unwrap_or_default();
     let (saved, skipped) =
@@ -535,7 +566,16 @@ pub(super) fn archive(
             return Err(ScanError::File);
         }
         if let Some(mark) = before.as_ref() {
-            entry.confirm(mark, digest);
+            entry.confirm(mark, digest, &cursor);
+        }
+        if trusted
+            && skipped == Some(false)
+            && rollout.untracked()
+            && let Some(prior) = saved.as_ref().and_then(|s| s.change.as_deref())
+        {
+            checks
+                .checkpoints
+                .remember(file_key, &cursor, digest, prior);
         }
         if (skipped.is_none() || (!trusted && before.is_some()))
             && let Some(mut receipt) = saved
@@ -630,7 +670,7 @@ pub(super) fn archive(
         .responses
         .committed(file_key, receipt.responses.as_ref().unwrap());
     if let Some(mark) = &before {
-        entry.confirm(mark, digest);
+        entry.confirm(mark, digest, &cursor);
     }
     stats.changes += changes;
     stats.skipped += skipped;

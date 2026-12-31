@@ -1,5 +1,11 @@
 use super::*;
 
+mod reuse;
+
+fn stable(path: &Path) -> bool {
+    change::stamp(&File::open(path).unwrap()).is_some()
+}
+
 const P: &str = "10000000-0000-4000-8000-000000000001";
 const S: &str = "20000000-0000-4000-8000-000000000002";
 const R: &str = "30000000-0000-4000-8000-000000000003";
@@ -154,6 +160,17 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
     };
     let old = version();
     cached(&mut f, &mut cache);
+    let hits = cache.lineage.hits;
+    cached(&mut f, &mut cache);
+    if stable(&path) && stable(&p) {
+        assert!(cache.lineage.receipt.is_some());
+        assert!(cache.lineage.hits > hits);
+    }
+    let before_full = (
+        cache.lineage.hits,
+        cache.lineage.resolved_hits,
+        cache.checkpoints.hits,
+    );
     assert_eq!(old, version());
     assert_eq!(f.load(directories()).inferred, full.matched);
     let verify = |f: &mut Fixture, cache: &mut SyncCache| {
@@ -161,6 +178,14 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
         assert_eq!((stats[1].io_errors, stats[1].changes), (0, 0));
     };
     verify(&mut f, &mut cache);
+    assert_eq!(
+        (
+            cache.lineage.hits,
+            cache.lineage.resolved_hits,
+            cache.checkpoints.hits
+        ),
+        before_full
+    );
     assert_eq!(old, version());
     assert_eq!(f.load(directories()).inferred, full.matched);
     // Restart with only the opaque receipt. A changed history index below
@@ -201,27 +226,63 @@ fn retained_history_verifies_both_offsets_and_never_discounts_lookalike_pairs() 
     assert_eq!(truncated.matched, full.matched);
 }
 
-#[test]
-fn changing_an_index_or_losing_a_source_invalidates_warm_hints() {
-    let (mut f, db) = setup();
+fn chain(
+    f: &Fixture,
+    db: &Connection,
+    context: Value,
+    event: Value,
+) -> (PathBuf, PathBuf, [Value; 5]) {
     let prefix = [header(S, 0)];
-    let file = register(&f, S, S);
+    let file = register(f, S, S);
     fs::write(&file, lines(&prefix)).unwrap();
-    project(&db, S, &prefix, None);
+    project(db, S, &prefix, None);
     let rows = [
         continuation(S, S, 1, lines(&prefix).len()),
         edge("turn_started", "turn", 2),
-        ctx("turn", A, 3),
-        snapshot(4),
+        context,
+        event,
         edge("turn_completed", "turn", 5),
     ];
-    let path = register(&f, S, R);
+    let path = register(f, S, R);
     fs::write(&path, lines(&rows)).unwrap();
-    project(&db, R, &rows, Some(1));
+    project(db, R, &rows, Some(1));
+    (file, path, rows)
+}
+
+#[test]
+fn changing_an_index_or_losing_a_source_invalidates_warm_hints() {
+    let (mut f, db) = setup();
+    let (file, path, rows) = chain(&f, &db, ctx("turn", A, 3), snapshot(4));
     let mut cache = SyncCache::default();
     cached(&mut f, &mut cache);
     let full = f.load(directories());
     assert_eq!(full.identified.total, Some(5));
+    cached(&mut f, &mut cache);
+    let hits = cache.lineage.hits;
+    // This session is outside the retained chain and advances the same
+    // report version. The previous overlay must remain usable.
+    f.store
+        .apply_batch("unrelated", &Cursor::default(), &[fake_usage(T, 7)])
+        .unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(cache.lineage.hits, hits);
+    if stable(&file) && stable(&path) {
+        assert!(cache.lineage.receipt.is_some());
+        assert_eq!(cache.lineage.resolved_hits, 1);
+    }
+    let after_append = f.load(directories());
+    assert_eq!(after_append.identified, full.matched);
+    assert_eq!(after_append.matched.total, Some(15));
+    // Keep the remainder of this test on its original input.
+    let usage = Connection::open(f.db()).unwrap();
+    usage
+        .execute(
+            "DELETE FROM usage_events WHERE source='codex' AND event_key=?1",
+            [fake_usage(T, 7).key],
+        )
+        .unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).matched, full.matched);
     db.execute(
         "UPDATE thread_history_projection_state SET next_rollout_ordinal=5 WHERE thread_id=?1",
         [R],
@@ -233,6 +294,13 @@ fn changing_an_index_or_losing_a_source_invalidates_warm_hints() {
     cached(&mut f, &mut cache);
     assert_eq!(f.load(directories()).identified, full.matched);
     db.execute("INSERT INTO thread_turns SELECT ?1,turn_id,rollout_ordinal,rollout_end_ordinal,rollout_byte_offset,rollout_end_byte_offset,started_at,completed_at FROM thread_turns",[T]).unwrap();
+    cached(&mut f, &mut cache);
+    assert_eq!(f.load(directories()).identified.records, 0);
+    db.execute(
+        "UPDATE thread_turns SET turn_id=' turn ' WHERE thread_id=?1",
+        [T],
+    )
+    .unwrap();
     cached(&mut f, &mut cache);
     assert_eq!(f.load(directories()).identified.records, 0);
     db.execute("DELETE FROM thread_turns WHERE thread_id=?1", [T])
@@ -250,6 +318,55 @@ fn changing_an_index_or_losing_a_source_invalidates_warm_hints() {
     let bad = f.load(directories());
     assert_eq!(bad.identified.records, 0);
     assert_eq!(bad.matched, full.matched);
+}
+
+#[test]
+fn warm_checkpoints_do_not_hide_cursor_loss_log_changes_or_bad_lines() {
+    let (mut f, _history) = setup();
+    let path = f.logs.join("新增 记录.jsonl");
+    let zipped = f.logs.join("压缩 记录.jsonl.zst");
+    let row = |id: &str| {
+        lines(&[json!({
+            "type":"token_usage_record","timestamp":AT,
+            "payload":{"thread_id":T,"response_id":id,"model":"gpt-5.4",
+            "usage":{"input_tokens":9,"output_tokens":1}}
+        })])
+    };
+    fs::write(&path, row("one")).unwrap();
+    fs::write(&zipped, archive(row("two").as_bytes())).unwrap();
+    let mut cache = SyncCache::default();
+    for _ in 0..3 {
+        cached(&mut f, &mut cache);
+    }
+    let hits = cache.checkpoints.hits;
+    if change::stamp(&File::open(&path).unwrap()).is_some() {
+        assert!(hits >= 2, "regular and compressed receipts");
+    }
+    assert_eq!(f.load(directories()).matched.total, Some(20));
+    let db = Connection::open(f.db()).unwrap();
+    assert_eq!(db.execute("DELETE FROM sync_cursors", []).unwrap(), 2);
+    cached(&mut f, &mut cache);
+    assert_eq!(cache.checkpoints.hits, hits);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sync_cursors", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    for _ in 0..2 {
+        cached(&mut f, &mut cache);
+    }
+    fs::write(&path, format!("{}{}bad\n", row("one"), row("three"))).unwrap();
+    fs::write(
+        &zipped,
+        archive(format!("{}{}", row("two"), row("four")).as_bytes()),
+    )
+    .unwrap();
+    let stats = synchronize_cached(&mut f.store, &f.paths, false, &mut cache, |_, _| {}).unwrap();
+    assert_eq!((stats[1].skipped, stats[1].io_errors), (1, 0));
+    let stats = synchronize_cached(&mut f.store, &f.paths, false, &mut cache, |_, _| {}).unwrap();
+    assert!(stats[1].reused_skips);
+    assert_eq!(f.load(directories()).matched.total, Some(40));
 }
 
 #[test]

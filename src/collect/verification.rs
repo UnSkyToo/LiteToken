@@ -6,9 +6,87 @@ use std::{collections::HashMap, path::Path, thread};
 pub(super) const GROUP_SIZE: usize = 128;
 const RECEIPT_BYTES: usize = 1024 * 1024;
 
+// A small projection of already decoded, fully priced checkpoints. Used
+// only by the two unchanged-file branches. No parser or pricing state is
+// retained and the original expiry time is never renewed by a cache hit.
+struct Checked {
+    position: Cursor,
+    digest: Fingerprint,
+    verified: String,
+}
+
+#[derive(Default)]
+pub(super) struct Checkpoints {
+    epoch: u64,
+    version: i64,
+    entries: HashMap<String, Checked>,
+    pub peers: Option<std::collections::HashSet<u64>>,
+    #[cfg(test)]
+    pub hits: usize,
+}
+
+impl Checkpoints {
+    pub fn begin(&mut self, store: &Store, version: i64, full: bool) {
+        if full || self.epoch != store.cursor_epoch() || self.version != version {
+            self.entries.clear();
+            self.peers = None;
+        }
+        self.version = version;
+    }
+
+    pub fn finish(&mut self, store: &Store, catalog: &super::RolloutCatalog<'_>) {
+        self.epoch = store.cursor_epoch();
+        self.entries.retain(|k, _| catalog.contains_key(k.as_str()));
+    }
+
+    pub fn remember(&mut self, key: &str, cursor: &Cursor, digest: Fingerprint, verified: &str) {
+        if self.entries.len() < 8192 && cursor.guard.len() + verified.len() <= 320 {
+            self.entries.insert(
+                key.to_owned(),
+                Checked {
+                    position: Cursor {
+                        offset: cursor.offset,
+                        guard: cursor.guard.clone(),
+                        ..Cursor::default()
+                    },
+                    digest,
+                    verified: verified.to_owned(),
+                },
+            );
+        }
+    }
+
+    pub fn reuse(
+        &mut self,
+        store: &Store,
+        entry: &RolloutPath,
+        stamp: Option<&str>,
+        validate: impl FnOnce(&Cursor) -> std::io::Result<bool>,
+    ) -> Result<bool, super::ScanError> {
+        let Some(saved) = self.entries.get(&entry.key) else {
+            return Ok(false);
+        };
+        if let Some(mark) = stamp
+            && change::reusable(&saved.verified, mark)
+            && store.data_version()? == self.version
+            && validate(&saved.position)?
+        {
+            entry.confirm(mark, saved.digest, &saved.position);
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Ok(true);
+        }
+        self.entries.remove(&entry.key);
+        Ok(false)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Group<'a> {
     pub responses: crate::store::ResponseIndex,
+    pub checkpoints: Checkpoints,
     checks: HashMap<&'a Path, (String, Fingerprint)>,
     renewals: Vec<(String, Cursor, String)>,
     bytes: usize,

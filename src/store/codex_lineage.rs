@@ -1,7 +1,7 @@
 //! Rebuildable directory overlay. Never move an event, rewrite its sources,
 //! change its session attribution or feed a hint back into the importer.
 use super::{
-    Store,
+    Store, UsageBatch,
     analysis::{Analysis, Bucket, DirectoryReview, EXTRA_DIRECTORIES, PAGE_SIZE, SINGLE_DIRECTORY},
     read,
     rollouts::read_rollout_event,
@@ -148,6 +148,51 @@ impl Store {
         Ok(gaps)
     }
 
+    // A report generation also changes for unrelated usage. Verify every
+    // input to gap_matcher and matches_codex_response, plus the published
+    // overlay itself (a trigger can have retired it during a rewrite).
+    pub(crate) fn gap_proof(&self, gaps: &Gaps) -> rusqlite::Result<u128> {
+        use siphasher::sip128::{Hasher128, SipHasher24};
+        use std::{collections::BTreeMap, hash::Hash};
+        let mut hash = SipHasher24::new();
+        gaps.events
+            .iter()
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hash);
+        gaps.directories
+            .iter()
+            .collect::<BTreeMap<_, _>>()
+            .hash(&mut hash);
+        if !gaps.events.is_empty() {
+            crate::sqlite_proof::rows(&self.connection,
+                "SELECT k.sid,u.event_key,u.timestamp,u.model,u.input_tokens,u.output_tokens,
+                        u.total_tokens,u.cache_read_tokens,u.cache_write_tokens,u.cache_write_extended_tokens,o.*
+                 FROM temp.lineage_keys k CROSS JOIN usage_events u
+                 LEFT JOIN codex_response_observations o ON o.event_key=k.k AND o.explicit_thread=1
+                 WHERE u.source='codex' AND u.event_key=k.k",
+                &mut hash)?;
+        }
+        Ok(hash.finish128().as_u128())
+    }
+
+    pub(crate) fn overlay_proof(&self) -> rusqlite::Result<u128> {
+        use siphasher::sip128::{Hasher128, SipHasher24};
+        let mut hash = SipHasher24::new();
+        for sql in [
+            "SELECT * FROM codex_recovery",
+            "SELECT * FROM codex_review",
+            "SELECT * FROM codex_suspended_reviews",
+        ] {
+            crate::sqlite_proof::rows(&self.connection, sql, &mut hash)?;
+        }
+        Ok(hash.finish128().as_u128())
+    }
+
+    pub(crate) fn release_gaps(&self) -> rusqlite::Result<()> {
+        self.connection
+            .execute_batch("DROP TABLE IF EXISTS temp.lineage_keys")
+    }
+
     // Most hints do not belong to a gap. Load only the unresolved rows,
     // once per pass, and compare the same session key and complete event as
     // the SQL fallback. Keep large histories on the bounded lookup path.
@@ -225,8 +270,37 @@ impl Store {
         batch.commit_inference(None, changed)
     }
 
-    pub(crate) fn replace_recovery(&mut self, recovery: Recovery) -> rusqlite::Result<()> {
+    // Check after BEGIN IMMEDIATE, before publishing any hints. An external
+    // cursor withdrawal can race even the last segment read.
+    pub(crate) fn codex_evidence_batch(
+        &mut self,
+        epoch: i64,
+    ) -> rusqlite::Result<Option<UsageBatch<'_>>> {
         let batch = self.begin_batch()?;
+        Ok((super::cursor::version(&batch.0)? == epoch).then_some(batch))
+    }
+
+    // Reuse replaces a normal recovery commit. Keep its cancellation gate
+    // even when the only SQL work left is releasing temporary gap keys.
+    pub(crate) fn reuse_recovery(&mut self, epoch: i64) -> rusqlite::Result<bool> {
+        let Some(batch) = self.codex_evidence_batch(epoch)? else {
+            return Ok(false);
+        };
+        batch
+            .0
+            .execute_batch("DROP TABLE IF EXISTS temp.lineage_keys")?;
+        batch.finish()?;
+        Ok(true)
+    }
+
+    pub(crate) fn replace_recovery(
+        &mut self,
+        recovery: Recovery,
+        epoch: i64,
+    ) -> rusqlite::Result<bool> {
+        let Some(batch) = self.codex_evidence_batch(epoch)? else {
+            return Ok(false);
+        };
         let tx = &batch.0;
         tx.execute_batch(
             "CREATE TEMP TABLE next_recovery AS SELECT * FROM codex_recovery LIMIT 0;
@@ -310,7 +384,8 @@ impl Store {
             "DELETE FROM codex_suspended_reviews;
             DROP TABLE temp.next_recovery; DROP TABLE temp.next_reviews; DROP TABLE IF EXISTS temp.lineage_keys;",
         )?;
-        batch.commit_inference(None, changed)
+        batch.commit_inference(None, changed)?;
+        Ok(true)
     }
 
     pub(crate) fn review_directory(

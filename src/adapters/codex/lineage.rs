@@ -5,10 +5,7 @@ mod segment;
 pub(crate) use segment::{CachedSegment, Segment};
 
 use super::inference::{location, native_spelling};
-use super::{
-    LogLine, LogPayload, Parser, Source, decode, event_time, fingerprint, open_state, text,
-    turn_key,
-};
+use super::{LogLine, LogPayload, Parser, Source, decode, event_time, fingerprint, text, turn_key};
 use crate::ingestion::lineage::{Gaps, Hint, Recovery, Review};
 use crate::ingestion::{Evidence, IngestRecord};
 use serde::Deserialize;
@@ -79,6 +76,7 @@ pub(crate) struct Index {
     parents: HashMap<String, String>,
     projections: HashMap<String, Projection>,
     turns: Option<rusqlite::Connection>,
+    pub(crate) consulted_turns: bool,
 }
 
 fn position(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
@@ -97,7 +95,45 @@ fn bounds(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bounds> {
     })
 }
 
+const TURNS: &str = "SELECT thread_id,turn_id,rollout_ordinal,rollout_end_ordinal,
+    rollout_byte_offset,rollout_end_byte_offset,started_at,completed_at
+    FROM thread_turns WHERE completed_at IS NOT NULL AND rollout_end_byte_offset IS NOT NULL
+    AND rollout_end_ordinal IS NOT NULL AND rollout_byte_offset IS NOT NULL AND started_at IS NOT NULL";
+
 impl Index {
+    // Exact SQLite values, including type and row boundaries. An extra
+    // invalidation on row reordering is safe. The index still checks global
+    // turn uniqueness, so even a duplicate in an unrelated thread matters.
+    pub(crate) fn hash_inputs(
+        state: &rusqlite::Connection,
+        history: &rusqlite::Connection,
+        include_turns: bool,
+        hash: &mut impl std::hash::Hasher,
+    ) -> rusqlite::Result<()> {
+        for (db, sql) in [
+            (
+                state,
+                "SELECT id,rollout_path,cwd,created_at,source FROM threads",
+            ),
+            (
+                state,
+                "SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges",
+            ),
+            (
+                history,
+                "SELECT thread_id,next_rollout_ordinal,next_rollout_byte_offset FROM thread_history_projection_state",
+            ),
+        ] {
+            crate::sqlite_proof::rows(db, sql, hash)?;
+        }
+        if include_turns {
+            crate::sqlite_proof::rows(history, TURNS, hash)?;
+        } else {
+            history.prepare(TURNS)?;
+        }
+        Ok(())
+    }
+
     // The projection digests include the unique, complete turns. Sort the
     // map entries so the proof survives a process restart.
     pub fn hash_evidence(&self, hash: &mut impl std::hash::Hasher) {
@@ -110,15 +146,24 @@ impl Index {
             .hash(hash);
     }
 
+    // Retained chains also depend on the registrations of the owner and
+    // its parent. Include a missing parent as a distinct value.
+    pub(crate) fn hash_dependency(&self, rid: &str, h: &Header, hash: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let sid = &h.meta.id;
+        self.threads.get(sid).hash(hash);
+        self.parents.get(sid).hash(hash);
+        h.parent().and_then(|p| self.threads.get(p)).hash(hash);
+        self.projections.get(rid).hash(hash);
+    }
+
     pub fn read(
-        home: &Path,
+        history: &rusqlite::Connection,
         state: &rusqlite::Connection,
         logical: &HashSet<&str>,
         headers: &HashMap<String, Header>,
         physical: &HashSet<&str>,
     ) -> rusqlite::Result<Self> {
-        let history = open_state(&home.join("thread_history_1.sqlite"))?;
-        history.execute_batch("BEGIN")?;
         let mut scope = logical.clone();
         let witnesses: HashSet<_> = headers.values().filter_map(Header::parent).collect();
         scope.extend(witnesses.iter().copied());
@@ -128,9 +173,7 @@ impl Index {
         let mut edges =
             state.prepare("SELECT child_thread_id,parent_thread_id FROM thread_spawn_edges")?;
         let mut projection=history.prepare("SELECT thread_id,next_rollout_ordinal,next_rollout_byte_offset FROM thread_history_projection_state")?;
-        const COMPLETE: &str = "completed_at IS NOT NULL AND rollout_end_byte_offset IS NOT NULL AND rollout_end_ordinal IS NOT NULL AND rollout_byte_offset IS NOT NULL AND started_at IS NOT NULL";
-        let mut turns=history.prepare(&format!("SELECT thread_id,turn_id,rollout_ordinal,rollout_end_ordinal,rollout_byte_offset,rollout_end_byte_offset,started_at,completed_at
-            FROM thread_turns WHERE {COMPLETE}"))?;
+        let mut turns = history.prepare(TURNS)?;
         if headers.is_empty() {
             return Ok(index);
         }
@@ -207,25 +250,37 @@ impl Index {
             return Ok(index);
         }
 
-        // Only candidate physical rollouts get turn bounds. Use a private
-        // file-backed B-tree so a single very long history cannot fill RAM.
+        // The private pager grows on demand (up to 8 MiB) and spills larger
+        // histories to disk. Its lifetime is one directory pass.
+        index.consulted_turns = true;
         let scratch = rusqlite::Connection::open("")?;
         scratch.execute_batch("PRAGMA cache_size=-512; PRAGMA journal_mode=OFF;
           CREATE TABLE turns(k TEXT PRIMARY KEY,rid TEXT,a,b,c,d,e,f,n INTEGER DEFAULT 0) WITHOUT ROWID;
           BEGIN")?;
+        let mut outside = false;
         {
-            let mut insert =
-                scratch.prepare("INSERT OR IGNORE INTO turns VALUES(?,?,?,?,?,?,?,?,0)")?;
+            let mut insert = scratch.prepare(
+                "INSERT INTO turns VALUES(?,?,?,?,?,?,?,?,1)
+                 ON CONFLICT(k) DO UPDATE SET n=2 WHERE n=1",
+            )?;
             let mut rows = turns.query([])?;
+            let mut candidates = 0usize;
             while let Some(r) = rows.next()? {
                 let id = r.get_ref(0)?.as_str()?;
                 if absent.contains(id) {
                     index.projections.entry(id.to_owned()).or_default();
                 }
                 if !projected || !physical.contains(id) || !index.projections.contains_key(id) {
+                    outside = true;
                     continue;
                 }
                 let key = fingerprint(Source::Codex, "turn", r.get_ref(1)?.as_str()?.trim());
+                candidates += 1;
+                match candidates {
+                    2048 => scratch.execute_batch("PRAGMA cache_size=-2048")?,
+                    12288 => scratch.execute_batch("PRAGMA cache_size=-8192")?,
+                    _ => {}
+                }
                 insert.execute(rusqlite::params![
                     key,
                     id,
@@ -241,19 +296,20 @@ impl Index {
         if !scratch.prepare("SELECT 1 FROM turns")?.exists([])? {
             return Ok(index);
         }
-        {
-            // Count all occurrences, including another thread, another
-            // physical copy and whitespace variants of a matching turn.
-            let mut all = history.prepare(&format!(
-                "SELECT turn_id FROM thread_turns WHERE {COMPLETE}"
-            ))?;
-            let mut rows = all.query([])?;
-            let mut mark = scratch.prepare("UPDATE turns SET n=n+1 WHERE k=?")?;
+        if outside {
+            // Outside rows have no local bounds but can still disqualify a
+            // turn, including whitespace variants and other physical copies.
+            let mut rows = turns.query([])?;
+            let mut mark = scratch.prepare("UPDATE turns SET n=2 WHERE k=? AND n=1")?;
             while let Some(r) = rows.next()? {
+                let id = r.get_ref(0)?.as_str()?;
+                if physical.contains(id) && index.projections.contains_key(id) {
+                    continue;
+                }
                 mark.execute([fingerprint(
                     Source::Codex,
                     "turn",
-                    r.get_ref(0)?.as_str()?.trim(),
+                    r.get_ref(1)?.as_str()?.trim(),
                 )])?;
             }
         }
@@ -411,7 +467,7 @@ impl Header {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Hash)]
 pub(crate) struct Witnesses(BTreeMap<String, BTreeMap<String, String>>);
 impl Witnesses {
     pub fn observe(&mut self, header: &Header, index: &Index, gaps: &Gaps) {

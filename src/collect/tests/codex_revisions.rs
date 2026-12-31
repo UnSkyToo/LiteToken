@@ -287,6 +287,42 @@ fn append(log: &Path, rows: &[Value]) {
 }
 
 #[test]
+fn cached_response_lookup_rechecks_new_and_offline_peers() {
+    for ordinal in [None, Some(7)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let a = dir.path().join("a.jsonl");
+        let b = dir.path().join("b.jsonl");
+        let paths = codex_paths(dir.path(), dir.path());
+        let mut store = Store::open(&db).unwrap();
+        let mut cache = SyncCache::default();
+        let mut check = |total| {
+            let stats =
+                synchronize_cached(&mut store, &paths, false, &mut cache, |_, _| {}).unwrap();
+            assert_eq!((stats[1].io_errors, stats[1].conflicts), (0, 0));
+            let totals = store.report(&Query::default()).unwrap().totals;
+            assert_eq!(
+                (totals.records, totals.total),
+                (2, Some(total)),
+                "{ordinal:?}"
+            );
+        };
+        let mut other = response("root", None);
+        other["payload"]["response_id"] = json!("warm");
+        append(&a, &[header("root"), other, hint("r", 1000)]);
+        check(1012);
+        check(1012);
+        fs::rename(&a, a.with_extension("offline")).unwrap();
+        append(&b, &[header("root"), response("root", ordinal)]);
+        check(22);
+        fs::rename(a.with_extension("offline"), &a).unwrap();
+        append(&a, &[hint("r", 5000)]);
+        check(22);
+        assert_eq!(scan(&db, dir.path()).0.total, Some(22));
+    }
+}
+
+#[test]
 fn response_snapshots_cannot_raise_counts_across_restarts_or_files() {
     for ordinal in [None, Some(7)] {
         for separate in [false, true] {

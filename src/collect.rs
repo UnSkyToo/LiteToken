@@ -39,6 +39,7 @@ use codex_lineage::LineageCache;
 #[derive(Default)]
 pub(crate) struct SyncCache {
     pub(crate) lineage: LineageCache,
+    checkpoints: verification::Checkpoints,
     opencode: Option<native::opencode::WalWatch>,
     // The preview suppresses progress, and prefetch precedes the first callback.
     pub(crate) stage: ScanStage,
@@ -142,6 +143,7 @@ pub(crate) fn synchronize_with_verification(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn synchronize_cached(
     store: &mut Store,
     paths: &SourcePaths,
@@ -149,12 +151,32 @@ pub(crate) fn synchronize_cached(
     cache: &mut SyncCache,
     mut progress: impl FnMut(SyncStep, usize),
 ) -> rusqlite::Result<SyncStats> {
+    collect_usage(store, paths, verify_contents, cache, &mut progress)?
+        .finish(store, paths, cache, progress)
+}
+
+/// All usage writes have committed. The writer can now decide whether to
+/// rebuild directory evidence without holding the tray's report request.
+pub(crate) struct Collected {
+    stats: SyncStats,
+    files: Vec<RolloutPath>,
+    changes: usize,
+    data_version: i64,
+}
+
+pub(crate) fn collect_usage(
+    store: &mut Store,
+    paths: &SourcePaths,
+    verify_contents: bool,
+    cache: &mut SyncCache,
+    progress: &mut dyn FnMut(SyncStep, usize),
+) -> rusqlite::Result<Collected> {
     let pass = if verify_contents {
         Pass::Full
     } else {
         Pass::Incremental
     };
-    run_pass(store, paths, pass, cache, &mut progress)
+    run_pass(store, paths, pass, cache, progress)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -169,7 +191,7 @@ pub(crate) fn preview_usage(
     paths: &SourcePaths,
     cache: &mut SyncCache,
 ) -> rusqlite::Result<SyncStats> {
-    run_pass(store, paths, Pass::Preview, cache, &mut |_, _| {})
+    Ok(run_pass(store, paths, Pass::Preview, cache, &mut |_, _| {})?.stats)
 }
 
 // Share the scan across the preview and reporting callbacks. Only the
@@ -180,12 +202,12 @@ fn run_pass(
     pass: Pass,
     cache: &mut SyncCache,
     progress: &mut dyn FnMut(SyncStep, usize),
-) -> rusqlite::Result<SyncStats> {
+) -> rusqlite::Result<Collected> {
     if pass == Pass::Full {
         // Check every source and reconstruct the overlay. Only validated
         // per-file parsing results may survive across full checks.
         cache.opencode = None;
-        cache.lineage.receipt = None;
+        cache.lineage.invalidate();
     }
     std::thread::scope(|scope| {
         cache.stage = ScanStage::OpenCodePrefetch;
@@ -207,11 +229,12 @@ fn scan_sources(
     cache: &mut SyncCache,
     mut reader: Option<native::opencode::Prefetch<'_>>,
     progress: &mut dyn FnMut(SyncStep, usize),
-) -> rusqlite::Result<SyncStats> {
+) -> rusqlite::Result<Collected> {
     let mut result: SyncStats = std::array::from_fn(|_| SourceStats {
         verify_contents: pass == Pass::Full,
         ..SourceStats::default()
     });
+    let data_version = store.data_version()?;
     let mut codex_files = Vec::new();
     let mut prior_changes = 0usize;
     for (source, stats) in Source::ALL.into_iter().zip(result.iter_mut()) {
@@ -277,8 +300,11 @@ fn scan_sources(
             }
         }
         let mut catalog = RolloutCatalog::new();
+        let mut checkpoints = verification::Checkpoints::default();
         if source == Source::Codex {
             catalog.extend(files.iter().map(|file| (file.key.as_str(), file)));
+            checkpoints = std::mem::take(&mut cache.checkpoints);
+            checkpoints.begin(store, data_version, stats.verify_contents);
         }
         let total = files.len() as u64;
         if total > 0 {
@@ -286,7 +312,8 @@ fn scan_sources(
             notify(reading(1, Some(total)), stats, true);
         }
         let mut report = |s: &SourceStats| notify(reading(s.files, Some(total)), s, false);
-        let mut responses = crate::store::ResponseIndex::default();
+        let mut responses =
+            crate::store::ResponseIndex::resume(data_version, checkpoints.peers.take());
         for kind in [RolloutKind::Plain, RolloutKind::Compressed] {
             let ordered: Vec<_> = files.iter().filter(|file| file.kind == kind).collect();
             for group in ordered.chunks(verification::GROUP_SIZE) {
@@ -296,6 +323,7 @@ fn scan_sources(
                     verification::Group::default()
                 };
                 checks.responses = responses;
+                checks.checkpoints = checkpoints;
                 for file in group {
                     visit_file(
                         source,
@@ -309,10 +337,14 @@ fn scan_sources(
                 }
                 checks.flush(store)?;
                 responses = checks.responses;
+                checkpoints = checks.checkpoints;
             }
         }
         if source == Source::Codex {
             stats.conflicts = store.codex_replay_conflicts()?;
+            checkpoints.finish(store, &catalog);
+            checkpoints.peers = responses.filter();
+            cache.checkpoints = checkpoints;
             codex_files = files;
         }
         #[cfg(feature = "diagnostics")]
@@ -321,25 +353,42 @@ fn scan_sources(
         }
         prior_changes = prior_changes.saturating_add(stats.changes);
     }
-    if pass == Pass::Preview {
-        return Ok(result);
+    Ok(Collected {
+        stats: result,
+        files: codex_files,
+        changes: prior_changes,
+        data_version,
+    })
+}
+
+impl Collected {
+    pub(crate) fn finish(
+        mut self,
+        store: &mut Store,
+        paths: &SourcePaths,
+        cache: &mut SyncCache,
+        mut progress: impl FnMut(SyncStep, usize),
+    ) -> rusqlite::Result<SyncStats> {
+        // Keep the public barrier even when the directory pass is a cache hit.
+        cache.stage = ScanStage::CodexLinks;
+        progress(SyncStep::CodexLinks, self.changes);
+        let mut last = Instant::now();
+        let mut report = || {
+            if last.elapsed() >= Duration::from_millis(350) {
+                last = Instant::now();
+                progress(SyncStep::CodexLinks, self.changes);
+            }
+        };
+        codex_lineage::maintain(
+            store,
+            &paths.codex,
+            &mut self.files,
+            self.data_version,
+            &mut cache.lineage,
+            &mut report,
+        )?;
+        Ok(self.stats)
     }
-    // This notification is the early read barrier for the tray. No source
-    // can add usage or change pricing after it in this synchronization.
-    cache.stage = ScanStage::CodexLinks;
-    progress(SyncStep::CodexLinks, prior_changes);
-    let mut last = Instant::now();
-    let mut report = || {
-        if last.elapsed() >= Duration::from_millis(350) {
-            last = Instant::now();
-            progress(SyncStep::CodexLinks, prior_changes);
-        }
-    };
-    let lineage = &mut cache.lineage;
-    let (registry, index) = codex_lineage::indexes(store, &paths.codex, &codex_files, lineage)?;
-    codex_inference::sync(store, registry, &codex_files, &mut report)?;
-    codex_lineage::sync(store, index, &codex_files, lineage, report)?;
-    Ok(result)
 }
 
 fn visit_file(

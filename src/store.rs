@@ -15,6 +15,7 @@ mod codex_inference;
 mod codex_lineage;
 mod comparison;
 mod cursor;
+pub(crate) use cursor::stale_snapshot;
 mod details;
 pub mod export;
 mod native;
@@ -92,6 +93,14 @@ impl Store {
         let _ = self.connection.release_memory();
     }
 
+    pub(crate) fn data_version(&self) -> rusqlite::Result<i64> {
+        cursor::version(&self.connection)
+    }
+
+    pub(crate) fn cursor_epoch(&self) -> u64 {
+        self.observed.epoch()
+    }
+
     pub(crate) fn committed_offset(&self, key: &str) -> rusqlite::Result<Option<u64>> {
         self.connection
             .prepare_cached(
@@ -111,10 +120,24 @@ impl Store {
     }
 
     pub(crate) fn read_cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
+        self.query_cursor(
+            key,
+            "SELECT byte_offset, state, guard FROM sync_cursors WHERE cursor_key = ?1",
+        )
+    }
+
+    pub(crate) fn link_position(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
+        // Decode and validate the offset in exactly the same way without
+        // fetching the parser's potentially large checkpoint.
+        self.query_cursor(
+            key,
+            "SELECT byte_offset, '', guard FROM sync_cursors WHERE cursor_key = ?1",
+        )
+    }
+
+    fn query_cursor(&self, key: &str, sql: &str) -> rusqlite::Result<Option<Cursor>> {
         self.connection
-            .prepare_cached(
-                "SELECT byte_offset, state, guard FROM sync_cursors WHERE cursor_key = ?1",
-            )?
+            .prepare_cached(sql)?
             .query_row([key], |row| {
                 let byte_offset: i64 = row.get(0)?;
                 Ok(Cursor {

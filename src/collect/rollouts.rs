@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub(super) use crate::ingestion::{cursor::Fingerprint, file_id};
 
 use super::{RolloutKind, ScanError, archive_decoder, file_key, hash_bytes, rollout_name};
-use crate::domain::Source;
+use crate::domain::{Cursor, Source};
 use crate::ingestion::{HASH_OFFSET, extend_hash};
 use crate::store::{RolloutIdentity, SavedRollout, Store, UsageBatch};
 
@@ -17,11 +17,34 @@ pub(super) struct RolloutPath {
     // Only populated after validating the committed cursor on this scan.
     // Later evidence passes can reuse this observation for cache hits.
     pub verified: std::cell::OnceCell<(String, Fingerprint)>,
+    // Directory passes use only the committed position, never parser state.
+    // Do not fetch the potentially multi-megabyte JSON again for each pass.
+    position: std::cell::OnceCell<Cursor>,
 }
 
 impl RolloutPath {
-    pub fn confirm(&self, mark: &str, digest: Fingerprint) {
+    pub fn confirm(&self, mark: &str, digest: Fingerprint, cursor: &Cursor) {
         let _ = self.verified.set((mark.to_owned(), digest));
+        let _ = self.position.set(Cursor {
+            offset: cursor.offset,
+            guard: cursor.guard.clone(),
+            ..Cursor::default()
+        });
+    }
+
+    pub(super) fn link_cursor(&self, store: &Store) -> rusqlite::Result<Option<&Cursor>> {
+        if let Some(cursor) = self.position.get() {
+            return Ok(Some(cursor));
+        }
+        if let Some(cursor) = store.link_position(&self.key)? {
+            let _ = self.position.set(cursor);
+        }
+        Ok(self.position.get())
+    }
+
+    pub(super) fn forget_position(&mut self) {
+        self.position.take();
+        self.verified.take();
     }
 
     /// Bind reusable parsed evidence to the exact bytes checked by the
@@ -37,6 +60,7 @@ impl RolloutPath {
             path,
             kind,
             verified: Default::default(),
+            position: Default::default(),
         }
     }
 }
@@ -167,6 +191,10 @@ impl RolloutFile {
                 .as_ref()
                 .is_none_or(|old| self.physical_id.as_ref() == Some(old))
         })
+    }
+
+    pub(super) fn untracked(&self) -> bool {
+        self.stored.is_none()
     }
 
     pub(super) fn physical_id(&self) -> Option<&str> {

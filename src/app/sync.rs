@@ -454,13 +454,11 @@ impl SyncWorker {
                 } else {
                     None
                 };
-                let mut stats = collect::synchronize_cached(
-                    store,
-                    &paths,
-                    full,
-                    &mut self.cache,
-                    |step, changes| progress(step, changes_before.saturating_add(changes)),
-                )?;
+                let mut notify =
+                    |step, changes| progress(step, changes_before.saturating_add(changes));
+                let usage =
+                    collect::collect_usage(store, &paths, full, &mut self.cache, &mut notify)?;
+                let mut stats = usage.finish(store, &paths, &mut self.cache, notify)?;
                 if let Some(first) = preview {
                     for (current, early) in stats.iter_mut().zip(first) {
                         current.changes = current.changes.saturating_add(early.changes);

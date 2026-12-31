@@ -10,6 +10,13 @@ pub(super) fn version(db: &Connection) -> rusqlite::Result<i64> {
         .query_row([], |r| r.get(0))
 }
 
+pub(crate) fn stale_snapshot() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+        None,
+    )
+}
+
 fn signature(offset: u64, state: &str, guard: &str) -> u128 {
     let mut hash = SipHasher24::new();
     hash.write_u64(offset);
@@ -25,16 +32,34 @@ struct Observation {
 }
 
 #[derive(Default)]
-pub(super) struct Reads(RefCell<HashMap<String, Observation>>);
+pub(super) struct Reads {
+    rows: RefCell<HashMap<String, Observation>>,
+    epoch: std::cell::Cell<u64>,
+}
 
 impl Reads {
     pub(super) fn clear(&self) {
-        self.0.take();
+        self.rows.take();
+    }
+
+    // PRAGMA data_version covers other connections only. Never carry an
+    // observation across a reopen or a cursor write by this connection.
+    pub(super) fn epoch(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.epoch.get() == 0 {
+            self.epoch.set(NEXT.fetch_add(1, Ordering::Relaxed));
+        }
+        self.epoch.get()
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.epoch.set(0);
     }
 
     pub(super) fn record(&self, key: &str, version: i64, value: Option<&Cursor>) {
         let signature = value.map(|c| signature(c.offset, &c.state, &c.guard));
-        self.0
+        self.rows
             .borrow_mut()
             .insert(key.into(), Observation { version, signature });
     }
@@ -43,7 +68,7 @@ impl Reads {
     // connection may have changed an unrelated row. Only in that case do
     // we need to inspect this key again. Borrow SQLite's bytes in place.
     pub(super) fn check(&self, db: &Connection, key: &str) -> rusqlite::Result<Option<i64>> {
-        let reads = self.0.borrow();
+        let reads = self.rows.borrow();
         let Some(prior) = reads.get(key) else {
             return Ok(None);
         };
@@ -62,17 +87,15 @@ impl Reads {
                 })
                 .optional()?;
             if actual != prior.signature {
-                return Err(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
-                    None,
-                ));
+                return Err(stale_snapshot());
             }
         }
         Ok(Some(current))
     }
 
     pub(super) fn committed(&self, key: &str, version: i64, offset: u64, state: &str, guard: &str) {
-        if let Some(prior) = self.0.borrow_mut().get_mut(key) {
+        self.invalidate();
+        if let Some(prior) = self.rows.borrow_mut().get_mut(key) {
             prior.version = version;
             prior.signature = Some(signature(offset, state, guard));
         }
