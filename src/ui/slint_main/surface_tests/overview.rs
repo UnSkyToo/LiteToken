@@ -47,8 +47,14 @@ fn overview_empty_states_offer_only_the_relevant_action() {
             _ => &healthy,
         };
         data.pending = surface.pending();
-        data.hint =
-            sync_status::empty_report(&surface, Some(&empty), sync, name == "filtered", false);
+        data.hint = sync_status::empty_report(
+            &surface,
+            Some(&empty),
+            sync,
+            name == "filtered",
+            false,
+            false,
+        );
         ui.set_data(data.clone());
         capture_window(w, &format!("empty-{name}"));
         assert!(ui.get_empty_report());

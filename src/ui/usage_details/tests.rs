@@ -76,7 +76,7 @@ fn delayed_summary_never_overwrites_a_closed_or_replaced_filter() {
     assert!(d.summary().records.is_empty() && !d.apply_summary(3, None));
     d.apply(4, Some(UsagePage::default()));
     assert!(d.begin_summary(5));
-    assert!(d.apply_summary(5, None) && d.summary().failed && !d.failed);
+    assert!(d.apply_summary(5, None) && d.summary().failed && !d.failed());
     assert!(d.begin_summary(6));
     assert!(!d.invalidate(5, true));
     assert!(d.invalidate(6, true));
@@ -214,6 +214,43 @@ fn opencode_record() -> UsageDetail {
 }
 
 #[test]
+fn retry_uses_the_failed_boundary_and_page_until_the_scope_changes() {
+    for (from, direction, to) in [(2, -1, 1), (4, -1, 3), (2, 1, 3)] {
+        let mut details = Details::default();
+        details.open_at(None);
+        details.number = from;
+        details.options.sort = UsageSort::Tokens;
+        details.page.has_previous = true;
+        details.page.has_next = true;
+        let mut first = opencode_record();
+        first.cursor.value = Some(100);
+        let mut last = opencode_record();
+        last.cursor.value = Some(10);
+        let expected = if direction < 0 {
+            UsagePosition::Previous(first.cursor.clone())
+        } else {
+            UsagePosition::Next(last.cursor.clone())
+        };
+        details.page.rows = vec![first, last];
+        for id in 1..=2 {
+            details.begin(id, to);
+            assert!(!details.apply(id - 1, Some(UsagePage::default())));
+            assert!(details.apply(id, (id == 2).then(UsagePage::default)));
+            assert_eq!(details.number, from);
+            assert_eq!(
+                details.reload_target(),
+                (expected.clone(), to),
+                "from {from} to {to}"
+            );
+        }
+        details.begin_first(3);
+        assert!(!details.apply(2, None));
+        assert!(details.apply(3, None));
+        assert_eq!(details.reload_target(), (UsagePosition::First, 1));
+    }
+}
+
+#[test]
 fn previous_cursor_to_page_one_keeps_the_summary_and_has_no_scope_reset() {
     let mut main = Main::new();
     let d = &mut main.usage_details;
@@ -233,7 +270,7 @@ fn previous_cursor_to_page_one_keeps_the_summary_and_has_no_scope_reset() {
     assert_eq!(d.summary().records, "13");
     assert!(d.step(-1).is_none());
     assert!(d.apply(1, None));
-    assert!(d.failed && d.number == 2 && d.page.rows.len() == 1);
+    assert!(d.failed() && d.number == 2 && d.page.rows.len() == 1);
     d.begin(2, target);
     assert!(d.apply(
         2,
@@ -354,6 +391,11 @@ fn rank_drill_restricts_the_live_detail_summary_without_overwriting_the_parent_f
     assert_eq!(scope.model.as_deref(), Some("synthetic"));
     assert_eq!(details.options.local_hour, Some(10));
     assert_eq!((scope.start, scope.end), (Some(day), Some(day)));
+    details.fail_grouped();
+    assert!(details.failed() && details.selected_query(&parent).is_none());
+    assert_eq!(details.reload_target(), (UsagePosition::First, 1));
+    details.begin_first(1);
+    assert!(details.apply(1, Some(UsagePage::default())));
     details.clear_period();
     assert_eq!(details.selected_query(&parent), Some(parent.clone()));
     details.group = Some((false, "claude".into()));

@@ -12,7 +12,9 @@ pub use crate::domain::{PriceBasis, Rates, UsagePrice};
 
 mod catalog;
 pub use catalog::model_rates;
-pub(crate) use catalog::{model_with_vendor, opencode_console_rates, provider_default};
+pub(crate) use catalog::{
+    model_provider_default, model_with_vendor, opencode_console_rates, provider_default,
+};
 use catalog::{published_rates, vendor_rates};
 
 // Cache the rule, never a prior event's result. Missing or conflicting

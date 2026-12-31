@@ -118,6 +118,110 @@ fn both_surfaces_read_committed_usage_while_sync_waits_to_write() {
 }
 
 #[test]
+fn reused_bad_prefix_blocks_receipts_until_corrected() {
+    for source in [
+        Source::Claude,
+        Source::Codex,
+        Source::Gemini,
+        Source::Antigravity,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("合成 日志.jsonl");
+        let mut paths = offline_paths(root.join("missing"));
+        let field = match source {
+            Source::Claude => &mut paths.claude,
+            Source::Codex => &mut paths.codex,
+            Source::Gemini => &mut paths.gemini,
+            Source::Antigravity => &mut paths.antigravity,
+            _ => unreachable!(),
+        };
+        *field = log.display().to_string();
+        save_paths(root, paths);
+        let open = || Backend::open_in(root.to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+        let assert_partial = |backend: &Backend, skipped| {
+            let summary = finish_sync(backend, None);
+            assert_eq!(
+                (summary.skipped, summary.io_errors),
+                (skipped, 0),
+                "{source:?}"
+            );
+            let row = backend.source_sync(source).1.unwrap();
+            assert_eq!(row.last_success_at, None, "{source:?}");
+            assert!(backend.sync_history().full.is_none(), "{source:?}");
+            assert!(backend.sync_history().incremental.is_none(), "{source:?}");
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(
+                summary.diagnostic_outcome(&backend.settings.lock().unwrap().sync),
+                "partial"
+            );
+            let run = summary.completion.unwrap().run;
+            if skipped == 0 {
+                let (_, reused, affected) =
+                    backend.desktop_sync_snapshot(&SyncStatus::Finished(summary));
+                assert_eq!(reused, Source::ALL.map(|s| s == source));
+                assert!(affected, "{source:?}");
+            }
+            run
+        };
+        fs::write(&log, "{bad}\n").unwrap();
+        let backend = open();
+        backend.sync(true);
+        assert!(assert_partial(&backend, 1).full);
+        drop(backend);
+
+        let backend = open();
+        assert!(finish_sync(&backend, None).completion.is_none());
+        backend.sync(true);
+        let repeat = assert_partial(&backend, 0);
+        assert!(repeat.full && repeat.previous.is_some());
+        let persisted = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(root.join(SYNC_STATE_NAME)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            persisted()["reused_skips"],
+            serde_json::json!([source.id()]),
+            "{source:?}"
+        );
+        drop(backend);
+        let backend = open();
+        let restored = finish_sync(&backend, None);
+        assert!(restored.completion.is_none());
+        assert_eq!(restored.skipped, 0);
+        let restored = SyncStatus::Finished(restored);
+        assert!(backend.desktop_sync_snapshot(&restored).2);
+        backend.sync(false);
+        assert!(assert_partial(&backend, 0).full);
+        assert!(!backend.desktop_sync_snapshot(&restored).2);
+        let clean = "{\"type\":\"user\"}\n";
+        let mut append = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        append.write_all(clean.as_bytes()).unwrap();
+        backend.refresh_tray();
+        assert!(!assert_partial(&backend, 0).full);
+        drop(append);
+
+        fs::write(&log, format!("{clean}{{partial")).unwrap();
+        backend.sync(true);
+        let fixed = finish_sync(&backend, None);
+        assert_eq!((fixed.skipped, fixed.io_errors), (0, 0), "{source:?}");
+        assert_eq!(
+            backend.source_sync(source).1.unwrap().last_success_at,
+            Some(fixed.checked_at)
+        );
+        assert!(backend.sync_history().full.is_some());
+        assert!(backend.sync_history().incremental.is_some());
+        assert!(persisted().get("reused_skips").is_none(), "{source:?}");
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(
+            fixed.diagnostic_outcome(&backend.settings.lock().unwrap().sync),
+            "ok"
+        );
+        let (_, reused, affected) = backend.desktop_sync_snapshot(&SyncStatus::Finished(fixed));
+        assert!(!affected && !reused.contains(&true));
+    }
+}
+
+#[test]
 fn manual_preview_with_a_bad_line_keeps_the_previous_full_deadline() {
     let (dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
     let paths = backend.paths();

@@ -144,10 +144,14 @@ impl Backend {
         let (initialized_tx, initialized_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let settings = Arc::new(Mutex::new(SettingsState {
+            sync_issue: None,
             preferences,
-            sync,
+            // The worker checks saved history against its actual SQLite
+            // connection before exposing it to readers or the scheduler.
+            sync: Default::default(),
             config_error,
             paths_generation: 0,
+            paths_cancelled: Default::default(),
         }));
         let wake = Arc::new(Mutex::new(None));
         let reports = Arc::new(Mutex::new(ReadQueue::default()));
@@ -183,7 +187,7 @@ impl Backend {
         thread::Builder::new()
             .name("litetoken-sync".into())
             .spawn(move || {
-                worker.initialize();
+                worker.initialize(sync);
                 let _ = initialized_tx.send(());
                 worker.run(background_interval);
             })
@@ -260,11 +264,35 @@ impl Backend {
 
     pub fn sync_snapshot(&self) -> SyncSnapshot {
         let state = self.settings.lock().unwrap();
+        Self::snapshot(&state)
+    }
+
+    fn snapshot(state: &SettingsState) -> SyncSnapshot {
         SyncSnapshot {
             paths: state.preferences.paths.clone(),
             sources: Source::ALL.map(|source| state.sync.source_sync.get(source.id()).cloned()),
             history: state.sync.history,
         }
+    }
+
+    // The desktop is a separate crate. Keep source rows and their warnings
+    // on one settings lock without changing public row or callback layouts.
+    #[doc(hidden)]
+    pub fn desktop_sync_snapshot(
+        &self,
+        status: &SyncStatus,
+    ) -> (SyncSnapshot, [bool; Source::ALL.len()], bool) {
+        let state = self.settings.lock().unwrap();
+        let snapshot = Self::snapshot(&state);
+        let reused = Source::ALL.map(|s| state.sync.reused_skips.contains(s.id()));
+        // Consecutive completions can share a wall-clock second. Never attach
+        // the next run's warning to an earlier notification still in flight.
+        let affected = matches!(status, SyncStatus::Finished(summary)
+        if summary.completion.map(|done| done.ended) == state.sync.ended
+            && snapshot.sources.iter().zip(reused).any(|(row, bad)| {
+                bad && row.as_ref().is_some_and(|s| s.checked_at == summary.checked_at)
+            }));
+        (snapshot, reused, affected)
     }
 
     pub fn sync_history(&self) -> SyncHistory {

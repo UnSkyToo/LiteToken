@@ -4,12 +4,17 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
 
+use super::sync_details::Snapshot;
 use super::{
     DateBounds, Report, Surface, SyncStatus,
     slint_main::{ReportAction, ReportHint, SyncFeedback},
     view::{date_text, format_count, join_parts, label_value},
 };
-use crate::app::{SyncMode, SyncStep};
+use crate::app::{SyncMode, SyncStep, SyncSummary};
+
+fn partial(summary: &SyncSummary, reused: bool) -> bool {
+    reused || summary.io_errors != 0 || summary.conflicts != 0 || summary.skipped != 0
+}
 
 pub(super) fn settings_problem() -> String {
     format!("{} · {}", t::settings_error(), t::settings_help())
@@ -23,6 +28,7 @@ pub(super) fn empty_report(
     sync: &SyncStatus,
     filtered: bool,
     all_dates: bool,
+    reused: bool,
 ) -> ReportHint {
     use ReportAction as Action;
     if report.is_some_and(|r| r.totals.records > 0) {
@@ -56,7 +62,7 @@ pub(super) fn empty_report(
         SyncStatus::Searching(_) | SyncStatus::Progress { .. } => working(t::search_logs(), ""),
         SyncStatus::Failed => warning(t::sync_failed(), t::sync_kept(), Action::SyncDetails),
         _ if report.is_none() => working(t::reading(), ""),
-        SyncStatus::Finished(s) if s.io_errors > 0 || s.skipped > 0 || s.conflicts > 0 => {
+        SyncStatus::Finished(s) if partial(s, reused) => {
             warning(t::empty_range(), t::source_warning(), Action::SyncDetails)
         }
         _ if filtered => info(t::no_records(), "", Action::ClearFilters),
@@ -84,7 +90,12 @@ pub(super) fn coverage_dates(report: &Report) -> Option<DateBounds> {
     ))
 }
 
-pub(super) fn footer(sync: &SyncStatus, surface: &Surface, report: Option<&Report>) -> String {
+pub(super) fn footer(
+    sync: &SyncStatus,
+    surface: &Surface,
+    report: Option<&Report>,
+    reused: bool,
+) -> String {
     let mut text = match sync {
         SyncStatus::IncompatibleDatabase => {
             format!("{} · {}", t::incompatible(), t::unsupported_help())
@@ -124,6 +135,8 @@ pub(super) fn footer(sync: &SyncStatus, surface: &Surface, report: Option<&Repor
             }
             if summary.skipped != 0 {
                 append(&t::sync_skipped(summary.skipped));
+            } else if reused {
+                append(t::some_skipped());
             }
             if summary.conflicts != 0 {
                 append(&t::source_conflicts(summary.conflicts));
@@ -197,7 +210,11 @@ fn reading_label(step: SyncStep, view: &mut SyncFeedback) -> String {
 
 // All time is measured by the worker. The UI can reopen midway, coalesce
 // progress messages or miss a tick without inventing time or a completion.
-pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option<Duration>) {
+pub(super) fn feedback(
+    sync: &SyncStatus,
+    now: Instant,
+    reused: bool,
+) -> (SyncFeedback, Option<Duration>) {
     let mut view = SyncFeedback::default();
     let run = match sync {
         SyncStatus::Searching(run) => {
@@ -219,19 +236,18 @@ pub(super) fn feedback(sync: &SyncStatus, now: Instant) -> (SyncFeedback, Option
                 return (view, None);
             }
             view.show = true;
-            view.title =
-                if summary.io_errors != 0 || summary.conflicts != 0 || summary.skipped != 0 {
-                    t::sync_review()
-                } else if !summary.found {
-                    t::sources_missing()
-                } else if summary.files == 0 {
-                    t::no_logs()
-                } else if done.run.full {
-                    t::full_check()
-                } else {
-                    t::incremental_sync()
-                }
-                .into();
+            view.title = if partial(summary, reused) {
+                t::sync_review()
+            } else if !summary.found {
+                t::sources_missing()
+            } else if summary.files == 0 {
+                t::no_logs()
+            } else if done.run.full {
+                t::full_check()
+            } else {
+                t::incremental_sync()
+            }
+            .into();
             view.detail = t::sync_result(done.changes, elapsed_text(duration)).into();
             return (view, Some(RECEIPT - age));
         }
@@ -304,29 +320,36 @@ pub(super) fn check_caption(sync: &SyncStatus) -> String {
     .to_owned()
 }
 
-pub(super) fn warning(ui: &super::Ui, report: Option<&Report>) -> String {
+pub(super) fn warning(ui: &super::Ui, report: Option<&Report>, snapshot: &Snapshot) -> String {
     if matches!(ui.sync, SyncStatus::Failed) && report.is_some_and(|r| r.totals.records > 0) {
         return t::sync_stale().to_owned();
     }
-    warning_text(&ui.sync, || {
-        crate::domain::Source::ALL
-            .into_iter()
-            .filter_map(|source| {
-                let stats = ui.backend.source_sync(source).1?;
-                super::sync_details::has_warning(&stats).then(|| source.label())
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
+    warning_text(
+        &ui.sync,
+        || {
+            crate::domain::Source::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| snapshot.has_warning(*i))
+                .map(|(_, source)| source.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+        snapshot.reused_in_summary,
+    )
 }
 
 // Only consult individual sources if the last check reported a problem.
-fn warning_text(sync: &SyncStatus, affected_sources: impl FnOnce() -> String) -> String {
+fn warning_text(
+    sync: &SyncStatus,
+    affected_sources: impl FnOnce() -> String,
+    reused: bool,
+) -> String {
     match sync {
         SyncStatus::Failed => t::sync_kept().into(),
         SyncStatus::ConfigError => t::settings_error().into(),
         SyncStatus::IncompatibleDatabase => t::incompatible().into(),
-        SyncStatus::Finished(s) if s.io_errors != 0 || s.skipped != 0 || s.conflicts != 0 => {
+        SyncStatus::Finished(s) if partial(s, reused) => {
             let names = affected_sources();
             let label = if !names.is_empty() {
                 &names
@@ -348,7 +371,7 @@ fn warning_text(sync: &SyncStatus, affected_sources: impl FnOnce() -> String) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{SyncCompletion, SyncRun, SyncSummary};
+    use crate::app::{SyncCompletion, SyncRun};
     use crate::domain::Source;
 
     #[test]
@@ -369,8 +392,8 @@ mod tests {
             started: Instant::now(),
             previous: None,
         });
-        assert!(empty_report(&surface, None, &healthy, false, false).working);
-        assert!(empty_report(&surface, Some(&report), &scan, false, false).working);
+        assert!(empty_report(&surface, None, &healthy, false, false, false).working);
+        assert!(empty_report(&surface, Some(&report), &scan, false, false, false).working);
         for (status, filtered, all, expected) in [
             (&missing, false, false, ReportAction::Sources),
             (&healthy, false, false, ReportAction::AllDates),
@@ -379,19 +402,19 @@ mod tests {
             (&SyncStatus::ConfigError, false, true, ReportAction::Sources),
             (&SyncStatus::Failed, false, true, ReportAction::SyncDetails),
         ] {
-            let hint = empty_report(&surface, Some(&report), status, filtered, all);
+            let hint = empty_report(&surface, Some(&report), status, filtered, all, false);
             assert_eq!(hint.action, expected);
             assert!(!hint.working && !hint.title.is_empty());
         }
         surface.load = ReportLoad::Failed;
-        let failure = empty_report(&surface, None, &healthy, false, false);
+        let failure = empty_report(&surface, None, &healthy, false, false, false);
         assert!(failure.warning && failure.action == ReportAction::Retry);
         report.totals.records = 1;
         report.totals.total = Some(0);
         report.totals.estimated_usd = Some(0);
         for status in [&missing, &scan, &SyncStatus::Failed] {
             assert!(
-                empty_report(&surface, Some(&report), status, false, false)
+                empty_report(&surface, Some(&report), status, false, false, false)
                     .title
                     .is_empty()
             );
@@ -447,7 +470,7 @@ mod tests {
         };
         let searching = SyncStatus::Searching(run);
         assert!(searching.busy());
-        assert!(feedback(&searching, started).0.show);
+        assert!(feedback(&searching, started, false).0.show);
         let active = |files, total| SyncStatus::Progress {
             run,
             changes: 15,
@@ -457,17 +480,21 @@ mod tests {
                 total,
             },
         };
-        let (view, delay) = feedback(&active(4, Some(4)), started + Duration::from_millis(4850));
+        let (view, delay) = feedback(
+            &active(4, Some(4)),
+            started + Duration::from_millis(4850),
+            false,
+        );
         assert_eq!(view.button, "全量 4 秒");
         assert_eq!(view.hint, "上次手动全量校验 7 秒");
         assert_eq!(view.detail, "已更新 15 条");
         assert_eq!(delay, Some(Duration::from_millis(150)));
         assert!(view.has_total);
         assert_eq!(view.progress, 0.75);
-        assert!(!feedback(&active(1, None), started).0.has_total);
-        assert!(!feedback(&active(1, Some(1)), started).0.has_total);
+        assert!(!feedback(&active(1, None), started, false).0.has_total);
+        assert!(!feedback(&active(1, Some(1)), started, false).0.has_total);
         assert_eq!(
-            feedback(&active(1, None), started + Duration::from_secs(78))
+            feedback(&active(1, None), started + Duration::from_secs(78), false)
                 .0
                 .button,
             "全量 1:18"
@@ -478,10 +505,14 @@ mod tests {
             full: false,
             ..run
         });
-        assert!(!feedback(&auto, started + Duration::from_millis(999)).0.show);
-        let shown = feedback(&auto, started + AUTO_DELAY).0;
+        assert!(
+            !feedback(&auto, started + Duration::from_millis(999), false)
+                .0
+                .show
+        );
+        let shown = feedback(&auto, started + AUTO_DELAY, false).0;
         assert!(shown.show && shown.hint.contains("自动"));
-        assert!(feedback(&SyncStatus::Failed, started).1.is_none());
+        assert!(feedback(&SyncStatus::Failed, started, false).1.is_none());
     }
 
     #[test]
@@ -511,28 +542,64 @@ mod tests {
             result(SyncMode::Automatic, fast, 0),
             SyncStatus::Finished(SyncSummary::default()),
         ] {
-            let (view, delay) = feedback(&quiet, now);
+            let (view, delay) = feedback(&quiet, now, false);
             assert!(!view.show && delay.is_none());
         }
         let finished = result(SyncMode::Manual, fast, 0);
-        let (view, delay) = feedback(&finished, now);
+        let (view, delay) = feedback(&finished, now, false);
         assert!(
             view.show && view.detail.contains("更新 2 条") && view.detail.contains("不足 1 秒")
         );
         assert_eq!(delay, Some(RECEIPT));
         assert!(
-            footer(&finished, &Surface::default(), None)
+            footer(&finished, &Surface::default(), None, false)
                 .contains("手动 · 全量校验 · 更新 2 条 · 不足 1 秒")
         );
-        let (view, delay) = feedback(&finished, now + RECEIPT);
+        let (view, delay) = feedback(&finished, now + RECEIPT, false);
         assert!(!view.show && delay.is_none());
         let warning = result(SyncMode::Automatic, AUTO_DELAY, 1);
         assert!(
-            feedback(&warning, started + AUTO_DELAY)
+            feedback(&warning, started + AUTO_DELAY, false)
                 .0
                 .title
                 .contains("需检查")
         );
+        for language in [
+            litetoken::i18n::Language::English,
+            litetoken::i18n::Language::SimplifiedChinese,
+        ] {
+            language.activate();
+            for mode in [SyncMode::Manual, SyncMode::Automatic] {
+                let finished = result(mode, AUTO_DELAY, 0);
+                let at = started + AUTO_DELAY;
+                assert_eq!(feedback(&finished, at, true).0.title, t::sync_review());
+                assert_ne!(feedback(&finished, at, false).0.title, t::sync_review());
+                let text = footer(&finished, &Surface::default(), None, true);
+                assert!(text.contains(t::some_skipped()));
+                assert!(!text.contains(&t::sync_skipped(0)));
+                let warning = warning_text(&finished, || Source::Codex.label().into(), true);
+                assert!(
+                    warning.contains(Source::Codex.label())
+                        && warning.contains(t::source_warning())
+                );
+                let hint = empty_report(
+                    &Surface::default(),
+                    Some(&Report::default()),
+                    &finished,
+                    false,
+                    true,
+                    true,
+                );
+                assert!(hint.warning && hint.action == ReportAction::SyncDetails);
+            }
+            for quiet in [
+                result(SyncMode::Automatic, fast, 0),
+                SyncStatus::Finished(Default::default()),
+            ] {
+                let (view, delay) = feedback(&quiet, now, true);
+                assert!(!view.show && delay.is_none());
+            }
+        }
     }
 
     #[test]
@@ -543,14 +610,14 @@ mod tests {
         };
         let failed = SyncStatus::Failed;
         assert!(!failed.busy());
-        assert!(footer(&failed, &surface, None).contains("同步失败"));
+        assert!(footer(&failed, &surface, None, false).contains("同步失败"));
         assert_eq!(check_caption(&failed), "同步失败");
-        assert!(empty_report(&surface, None, &failed, false, false).working);
-        assert_eq!(warning_text(&failed, String::new), t::sync_kept());
+        assert!(empty_report(&surface, None, &failed, false, false, false).working);
+        assert_eq!(warning_text(&failed, String::new, false), t::sync_kept());
         surface.load = crate::ui::ReportLoad::Failed;
-        let text = footer(&failed, &surface, None);
+        let text = footer(&failed, &surface, None, false);
         assert!(text.contains("同步失败") && text.contains("用量库读取失败"));
-        let hint = empty_report(&surface, None, &failed, false, false);
+        let hint = empty_report(&surface, None, &failed, false, false, false);
         assert_eq!(hint.title, t::report_failure());
         assert_eq!(hint.action, ReportAction::Retry);
         assert_eq!(check_caption(&failed), "同步失败");
@@ -586,7 +653,7 @@ mod tests {
                 elapsed_ms: 3200,
             }));
             assert!(history.ends_with(decimal));
-            let message = |state| footer(&state, &surface, None);
+            let message = |state| footer(&state, &surface, None, false);
             let db = message(SyncStatus::IncompatibleDatabase);
             assert!(db.contains(preserved) && db.contains(t::incompatible()));
             let config = message(SyncStatus::ConfigError);
@@ -596,7 +663,7 @@ mod tests {
             let mut report = Report::default();
             assert_eq!(failure_title(Some(&report)), t::sync_failed());
             report.totals.records = 1;
-            let retained = footer(&SyncStatus::Failed, &surface, Some(&report));
+            let retained = footer(&SyncStatus::Failed, &surface, Some(&report), false);
             assert!(retained.contains(t::sync_kept()) && retained.contains(old_result));
         }
         Language::SimplifiedChinese.activate();
@@ -614,14 +681,14 @@ mod tests {
             io_errors: 3,
             conflicts: 2,
         });
-        let text = footer(&status, &surface, None);
+        let text = footer(&status, &surface, None, false);
         assert!(text.contains("读取异常 3") && text.contains("跳过 4 条"));
-        assert!(warning_text(&status, String::new).contains("日志读取异常"));
-        let warning = warning_text(&status, || "Codex CLI".into());
+        assert!(warning_text(&status, String::new, false).contains("日志读取异常"));
+        let warning = warning_text(&status, || "Codex CLI".into(), false);
         assert!(warning.contains("Codex CLI") && warning.contains(t::source_warning()));
         assert!(text.contains("来源冲突 2 条"));
         let incompatible = SyncStatus::IncompatibleDatabase;
-        assert!(footer(&incompatible, &surface, None).contains("匹配的 LiteToken 版本"));
-        assert!(warning_text(&incompatible, String::new).contains("用量库格式不兼容"));
+        assert!(footer(&incompatible, &surface, None, false).contains("匹配的 LiteToken 版本"));
+        assert!(warning_text(&incompatible, String::new, false).contains("用量库格式不兼容"));
     }
 }

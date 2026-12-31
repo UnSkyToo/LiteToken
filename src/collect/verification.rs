@@ -8,6 +8,7 @@ const RECEIPT_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Group<'a> {
+    pub responses: crate::store::ResponseIndex,
     checks: HashMap<&'a Path, (String, Fingerprint)>,
     renewals: Vec<(String, Cursor, String)>,
     bytes: usize,

@@ -4,6 +4,7 @@ mod gemini_import;
 mod gemini_policy;
 pub(super) mod incremental;
 mod opencode_import;
+mod opencode_replicas;
 mod revisions;
 
 use super::*;

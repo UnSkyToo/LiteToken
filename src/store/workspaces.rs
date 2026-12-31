@@ -71,7 +71,8 @@ impl Store {
         &mut self,
         mut candidates: BTreeMap<String, String>,
     ) -> rusqlite::Result<()> {
-        let tx = self.begin_batch()?.0;
+        let batch = self.begin_batch()?;
+        let tx = &batch.0;
         let mut current = tx
             .prepare("SELECT session_key,directory_key FROM antigravity_workspaces")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -110,6 +111,6 @@ impl Store {
                 [],
             )?;
         }
-        tx.commit()
+        batch.finish()
     }
 }

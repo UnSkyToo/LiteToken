@@ -28,6 +28,8 @@ pub(super) struct Files {
     directory: PathBuf,
     restore: Option<Result<String, String>>,
     active: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    pub(super) before_export_publish: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Files {
@@ -36,7 +38,26 @@ impl Files {
         // The desktop already owns the single-instance lock. No live
         // connections, readers or sync workers have been started at this point.
         let restore = backup::pending(&db).then(|| {
-            backup::apply_pending(&db).map(|original| match original {
+            // An older backup may share the current database_id. Retire the
+            // receipt before switching, even if we exit before the first sync.
+            let state = directory.join(super::settings::SYNC_STATE_NAME);
+            let previous = if state.is_file() {
+                let temp = tempfile::NamedTempFile::new_in(&directory)
+                    .map_err(t::backup_io)?
+                    .into_temp_path();
+                std::fs::rename(&state, &temp).map_err(t::backup_io)?;
+                Some(temp)
+            } else {
+                None
+            };
+            let result = backup::apply_pending(&db);
+            if result.is_err()
+                && let Some(temp) = previous
+            {
+                let path = temp.keep().map_err(|error| t::backup_io(error.error))?;
+                std::fs::rename(path, state).map_err(t::backup_io)?;
+            }
+            result.map(|original| match original {
                 Some(path) => t::restore_original(path.display()),
                 None => t::restored().to_owned(),
             })
@@ -45,20 +66,26 @@ impl Files {
             directory,
             restore,
             active: None,
+            #[cfg(test)]
+            before_export_publish: None,
         }
     }
 
     pub(super) fn restored(&self) -> bool {
         matches!(self.restore, Some(Ok(_)))
     }
+
+    pub(super) fn wait_for_job(&mut self) {
+        if let Some(handle) = self.active.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for Files {
     fn drop(&mut self) {
         // Never abandon a snapshot publication because the last window closed.
-        if let Some(handle) = self.active.take() {
-            let _ = handle.join();
-        }
+        self.wait_for_job();
     }
 }
 
@@ -100,7 +127,16 @@ impl Backend {
         }
         let db = self.data.directory.join(DATABASE_NAME);
         let updates = self.preferences.updates.clone();
-        let language = self.language();
+        let (language, stale_export) = {
+            let settings = self.settings.lock().unwrap();
+            let stale = matches!(&job, DataJob::Export { version, .. }
+                if version.review_luna != settings.preferences.codex_review_luna);
+            (settings.preferences.language, stale)
+        };
+        let settings = self.settings.clone();
+        let pricing_commit = self.preferences.pricing_commit.clone();
+        #[cfg(test)]
+        let mut before_publish = self.data.before_export_publish.take();
         self.data.active = Some(
             thread::Builder::new()
                 .name("litetoken-files".to_owned())
@@ -117,12 +153,33 @@ impl Backend {
                         DataJob::CancelRestore => {
                             backup::cancel(&db).map(|()| t::restore_cancelled().into())
                         }
+                        DataJob::Export { .. } if stale_export => Err(t::export_stale().into()),
                         DataJob::Export {
                             destination,
                             query,
                             version,
                             kind,
-                        } => export::csv(&db, &destination, &query, version, kind).map(|rows| {
+                        } => export::csv_with_publish_guard(
+                            &db,
+                            &destination,
+                            &query,
+                            version,
+                            kind,
+                            || {
+                                #[cfg(test)]
+                                if let Some(pause) = before_publish.take() {
+                                    pause();
+                                }
+                                let commit = pricing_commit.lock().unwrap();
+                                if settings.lock().unwrap().preferences.codex_review_luna
+                                    != version.review_luna
+                                {
+                                    return Err(t::export_stale().into());
+                                }
+                                Ok(commit)
+                            },
+                        )
+                        .map(|rows| {
                             t::exported(t::export_rows(&rows.to_string()), destination.display())
                         }),
                     };

@@ -100,6 +100,32 @@ fn pinned_rank_matches_the_local_hour_and_rejects_an_obsolete_snapshot() {
         .apply_batch("more", &Cursor::default(), &[sample("f", "first", 60, 100)])
         .unwrap();
     assert!(rank(Some(10), query).is_none());
+    assert!(matches!(
+        projected.error(),
+        Update::Ranking {
+            request_id: 3,
+            report: None
+        }
+    ));
+    assert!(matches!(
+        projected.execute(&reader, false, || false).unwrap(),
+        Some(Update::Ranking {
+            request_id: 3,
+            report: None
+        })
+    ));
+    projected.target = ReadTarget::PinnedRanking(Some(10), version);
+    assert!(matches!(
+        projected.error(),
+        Update::Ranking {
+            request_id: 3,
+            report: None
+        }
+    ));
+    assert!(matches!(
+        projected.execute(&reader, false, || false).unwrap(),
+        Some(Update::ReportStale { request_id: 3 })
+    ));
 }
 
 #[test]
@@ -113,6 +139,29 @@ fn stale_pricing_is_not_a_read_error_or_a_retry_of_an_obsolete_page() {
     else {
         panic!("missing overview")
     };
+    for desktop in [false, true] {
+        let mut analysis = request(4, ReadTarget::Analysis(version, Selection::default()));
+        analysis.desktop = desktop;
+        assert!(matches!(
+            analysis.execute(&reader, true, || false).unwrap(),
+            Some(Update::Analysis { request_id: 4, result: Some(page) }) if page.stale
+        ));
+        let mut rank = request(5, ReadTarget::Ranking(None, version));
+        rank.desktop = desktop;
+        let result = rank.execute(&reader, true, || false).unwrap();
+        assert!(matches!(
+            result,
+            Some(Update::Ranking {
+                request_id: 5,
+                report: None
+            })
+        ));
+        rank.target = ReadTarget::PinnedRanking(None, version);
+        assert!(matches!(
+            rank.execute(&reader, true, || false).unwrap(),
+            Some(Update::ReportStale { request_id: 5 })
+        ));
+    }
     let summary = request(
         3,
         ReadTarget::UsageSummary(UsageOptions::default(), version),
@@ -250,6 +299,83 @@ fn background_refresh_preserves_page_requests_but_user_navigation_cancels_them()
     assert!(q.should_yield());
     assert_eq!(q.next().unwrap().id, 4);
     assert!(q.pending.is_empty());
+}
+
+#[test]
+fn late_labels_never_replace_pending_or_active_page_reads() {
+    for slot in [Slot::Analysis, Slot::UsagePage] {
+        let page = || match slot {
+            Slot::Analysis => ReadTarget::Analysis(Default::default(), Selection::default()),
+            _ => ReadTarget::UsagePage(Default::default(), UsagePosition::First),
+        };
+        let labels = || ReadTarget::Labels(slot, Default::default(), Visible::default());
+        for active in [false, true] {
+            let mut queue = ReadQueue::default();
+            queue.push(request(1, page()));
+            let running = active.then(|| queue.next().unwrap());
+            queue.push(request(2, labels()));
+            let read = running.unwrap_or_else(|| queue.next().unwrap());
+            assert_eq!(read.id, 1, "active={active}");
+            assert!(!queue.should_yield());
+            assert!(
+                queue
+                    .finish(read, Err(rusqlite::Error::InvalidQuery))
+                    .is_some()
+            );
+            assert!(queue.next().is_none());
+        }
+    }
+}
+
+#[test]
+fn deferred_labels_follow_the_latest_page_across_tray_and_close() {
+    let mut queue = ReadQueue::default();
+    let page = || ReadTarget::Analysis(Default::default(), Selection::default());
+    let labels = |slot| ReadTarget::Labels(slot, Default::default(), Visible::default());
+    queue.push(request(1, labels(Slot::Analysis)));
+    let old = queue.next().unwrap();
+    queue.push(request(2, page()));
+    assert!(queue.should_yield());
+    assert!(queue.finish(old, Ok(None)).is_none());
+    queue.push(request(3, page()));
+    let read = queue.next().unwrap();
+    assert_eq!(read.id, 3);
+    queue.push(request(4, labels(Slot::UsagePage)));
+    queue.push(request(5, ReadTarget::Report(ReportTarget::Quick)));
+    queue.push(request(6, labels(Slot::Analysis)));
+    assert!(queue.should_yield());
+    assert!(queue.finish(read, Ok(None)).is_none());
+    let tray = queue.next().unwrap();
+    assert_eq!(tray.id, 5);
+    assert!(matches!(
+        queue.finish(tray, Err(rusqlite::Error::InvalidQuery)),
+        Some(Update::ReportError { request_id: 5 })
+    ));
+    let retry = queue.next().unwrap();
+    assert_eq!(retry.id, 3);
+    let result = Update::Analysis {
+        request_id: 3,
+        result: Some(Box::default()),
+    };
+    assert!(queue.finish(retry, Ok(Some(result))).is_some());
+    let other = queue.next().unwrap();
+    assert_eq!(other.id, 4);
+    assert!(
+        queue
+            .finish(other, Err(rusqlite::Error::InvalidQuery))
+            .is_none()
+    );
+    let automatic = queue.next().unwrap();
+    assert_eq!(automatic.id, 3);
+    assert!(matches!(
+        automatic.target,
+        ReadTarget::Labels(Slot::Analysis, ..)
+    ));
+    queue.cancel(Slot::Analysis);
+    queue.push(request(7, page()));
+    assert!(queue.finish(automatic, Ok(None)).is_none());
+    assert_eq!(queue.next().unwrap().id, 7);
+    assert!(queue.pending.is_empty());
 }
 
 #[test]

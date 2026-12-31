@@ -417,7 +417,9 @@ pub(super) fn close() {
 pub(super) fn refresh_sync_feedback() {
     let Some((window, view)) = with_ui(|ui| {
         let dashboard = ui.dashboard.as_ref()?;
-        let (view, next) = sync_status::feedback(&ui.sync, std::time::Instant::now());
+        let reused = matches!(ui.sync, SyncStatus::Finished(_))
+            && sync_details::Snapshot::read(ui).reused_in_summary;
+        let (view, next) = sync_status::feedback(&ui.sync, std::time::Instant::now(), reused);
         if let Some(delay) = next {
             dashboard
                 .sync_timer
@@ -440,19 +442,23 @@ pub(super) fn refresh_sync_details() {
             .sync_details
             .as_ref()
             .and_then(|details| {
-                let snapshot = ui.backend.sync_snapshot();
+                let snapshot = sync_details::Snapshot::read(ui);
                 let text = sync_details::view(ui, details, &snapshot)?;
-                let history = snapshot.history;
-                let recent = &snapshot.sources;
+                let history = snapshot.check.history;
+                let recent = &snapshot.check.sources;
                 Some(SyncDetailsView {
                     open: true,
+                    issue: t::sync_issue(&ui.backend, &ui.sync).into(),
                     tool_index: details.tool_index as i32,
                     tool_status: list(
                         recent
                             .iter()
-                            .map(|row| {
+                            .enumerate()
+                            .map(|(index, row)| {
                                 row.as_ref()
-                                    .map_or(t::source_unchecked(), sync_details::check_status)
+                                    .map_or(t::source_unchecked(), |s| {
+                                        sync_details::check_status(s, snapshot.reused[index])
+                                    })
                                     .into()
                             })
                             .collect(),
@@ -460,9 +466,10 @@ pub(super) fn refresh_sync_details() {
                     tool_success: list(
                         recent
                             .iter()
-                            .map(|row| {
+                            .enumerate()
+                            .map(|(index, row)| {
                                 row.as_ref()
-                                    .map(sync_details::success_time)
+                                    .map(|s| sync_details::success_time(s, snapshot.reused[index]))
                                     .unwrap_or_default()
                                     .into()
                             })
@@ -471,9 +478,10 @@ pub(super) fn refresh_sync_details() {
                     tool_warning: list(
                         recent
                             .iter()
-                            .map(|row| {
+                            .enumerate()
+                            .map(|(index, row)| {
                                 row.as_ref()
-                                    .is_some_and(|s| sync_details::has_warning(s) || !s.found)
+                                    .is_some_and(|s| snapshot.has_warning(index) || !s.found)
                             })
                             .collect(),
                     ),

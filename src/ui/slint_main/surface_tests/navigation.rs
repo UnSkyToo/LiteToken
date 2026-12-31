@@ -166,7 +166,7 @@ fn dashboard_and_tray_share_metrics_and_keep_navigation_actions() {
             ("sync-rollup", progress(SyncStep::Rollups, 36, run), 9),
         ] {
             app.set_sync_feedback(
-                sync_status::feedback(&stage, started + Duration::from_secs(seconds)).0,
+                sync_status::feedback(&stage, started + Duration::from_secs(seconds), false).0,
             );
             capture_window(window, name);
         }
@@ -182,7 +182,7 @@ fn dashboard_and_tray_share_metrics_and_keep_navigation_actions() {
             files: 512,
             ..Default::default()
         });
-        app.set_sync_feedback(sync_status::feedback(&result, ended).0);
+        app.set_sync_feedback(sync_status::feedback(&result, ended, false).0);
         capture_window(window, "sync-receipt");
         app.set_sync_feedback(SyncFeedback::default());
     }

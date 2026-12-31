@@ -101,7 +101,7 @@ pub(super) fn indexes(
         if let Some((sid, rid)) = ids(&file.path) {
             logical.insert(sid);
             physical.insert(rid);
-            if let Some(cursor) = store.cursor(&file.key)?
+            if let Some(cursor) = store.read_cursor(&file.key)?
                 && let Ok((h, receipt)) = header(file, &cursor, sid, old_headers.get(&file.key))
             {
                 if let Some(receipt) = receipt
@@ -220,7 +220,7 @@ pub(super) fn sync(
         let Some(&Some((_, file))) = catalog.get(rid.as_str()) else {
             continue;
         };
-        let Some(cursor) = store.cursor(&file.key)? else {
+        let Some(cursor) = store.read_cursor(&file.key)? else {
             continue;
         };
         let saved = previous.remove(&rid).and_then(|part| {

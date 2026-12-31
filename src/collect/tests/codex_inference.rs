@@ -193,6 +193,41 @@ fn turn_waits_for_complete_end_and_retracts_only_conflicting_turn_even_across_fi
 }
 
 #[test]
+fn agent_directory_still_matches_the_raw_report_after_snapshot_pricing() {
+    let mut f = Fixture::new();
+    let child = f.file("child");
+    f.file("parent");
+    f.state
+        .execute(
+            "INSERT INTO thread_spawn_edges VALUES('child','parent')",
+            [],
+        )
+        .unwrap();
+    let mut records: Vec<Value> = agent()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    records[2]["payload"]["model"] = Value::Null;
+    records.push(
+        json!({"type":"event_msg","timestamp":"2026-12-02T03:01:00Z","ordinal":4,
+        "payload":{"type":"token_count","thread_id":"child","response_id":"r",
+            "info":{"model":"gpt-5.4","last_token_usage":{"input_tokens":11,"output_tokens":1}}}}),
+    );
+    fs::write(&child, lines(&records)).unwrap();
+    f.sync();
+    let model: Option<String> = Connection::open(f.db())
+        .unwrap()
+        .query_row("SELECT model FROM usage_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(model.as_deref(), Some("gpt-5.4"));
+    let result = f.load(directories());
+    assert_eq!(
+        result.inference_totals[Inference::Agent as usize].total,
+        Some(12)
+    );
+}
+
+#[test]
 fn startup_requires_child_launch_parent_edge_and_registry_agreement_and_revokes_on_change() {
     let mut f = Fixture::new();
     let child = f.file("child");

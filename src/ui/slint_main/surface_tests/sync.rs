@@ -113,7 +113,7 @@ fn sync_timer_preserves_filters_chart_footer_and_the_details_button() {
             changes: 10325,
         };
         app.set_sync_feedback(
-            sync_status::feedback(&status, started + Duration::from_secs(seconds)).0,
+            sync_status::feedback(&status, started + Duration::from_secs(seconds), false).0,
         );
         w.take_snapshot().unwrap()
     };
@@ -305,6 +305,21 @@ fn source_issues_keep_repair_in_context_with_the_last_result() {
         });
         w.take_snapshot().unwrap();
         capture_window(w, &format!("sync-repair-{tag}"));
+        // Compare the same layout with and without text in the warning row.
+        let mut details = app.get_sync_details_view();
+        details.issue = " ".into();
+        app.set_sync_details_view(details.clone());
+        let blank = w.take_snapshot().unwrap();
+        for category in [t::sync_db_value(), t::sync_db_legacy_codex()] {
+            details.issue = format!("{} · {category}", t::check_codex()).into();
+            app.set_sync_details_view(details.clone());
+            let shown = w.take_snapshot().unwrap();
+            let warning = 150 * 680..188 * 680;
+            assert!(
+                blank.as_slice()[warning.clone()] != shown.as_slice()[warning],
+                "missing sync failure in {tag} for {category}"
+            );
+        }
         app.set_sync_details_view(SyncDetailsView::default());
         w.take_snapshot().unwrap();
     }

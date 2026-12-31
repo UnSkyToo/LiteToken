@@ -20,6 +20,7 @@ pub(super) enum ReadTarget {
     Report(ReportTarget),
     Coverage,
     Ranking(Option<u32>, ReportVersion),
+    PinnedRanking(Option<u32>, ReportVersion),
     Analysis(crate::domain::ReportVersion, Selection),
     UsagePage(UsageOptions, UsagePosition),
     UsageSummary(UsageOptions, ReportVersion),
@@ -32,7 +33,7 @@ impl ReadTarget {
             Self::Labels(slot, ..) => *slot,
             Self::Report(target) => Slot::Report(*target),
             Self::Coverage => Slot::Coverage,
-            Self::Ranking(..) => Slot::Ranking,
+            Self::Ranking(..) | Self::PinnedRanking(..) => Slot::Ranking,
             Self::Analysis(..) => Slot::Analysis,
             Self::UsagePage(..) => Slot::UsagePage,
             Self::UsageSummary(..) => Slot::UsageSummary,
@@ -70,7 +71,7 @@ impl ReadRequest {
             ReadTarget::Refresh => ("refresh", None),
             ReadTarget::Labels(..) => ("labels", None),
             ReadTarget::Coverage => ("coverage", None),
-            ReadTarget::Ranking(..) => ("ranking", None),
+            ReadTarget::Ranking(..) | ReadTarget::PinnedRanking(..) => ("ranking", None),
             ReadTarget::Analysis(_, s) if s.review => ("review", None),
             ReadTarget::Analysis(_, s) if s.session.is_some() => ("session_events", None),
             ReadTarget::Analysis(_, s) if s.dimension == Dimension::Directory => {
@@ -91,12 +92,22 @@ impl ReadRequest {
     ) -> rusqlite::Result<Option<Update>> {
         let request_id = self.id;
         Ok(match &self.target {
-            ReadTarget::Ranking(hour, expected) => reader
-                .ranking(&self.query, *hour, review_luna, self.desktop, should_yield)?
-                .map(|(version, report)| Update::Ranking {
-                    request_id,
-                    report: (version == *expected).then(|| Box::new(report)),
-                }),
+            ReadTarget::Ranking(hour, expected) | ReadTarget::PinnedRanking(hour, expected) => {
+                reader
+                    .ranking(&self.query, *hour, review_luna, self.desktop, should_yield)?
+                    .map(|(version, report)| {
+                        if version != *expected
+                            && matches!(self.target, ReadTarget::PinnedRanking(..))
+                        {
+                            Update::ReportStale { request_id }
+                        } else {
+                            Update::Ranking {
+                                request_id,
+                                report: (version == *expected).then(|| Box::new(report)),
+                            }
+                        }
+                    })
+            }
             ReadTarget::Analysis(version, _) if version.review_luna != review_luna => {
                 Some(Update::Analysis {
                     request_id,
@@ -182,7 +193,7 @@ impl ReadRequest {
             },
             ReadTarget::Labels(..) => unreachable!(),
             ReadTarget::Refresh | ReadTarget::Report(_) => Update::ReportError { request_id },
-            ReadTarget::Ranking(..) => Update::Ranking {
+            ReadTarget::Ranking(..) | ReadTarget::PinnedRanking(..) => Update::Ranking {
                 request_id,
                 report: None,
             },

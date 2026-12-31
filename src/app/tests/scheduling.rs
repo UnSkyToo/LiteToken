@@ -1,5 +1,156 @@
 use super::*;
 
+// Pause the sync thread after both usage and the cursor have been written,
+// before SQLite COMMIT. The waker installs the hook on that thread only.
+fn pause_checkpoint(backend: &Backend) -> Sender<()> {
+    let (entered, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let pause = Mutex::new(Some(move || {
+        entered.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    backend.set_waker(move || {
+        if thread::current().name() == Some("litetoken-sync")
+            && let Some(pause) = pause.lock().unwrap().take()
+        {
+            crate::store::BEFORE_CHECKPOINT.set(Some(Box::new(pause)));
+        }
+    });
+    backend.refresh_tray();
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    while let Ok(update) = backend.updates.try_recv() {
+        assert!(matches!(update, Update::Sync(status) if status.busy()));
+    }
+    resume
+}
+
+fn claude_row(id: &str, input: u64) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "type":"assistant","timestamp":"2026-12-09T03:00:00Z",
+            "message":{"id":id,"model":"synthetic","usage":{"input_tokens":input,
+                "output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
+        })
+    )
+}
+
+fn switch_claude_during_scan(in_transaction: bool) {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let old = backend.paths().claude;
+    fs::write(&old, claude_row("saved", 10)).unwrap();
+    backend.sync(true);
+    finish_sync(&backend, None);
+    let database = directory.path().join(DATABASE_NAME);
+    let reader = Store::open(&database).unwrap();
+    let total = || reader.report(&Query::default()).unwrap().totals.total;
+    assert_eq!(total(), Some(13));
+    let key: String = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT cursor_key FROM sync_cursors WHERE cursor_key LIKE 'claude:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let prior = reader.cursor(&key).unwrap().unwrap();
+    let append = || {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&old)
+            .unwrap()
+            .write_all(claude_row("late", 5).as_bytes())
+            .unwrap();
+    };
+    let resume = if in_transaction {
+        append();
+        pause_checkpoint(&backend)
+    } else {
+        let step = step_worker(&backend, "litetoken-sync");
+        backend.sync(true);
+        assert!(matches!(
+            receive(&backend),
+            Update::Sync(SyncStatus::Searching(_))
+        ));
+        step
+    };
+    let mut paths = backend.paths();
+    paths.claude = directory
+        .path()
+        .join("替换 日志.jsonl")
+        .display()
+        .to_string();
+    fs::write(&paths.claude, claude_row("new", 22)).unwrap();
+    backend.save_desktop_settings(paths, backend.theme(), backend.language(), false, 21);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            saved: true,
+            request_id: 21,
+            ..
+        }
+    ));
+    if !in_transaction {
+        append();
+    }
+    resume.send(()).unwrap();
+    drop(resume);
+    assert!(
+        matches!(receive(&backend), Update::Sync(SyncStatus::Searching(run)) if run.mode == SyncMode::Settings)
+    );
+    let summary = finish_sync(&backend, None);
+    assert_eq!(summary.completion.unwrap().run.mode, SyncMode::Settings);
+    assert_eq!(total(), Some(38));
+    assert_eq!(reader.cursor(&key).unwrap(), Some(prior));
+}
+
+#[test]
+fn path_switch_excludes_late_appends_from_manual_preview() {
+    switch_claude_during_scan(false);
+}
+
+#[test]
+fn path_switch_rolls_back_an_open_usage_transaction() {
+    switch_claude_during_scan(true);
+}
+
+#[test]
+fn failed_path_rename_and_unrelated_preferences_keep_the_open_batch() {
+    let (directory, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let paths = backend.paths();
+    fs::write(&paths.claude, claude_row("kept", 10)).unwrap();
+    let resume = pause_checkpoint(&backend);
+    let settings = directory.path().join(PREFERENCES_NAME);
+    fs::rename(&settings, directory.path().join("original.json")).unwrap();
+    fs::create_dir(&settings).unwrap();
+    let mut rejected = paths.clone();
+    rejected.claude.push_str(".other");
+    backend.save_desktop_settings(rejected, backend.theme(), backend.language(), false, 1);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished { saved: false, .. }
+    ));
+    assert_eq!(backend.paths(), paths);
+    fs::remove_dir(&settings).unwrap();
+    backend.save_desktop_settings(paths, Theme::WarmIndigo, backend.language(), true, 2);
+    assert!(matches!(
+        receive(&backend),
+        Update::SettingsFinished {
+            saved: true,
+            pricing_changed: true,
+            ..
+        }
+    ));
+    resume.send(()).unwrap();
+    let summary = finish_sync(&backend, None);
+    assert_eq!(summary.completion.unwrap().run.mode, SyncMode::Automatic);
+    let store = Store::open(&directory.path().join(DATABASE_NAME)).unwrap();
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(13)
+    );
+}
+
 #[test]
 fn periodic_sync_imports_complete_appends_without_a_window() {
     let directory = tempfile::tempdir().unwrap();

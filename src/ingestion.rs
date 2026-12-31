@@ -46,6 +46,9 @@ pub(crate) struct IngestEvent {
     pub attribution: Attribution,
     pub evidence: Evidence,
     pub prior_event: Option<String>,
+    // A foreign response can also be cited without a thread in this rollout.
+    pub enclosing_response: Option<String>,
+    pub model_basis: Option<cursor::ModelBasis>,
 }
 
 /// No evidence, exactly one identifier, or a conflict (empty identifier).
@@ -86,6 +89,7 @@ pub(crate) enum Evidence {
     Direct,
     Claude(Tokens),
     Codex(CodexResponse),
+    CodexSnapshot { implicit_thread: bool },
 }
 
 // Almost every record is usage. Keep the bounded batch contiguous instead
@@ -93,6 +97,8 @@ pub(crate) enum Evidence {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum IngestRecord {
     Usage(IngestEvent),
+    // The parser already matched this snapshot. It can never supply usage.
+    CodexHint(UsageEvent, cursor::ModelBasis),
     CodexContext {
         fork: Option<CodexFork>,
         directory: Option<CodexDirectory>,
@@ -118,6 +124,26 @@ pub(crate) struct CodexResponse {
     pub ordinal: u64,
     pub id: Option<String>,
     pub explicit_thread: bool,
+    #[serde(default)]
+    pub inferred_model: bool,
+}
+
+// The raw ordinal observation is still checked in full before publishing
+// directory evidence. Only the model on its projection may have been filled.
+pub(crate) fn matches_projection(
+    stored: &UsageEvent,
+    raw: &UsageEvent,
+    response: Option<&CodexResponse>,
+) -> bool {
+    if stored == raw {
+        return true;
+    }
+    if !response.is_some_and(|r| r.inferred_model) {
+        return false;
+    }
+    let mut projected = raw.clone();
+    projected.model.clone_from(&stored.model);
+    stored == &projected
 }
 
 impl From<UsageEvent> for IngestEvent {
@@ -128,6 +154,8 @@ impl From<UsageEvent> for IngestEvent {
             attribution: Attribution::default(),
             evidence: Evidence::Direct,
             prior_event: None,
+            enclosing_response: None,
+            model_basis: None,
         }
     }
 }

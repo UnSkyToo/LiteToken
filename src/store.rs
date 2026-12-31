@@ -2,6 +2,7 @@
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::domain::{Cursor, Query, Report, UsageEvent};
 
@@ -13,6 +14,7 @@ mod codex;
 mod codex_inference;
 mod codex_lineage;
 mod comparison;
+mod cursor;
 mod details;
 pub mod export;
 mod native;
@@ -24,12 +26,15 @@ mod schema;
 mod workspaces;
 mod write;
 
+pub(crate) use codex::{LegacyCodexModel, ResponseIndex};
 pub(crate) use queries::ReportView;
 use read::report_in_timezone;
 pub(crate) use rollouts::{RolloutIdentity, SavedRollout};
 
 pub struct Store {
     connection: Connection,
+    sync_cancelled: Option<Arc<Mutex<bool>>>,
+    observed: cursor::Reads,
 }
 
 pub(crate) struct ReportReader {
@@ -38,18 +43,51 @@ pub(crate) struct ReportReader {
     analysis_cache: std::cell::RefCell<Option<analysis::CachedList>>,
 }
 
-pub(crate) struct UsageBatch<'a>(Transaction<'a>);
+pub(crate) struct UsageBatch<'a>(Transaction<'a>, Option<&'a Mutex<bool>>, &'a cursor::Reads);
+
+impl UsageBatch<'_> {
+    // A path save can supersede a scan even after BEGIN IMMEDIATE. Only
+    // serialize the final COMMIT with the preference rename. On cancellation
+    // the transaction drops uncommitted, including any cursor or evidence.
+    fn finish(self) -> rusqlite::Result<()> {
+        let cancelled = self.1.map(|flag| flag.lock().unwrap());
+        if cancelled.as_deref() == Some(&true) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            ));
+        }
+        self.0.commit()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_BATCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_CHECKPOINT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let mut connection = Connection::open(path)?;
         schema::initialize(&mut connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            sync_cancelled: None,
+            observed: Default::default(),
+        })
+    }
+
+    pub(crate) fn set_sync_cancellation(&mut self, cancelled: Option<Arc<Mutex<bool>>>) {
+        self.sync_cancelled = cancelled;
     }
 
     /// A sync can fill both the main and temporary page caches. The writer
     /// normally sleeps for 15 minutes, so release them once the file is committed.
     pub(crate) fn release_cache(&self) {
+        self.observed.clear();
         self.connection.flush_prepared_statement_cache();
         let _ = self.connection.release_memory();
     }
@@ -64,6 +102,15 @@ impl Store {
     }
 
     pub fn cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
+        // Sample before the SELECT so a commit racing the read cannot be
+        // mistaken for the version of the returned row.
+        let version = cursor::version(&self.connection)?;
+        let value = self.read_cursor(key)?;
+        self.observed.record(key, version, value.as_ref());
+        Ok(value)
+    }
+
+    pub(crate) fn read_cursor(&self, key: &str) -> rusqlite::Result<Option<Cursor>> {
         self.connection
             .prepare_cached(
                 "SELECT byte_offset, state, guard FROM sync_cursors WHERE cursor_key = ?1",
@@ -93,11 +140,18 @@ impl Store {
     }
 
     pub(crate) fn begin_batch(&mut self) -> rusqlite::Result<UsageBatch<'_>> {
+        #[cfg(test)]
+        if let Some(pause) = BEFORE_BATCH.take() {
+            pause();
+        }
         // Fragment and replay batches inspect existing rows before updating
         // them. Acquire the writer role before taking a WAL read snapshot.
-        Ok(UsageBatch(self.connection.transaction_with_behavior(
-            TransactionBehavior::Immediate,
-        )?))
+        Ok(UsageBatch(
+            self.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?,
+            self.sync_cancelled.as_deref(),
+            &self.observed,
+        ))
     }
 
     pub fn report(&self, query: &Query) -> rusqlite::Result<Report> {

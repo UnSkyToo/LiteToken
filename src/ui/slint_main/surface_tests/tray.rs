@@ -15,7 +15,7 @@ fn tray_empty_hints_preserve_period_and_main_window_actions() {
     let surface = Surface::default();
     let status = SyncStatus::Finished(SyncSummary::default());
     tray.set_data(QuickData {
-        hint: sync_status::empty_report(&surface, Some(&empty), &status, false, false),
+        hint: sync_status::empty_report(&surface, Some(&empty), &status, false, false, false),
         activity: t::sources_missing().into(),
         summary: usage_summary(Some(&empty.totals)),
         empty: "当前范围暂无记录".into(),

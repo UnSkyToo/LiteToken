@@ -99,6 +99,27 @@ fn failed_analysis_may_only_reuse_the_same_page_and_sort() {
 }
 
 #[test]
+fn retained_analysis_can_drop_old_titles_without_replacing_a_pending_page() {
+    let mut page = Analysis::default();
+    page.session_names
+        .insert(Bucket::Known("abcd1234ef:codex".into()), "old".into());
+    let mut state = State {
+        result: Some(Box::new(page)),
+        pending: Some(2),
+        ..Default::default()
+    };
+    assert!(state.prepare_labels(3, true).is_none());
+    assert_eq!(state.result.as_ref().unwrap().session_names.len(), 1);
+    assert!(state.prepare_labels(4, false).is_none());
+    assert!(state.result.as_ref().unwrap().session_names.is_empty());
+    assert!(!state.labels(4, Default::default()));
+    assert!(!state.apply(2, Some(Box::default())));
+    assert!(state.prepare_labels(5, true).is_some());
+    assert!(!state.labels(2, Default::default()));
+    assert!(state.labels(5, Default::default()));
+}
+
+#[test]
 fn retrying_the_same_snapshot_clears_transient_feedback() {
     let mut state = State::default();
     let version = ReportVersion::default();

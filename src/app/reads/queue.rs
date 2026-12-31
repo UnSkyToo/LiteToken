@@ -3,12 +3,29 @@ use super::{ReadRequest, ReadTarget, ReportTarget, Slot, Update};
 use crate::collect::titles::Visible;
 use std::collections::VecDeque;
 
+// A page owns both reads for cancellation, but only a numeric query
+// may supersede another numeric query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Work {
+    Query(Slot),
+    Labels(Slot),
+}
+
+impl ReadTarget {
+    fn work(&self) -> Work {
+        match self {
+            Self::Labels(slot, ..) => Work::Labels(*slot),
+            _ => Work::Query(self.slot()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::app) struct ReadQueue {
     pub(super) pending: VecDeque<ReadRequest>,
     // Only the reader starts work. A replacement or close invalidates its
     // current slot until it finishes, even if the same view reopens meanwhile.
-    pub(super) active: Option<Slot>,
+    pub(super) active: Option<Work>,
     // Row polling cannot see work SQLite performs before the next result
     // (sparse WHERE, DISTINCT and temporary sorts).
     pub(super) interrupt: Option<rusqlite::InterruptHandle>,
@@ -25,7 +42,7 @@ impl ReadQueue {
     }
 
     pub(super) fn cancel(&mut self, slot: Slot) {
-        if self.active == Some(slot) {
+        if self.active == Some(Work::Query(slot)) || self.active == Some(Work::Labels(slot)) {
             self.interrupt_active();
             self.active = None;
         }
@@ -41,7 +58,21 @@ impl ReadQueue {
 
     pub(super) fn push(&mut self, request: ReadRequest) {
         let slot = request.target.slot();
-        // Refreshing visible session names does not change the filter.
+        // The incoming labels still describe the old page. Completion of
+        // the new query schedules its own labels from the returned rows.
+        if matches!(request.target, ReadTarget::Labels(..))
+            && (self.active == Some(Work::Query(slot))
+                || self
+                    .pending
+                    .iter()
+                    .any(|r| r.target.work() == Work::Query(slot)))
+        {
+            #[cfg(feature = "diagnostics")]
+            if crate::diagnostics::active() {
+                request.measure().finish(None, true, false);
+            }
+            return;
+        }
         if matches!(
             request.target,
             ReadTarget::Report(ReportTarget::Main) | ReadTarget::UsagePage(..)
@@ -70,7 +101,7 @@ impl ReadQueue {
             .position(|r| !matches!(r.target, ReadTarget::Labels(..)))
             .unwrap_or(0);
         let request = self.pending.remove(at)?;
-        self.active = Some(request.target.slot());
+        self.active = Some(request.target.work());
         Some(request)
     }
 

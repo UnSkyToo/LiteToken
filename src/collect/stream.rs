@@ -85,12 +85,14 @@ pub(super) fn scan_lines<R: BufRead>(
         }
         offset += len;
         if events.len() >= BATCH_EVENTS || offset - batch_start >= BATCH_BYTES {
+            parser.record_skips(skipped);
             batch(reader, offset, &parser, &events, skipped)?;
             batch_start = offset;
             events.clear();
             skipped = 0;
         }
     }
+    parser.record_skips(skipped);
     batch(reader, offset, &parser, &events, skipped)?;
     Ok((offset, parser))
 }

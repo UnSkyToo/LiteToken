@@ -75,7 +75,7 @@ pub(super) struct Batch<'a> {
     staged: crate::collect::staging::Spool,
     buffered_bytes: usize,
     pub(super) binding: Option<(String, String)>,
-    pub(super) json_message: Option<crate::ingestion::IngestEvent>,
+    pub(super) json_message: Option<crate::adapters::opencode::Observation>,
     pub(super) observe_gemini: Option<(String, String)>,
     pub(super) gemini: gemini::Scope,
     pub(super) gemini_append: bool,
@@ -169,7 +169,7 @@ impl<'a> Batch<'a> {
                 tx.publish_gemini(file, alias, &self.gemini.attribution(), self.gemini_append)?;
         }
         if let Some(record) = self.json_message {
-            changes += tx.write_opencode(&self.key, &[(record, 0)])?;
+            changes += tx.write_opencode(&self.key, &[record], &mut Default::default())?;
         }
         tx.commit(&self.key, &cursor)?;
         self.stats.changes += changes;

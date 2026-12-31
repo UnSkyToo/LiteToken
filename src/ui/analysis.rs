@@ -35,12 +35,10 @@ impl State {
         id: u64,
         keep: bool,
     ) {
-        if let (Some(version), Some(page)) = (self.version, self.result.as_mut()) {
-            let receipt = self.page_labels.refresh(id, keep);
-            if !keep {
-                litetoken::app::Labels::default().apply_analysis(page);
-            }
-            backend.refresh_analysis_labels(id, version, &self.selection, page, receipt);
+        if let Some(version) = self.version
+            && let Some((selection, page, receipt)) = self.prepare_labels(id, keep)
+        {
+            backend.refresh_analysis_labels(id, version, selection, page, receipt);
         }
     }
 }

@@ -120,6 +120,7 @@ fn codex_archive_keeps_plain_event_keys_across_moves_and_materialization() {
     let unchanged = synchronize(&mut store, &paths, |_, _| {}).unwrap();
     assert_eq!(unchanged[1].changes, 0);
     assert_eq!(unchanged[1].skipped, 0);
+    assert!(unchanged[1].reused_skips);
     assert_eq!(unchanged[1].io_errors, 0);
 
     let updated = format!("{complete}{}\n", codex(2, 20));

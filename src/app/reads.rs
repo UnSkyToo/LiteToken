@@ -30,6 +30,19 @@ impl Backend {
         self.request_read(ReadTarget::Ranking(hour, version), id, query);
     }
 
+    // The desktop pin can refresh its overview on a version mismatch.
+    // Compact projection alone must not change request_ranking callbacks.
+    #[doc(hidden)]
+    pub fn request_pinned_ranking(
+        &self,
+        id: u64,
+        query: Query,
+        hour: Option<u32>,
+        version: ReportVersion,
+    ) {
+        self.request_read(ReadTarget::PinnedRanking(hour, version), id, query);
+    }
+
     pub fn cancel_ranking(&self) {
         self.reports.lock().unwrap().cancel(Slot::Ranking);
     }

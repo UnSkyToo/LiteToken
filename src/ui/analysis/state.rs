@@ -120,6 +120,24 @@ impl State {
         false
     }
 
+    pub(super) fn prepare_labels(
+        &mut self,
+        id: u64,
+        keep: bool,
+    ) -> Option<(&Selection, &Analysis, litetoken::app::LabelReceipt)> {
+        let page = self.result.as_mut()?;
+        if !keep {
+            litetoken::app::Labels::default().apply_analysis(page);
+        }
+        // Retained rows may need clearing after a settings change, but
+        // their replacement will schedule its own lookup on arrival.
+        if self.pending.is_some() || self.selection.page != page.page {
+            return None;
+        }
+        let receipt = self.page_labels.refresh(id, keep);
+        Some((&self.selection, page, receipt))
+    }
+
     pub(in crate::ui) fn labels(&mut self, id: u64, labels: litetoken::app::Labels) -> bool {
         let Some(page) = self.result.as_mut() else {
             return false;

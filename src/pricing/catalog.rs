@@ -55,8 +55,12 @@ fn vendor_namespace(id: &str) -> Option<&str> {
 }
 
 pub(super) fn vendor_rates(model: &str) -> Option<Rates> {
+    published_rates(model_provider_default(model)?)
+}
+
+pub(crate) fn model_provider_default(model: &str) -> Option<&'static str> {
     let lower = model.trim().to_ascii_lowercase();
-    published_rates(provider_default(vendor_namespace(&lower)?)?)
+    provider_default(vendor_namespace(&lower)?)
 }
 
 // The event table stores a model ID, not a provider column. Keep the vendor

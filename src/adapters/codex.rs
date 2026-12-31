@@ -7,6 +7,7 @@ use super::{
     LogLine, LogPayload, ParseError, Parser, count, decode, event_time, raw_counts, sum_known, text,
 };
 use crate::domain::{Source, Tokens, UsageEvent, fingerprint};
+use crate::ingestion::cursor::{ModelBasis, ModelSource};
 use crate::ingestion::{
     Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord,
     counter_values, has_usage, monotonic_merge, scoped_key,
@@ -115,6 +116,10 @@ pub(super) struct CodexState {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fallback_model: Option<String>,
+    // A token_count can establish the model for later requests. It cannot
+    // independently vouch for its own response if the main arrives later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_snapshot: Option<SnapshotContext>,
     cumulative: Option<Tokens>,
     modern: Option<RecentResponse>,
     snapshot: Option<SnapshotCounters>,
@@ -127,6 +132,12 @@ pub(super) struct CodexState {
     // room for an unbounded stream of unrelated thread identifiers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     foreign: BTreeMap<String, CodexState>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SnapshotContext {
+    id: String,
+    model: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -186,6 +197,38 @@ struct ModelSettings {
     model: Option<String>,
 }
 
+// The report clock is rounded to seconds and reasoning is already included
+// in output. Neither normalization may turn two different requests into a match.
+fn basis(source: ModelSource, time: DateTime<Utc>, raw: &RawValue) -> ModelBasis {
+    #[derive(Deserialize)]
+    struct Extra {
+        reasoning_output_tokens: Option<u64>,
+        cached_input_tokens: Option<u64>,
+        cache_read_input_tokens: Option<u64>,
+        cache_write_input_tokens: Option<u64>,
+        cache_creation_input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    }
+    let extra = serde_json::from_str::<Extra>(raw.get()).ok();
+    let inconsistent = extra.as_ref().is_none_or(|e| {
+        e.cached_input_tokens
+            .zip(e.cache_read_input_tokens)
+            .is_some_and(|(a, b)| a != b)
+            || e.cache_write_input_tokens
+                .zip(e.cache_creation_input_tokens)
+                .is_some_and(|(a, b)| a != b)
+            || e.reasoning_output_tokens
+                .zip(e.output_tokens)
+                .is_some_and(|(n, total)| n > total)
+    });
+    ModelBasis {
+        source,
+        nanos: time.timestamp_subsec_nanos(),
+        reasoning: extra.and_then(|e| e.reasoning_output_tokens),
+        inconsistent,
+    }
+}
+
 fn provider_default(payload: &LogPayload<'_>) -> Option<&'static str> {
     let provider: &str = serde_json::from_str(payload.model_provider?.get()).ok()?;
     crate::pricing::provider_default(provider)
@@ -223,6 +266,15 @@ impl Parser {
                     || (matches!(kind, "token_usage_record" | "turn_context")
                         && state.thread.is_some()))
         });
+        let enclosing_response = if foreign.is_some() && kind == "token_usage_record" {
+            state
+                .thread
+                .as_deref()
+                .zip(text(&payload.response_id))
+                .map(|(thread, id)| scoped_key("response", thread, id))
+        } else {
+            None
+        };
         let state = if let Some(thread) = foreign {
             let child = if state.foreign.len() < FOREIGN_THREAD_LIMIT
                 || state.foreign.contains_key(thread)
@@ -353,7 +405,7 @@ impl Parser {
                 }))
             }
             "token_usage_record" => state
-                .response(&self.namespace, offset, row, &payload)
+                .response(&self.namespace, offset, row, &payload, enclosing_response)
                 .map(|event| event.map(IngestRecord::Usage)),
             "event_msg" => match text(&payload.kind) {
                 Some("thread_settings_applied") => {
@@ -367,15 +419,24 @@ impl Parser {
                 }
                 Some("token_count") => {
                     let event = state.snapshot(&self.namespace, row, &payload)?;
-                    Ok(event.map(|event| {
+                    Ok(event.and_then(|(event, model_basis, covered)| {
+                        if covered {
+                            return Some(IngestRecord::CodexHint(event, model_basis?));
+                        }
                         let mut ingest = IngestEvent::from(event);
                         ingest.offset = offset;
+                        ingest.model_basis = model_basis;
+                        if ingest.event.key.starts_with("response:") {
+                            ingest.evidence = Evidence::CodexSnapshot {
+                                implicit_thread: text(&payload.thread_id).is_none(),
+                            };
+                        }
                         if let Some(thread) = &state.thread
                             && text(&payload.thread_id).is_none_or(|id| id == thread)
                         {
                             ingest.attribution = state.attribution(thread, row, false);
                         }
-                        IngestRecord::Usage(ingest)
+                        Some(IngestRecord::Usage(ingest))
                     }))
                 }
                 Some("task_started" | "turn_started" | "user_message") => {
@@ -455,6 +516,7 @@ impl CodexState {
 
     fn update_model(&mut self, model: Option<&str>) {
         if let Some(model) = model.filter(|name| !name.eq_ignore_ascii_case("unknown")) {
+            self.before_snapshot = None;
             self.model = Some(model.to_owned());
         }
     }
@@ -465,6 +527,7 @@ impl CodexState {
         offset: u64,
         row: &LogLine,
         payload: &LogPayload,
+        enclosing_response: Option<String>,
     ) -> Result<Option<IngestEvent>, ParseError> {
         let raw = payload.usage.ok_or(ParseError::Record)?;
         let usage = tokens(raw)?;
@@ -495,8 +558,39 @@ impl CodexState {
             timestamp_ms: Some(time.timestamp_millis()),
             thread_total: payload.thread_token_usage.and_then(|raw| tokens(raw).ok()),
         });
+        let local = self.thread.as_deref().is_none_or(|id| id == thread)
+            && !(self.is_inherited(row) && text(&payload.thread_id).is_none());
+        let reported = text(&payload.model)
+            .filter(|name| !name.eq_ignore_ascii_case("unknown"))
+            .or_else(|| text(&row.model).filter(|name| !name.eq_ignore_ascii_case("unknown")));
+        let name = reported.or_else(|| local.then_some(self.model.as_deref()).flatten());
+        let fallback = if payload.model_provider.is_some() {
+            provider_default(payload)
+        } else if self.thread.as_deref() == Some(thread) && !self.is_inherited(row) {
+            self.fallback_model.as_deref()
+        } else {
+            None
+        };
+        let source = if reported.is_some() {
+            ModelSource::Reported
+        } else if local
+            && let Some(before) = self
+                .before_snapshot
+                .as_ref()
+                .filter(|s| Some(s.id.as_str()) == id)
+        {
+            ModelSource::BeforeSnapshot {
+                context: before.model.is_some(),
+                model: crate::pricing::model_with_vendor(before.model.as_deref(), fallback),
+            }
+        } else if name.is_some() {
+            ModelSource::Context
+        } else {
+            ModelSource::Provider
+        };
         Ok(Some(IngestEvent {
             offset,
+            model_basis: (id.is_some() || row.ordinal.is_some()).then(|| basis(source, time, raw)),
             attribution: if former_thread == namespace {
                 Attribution::default()
             } else {
@@ -506,29 +600,13 @@ impl CodexState {
                 source: Source::Codex,
                 key,
                 timestamp: time.timestamp(),
-                model: {
-                    let local = self.thread.as_deref().is_none_or(|id| id == thread)
-                        && !(self.is_inherited(row) && text(&payload.thread_id).is_none());
-                    let name = text(&payload.model)
-                        .filter(|name| !name.eq_ignore_ascii_case("unknown"))
-                        .or_else(|| {
-                            text(&row.model).filter(|name| !name.eq_ignore_ascii_case("unknown"))
-                        })
-                        .or_else(|| local.then_some(self.model.as_deref()).flatten());
-                    let fallback = if payload.model_provider.is_some() {
-                        provider_default(payload)
-                    } else if self.thread.as_deref() == Some(thread) && !self.is_inherited(row) {
-                        self.fallback_model.as_deref()
-                    } else {
-                        None
-                    };
-                    crate::pricing::model_with_vendor(name, fallback)
-                },
+                model: crate::pricing::model_with_vendor(name, fallback),
                 tokens: usage,
                 recorded_cost: None,
                 revision: None,
             },
             prior_event: None,
+            enclosing_response,
             evidence: row
                 .ordinal
                 .filter(|ordinal| *ordinal <= i64::MAX as u64 && former_thread != namespace)
@@ -538,6 +616,7 @@ impl CodexState {
                         ordinal,
                         id: id.map(str::to_owned),
                         explicit_thread: text(&payload.thread_id).is_some(),
+                        inferred_model: reported.is_none(),
                     })
                 }),
         }))
@@ -548,7 +627,7 @@ impl CodexState {
         namespace: &str,
         row: &LogLine,
         payload: &LogPayload,
-    ) -> Result<Option<UsageEvent>, ParseError> {
+    ) -> Result<Option<(UsageEvent, Option<ModelBasis>, bool)>, ParseError> {
         let Some(info): Option<SnapshotInfo> = decode(payload.info)? else {
             // Rate-limit-only events may carry null info.
             return Ok(None);
@@ -567,12 +646,22 @@ impl CodexState {
         if text(&payload.thread_id).is_none()
             && let Some(id) = response_id
             && self.modern.as_ref().and_then(|r| r.id.as_deref()) != Some(id)
-            && let Some(child) = self
+        {
+            let mut matching = self
                 .foreign
                 .values_mut()
-                .find(|child| child.modern.as_ref().and_then(|r| r.id.as_deref()) == Some(id))
-        {
-            return child.snapshot(namespace, row, payload);
+                .filter(|child| child.modern.as_ref().and_then(|r| r.id.as_deref()) == Some(id));
+            if let Some(child) = matching.next() {
+                if matching.next().is_some() {
+                    // No unique thread owns these counters or the next baseline.
+                    return Ok(None);
+                }
+                // The heuristic is sufficient to suppress a duplicate count.
+                // A threadless hint cannot price a foreign request.
+                return child
+                    .snapshot(namespace, row, payload)
+                    .map(|item| item.filter(|(_, _, covered)| !*covered));
+            }
         }
         let event_id = text(&payload.event_id).or_else(|| text(&row.id));
         let mut repeated = false;
@@ -622,7 +711,7 @@ impl CodexState {
             return Ok(None);
         }
         let time = event_time(&row.timestamp, &payload.timestamp)?;
-        if response.as_ref().is_some_and(|response| {
+        let covered = response.as_ref().is_some_and(|response| {
             // A matching response ID is stronger evidence than the enclosing
             // log's thread. Only apply the thread guard to heuristic matching.
             if response_id.is_none()
@@ -641,14 +730,39 @@ impl CodexState {
                 anchored_delta,
                 time.timestamp_millis(),
             )
-        }) {
-            return Ok(None);
-        }
+        });
         let model = text(&info.model)
             .or_else(|| text(&info.model_name))
             .or_else(|| text(&payload.model))
             .or_else(|| text(&row.model));
-        self.update_model(model);
+        let implicit = text(&payload.thread_id).is_none();
+        let evidence = info
+            .last_token_usage
+            .filter(|_| {
+                response_id.is_some()
+                    && model.is_some_and(|m| !m.eq_ignore_ascii_case("unknown"))
+                    && self.thread.is_some()
+                    && !(implicit && (self.missing_thread || self.ambiguous_fork))
+                    && usage.input.is_some()
+                    && usage.output.is_some()
+                    && text(&payload.response_id)
+                        .zip(text(&info.response_id))
+                        .is_none_or(|(a, b)| a == b)
+            })
+            .map(|raw| basis(ModelSource::Snapshot { implicit }, time, raw));
+        if covered {
+            if evidence.is_none() {
+                return Ok(None);
+            }
+        } else if let Some(name) = model.filter(|name| !name.eq_ignore_ascii_case("unknown")) {
+            if self.before_snapshot.as_ref().map(|s| s.id.as_str()) != response_id {
+                self.before_snapshot = response_id.map(|id| SnapshotContext {
+                    id: id.to_owned(),
+                    model: self.model.take(),
+                });
+            }
+            self.model = Some(name.to_owned());
+        }
         let thread = self.thread.as_deref().unwrap_or(namespace);
         let key = if let Some(id) = response_id {
             scoped_key("response", thread, id)
@@ -660,22 +774,30 @@ impl CodexState {
             let identity = snapshot_identity(time, cumulative.unwrap_or(usage));
             scoped_key("snapshot", thread, &identity)
         };
-        Ok(Some(UsageEvent {
-            source: Source::Codex,
-            key,
-            timestamp: time.timestamp(),
-            model: crate::pricing::model_with_vendor(
-                self.model.as_deref(),
-                if payload.model_provider.is_some() {
-                    provider_default(payload)
-                } else {
-                    self.fallback_model.as_deref()
-                },
-            ),
-            tokens: usage,
-            recorded_cost: None,
-            revision: None,
-        }))
+        Ok(Some((
+            UsageEvent {
+                source: Source::Codex,
+                key,
+                timestamp: time.timestamp(),
+                model: crate::pricing::model_with_vendor(
+                    if covered {
+                        model
+                    } else {
+                        self.model.as_deref()
+                    },
+                    if payload.model_provider.is_some() {
+                        provider_default(payload)
+                    } else {
+                        self.fallback_model.as_deref()
+                    },
+                ),
+                tokens: usage,
+                recorded_cost: None,
+                revision: None,
+            },
+            evidence,
+            covered,
+        )))
     }
 }
 

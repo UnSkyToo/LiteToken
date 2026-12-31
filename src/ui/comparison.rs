@@ -1,10 +1,13 @@
 //! Compare the two periods returned with the displayed report. Changes must
 //! reconcile to the exact total before we show a ranking of contributors.
 use super::slint_main::{ChangeItem, ChangeMetric, ChangeView, list};
+use super::sync_details::{Snapshot, SourceState, source_state};
 use super::usage_details::exact_cost;
 use super::view::{FULL_RATE, format_count, label_value, model_name, rate_text};
 use super::{Main, Metric, Ui};
-use crate::app::{SourceSync, SyncStatus};
+#[cfg(test)]
+use crate::app::SourceSync;
+use crate::app::SyncStatus;
 use crate::domain::{
     Breakdown, ComparisonPeriod, ComparisonStatus, PeriodComparison, Source, Totals, app_label,
 };
@@ -64,7 +67,7 @@ enum SourceWarning {
 
 fn source_warning(
     pair: &PeriodComparison,
-    mut recent: impl FnMut(Source) -> Option<SourceSync>,
+    mut recent: impl FnMut(usize) -> Option<SourceState>,
 ) -> Option<SourceWarning> {
     // Skips belong to the last source scan, not necessarily to these dates.
     // Inspect both periods and let any hard failure take priority over skips.
@@ -81,8 +84,7 @@ fn source_warning(
         {
             continue;
         }
-        use super::sync_details::{SourceState, source_state};
-        let reason = match recent(tool).as_ref().map(source_state) {
+        let reason = match recent(index) {
             None => t::none_yet().to_string(),
             Some(SourceState::Unavailable) => t::sources_missing().to_string(),
             Some(SourceState::ReadError(n)) => t::read_errors(n),
@@ -107,20 +109,27 @@ fn source_warning(
         } else {
             t::tool_count(tools)
         };
-        SourceWarning::Partial(index, t::skipped_recent(source, skipped))
+        let note = if skipped == 0 {
+            format!("{source} · {}", t::some_skipped())
+        } else {
+            t::skipped_recent(source, skipped)
+        };
+        SourceWarning::Partial(index, note)
     })
 }
 
-pub(super) fn view(ui: &Ui) -> ChangeView {
-    report_view(&ui.main, &ui.sync, |source| {
-        ui.backend.source_sync(source).1
+pub(super) fn view(ui: &Ui, snapshot: &Snapshot) -> ChangeView {
+    report_view(&ui.main, &ui.sync, |index| {
+        snapshot.check.sources[index]
+            .as_ref()
+            .map(|row| source_state(row, snapshot.reused[index]))
     })
 }
 
 pub(super) fn report_view(
     main: &Main,
     sync: &SyncStatus,
-    recent: impl FnMut(Source) -> Option<SourceSync>,
+    recent: impl FnMut(usize) -> Option<SourceState>,
 ) -> ChangeView {
     let Some(shown) = &main.report else {
         return ChangeView::default();
@@ -686,6 +695,13 @@ mod tests {
             name: "claude".into(),
             totals: Totals::default(),
         });
+        let check = |pair: &PeriodComparison, rows: &dyn Fn(Source) -> Option<SourceSync>| {
+            source_warning(pair, |i| {
+                rows(Source::ALL[i])
+                    .as_ref()
+                    .map(|s| source_state(s, false))
+            })
+        };
         let good = || SourceSync {
             found: true,
             files: 1,
@@ -697,24 +713,24 @@ mod tests {
             io_errors: 0,
             conflicts: 0,
         };
-        assert!(source_warning(&pair, |s| (s == Source::Claude).then(good)).is_none());
+        assert!(check(&pair, &|s| (s == Source::Claude).then(good)).is_none());
         pair.previous.sources.push(Breakdown {
             name: "gemini".into(),
             totals: Totals::default(),
         });
         let Some(SourceWarning::Blocked(index, reason)) =
-            source_warning(&pair, |s| (s == Source::Claude).then(good))
+            check(&pair, &|s| (s == Source::Claude).then(good))
         else {
             panic!("offline source")
         };
         assert_eq!(Source::ALL[index], Source::Gemini);
         assert!(reason.contains("Gemini"));
         assert!(
-            source_warning(&pair, |s| matches!(s, Source::Claude | Source::Gemini)
+            check(&pair, &|s| matches!(s, Source::Claude | Source::Gemini)
                 .then(good))
             .is_none()
         );
-        let Some(SourceWarning::Partial(index, note)) = source_warning(&pair, |tool| {
+        let Some(SourceWarning::Partial(index, note)) = check(&pair, &|tool| {
             Some(SourceSync {
                 skipped: if tool == Source::Claude { 53 } else { 0 },
                 ..good()
@@ -724,8 +740,15 @@ mod tests {
         };
         assert_eq!(Source::ALL[index], Source::Claude);
         assert!(note.contains("跳过 53 条"));
+        let Some(SourceWarning::Partial(index, note)) = source_warning(&pair, |i| {
+            Some(source_state(&good(), Source::ALL[i] == Source::Gemini))
+        }) else {
+            panic!("unresolved prefix should qualify the comparison")
+        };
+        assert_eq!(Source::ALL[index], Source::Gemini);
+        assert_eq!(note, format!("Gemini CLI · {}", t::some_skipped()));
         for (io_errors, conflicts) in [(1, 0), (0, 1)] {
-            let warning = source_warning(&pair, |tool| {
+            let warning = check(&pair, &|tool| {
                 Some(if tool == Source::Claude {
                     SourceSync {
                         skipped: 53,

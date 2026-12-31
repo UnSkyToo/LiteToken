@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -69,20 +70,30 @@ pub(super) struct Preferences {
 
 #[derive(Default)]
 pub(super) struct SettingsState {
+    pub(super) sync_issue: Option<(u64, super::sync::SyncIssue)>,
     pub(super) preferences: Preferences,
     pub(super) sync: SyncState,
     pub(super) config_error: bool,
     pub(super) paths_generation: u64,
+    pub(super) paths_cancelled: Arc<Mutex<bool>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(super) struct SyncState {
+    pub(super) database_id: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) unverified_full: bool,
     configured_paths: SourcePaths,
     last_manual_ms: Option<u64>,
     last_automatic_ms: Option<u64>,
     pub(super) history: SyncHistory,
     pub(super) codex_recovery: Option<String>,
     pub(super) source_sync: BTreeMap<String, SourceSync>,
+    // Per-source evidence is separate from this pass's public skip counts.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) reused_skips: BTreeSet<String>,
+    #[serde(skip)]
+    pub(super) ended: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -115,6 +126,31 @@ impl SyncHistory {
 }
 
 impl SyncState {
+    pub(super) fn bind_database(&mut self, database_id: i64) -> bool {
+        let changed = self.database_id != Some(database_id);
+        if self.database_id.is_some_and(|id| id != database_id) {
+            *self = Self {
+                configured_paths: std::mem::take(&mut self.configured_paths),
+                ..Default::default()
+            };
+        } else if self.database_id.is_none() {
+            // Old history remains useful for display. Even after a failed
+            // first check and restart, it cannot postpone verification.
+            self.unverified_full = self.history.full.is_some();
+            self.codex_recovery = None;
+        }
+        self.database_id = Some(database_id);
+        changed
+    }
+
+    pub(super) fn until_full(&self, now: i64) -> Duration {
+        if self.unverified_full {
+            Duration::ZERO
+        } else {
+            self.history.until_full(now)
+        }
+    }
+
     pub(super) fn previous_duration(&self, mode: SyncMode) -> Option<Duration> {
         match mode {
             SyncMode::Automatic => self.last_automatic_ms,
@@ -164,9 +200,11 @@ impl SyncState {
         for source in Source::ALL {
             if self.configured_paths.get(source) != paths.get(source) {
                 self.source_sync.remove(source.id());
+                self.reused_skips.remove(source.id());
                 self.last_manual_ms = None;
                 self.last_automatic_ms = None;
                 self.history = SyncHistory::default();
+                self.unverified_full = false;
                 self.codex_recovery = None;
             }
         }
@@ -174,8 +212,12 @@ impl SyncState {
     }
 
     pub(super) fn record_sync(&mut self, checked: i64, stats: SyncStats) -> SyncSummary {
+        self.reused_skips.clear();
         for (source, stats) in Source::ALL.into_iter().zip(stats) {
-            let last_success_at = if stats.files != 0 && stats.io_errors == 0 {
+            if stats.reused_skips {
+                self.reused_skips.insert(source.id().to_owned());
+            }
+            let last_success_at = if stats.files != 0 && stats.clean() {
                 Some(checked)
             } else {
                 self.source_sync
@@ -235,6 +277,9 @@ pub(super) fn save_preferences(directory: &Path, preferences: &Preferences) -> i
 pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncState {
     #[derive(Deserialize)]
     struct Saved {
+        database_id: Option<i64>,
+        #[serde(default)]
+        unverified_full: bool,
         configured_paths: SourcePaths,
         last_manual_ms: Option<u64>,
         last_automatic_ms: Option<u64>,
@@ -242,6 +287,7 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
         history: SyncHistory,
         codex_recovery: Option<String>,
         source_sync: BTreeMap<String, serde_json::Value>,
+        reused_skips: Option<serde_json::Value>,
     }
     let Some(saved) = fs::read(directory.join(SYNC_STATE_NAME))
         .ok()
@@ -253,11 +299,15 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
         };
     };
     let mut state = SyncState {
+        database_id: saved.database_id,
+        unverified_full: saved.unverified_full,
         configured_paths: saved.configured_paths,
         last_manual_ms: saved.last_manual_ms,
         last_automatic_ms: saved.last_automatic_ms,
         history: saved.history,
         codex_recovery: saved.codex_recovery,
+        ended: None,
+        reused_skips: BTreeSet::new(),
         source_sync: Source::ALL
             .into_iter()
             .filter_map(|source| {
@@ -267,12 +317,28 @@ pub(super) fn load_sync_state(directory: &Path, paths: &SourcePaths) -> SyncStat
             })
             .collect(),
     };
+    if let Some(serde_json::Value::Array(sources)) = saved.reused_skips {
+        for source in sources.iter().filter_map(serde_json::Value::as_str) {
+            if state.source_sync.contains_key(source) {
+                state.reused_skips.insert(source.to_owned());
+            }
+        }
+    }
     state.apply_paths(paths);
     state
 }
 
 pub(super) fn save_json(directory: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    stage_json(directory, name, value)?()
+}
+
+pub(super) fn stage_json(
+    directory: &Path,
+    name: &str,
+    value: &impl Serialize,
+) -> io::Result<impl FnOnce() -> io::Result<()>> {
     let pending = directory.join(format!("{name}.tmp"));
     fs::write(&pending, serde_json::to_vec(value)?)?;
-    fs::rename(pending, directory.join(name))
+    let destination = directory.join(name);
+    Ok(move || fs::rename(pending, destination))
 }

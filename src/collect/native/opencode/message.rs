@@ -1,9 +1,10 @@
 //! OpenCode message decoding shared by database and JSON imports.
 use super::{
-    Attribution, Batch, BufRead, IngestEvent, MAX_INSPECTION_BYTES, MAX_MESSAGE_BYTES, ParseError,
-    Path, Read, ScanError, Source, Tokens, UsageEvent, directories, disjoint_tokens, fingerprint,
-    scoped_key, usable_model,
+    Attribution, Batch, BufRead, MAX_INSPECTION_BYTES, MAX_MESSAGE_BYTES, ParseError, Path, Read,
+    ScanError, Source, Tokens, UsageEvent, directories, disjoint_tokens, fingerprint, scoped_key,
+    usable_model,
 };
+use crate::adapters::opencode::{Observation, Provenance, ZeroRoute};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
@@ -113,7 +114,7 @@ impl Message<'_> {
         created: i64,
         updated: i64,
         from_db: bool,
-    ) -> Result<Option<UsageEvent>, ParseError> {
+    ) -> Result<Option<Observation>, ParseError> {
         let value = self.message.as_deref().unwrap_or(self);
         let complete = match kind {
             Some("compaction") => matches!(value.status.as_str(), "completed" | "failed"),
@@ -183,29 +184,28 @@ impl Message<'_> {
         }
         // Zero is often a placeholder. Verify the exact free route instead
         // of inferring one from a suffix or from a missing cost.
-        let free_route = provider == Some("opencode")
-            && matches!(
-                model.as_deref(),
-                Some(
-                    "big-pickle"
-                        | "mimo-v2-pro-free"
-                        | "muse-ember-1.1-free"
-                        | "tidepool-alpha-free"
-                        | "iceman-free"
-                        | "deepseek-v4.1-flash-free"
-                        | "flint-v1.1-free"
-                        | "hy4-flash-free"
-                        | "mimo-v2.6-flash-free"
-                        | "nemotron-3.5-lightning-free"
-                        | "nemotron-3.5-super-vl-free"
-                        | "subq-savant-1.4-free"
-                        | "jev-1.13-free"
-                )
-            );
+        let listed = matches!(
+            name,
+            Some(
+                "big-pickle"
+                    | "mimo-v2-pro-free"
+                    | "muse-ember-1.1-free"
+                    | "tidepool-alpha-free"
+                    | "iceman-free"
+                    | "deepseek-v4.1-flash-free"
+                    | "flint-v1.1-free"
+                    | "hy4-flash-free"
+                    | "mimo-v2.6-flash-free"
+                    | "nemotron-3.5-lightning-free"
+                    | "nemotron-3.5-super-vl-free"
+                    | "subq-savant-1.4-free"
+                    | "jev-1.13-free"
+            )
+        );
         let recorded_cost = value
             .cost
             .and_then(|value| cost_units(value.get()))
-            .filter(|amount| *amount != 0 || free_route);
+            .filter(|amount| *amount != 0 || (listed && provider == Some("opencode")));
         if usage.is_none_or(|usage| {
             usage.input.unwrap_or_default() == 0
                 && usage.output.unwrap_or_default() == 0
@@ -216,7 +216,7 @@ impl Message<'_> {
         {
             return Ok(None);
         }
-        Ok(Some(UsageEvent {
+        let event = UsageEvent {
             source: Source::OpenCode,
             key: scoped_key("message", session, id),
             timestamp: millis / 1_000,
@@ -224,6 +224,35 @@ impl Message<'_> {
             tokens,
             recorded_cost,
             revision: Some(revision),
+        };
+        let provenance = Provenance {
+            reference: name.is_none() && event.model.is_some(),
+            secondary: None,
+            zero_route: if recorded_cost == Some(0) {
+                ZeroRoute::Free
+            } else if provider.is_none_or(|p| p == "opencode") && (listed || name.is_none()) {
+                ZeroRoute::Compatible
+            } else if provider.is_some_and(|p| p != "opencode") && (listed || event.model.is_none())
+            {
+                // Distinct explicit model IDs already conflict. Keep the
+                // channel exclusion where normalization could hide it.
+                ZeroRoute::Foreign
+            } else {
+                ZeroRoute::Unspecified
+            },
+        };
+        Ok(Some(Observation {
+            event,
+            provenance,
+            unverified_model: false,
+            layout: if !from_db {
+                0
+            } else if kind.is_none() {
+                1
+            } else {
+                2
+            },
+            attribution: Attribution::default(),
         }))
     }
 }
@@ -292,8 +321,7 @@ pub(in crate::collect::native) fn json_message(
         batch.skip();
         return Ok(false);
     };
-    if let Some(event) = event {
-        let mut record = IngestEvent::from(event);
+    if let Some(mut record) = event {
         // Keep filename fallbacks for the existing usage key only. Moving
         // an anonymous file must not give it a different session or cwd.
         if value.session.is_some()

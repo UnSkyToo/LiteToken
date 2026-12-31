@@ -7,6 +7,7 @@ import { ActionButton, Caption, Sheet } from "slint_surfaces.slint";
 
 export struct SyncDetailsView {
     open: bool,
+    issue: string,
     tool-index: int,
     tool-status: [string], tool-warning: [bool], tool-success: [string], recovery: string,
     scope: string,
@@ -54,6 +55,10 @@ export component SyncDetailsPanel inherits Sheet {
     Caption {
         text: root.summary; height: 42px; wrap: word-wrap;
         accessible-label: root.summary;
+    }
+    if root.view.issue != "" : Caption {
+        text: root.view.issue; height: 36px; wrap: word-wrap;
+        color: Appearance.warning; accessible-label: self.text;
     }
     if root.progress >= 0 && root.busy : Rectangle {
         height: 3px; background: SurfaceColors.grid;

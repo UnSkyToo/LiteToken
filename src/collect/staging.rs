@@ -26,6 +26,13 @@ impl Spool {
         self,
         mut write: impl FnMut(T) -> rusqlite::Result<()>,
     ) -> Result<(), ScanError> {
+        self.try_replay(|chunk| Ok(write(chunk)?))
+    }
+
+    pub fn try_replay<T: serde::de::DeserializeOwned>(
+        self,
+        mut write: impl FnMut(T) -> Result<(), ScanError>,
+    ) -> Result<(), ScanError> {
         let Some(writer) = self.writer else {
             return Ok(());
         };

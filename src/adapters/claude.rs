@@ -145,6 +145,8 @@ impl Parser {
             },
             evidence: Evidence::Claude(usage),
             prior_event: None,
+            enclosing_response: None,
+            model_basis: None,
         }))
     }
 }

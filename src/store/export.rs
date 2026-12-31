@@ -4,10 +4,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufWriter, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use chrono::{FixedOffset, Local, NaiveDate, NaiveTime, TimeZone};
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, TransactionState};
 use tempfile::NamedTempFile;
 
 use super::{ReportReader, read};
@@ -27,6 +28,18 @@ pub fn csv(
     query: &Query,
     expected: ReportVersion,
     kind: ExportKind,
+) -> Result<u64, String> {
+    csv_with_publish_guard(live_db, destination, query, expected, kind, || Ok(()))
+}
+
+/// Reacquire the policy guard on each publication attempt, never while staging.
+pub(crate) fn csv_with_publish_guard<G>(
+    live_db: &Path,
+    destination: &Path,
+    query: &Query,
+    expected: ReportVersion,
+    kind: ExportKind,
+    guard: impl FnMut() -> Result<G, String>,
 ) -> Result<u64, String> {
     if !destination
         .extension()
@@ -62,31 +75,89 @@ pub fn csv(
     file.as_file()
         .sync_all()
         .map_err(|_| t::export_write_error())?;
-    publish(file, live_db, destination, expected)?;
+    publish(file, live_db, destination, expected, guard)?;
     Ok(count)
 }
 
-fn publish(
+fn publish<G>(
     file: NamedTempFile,
     live_db: &Path,
     destination: &Path,
     expected: ReportVersion,
+    guard: impl FnMut() -> Result<G, String>,
 ) -> Result<(), String> {
     // Reopen by path after releasing the pinned snapshot. This also catches
     // database replacement, which the original connection might never see.
     let latest = ReportReader::open(live_db).map_err(|_| t::database_error())?;
     check_version(&latest.connection, expected)?;
-    file.persist_noclobber(destination)
-        .map_err(|e| match e.error.kind() {
-            // Some Windows path errors mask a collision. Never retry with overwrite.
-            kind if kind == io::ErrorKind::AlreadyExists
-                || destination.symlink_metadata().is_ok() =>
-            {
-                t::exists(destination.display())
-            }
-            _ => t::export_write_error().to_owned(),
-        })?;
+    let published = publish_current(live_db, expected, guard, || {
+        file.persist_noclobber(destination)
+    })?;
+    published.map_err(|e| match e.error.kind() {
+        // Some Windows path errors mask a collision. Never retry with overwrite.
+        kind if kind == io::ErrorKind::AlreadyExists || destination.symlink_metadata().is_ok() => {
+            t::exists(destination.display())
+        }
+        _ => t::export_write_error().to_owned(),
+    })?;
     Ok(())
+}
+
+fn publish_current<G, T>(
+    live_db: &Path,
+    expected: ReportVersion,
+    mut guard: impl FnMut() -> Result<G, String>,
+    persist: impl FnOnce() -> T,
+) -> Result<T, String> {
+    // Open outside the policy lock. Never create a missing database or run
+    // writer initialization. Check pricing before reporting reservation errors.
+    let mut connection = Connection::open_with_flags(
+        live_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    );
+    let mut policy = guard()?;
+    let db = connection.as_mut().map_err(|_| t::database_error())?;
+    db.busy_timeout(Duration::ZERO)
+        .map_err(|_| t::database_error())?;
+
+    // SQLite can silently open read-only and accept BEGIN IMMEDIATE as a
+    // read transaction. On Windows deny writes and replacement in that case.
+    #[cfg(windows)]
+    if db.is_readonly("main").map_err(|_| t::database_error())? {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let _file = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(live_db)
+            .map_err(|_| t::database_error())?;
+        check_version(db, expected)?;
+        return Ok(persist());
+    }
+
+    // Briefly yield to a batch already in flight. Never wait for a writer
+    // with the pricing lock held, or wait for pricing inside a transaction.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let tx = loop {
+        match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => break tx,
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                drop(policy);
+                std::thread::sleep(Duration::from_millis(5));
+                policy = guard()?;
+            }
+            Err(_) => return Err(t::database_error().into()),
+        }
+    };
+    if tx.transaction_state(Some("main")) != Ok(TransactionState::Write) {
+        return Err(t::database_error().into());
+    }
+    // No data changes. Drop rolls back the empty reservation after the rename.
+    check_version(&tx, expected)?;
+    Ok(persist())
 }
 
 fn check_version(db: &Connection, expected: ReportVersion) -> Result<(), String> {

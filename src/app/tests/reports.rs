@@ -18,6 +18,85 @@ fn idle_release_acknowledges_the_reader_and_allows_a_fresh_request() {
 }
 
 #[test]
+fn public_stale_callbacks_are_independent_of_report_projection() {
+    use crate::store::analysis::Selection;
+    for compact in [false, true] {
+        let (_dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+        let backend = if compact {
+            backend.with_desktop_reports()
+        } else {
+            backend
+        };
+        backend.request_report(ReportTarget::Main, 1, Query::default());
+        let Update::Report { mut version, .. } = receive(&backend) else {
+            panic!("missing overview, compact={compact}")
+        };
+        version.review_luna = !version.review_luna;
+        backend.request_analysis(2, Query::default(), version, Selection::default());
+        assert!(
+            matches!(
+                receive(&backend),
+                Update::Analysis { request_id: 2, result: Some(page) } if page.stale
+            ),
+            "compact={compact}"
+        );
+        backend.request_ranking(3, Query::default(), None, version);
+        assert!(
+            matches!(
+                receive(&backend),
+                Update::Ranking {
+                    request_id: 3,
+                    report: None
+                }
+            ),
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn desktop_pin_can_retry_with_the_refreshed_overview_version() {
+    let (_dir, backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let backend = backend.with_desktop_reports();
+    let overview = |id| {
+        backend.request_report(ReportTarget::Main, id, Query::default());
+        let Update::Report {
+            request_id,
+            version,
+            ..
+        } = receive(&backend)
+        else {
+            panic!("missing overview {id}")
+        };
+        assert_eq!(request_id, id);
+        version
+    };
+    let old = overview(1);
+    fs::write(backend.paths().claude, concat!(
+        r#"{"type":"assistant","timestamp":"2026-12-13T04:00:00Z","sessionId":"id","message":{"id":"one","model":"synthetic","usage":{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+        "\n"
+    )).unwrap();
+    backend.sync(true);
+    finish_sync(&backend, None);
+    backend.request_pinned_ranking(2, Query::default(), None, old);
+    assert!(matches!(
+        receive(&backend),
+        Update::ReportStale { request_id: 2 }
+    ));
+    let current = overview(3);
+    assert_ne!(current, old);
+    backend.request_pinned_ranking(4, Query::default(), None, current);
+    let Update::Ranking {
+        request_id: 4,
+        report: Some(report),
+    } = receive(&backend)
+    else {
+        panic!("missing ranking after refreshing the pin")
+    };
+    assert_eq!(report.totals.total, Some(12));
+}
+
+#[test]
 fn opencode_labels_follow_the_visible_page_and_stay_out_of_exports() {
     use crate::domain::{UsageOptions, UsagePosition};
     use crate::store::analysis::Selection;
@@ -297,6 +376,194 @@ fn dashboard_drilldown_and_export_use_one_committed_version() {
         panic!("missing version check")
     };
     assert!(changed.stale);
+}
+
+#[test]
+fn export_rejects_usage_committed_while_waiting_for_pricing() {
+    use crate::domain::ExportKind;
+
+    let (root, mut backend) = synthetic_backend(BACKGROUND_SYNC_INTERVAL);
+    let db = root.path().join(DATABASE_NAME);
+    let report = |backend: &Backend| {
+        backend.request_report(ReportTarget::Main, 1, Query::default());
+        let Update::Report { version, .. } = receive(backend) else {
+            panic!("missing report")
+        };
+        version
+    };
+    let mut version = report(&backend);
+    for kind in [ExportKind::Details, ExportKind::Daily] {
+        let output = root.path().join(format!("并发 导出 {kind:?}"));
+        fs::create_dir(&output).unwrap();
+        let destination = output.join("用量.csv");
+        let export = |backend: &mut Backend, version| {
+            backend
+                .run_data_job(DataJob::Export {
+                    destination: destination.clone(),
+                    query: Query::default(),
+                    version,
+                    kind,
+                })
+                .unwrap();
+            backend.data.wait_for_job();
+            let Update::DataFinished(result) = receive(backend) else {
+                panic!("missing {kind:?} completion")
+            };
+            assert!(backend.updates.try_recv().is_err());
+            result
+        };
+        // The staged file already passed the read-only version check.
+        let mut writer = Store::open(&db).unwrap();
+        backend.data.before_export_publish = Some(Box::new(move || {
+            let event = event(Source::Codex, &format!("{kind:?}"), 11);
+            writer
+                .apply_batch("synthetic", &Cursor::default(), &[event])
+                .unwrap();
+        }));
+        assert_eq!(
+            export(&mut backend, version).unwrap_err(),
+            t::export_stale(),
+            "{kind:?}"
+        );
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+        version = report(&backend);
+        export(&mut backend, version).unwrap();
+        let fixed = output.join("fixed.csv");
+        crate::store::export::csv(&db, &fixed, &Query::default(), version, kind).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), fs::read(fixed).unwrap());
+    }
+}
+
+#[test]
+fn export_rechecks_review_pricing_at_submission_and_publication() {
+    use crate::domain::ExportKind;
+    use crate::pricing::CODEX_AUTO_REVIEW_MODEL;
+
+    let root = tempfile::tempdir().unwrap();
+    save_paths(root.path(), offline_paths(root.path().join("offline")));
+    let db = root.path().join(DATABASE_NAME);
+    let mut review = event(Source::Codex, "review", 1_000_001);
+    review.model = Some(CODEX_AUTO_REVIEW_MODEL.into());
+    review.tokens.input = Some(1_000_000);
+    review.tokens.cache_read = Some(0);
+    review.tokens.output = Some(1);
+    let mut store = Store::open(&db).unwrap();
+    store
+        .apply_batch("review", &Cursor::default(), &[review])
+        .unwrap();
+    store.refresh_rollups().unwrap();
+    drop(store);
+    let mut backend = Backend::open_in(root.path().to_owned(), BACKGROUND_SYNC_INTERVAL).unwrap();
+    let (woke, file_wakeups) = mpsc::channel();
+    backend.set_waker(move || {
+        if thread::current().name() == Some("litetoken-files") {
+            let _ = woke.send(());
+        }
+    });
+    let report = |backend: &Backend, luna, amount| {
+        backend.save_desktop_settings(
+            backend.paths(),
+            backend.theme(),
+            backend.language(),
+            luna,
+            1,
+        );
+        backend.flush_preferences().unwrap();
+        assert!(matches!(
+            receive(backend),
+            Update::SettingsFinished {
+                saved: true,
+                pricing_changed: true,
+                ..
+            }
+        ));
+        backend.request_report(ReportTarget::Main, 2, Query::default());
+        let Update::Report {
+            report, version, ..
+        } = receive(backend)
+        else {
+            panic!("missing report")
+        };
+        assert_eq!(report.totals.estimated_usd, Some(amount));
+        version
+    };
+    for kind in [ExportKind::Details, ExportKind::Daily] {
+        let old = report(&backend, true, 200_001_200_000);
+        let output = root.path().join(format!("自动审查 {kind:?}"));
+        fs::create_dir(&output).unwrap();
+        let destination = output.join("用量.csv");
+        let job = |version| DataJob::Export {
+            destination: destination.clone(),
+            query: Query::default(),
+            version,
+            kind,
+        };
+        let finish = |backend: &mut Backend| {
+            backend.data.wait_for_job();
+            assert_eq!(file_wakeups.try_iter().count(), 1, "{kind:?}");
+            let Update::DataFinished(result) = receive(backend) else {
+                panic!("missing {kind:?} export")
+            };
+            result
+        };
+        // Pause the file worker after staging. A preference save and report
+        // refresh must both complete while publication is pending.
+        let (ready, staged) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        backend.data.before_export_publish = Some(Box::new(move || {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        backend.run_data_job(job(old)).unwrap();
+        staged.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+        let current = report(&backend, false, 0);
+        resume.send(()).unwrap();
+        assert_eq!(
+            finish(&mut backend).unwrap_err(),
+            t::export_stale(),
+            "{kind:?}"
+        );
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+
+        // Stale submissions must finish via the file worker without even
+        // probing the destination for collisions.
+        for exists in [false, true] {
+            if exists {
+                fs::write(&destination, b"keep").unwrap();
+            }
+            backend.run_data_job(job(old)).unwrap();
+            assert_eq!(
+                finish(&mut backend).unwrap_err(),
+                t::export_stale(),
+                "{kind:?}, exists={exists}"
+            );
+            assert!(backend.updates.try_recv().is_err());
+            assert_eq!(destination.exists(), exists);
+        }
+        assert_eq!(fs::read(&destination).unwrap(), b"keep");
+        fs::rename(&destination, output.join("existing.csv")).unwrap();
+        backend.run_data_job(job(current)).unwrap();
+        finish(&mut backend).unwrap();
+        let csv = fs::read_to_string(&destination).unwrap();
+        let row: Vec<_> = csv.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(row.len(), 25);
+        assert_eq!(
+            &row[16..21],
+            &["0.000000000000", "", "", "0.000000000000", ""]
+        );
+        let fixed = output.join("fixed.csv");
+        crate::store::export::csv(&db, &fixed, &Query::default(), current, kind).unwrap();
+        assert_eq!(fs::read_to_string(fixed).unwrap(), csv);
+        let original = output.join("luna.csv");
+        crate::store::export::csv(&db, &original, &Query::default(), old, kind).unwrap();
+        assert!(
+            fs::read_to_string(original)
+                .unwrap()
+                .contains(",0.200001200000,,,,0.200001200000,")
+        );
+    }
 }
 
 #[test]

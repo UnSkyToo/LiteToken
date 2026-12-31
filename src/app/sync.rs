@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 
-use super::settings::{SYNC_STATE_NAME, SettingsState, SyncReceipt, save_json};
+use super::settings::{SYNC_STATE_NAME, SettingsState, SyncReceipt, SyncState, stage_json};
 use super::{DATABASE_NAME, Update, UpdateSender};
 use crate::collect;
 use crate::domain::ReportVersion;
 use crate::store::Store;
 use crate::store::analysis::DirectoryReview;
+
+mod issue;
+pub(super) use issue::SyncIssue;
 
 const AUTO_SYNC_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -71,10 +74,21 @@ impl SyncStatus {
 
 impl UpdateSender {
     fn publish_sync(&self, settings: &Mutex<SettingsState>, generation: u64, status: SyncStatus) {
+        self.publish_sync_result(settings, generation, status, None);
+    }
+
+    fn publish_sync_result(
+        &self,
+        settings: &Mutex<SettingsState>,
+        generation: u64,
+        status: SyncStatus,
+        issue: Option<SyncIssue>,
+    ) {
         // Order notifications with the preference commit. Calling the waker
         // under the settings lock would block readers and preference writes.
-        let state = settings.lock().unwrap();
+        let mut state = settings.lock().unwrap();
         if state.paths_generation == generation && self.updates.send(Update::Sync(status)).is_ok() {
+            state.sync_issue = issue.map(|issue| (generation, issue));
             drop(state);
             self.wake();
         }
@@ -174,18 +188,14 @@ impl SyncWorker {
         )
     }
 
-    pub(super) fn initialize(&mut self) {
-        if let Err(SyncStatus::IncompatibleDatabase) = self.open_store() {
+    pub(super) fn initialize(&mut self, saved: SyncState) {
+        if let Err((SyncStatus::IncompatibleDatabase, _)) = self.open_store(Some(saved)) {
             self.updates
                 .publish(Update::Sync(SyncStatus::IncompatibleDatabase));
             return;
         }
         let (generation, status) = {
             let settings = self.settings.lock().unwrap();
-            self.cache
-                .lineage
-                .receipt
-                .clone_from(&settings.sync.codex_recovery);
             let status = if settings.config_error {
                 Some(SyncStatus::ConfigError)
             } else {
@@ -206,7 +216,7 @@ impl SyncWorker {
                 let state = self.settings.lock().unwrap();
                 (
                     state.config_error,
-                    state.sync.history.until_full(Local::now().timestamp()),
+                    state.sync.until_full(Local::now().timestamp()),
                 )
             };
             // Window opens reset the regular interval, never the daily deadline.
@@ -243,7 +253,7 @@ impl SyncWorker {
                 let result = if luna != version.review_luna {
                     Ok(false)
                 } else {
-                    self.open_store()
+                    self.open_store(None)
                         .map_err(|_| ())
                         .and_then(|_| {
                             self.store
@@ -268,28 +278,62 @@ impl SyncWorker {
         }
     }
 
-    fn open_store(&mut self) -> Result<(), SyncStatus> {
+    fn open_store(
+        &mut self,
+        saved: Option<SyncState>,
+    ) -> Result<(), (SyncStatus, Option<SyncIssue>)> {
         if self.store.is_none() {
-            let store = Store::open(&self.directory.join(DATABASE_NAME)).map_err(|error| {
+            let path = self.directory.join(DATABASE_NAME);
+            // A failed startup never published the saved state. Only retry
+            // that read for an existing database, before the first binding.
+            let retry_paths = if saved.is_none() && path.is_file() {
+                let settings = self.settings.lock().unwrap();
+                settings
+                    .sync
+                    .database_id
+                    .is_none()
+                    .then(|| settings.preferences.paths.clone())
+            } else {
+                None
+            };
+            let store = Store::open(&path).map_err(|error| {
                 if error.sqlite_error_code() == Some(rusqlite::ErrorCode::SchemaChanged) {
-                    SyncStatus::IncompatibleDatabase
+                    (SyncStatus::IncompatibleDatabase, None)
                 } else {
-                    SyncStatus::Failed
+                    (SyncStatus::Failed, Some(SyncIssue::Open(error.into())))
                 }
             })?;
+            let (database_id, _) = store
+                .recovery_version()
+                .map_err(|error| (SyncStatus::Failed, Some(SyncIssue::Open(error.into()))))?;
+            let saved = saved.or_else(|| {
+                retry_paths.map(|paths| super::load_sync_state(&self.directory, &paths))
+            });
+            let mut settings = self.settings.lock().unwrap();
+            let first_open = saved.is_some();
+            let mut state = saved.unwrap_or_else(|| std::mem::take(&mut settings.sync));
+            state.apply_paths(&settings.preferences.paths);
+            if state.bind_database(database_id) || first_open {
+                self.retry_full = None;
+            }
+            if first_open {
+                self.cache.lineage.receipt.clone_from(&state.codex_recovery);
+            }
+            settings.sync = state;
             self.store = Some(store);
         }
         Ok(())
     }
 
     fn sync(&mut self, due: bool, mode: SyncMode) {
+        let opened = self.open_store(None);
         let forced = mode != SyncMode::Automatic;
-        let (paths, generation, config_error, previous, full) = {
+        let (paths, generation, cancelled, config_error, previous, full) = {
             let settings = self.settings.lock().unwrap();
             let history = settings.sync.history;
             let full = forced
                 || self.retry_full.map_or_else(
-                    || history.until_full(Local::now().timestamp()).is_zero(),
+                    || settings.sync.until_full(Local::now().timestamp()).is_zero(),
                     |next| Instant::now() >= next,
                 );
             if !due
@@ -303,6 +347,7 @@ impl SyncWorker {
             (
                 settings.preferences.paths.clone(),
                 settings.paths_generation,
+                settings.paths_cancelled.clone(),
                 settings.config_error,
                 if mode == SyncMode::Automatic {
                     (if full {
@@ -342,18 +387,27 @@ impl SyncWorker {
         }
         self.updates
             .publish_sync(&self.settings, generation, SyncStatus::Searching(run));
-        if let Err(status) = self.open_store() {
+        if *cancelled.lock().unwrap() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(trace) = trace {
+                trace.end("superseded", None);
+            }
+            return;
+        }
+        if let Err((status, issue)) = opened {
             #[cfg(feature = "diagnostics")]
             if let Some(trace) = trace {
                 trace.end("store_error", None);
             }
             self.last_sync = Some(Instant::now());
             self.updates
-                .publish_sync(&self.settings, generation, status);
+                .publish_sync_result(&self.settings, generation, status, issue);
             return;
         }
         let mut incremental_receipt = None;
-        let result = self.store.as_mut().and_then(|store| {
+        let result = {
+            let store = self.store.as_mut().unwrap();
+            store.set_sync_cancellation(Some(cancelled.clone()));
             #[cfg(feature = "diagnostics")]
             let measured_usage = std::cell::Cell::new(false);
             let progress = |step, changes| {
@@ -388,9 +442,7 @@ impl SyncWorker {
                         .iter()
                         .fold(0usize, |n, s| n.saturating_add(s.changes));
                     if first.iter().any(|s| s.files != 0)
-                        && first
-                            .iter()
-                            .all(|s| s.skipped == 0 && s.io_errors == 0 && s.conflicts == 0)
+                        && first.iter().all(collect::SourceStats::clean)
                     {
                         incremental_receipt = Some(SyncReceipt {
                             completed_at: Local::now().timestamp(),
@@ -420,6 +472,10 @@ impl SyncWorker {
                 }
                 Ok(stats)
             })();
+            // Rollup maintenance and queued directory reviews only operate on
+            // committed data and do not belong to a source path snapshot.
+            store.set_sync_cancellation(None);
+            let result = result.map_err(|error| SyncIssue::Scan(self.cache.stage, error.into()));
             // Coalesce all batches for the same hour. Dirty hours remain
             // readable from their events if maintenance is interrupted.
             let result = result.and_then(|stats| {
@@ -434,13 +490,39 @@ impl SyncWorker {
                 if let Some(trace) = &trace {
                     trace.maintenance(start, maintenance.as_ref().ok().copied());
                 }
-                maintenance?;
+                maintenance.map_err(|error| SyncIssue::Rollups(error.into()))?;
                 Ok((stats, changes))
             });
             store.release_cache();
-            result.ok()
-        });
-        let status = if let Some((stats, changes)) = result {
+            result
+        };
+        let (stats, changes) = match result {
+            Ok(done) => done,
+            Err(issue) => {
+                self.cache = collect::SyncCache::default();
+                if *cancelled.lock().unwrap() {
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(trace) = trace {
+                        trace.end("superseded", None);
+                    }
+                    return;
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some(trace) = trace {
+                    trace.end("error", None);
+                }
+                self.store = None;
+                self.last_sync = Some(Instant::now());
+                self.updates.publish_sync_result(
+                    &self.settings,
+                    generation,
+                    SyncStatus::Failed,
+                    Some(issue),
+                );
+                return;
+            }
+        };
+        let (status, issue) = {
             let (summary, state) = {
                 let mut settings = self.settings.lock().unwrap();
                 // A path change has already queued a replacement scan. Its
@@ -452,6 +534,7 @@ impl SyncWorker {
                     }
                     return;
                 }
+                let clean = stats.iter().all(collect::SourceStats::clean);
                 let mut summary = settings.sync.record_sync(Local::now().timestamp(), stats);
                 if let Some(receipt) = incremental_receipt {
                     settings.sync.history.incremental = Some(receipt);
@@ -461,6 +544,7 @@ impl SyncWorker {
                     .codex_recovery
                     .clone_from(&self.cache.lineage.receipt);
                 let ended = Instant::now();
+                settings.sync.ended = Some(ended);
                 summary.completion = Some(SyncCompletion {
                     run,
                     ended,
@@ -470,13 +554,14 @@ impl SyncWorker {
                     settings
                         .sync
                         .record_duration(mode, ended.duration_since(run.started));
-                    if summary.skipped == 0 && summary.conflicts == 0 {
+                    if clean {
                         let receipt = SyncReceipt {
                             completed_at: summary.checked_at,
                             elapsed_ms: ended.duration_since(run.started).as_millis() as u64,
                         };
                         if full {
                             settings.sync.history.full = Some(receipt);
+                            settings.sync.unverified_full = false;
                             self.retry_full = None;
                         } else {
                             settings.sync.history.incremental = Some(receipt);
@@ -485,34 +570,45 @@ impl SyncWorker {
                 }
                 (summary, settings.sync.clone())
             };
-            let _saved = save_json(&self.directory, SYNC_STATE_NAME, &state);
+            let saved = stage_json(&self.directory, SYNC_STATE_NAME, &state).and_then(|publish| {
+                let cancelled = cancelled.lock().unwrap();
+                if *cancelled {
+                    return Ok(());
+                }
+                publish()
+            });
             #[cfg(feature = "diagnostics")]
             if let Some(trace) = trace {
-                if _saved.is_err() {
+                if saved.is_err() {
                     crate::diagnostics::fault("sync_state_save");
                 }
-                let outcome =
-                    if summary.skipped != 0 || summary.io_errors != 0 || summary.conflicts != 0 {
-                        "partial"
-                    } else if !summary.found {
-                        "no_sources"
-                    } else {
-                        "ok"
-                    };
+                let outcome = summary.diagnostic_outcome(&state);
                 trace.end(outcome, Some(changes));
             }
-            SyncStatus::Finished(summary)
-        } else {
-            #[cfg(feature = "diagnostics")]
-            if let Some(trace) = trace {
-                trace.end("error", None);
-            }
-            self.store = None;
-            self.cache = collect::SyncCache::default();
-            SyncStatus::Failed
+            (
+                SyncStatus::Finished(summary),
+                saved.err().map(|_| SyncIssue::SaveState),
+            )
         };
         self.last_sync = Some(Instant::now());
         self.updates
-            .publish_sync(&self.settings, generation, status);
+            .publish_sync_result(&self.settings, generation, status, issue);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl SyncSummary {
+    pub(super) fn diagnostic_outcome(&self, state: &SyncState) -> &'static str {
+        if self.skipped != 0
+            || self.io_errors != 0
+            || self.conflicts != 0
+            || !state.reused_skips.is_empty()
+        {
+            "partial"
+        } else if !self.found {
+            "no_sources"
+        } else {
+            "ok"
+        }
     }
 }

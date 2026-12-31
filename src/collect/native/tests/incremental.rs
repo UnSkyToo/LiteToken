@@ -94,6 +94,64 @@ fn stable_files_skip_full_hashes_after_restart_and_reverify_missing_stamps() {
 }
 
 #[test]
+fn legacy_native_prefixes_keep_skips_without_recounting_them() {
+    for (source, name, prefix, text) in [
+        (
+            Source::Gemini,
+            "合成.json",
+            "",
+            r#"{"messages":[{"type":"gemini","tokens":{"input":1}}]}"#,
+        ),
+        (Source::Gemini, "合成.jsonl", JSONL_V1, "{bad}\n"),
+        (
+            Source::Antigravity,
+            "合成.jsonl",
+            ANTIGRAVITY_STATE,
+            "{bad}\n",
+        ),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join(name);
+        let mut store = Store::open(&work.path().join("usage.db")).unwrap();
+        write_at(&path, text, 1);
+        let key = if prefix.is_empty() {
+            file_key(source, &path)
+        } else {
+            jsonl_key(
+                source,
+                &path,
+                file_id(&File::open(&path).unwrap()).as_deref(),
+            )
+        };
+        assert_eq!(collect(source, &path, &mut store).skipped, 1);
+        let mut cursor = store.cursor(&key).unwrap().unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(cursor.state.strip_prefix(prefix).unwrap()).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("prefix_skipped")
+            .unwrap();
+        cursor.state = format!("{prefix}{json}");
+        store.apply_batch(&key, &cursor, &[]).unwrap();
+        let stats = collect(source, &path, &mut store);
+        assert_eq!(
+            (stats.changes, stats.skipped, stats.io_errors),
+            (0, 0, 0),
+            "{source:?} {name}"
+        );
+        assert!(stats.reused_skips, "{source:?} {name}");
+        assert!(
+            store
+                .cursor(&key)
+                .unwrap()
+                .unwrap()
+                .state
+                .contains("\"prefix_skipped\":true")
+        );
+    }
+}
+
+#[test]
 fn manual_and_expired_checks_reread_even_when_the_os_marker_matches() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("audit.db");

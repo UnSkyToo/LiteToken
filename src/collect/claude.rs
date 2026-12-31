@@ -28,7 +28,7 @@ pub(super) fn verify_prefix(
 
 pub(super) struct Log<'a> {
     pub reader: BufReader<File>,
-    pub stamp: Option<String>,
+    pub snapshot: super::scan::LogSnapshot<'a>,
     pub complete_size: u64,
     pub rollout: RolloutFile,
     pub file_key: &'a str,
@@ -51,7 +51,7 @@ impl Log<'_> {
             let mut cursor = versioned_checkpoint(Source::Claude, parser, reader.digest.length());
             // A crash between batches must not mark unread full lines as seen.
             if cursor.offset == self.complete_size
-                && let Some(stamp) = &self.stamp
+                && let Some(stamp) = &self.snapshot.stamp
             {
                 cursor.guard = change::verified(stamp);
             }
@@ -62,8 +62,8 @@ impl Log<'_> {
                 &self.rollout.identity(reader.digest),
             )?;
             batch.record_claude_prefix(origin, self.file_key)?;
-            batch.commit(self.file_key, &cursor)?;
-            Ok(())
+            self.snapshot
+                .commit(batch, self.file_key, &cursor, reader.digest)
         };
         let start = fingerprint.length();
         let mut reader = DigestReader {
@@ -93,7 +93,9 @@ impl Log<'_> {
             }
             // A writer may have appended while the replay was in flight. Only
             // publish the snapshot if the bytes we consumed still match.
-            if self.stamp.is_none() || change::stamp(reader.inner.get_ref()) != self.stamp {
+            if self.snapshot.stamp.is_none()
+                || change::stamp(reader.inner.get_ref()) != self.snapshot.stamp
+            {
                 #[cfg(test)]
                 {
                     stats.claude_verified_bytes += end;

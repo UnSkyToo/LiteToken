@@ -1,12 +1,11 @@
 //! Overlap one OpenCode snapshot with Claude and Codex. Only the sync
 //! thread can publish its verified batches and final cursor.
 use super::{
-    Cursor, Messages, ScanError, SourceStats, Store, WalWatch, database_stamp, databases, file_key,
-    is_json, message_root, roots, scan_database, write_batch,
+    Cursor, DatabaseWriter, Messages, ScanError, SourceStats, Store, WalWatch, database_stamp,
+    databases, file_key, is_json, message_root, roots, scan_database,
 };
 use crate::collect::staging::Spool;
-use crate::domain::{Source, UsageEvent};
-use crate::ingestion::{Attribution, IngestEvent};
+use crate::domain::Source;
 use std::path::PathBuf;
 use std::thread::{Builder, Scope, ScopedJoinHandle};
 
@@ -15,6 +14,7 @@ pub(in crate::collect) type Prefetch<'s> = ScopedJoinHandle<'s, Option<Prepared>
 pub(in crate::collect) struct Prepared {
     path: PathBuf,
     stamp: String,
+    identity: Option<String>,
     previous: Cursor,
     batch: Option<(Cursor, Messages)>,
     staged: Option<Spool>,
@@ -57,7 +57,7 @@ pub(in crate::collect) fn prefetch<'s>(
     };
     let Some(previous) = store
         .cursor(&file_key(Source::OpenCode, &path))?
-        .filter(|c| c.guard.starts_with("sqlite:"))
+        .filter(crate::ingestion::cursor::MessageProof::has_stamp)
     else {
         return Ok(None);
     };
@@ -68,6 +68,7 @@ pub(in crate::collect) fn prefetch<'s>(
         .spawn_scoped(scope, move || {
             #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
+            let identity = super::super::file_id(&std::fs::File::open(&path).ok()?);
             let stamp = database_stamp(&path).ok()?;
             let mut stats = SourceStats {
                 verify_contents,
@@ -93,13 +94,9 @@ pub(in crate::collect) fn prefetch<'s>(
                     // An empty cursor can also mean the source changed during
                     // the scan. We always require a final verified cursor.
                     if verify_contents && cursor.guard.is_empty() {
-                        let chunk: Vec<_> = events
-                            .iter()
-                            .map(|(record, layout)| (&record.event, &record.attribution, *layout))
-                            .collect();
                         return staged
                             .get_or_insert_with(Spool::default)
-                            .push(&chunk)
+                            .push(events)
                             .map(|_| 0);
                     }
                     if cursor.guard.is_empty() {
@@ -120,6 +117,7 @@ pub(in crate::collect) fn prefetch<'s>(
             Some(Prepared {
                 path,
                 stamp,
+                identity,
                 previous,
                 batch,
                 staged,
@@ -139,48 +137,47 @@ impl Prepared {
         watch: &mut Option<WalWatch>,
     ) -> rusqlite::Result<bool> {
         let key = file_key(Source::OpenCode, &self.path);
+        let current = || {
+            database_stamp(&self.path).ok().as_ref() == Some(&self.stamp)
+                && std::fs::File::open(&self.path)
+                    .is_ok_and(|f| super::super::file_id(&f) == self.identity)
+                && self.watch.as_ref().is_none_or(|watch| {
+                    super::version(&watch.db) == Some(watch.version)
+                        && super::wal::identity(&self.path).as_ref() == Some(&watch.identity)
+                })
+        };
         if single_database(configured).is_none_or(|(_, path)| path != self.path)
-            || database_stamp(&self.path).ok().as_ref() != Some(&self.stamp)
-            || self.watch.as_ref().is_some_and(|watch| {
-                super::version(&watch.db) != Some(watch.version)
-                    || super::wal::identity(&self.path).as_ref() != Some(&watch.identity)
-            })
-            || store.cursor(&key)?.as_ref() != Some(&self.previous)
+            || !current()
+            || store.read_cursor(&key)?.as_ref() != Some(&self.previous)
         {
             return Ok(false);
         }
         let mut result = self.stats;
         if let Some((cursor, events)) = self.batch {
-            if let Some(staged) = self.staged {
+            let mut writer = DatabaseWriter::default();
+            let apply = || -> Result<usize, ScanError> {
                 let tx = store.begin_batch()?;
                 let mut changed = 0;
-                let replay = staged.replay(|chunk: Vec<(UsageEvent, Attribution, u8)>| {
-                    let messages = chunk
-                        .into_iter()
-                        .map(|(event, attribution, layout)| {
-                            (
-                                IngestEvent {
-                                    attribution,
-                                    ..event.into()
-                                },
-                                layout,
-                            )
-                        })
-                        .collect::<Messages>();
-                    changed += tx.write_opencode(&key, &messages)?;
-                    Ok(())
-                });
-                match replay {
-                    Err(ScanError::File) => return Ok(false),
-                    Err(ScanError::Database(err)) => return Err(err),
-                    Ok(()) => {}
+                self.staged
+                    .unwrap_or_default()
+                    .try_replay(|messages: Messages| {
+                        changed += writer.write(&tx, &key, &messages)?;
+                        Ok(())
+                    })?;
+                changed += writer.write(&tx, &key, &events)?;
+                changed += writer.reconcile(&tx, &key, &cursor)?;
+                // A replacement or WAL commit during replay invalidates every
+                // staged chunk, including the retry of deferred model fields.
+                if !tx.commit_opencode_if(&key, &cursor, &mut writer.indexes, current)? {
+                    return Err(ScanError::Changed);
                 }
-                changed += tx.write_opencode(&key, &events)?;
-                tx.commit(&key, &cursor)?;
-                result.changes = changed;
-            } else {
-                result.changes = write_batch(store, &key, &cursor, &events)?;
-            }
+                Ok(changed)
+            };
+            result.changes = match apply() {
+                Err(ScanError::File | ScanError::Changed) => return Ok(false),
+                Err(ScanError::Database(err)) => return Err(err),
+                Ok(changed) => changed,
+            };
         }
         // Another replica can be offline while its observations still
         // disagree. Read the committed conflict count just as in sync().

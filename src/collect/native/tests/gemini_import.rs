@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn gemini_snapshot_preserves_skips_when_reusing_a_verified_document() {
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("session-snapshot.json");
+    let mut store = Store::open(&work.path().join("usage.db")).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"messages":[{"type":"gemini","tokens":{"input":1}}]}"#,
+    )
+    .unwrap();
+    let first = collect(Source::Gemini, &path, &mut store);
+    assert_eq!(first.skipped, 1);
+    let again = collect(Source::Gemini, &path, &mut store);
+    assert_eq!(again.skipped, 0);
+    assert!(again.reused_skips);
+    std::fs::write(&path, r#"{"messages":[]}"#).unwrap();
+    assert!(collect(Source::Gemini, &path, &mut store).clean());
+}
+
+#[test]
 fn gemini_deduplicates_json_snapshots_and_jsonl_updates() {
     let work = tempfile::tempdir().unwrap();
     let chats = work.path().join("合成 Gemini/chats");

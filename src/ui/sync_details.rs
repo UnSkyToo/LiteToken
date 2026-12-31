@@ -1,7 +1,7 @@
 use chrono::{Local, TimeZone};
 use litetoken::i18n::t;
 
-use crate::app::{SourceSync, SyncStatus};
+use crate::app::{SourceSync, SyncSnapshot, SyncStatus};
 use crate::domain::{Source, SourceCoverages};
 
 use super::{DateBounds, Report, Ui, sync_status, view::date_text, with_ui};
@@ -32,30 +32,48 @@ pub(super) struct DetailsText {
     pub paths: String,
 }
 
-pub(super) fn has_warning(stats: &SourceSync) -> bool {
-    stats.io_errors != 0 || stats.skipped != 0 || stats.conflicts != 0
+pub(super) struct Snapshot {
+    pub check: SyncSnapshot,
+    pub reused: [bool; Source::ALL.len()],
+    pub reused_in_summary: bool,
 }
 
-fn selected_source(filter: Option<&str>, needs_attention: impl Fn(Source) -> bool) -> usize {
+impl Snapshot {
+    pub fn read(ui: &Ui) -> Self {
+        let (check, reused, reused_in_summary) = ui.backend.desktop_sync_snapshot(&ui.sync);
+        Self {
+            check,
+            reused,
+            reused_in_summary,
+        }
+    }
+
+    pub fn has_warning(&self, index: usize) -> bool {
+        self.check.sources[index]
+            .as_ref()
+            .is_some_and(|row| has_warning(row, self.reused[index]))
+    }
+}
+
+fn has_warning(stats: &SourceSync, reused: bool) -> bool {
+    reused || stats.io_errors != 0 || stats.skipped != 0 || stats.conflicts != 0
+}
+
+fn selected_source(filter: Option<&str>, needs_attention: impl Fn(usize) -> bool) -> usize {
     Source::ALL
         .iter()
         .position(|source| Some(source.id()) == filter)
-        .or_else(|| Source::ALL.into_iter().position(needs_attention))
+        .or_else(|| (0..Source::ALL.len()).find(|&i| needs_attention(i)))
         .unwrap_or(0)
 }
 
 pub(super) fn open() {
     with_ui(|ui| {
         let dates = ui.main.range.bounds();
+        let snapshot = Snapshot::read(ui);
         ui.sync_details = Some(Details {
             dates,
-            tool_index: selected_source(ui.main.source.as_deref(), |source| {
-                ui.backend
-                    .source_sync(source)
-                    .1
-                    .as_ref()
-                    .is_some_and(has_warning)
-            }),
+            tool_index: selected_source(ui.main.source.as_deref(), |i| snapshot.has_warning(i)),
             request_id: 0,
             coverage: Coverage::Loading,
         });
@@ -94,10 +112,10 @@ fn check_counts(recent: &SourceSync) -> String {
     counts
 }
 
-fn duplicate_check(recent: &SourceSync) -> bool {
+fn duplicate_check(recent: &SourceSync, reused: bool) -> bool {
     recent.found
         && recent.files > 0
-        && !has_warning(recent)
+        && !has_warning(recent, reused)
         && recent.last_success_at == Some(recent.checked_at)
 }
 
@@ -117,15 +135,12 @@ fn scope_label(dates: DateBounds, sync: &SyncStatus, report: Option<&Report>) ->
     scope
 }
 
-pub(super) fn view(
-    ui: &Ui,
-    details: &Details,
-    snapshot: &crate::app::SyncSnapshot,
-) -> Option<DetailsText> {
+pub(super) fn view(ui: &Ui, details: &Details, snapshot: &Snapshot) -> Option<DetailsText> {
     let index = details.tool_index;
     let source = *Source::ALL.get(index)?;
-    let configured = snapshot.paths.get(source);
-    let recent = &snapshot.sources[index];
+    let configured = snapshot.check.paths.get(source);
+    let recent = &snapshot.check.sources[index];
+    let reused = snapshot.reused[index];
     let scope = scope_label(details.dates, &ui.sync, ui.main.displayed_report());
     let counts = recent.as_ref().map(check_counts).unwrap_or_default();
     let (coverage, date_hint) = match &details.coverage {
@@ -155,14 +170,18 @@ pub(super) fn view(
     };
     Some(DetailsText {
         scope,
-        status: recent.as_ref().map_or(t::source_unchecked(), check_status),
-        warning: recent.as_ref().is_some_and(|s| has_warning(s) || !s.found),
-        recovery: recent.as_ref().map_or("", recovery),
+        status: recent
+            .as_ref()
+            .map_or(t::source_unchecked(), |s| check_status(s, reused)),
+        warning: recent
+            .as_ref()
+            .is_some_and(|s| has_warning(s, reused) || !s.found),
+        recovery: recent.as_ref().map_or("", |s| recovery(s, reused)),
         counts,
         checked: if !matches!(
             ui.sync,
             SyncStatus::Failed | SyncStatus::IncompatibleDatabase | SyncStatus::ConfigError
-        ) && recent.as_ref().is_some_and(duplicate_check)
+        ) && recent.as_ref().is_some_and(|s| duplicate_check(s, reused))
         {
             String::new()
         } else {
@@ -186,7 +205,7 @@ pub(super) enum SourceState {
     Checked,
 }
 
-pub(super) fn source_state(recent: &SourceSync) -> SourceState {
+pub(super) fn source_state(recent: &SourceSync, reused: bool) -> SourceState {
     if !recent.found {
         SourceState::Unavailable
     } else if recent.io_errors != 0 {
@@ -195,15 +214,15 @@ pub(super) fn source_state(recent: &SourceSync) -> SourceState {
         SourceState::Conflict(recent.conflicts)
     } else if recent.files == 0 {
         SourceState::Empty
-    } else if recent.skipped != 0 {
+    } else if recent.skipped != 0 || reused {
         SourceState::Skipped(recent.skipped)
     } else {
         SourceState::Checked
     }
 }
 
-fn recovery(recent: &SourceSync) -> &'static str {
-    match source_state(recent) {
+fn recovery(recent: &SourceSync, reused: bool) -> &'static str {
+    match source_state(recent, reused) {
         SourceState::Unavailable => t::fix_source_path(),
         SourceState::ReadError(_) => t::fix_source_read(),
         SourceState::Conflict(_) => t::fix_source_conflict(),
@@ -213,16 +232,16 @@ fn recovery(recent: &SourceSync) -> &'static str {
     }
 }
 
-pub(super) fn success_time(recent: &SourceSync) -> String {
-    if duplicate_check(recent) {
+pub(super) fn success_time(recent: &SourceSync, reused: bool) -> String {
+    if duplicate_check(recent, reused) {
         display_time(Some(recent.checked_at))
     } else {
         String::new()
     }
 }
 
-pub(super) fn check_status(recent: &SourceSync) -> &'static str {
-    match source_state(recent) {
+pub(super) fn check_status(recent: &SourceSync, reused: bool) -> &'static str {
+    match source_state(recent, reused) {
         SourceState::Unavailable => t::unavailable_path(),
         SourceState::ReadError(_) => t::logs_error(),
         SourceState::Conflict(_) => t::conflicts(),
@@ -312,14 +331,19 @@ mod tests {
             io_errors: 0,
             conflicts: 0,
         };
-        assert!(duplicate_check(&row));
-        assert_eq!(success_time(&row), display_time(Some(42)));
-        assert!(recovery(&row).is_empty());
+        assert!(duplicate_check(&row, false));
+        assert_eq!(success_time(&row, false), display_time(Some(42)));
+        assert!(recovery(&row, false).is_empty());
         for language in [
             litetoken::i18n::Language::English,
             litetoken::i18n::Language::SimplifiedChinese,
         ] {
             language.activate();
+            assert_eq!(check_status(&row, true), t::some_skipped());
+            assert_eq!(recovery(&row, true), t::fix_source_skipped());
+            assert!(success_time(&row, true).is_empty());
+            assert!(has_warning(&row, true));
+            assert_eq!(check_status(&row, false), t::checked());
             for (issue, label, repair) in [
                 (
                     SourceSync {
@@ -372,19 +396,19 @@ mod tests {
                     t::fix_source_conflict(),
                 ),
             ] {
-                assert_eq!(check_status(&issue), label);
-                assert_eq!(recovery(&issue), repair);
-                assert!(success_time(&issue).is_empty());
+                assert_eq!(check_status(&issue, false), label);
+                assert_eq!(recovery(&issue, false), repair);
+                assert!(success_time(&issue, false).is_empty());
             }
         }
         assert_eq!(check_counts(&row), "检查 267 个文件（85 个压缩）");
         row.last_success_at = None;
-        assert!(!duplicate_check(&row));
+        assert!(!duplicate_check(&row, false));
         row.last_success_at = Some(41);
-        assert!(!duplicate_check(&row));
+        assert!(!duplicate_check(&row, false));
         row.last_success_at = Some(42);
         row.skipped = 2;
-        assert!(!duplicate_check(&row));
+        assert!(!duplicate_check(&row, false));
         assert_eq!(
             check_counts(&row),
             "检查 267 个文件（85 个压缩） · 跳过 2 条"
@@ -397,12 +421,12 @@ mod tests {
         );
         row.files = 0;
         row.found = false;
-        assert!(!duplicate_check(&row));
+        assert!(!duplicate_check(&row, false));
     }
 
     #[test]
     fn sync_details_prefer_the_filtered_tool_then_the_first_warning() {
-        let warning = |tool| matches!(tool, Source::OpenCode | Source::Gemini);
+        let warning = |i: usize| matches!(Source::ALL[i], Source::OpenCode | Source::Gemini);
         assert_eq!(
             Source::ALL[selected_source(Some("codex"), warning)],
             Source::Codex

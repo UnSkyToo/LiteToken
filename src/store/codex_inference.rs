@@ -102,7 +102,7 @@ impl UsageBatch<'_> {
                 [],
             )?;
         }
-        self.0.commit()
+        self.finish()
     }
 
     pub(crate) fn reject_staged_agents(&self) -> rusqlite::Result<()> {
@@ -174,7 +174,10 @@ impl UsageBatch<'_> {
                 read_rollout_event(Source::Codex, row)
             })
             .optional()?;
-        if stored.as_ref() != Some(event) {
+        if !stored
+            .as_ref()
+            .is_some_and(|e| crate::ingestion::matches_projection(e, event, response))
+        {
             return Ok(());
         }
         if let Some(r) = response

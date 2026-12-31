@@ -27,4 +27,10 @@ impl Language {
 
 pub mod t {
     include!(concat!(env!("OUT_DIR"), "/strings.rs"));
+
+    // The desktop is a separate crate. Expose only the localized caption.
+    #[doc(hidden)]
+    pub fn sync_issue(backend: &crate::app::Backend, status: &crate::app::SyncStatus) -> String {
+        backend.sync_issue_text(status)
+    }
 }

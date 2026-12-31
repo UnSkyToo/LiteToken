@@ -171,13 +171,16 @@ fn validate(db: &Connection) -> Result<(), String> {
             state: row.get(2).map_err(db_error)?,
             guard: row.get(3).map_err(db_error)?,
         };
-        if !crate::ingestion::cursor::valid_cursor(
-            row.get_ref(0)
-                .map_err(db_error)?
-                .as_str()
-                .map_err(|_| t::bad_cursor())?,
-            &cursor,
-        ) {
+        let key = row
+            .get_ref(0)
+            .map_err(db_error)?
+            .as_str()
+            .map_err(|_| t::bad_cursor())?;
+        if !crate::ingestion::cursor::valid_cursor(key, &cursor)
+            || (key.starts_with("opencode:")
+                && cursor.guard.starts_with("sqlite:")
+                && !super::Store::valid_opencode_origins(db, key, &cursor).map_err(db_error)?)
+        {
             return Err(t::bad_cursor().into());
         }
     }

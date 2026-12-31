@@ -85,8 +85,8 @@ fn needs_report(main: &Main) -> bool {
 pub(super) fn reload() {
     if with_ui(|ui| needs_report(&ui.main)) == Some(true) {
         super::request(Kind::Main);
-    } else {
-        first_page();
+    } else if let Some((position, number)) = with_ui(|ui| ui.main.usage_details.reload_target()) {
+        request(position, number);
     }
 }
 
@@ -258,7 +258,8 @@ pub(super) fn retry_summary() {
 pub(super) fn show_record_fee(index: i32) {
     let view = with_ui(|ui| {
         let details = &ui.main.usage_details;
-        if details.pending.is_some() || details.failed || ui.main.surface.load != ReportLoad::Idle {
+        if details.pending.is_some() || details.failed() || ui.main.surface.load != ReportLoad::Idle
+        {
             return None;
         }
         details

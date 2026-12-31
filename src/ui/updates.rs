@@ -25,6 +25,7 @@ fn refresh_labels(ui: &mut Ui, keep: bool) {
 #[derive(Default)]
 struct Updates {
     refresh: bool,
+    rank_refresh: bool,
     background: bool,
     main_changed: bool,
     quick_changed: bool,
@@ -63,14 +64,7 @@ impl Updates {
             Update::ReportError { request_id } => self.report_error(ui, request_id),
             Update::Sync(status) => self.sync(ui, status),
             Update::Ranking { request_id, report } => {
-                if let Some(pin) = &mut ui.main.pinned
-                    && pin.request == Some(request_id)
-                {
-                    pin.request = None;
-                    pin.report = report;
-                    self.main_changed = true;
-                    self.usage_reload |= ui.main.usage_details.grouped();
-                }
+                self.ranking(&mut ui.main, request_id, report, false);
             }
             Update::Coverage {
                 request_id,
@@ -94,6 +88,8 @@ impl Updates {
                     // import. Its completion already refreshes the views.
                     self.refresh |= !ui.sync.busy();
                     self.usage_changed = true;
+                } else if ui.is_open(Kind::Main) {
+                    self.ranking(&mut ui.main, request_id, None, true);
                 }
             }
             Update::UsageSummary { request_id, totals } => {
@@ -184,6 +180,36 @@ impl Updates {
         }
     }
 
+    fn ranking(
+        &mut self,
+        main: &mut super::Main,
+        id: u64,
+        report: Option<Box<Report>>,
+        stale: bool,
+    ) {
+        let Some(pin) = &mut main.pinned else { return };
+        if pin.request != Some(id) || (stale && main.surface.load != ReportLoad::Idle) {
+            return;
+        }
+        pin.request = None;
+        pin.report = report;
+        self.main_changed = true;
+        if stale && !pin.retrying {
+            // Only the current pin may restart its overview. A second mismatch
+            // ends this attempt at the existing manual retry action.
+            pin.retrying = true;
+            self.rank_refresh = true;
+            main.refreshing = None;
+        } else {
+            pin.retrying = false;
+            if stale {
+                main.usage_details.fail_grouped();
+            } else {
+                self.usage_reload |= main.usage_details.grouped();
+            }
+        }
+    }
+
     fn report(
         &mut self,
         ui: &mut Ui,
@@ -218,7 +244,7 @@ impl Updates {
                         })
                         .is_some_and(|t| t.records > 0)
                     {
-                        request_rank(ui, pin.period);
+                        request_rank(ui, pin.period, pin.retrying);
                     } else {
                         ui.main.clear_pin();
                     }
@@ -347,7 +373,9 @@ impl Updates {
         // A full main refresh already binds the details and open data settings.
         let main_refreshed = request_report || self.main_changed;
         for (kind, changed) in surfaces {
-            if request_report || (kind == Kind::Quick && self.tray_usage_ready) {
+            if kind == Kind::Main && self.rank_refresh {
+                request_view(kind, false);
+            } else if request_report || (kind == Kind::Quick && self.tray_usage_ready) {
                 request_view(kind, background);
             } else if changed {
                 refresh(kind);
@@ -364,5 +392,53 @@ impl Updates {
         } else if self.usage_changed && !main_refreshed {
             slint_main::refresh_usage_details();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{Main, PinnedRank, RankPeriod};
+    use chrono::NaiveDate;
+
+    #[test]
+    fn only_the_current_pin_can_refresh_once_after_a_stale_read() {
+        let mut main = Main::new();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        main.pinned = Some(PinnedRank {
+            period: RankPeriod {
+                start: day,
+                end: day,
+                hour: Some(10),
+            },
+            retrying: false,
+            request: Some(2),
+            report: None,
+        });
+        let mut updates = Updates::default();
+        updates.ranking(&mut main, 1, None, true);
+        updates.ranking(&mut main, 1, Some(Box::default()), false);
+        assert!(!updates.rank_refresh && !updates.main_changed);
+        assert_eq!(main.pinned.as_ref().unwrap().request, Some(2));
+        updates.ranking(&mut main, 2, None, true);
+        assert!(updates.rank_refresh && !updates.refresh);
+        let pin = main.pinned.as_mut().unwrap();
+        assert!(pin.retrying && pin.request.is_none());
+        pin.request = Some(4);
+        let mut retry = Updates::default();
+        retry.ranking(&mut main, 2, Some(Box::default()), false);
+        assert!(!retry.main_changed);
+        retry.ranking(&mut main, 4, None, true);
+        let pin = main.pinned.as_mut().unwrap();
+        assert!(retry.main_changed && !retry.rank_refresh && !retry.refresh);
+        assert!(pin.request.is_none() && pin.report.is_none() && !pin.retrying);
+
+        pin.request = Some(5);
+        let mut error = Updates::default();
+        error.ranking(&mut main, 5, None, false);
+        assert!(error.main_changed && !error.rank_refresh && !error.refresh);
+        main.clear_pin();
+        error.ranking(&mut main, 5, None, true);
+        assert!(!error.rank_refresh && main.pinned.is_none());
     }
 }

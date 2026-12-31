@@ -1,9 +1,17 @@
 use std::collections::{BTreeSet, HashSet};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{
+    Error, OptionalExtension, Row, params,
+    types::{Type, ValueRef},
+};
 
-use super::{Store, UsageBatch, encode_count, rollouts::read_rollout_event};
+mod pricing;
+mod snapshots;
+pub(crate) use snapshots::ResponseIndex;
+
+use super::{Store, UsageBatch, encode_count, rollouts::read_rollout_event, write::EventWriter};
 use crate::domain::{Source, UsageEvent};
+use crate::ingestion::cursor::{ModelSource, ResponseProof};
 use crate::ingestion::{
     Attribution, CodexDirectory, CodexFork, CodexResponse, Evidence, IngestEvent, IngestRecord,
     monotonic_merge, scoped_key,
@@ -18,7 +26,53 @@ struct Observation {
     event: UsageEvent,
 }
 
+#[derive(Debug)]
+pub(crate) struct LegacyCodexModel;
+
+impl std::fmt::Display for LegacyCodexModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported legacy Codex model encoding")
+    }
+}
+
+impl std::error::Error for LegacyCodexModel {}
+
 impl UsageBatch<'_> {
+    // Only observation queries use this decoder. Never reinterpret BLOBs in
+    // usage_events or accept a legacy value in place of the expected text.
+    fn read_observation(&self, row: &Row<'_>) -> rusqlite::Result<UsageEvent> {
+        read_rollout_event(Source::Codex, row).map_err(|error| {
+            if matches!(error, Error::InvalidColumnType(2, _, Type::Blob))
+                && self.has_legacy_model(row).unwrap_or(false)
+            {
+                Error::FromSqlConversionFailure(2, Type::Blob, Box::new(LegacyCodexModel))
+            } else {
+                error
+            }
+        })
+    }
+
+    // A development build stored the negated tag as the event revision.
+    // Verify that exact pair by primary key in the same transaction.
+    fn has_legacy_model(&self, row: &Row<'_>) -> rusqlite::Result<bool> {
+        let ValueRef::Blob([tag @ 1..=4, bytes @ ..]) = row.get_ref(2)? else {
+            return Ok(false);
+        };
+        let Ok(name) = std::str::from_utf8(bytes) else {
+            return Ok(false);
+        };
+        if name.trim().is_empty() || name.contains(char::is_control) {
+            return Ok(false);
+        }
+        self.0
+            .prepare(
+                "SELECT 1 FROM usage_events WHERE source='codex' AND event_key=?1
+                 AND typeof(model)='text' AND model=?2
+                 AND typeof(source_revision)='integer' AND source_revision=?3",
+            )?
+            .exists(params![row.get::<_, String>(0)?, name, -i64::from(*tag)])
+    }
+
     // Inference and history recovery must verify the same explicit response
     // against the observations in the transaction publishing the hint.
     pub(super) fn matches_codex_response(
@@ -37,7 +91,7 @@ impl UsageBatch<'_> {
             )?
             .query_row(
                 params![r.observation_key(), r.thread, r.ordinal as i64, r.id],
-                |row| read_rollout_event(Source::Codex, row),
+                |row| self.read_observation(row),
             )
             .optional()?;
         Ok(observed.as_ref() == Some(event))
@@ -73,16 +127,32 @@ impl CodexResponse {
 }
 
 impl UsageBatch<'_> {
-    /// A downward correction needs a unique physical writer and an unchanged
-    /// logical slot. Once another file or offset contributes we cannot safely
-    /// subtract its counters, even if that copy later goes offline.
+    /// Revising a primary requires a unique physical writer and an unchanged
+    /// slot. Replacing provisional snapshots requires proof of the entire
+    /// projection before the primary is written.
     pub(crate) fn write_codex_file(
         &self,
         records: &[IngestRecord],
-        origin: &str,
+        file: &str,
+        proof: &mut ResponseProof,
+        index: &mut ResponseIndex,
         replay: bool,
+        finish: bool,
     ) -> rusqlite::Result<usize> {
         let mut changes = 0;
+        index.begin(records.iter().flat_map(|record| {
+            let (key, enclosing) = match record {
+                IngestRecord::Usage(item) => (
+                    Some(item.event.key.as_str()),
+                    item.enclosing_response.as_deref(),
+                ),
+                IngestRecord::CodexHint(event, _) => (Some(event.key.as_str()), None),
+                IngestRecord::CodexContext { .. } => (None, None),
+            };
+            key.into_iter().chain(enclosing)
+        }));
+        let mut prices = pricing::Prices::new(file);
+        let mut writer = EventWriter::new(&self.0)?;
         let mut remember = self.0.prepare_cached(
             "INSERT INTO codex_event_origins VALUES(?1,
                 CASE WHEN EXISTS (SELECT 1 FROM usage_events WHERE source='codex' AND event_key=?1)
@@ -91,44 +161,145 @@ impl UsageBatch<'_> {
              WHERE origin<>'' AND (origin<>?2 OR byte_offset<>?3)",
         )?;
         for record in records {
+            if let IngestRecord::CodexHint(event, basis) = record {
+                prices.remember(self, proof, index, event, basis, pricing::Input::Hint)?;
+                continue;
+            }
             let IngestRecord::Usage(current) = record else {
+                changes += self.write_record(&mut writer, record, &proof.origin)?;
                 continue;
             };
             let key = &current.event.key;
+            if let Evidence::Codex(response) = &current.evidence
+                && response.id.is_none()
+                && let Some(basis) = &current.model_basis
+            {
+                proof.remember_ordinal(response.observation_key(), &current.event, basis);
+            }
             if current.prior_event.is_some()
                 || !(key.starts_with("response:") || key.starts_with("event:"))
             {
+                changes += self.write_record(&mut writer, record, &proof.origin)?;
                 continue;
             }
+            if let Some(enclosing) = &current.enclosing_response {
+                changes += self.supersede_snapshot(enclosing, proof, true, index)?;
+                prices.touch(enclosing);
+            }
+            if matches!(current.evidence, Evidence::CodexSnapshot { .. }) {
+                let accepted = self.accept_snapshot(current, proof, index)?;
+                if let Some(basis) = &current.model_basis {
+                    let input = if accepted {
+                        pricing::Input::Standalone
+                    } else {
+                        pricing::Input::Hint
+                    };
+                    prices.remember(self, proof, index, &current.event, basis, input)?;
+                }
+                if !accepted {
+                    continue;
+                }
+            } else if key.starts_with("response:") {
+                changes += self.supersede_snapshot(key, proof, false, index)?;
+            }
+            let origin = &proof.origin;
             let offset = current.offset as i64;
-            if replay
-                && let Some(old) = self
-                    .0
+            let old = if replay {
+                self.0
                     .prepare_cached(&format!(
                         "SELECT {OBSERVED} FROM usage_events WHERE source='codex' AND event_key=?1
                  AND EXISTS (SELECT 1 FROM codex_event_origins
                      WHERE event_key=?1 AND origin=?2 AND byte_offset=?3)"
                     ))?
                     .query_row(params![key, origin, offset], |r| {
-                        read_rollout_event(Source::Codex, r)
+                        let mut prior = read_rollout_event(Source::Codex, r)?;
+                        // Replay compares raw reports. A projected price must
+                        // neither block nor authorize a counter correction.
+                        if !matches!(current.evidence, Evidence::CodexSnapshot { .. }) {
+                            proof.restore_report(&mut prior);
+                        }
+                        Ok(prior)
                     })
                     .optional()?
+            } else {
+                None
+            };
+            // A missing name is a valid correction of an otherwise identical
+            // primary. Do not relax the completeness check for counter edits.
+            let withdrawn = if let Some(old) = &old
+                && old.model.is_some()
+                && old.timestamp == current.event.timestamp
+                && old.tokens == current.event.tokens
+                && current.model_basis.as_ref().is_some_and(|basis| {
+                    !matches!(
+                        basis.source,
+                        ModelSource::Reported | ModelSource::Snapshot { .. }
+                    )
+                }) {
+                self.matches_replay_slot(old, current)?
+            } else {
+                false
+            };
+            if let Some(basis) = &current.model_basis
+                && !matches!(current.evidence, Evidence::CodexSnapshot { .. })
+            {
+                let input = pricing::Input::Primary {
+                    replay,
+                    offset: current.offset,
+                    withdrawn,
+                };
+                prices.remember(self, proof, index, &current.event, basis, input)?;
+            }
+            if let Some(old) = old
                 && old != current.event
                 && old.timestamp == current.event.timestamp
-                && old
-                    .model
-                    .as_ref()
-                    .is_none_or(|_| current.event.model.is_some())
+                && (withdrawn || old.model.is_none() || current.event.model.is_some())
                 && crate::ingestion::counter_values(old.tokens)
                     .into_iter()
                     .zip(crate::ingestion::counter_values(current.event.tokens))
                     .all(|(a, b)| a.is_none() || b.is_some())
             {
-                changes += self.reconcile_codex_replay(&old, current)?;
+                if withdrawn || self.matches_replay_slot(&old, current)? {
+                    changes += self.reconcile_codex_replay(&old, current)?;
+                } else {
+                    self.0
+                        .prepare_cached("INSERT OR IGNORE INTO codex_replay_conflicts VALUES (?1)")?
+                        .execute([key])?;
+                }
             }
-            remember.execute(params![key, origin, offset])?;
+            remember.execute(params![key, proof.origin, offset])?;
+            changes += self.write_record(&mut writer, record, &proof.origin)?;
         }
-        Ok(changes + self.write_ingested(records, origin)?)
+        for key in writer.rebuilt {
+            prices.touch(&key);
+        }
+        changes += prices.publish(self, proof, index)?;
+        if finish {
+            changes += self.retire_models(file, proof, index)?;
+        }
+        Ok(changes)
+    }
+
+    fn matches_replay_slot(&self, old: &UsageEvent, new: &IngestEvent) -> rusqlite::Result<bool> {
+        if let Evidence::Codex(response) = &new.evidence {
+            let key = response.observation_key();
+            let raw = self
+                .0
+                .prepare_cached(&format!(
+                    "SELECT {OBSERVED} FROM codex_response_observations
+WHERE observation_key=?1 AND origin=?2"
+                ))?
+                .query_row(params![key, response.thread], |r| self.read_observation(r))
+                .optional()?;
+            return Ok(raw.as_ref() == Some(old));
+        }
+        let observed = self
+            .0
+            .prepare_cached("SELECT 1 FROM codex_response_observations WHERE event_key=?1")?
+            .exists([&old.key])?;
+        Ok(!observed && !self.0.prepare_cached(
+            "SELECT 1 FROM event_attribution WHERE source='codex' AND event_key=?1 AND session_key IS NOT ?2"
+        )?.exists(params![old.key,new.attribution.session])?)
     }
 
     // Only the writer of a verified slot may revise its counters.
@@ -137,39 +308,15 @@ impl UsageBatch<'_> {
         old: &UsageEvent,
         new: &IngestEvent,
     ) -> rusqlite::Result<usize> {
-        let defer = || {
-            self.0
-                .prepare_cached("INSERT OR IGNORE INTO codex_replay_conflicts VALUES (?1)")?
-                .execute([&old.key])?;
-            Ok(0)
-        };
-        let observed = self
-            .0
-            .prepare_cached("SELECT 1 FROM codex_response_observations WHERE event_key=?1")?
-            .exists([&old.key])?;
         if let Evidence::Codex(response) = &new.evidence {
             // Revise the observation first so the next projection keeps the correction.
-            let key = response.observation_key();
-            let raw = self
-                .0
-                .prepare_cached(&format!(
-                    "SELECT {OBSERVED} FROM codex_response_observations
-WHERE observation_key=?1 AND origin=?2"
-                ))?
-                .query_row(params![key, response.thread], |r| {
-                    read_rollout_event(Source::Codex, r)
-                })
-                .optional()?;
-            if raw.as_ref() != Some(old) {
-                return defer();
-            }
-            self.record_observation(&key, &response.thread, response, &new.event)?;
+            self.record_observation(
+                &response.observation_key(),
+                &response.thread,
+                response,
+                &new.event,
+            )?;
             return Ok(0);
-        }
-        if observed || self.0.prepare_cached(
-            "SELECT 1 FROM event_attribution WHERE source='codex' AND event_key=?1 AND session_key IS NOT ?2"
-        )?.exists(params![old.key,new.attribution.session])? {
-            return defer();
         }
         let t = new.event.tokens;
         self.0.execute(
@@ -210,7 +357,11 @@ WHERE observation_key=?1 AND origin=?2"
         Ok(())
     }
 
-    pub(super) fn record_codex_fork(&self, fork: &CodexFork) -> rusqlite::Result<usize> {
+    pub(super) fn record_codex_fork(
+        &self,
+        fork: &CodexFork,
+        rebuilt: &mut BTreeSet<String>,
+    ) -> rusqlite::Result<usize> {
         let Ok(cutoff) = i64::try_from(fork.cutoff) else {
             return Ok(0);
         };
@@ -264,7 +415,7 @@ WHERE observation_key=?1 AND origin=?2"
                     .execute(params![fork.thread, ordinal, origin])?;
                 self.assign_codex_slot(&fork.thread, ordinal, &mut keys)?;
                 self.assign_codex_slot(&origin, ordinal, &mut keys)?;
-                changes += self.rebuild_codex_projections(keys)?;
+                changes += self.rebuild_codex_projections(keys, rebuilt)?;
             }
         }
     }
@@ -274,6 +425,7 @@ WHERE observation_key=?1 AND origin=?2"
         event: &UsageEvent,
         response: &CodexResponse,
         attribution: &Attribution,
+        rebuilt: &mut BTreeSet<String>,
     ) -> rusqlite::Result<usize> {
         let ordinal = response.ordinal as i64;
         let origin = if response.explicit_thread {
@@ -289,7 +441,7 @@ WHERE observation_key=?1 AND origin=?2"
             .prepare_cached(&format!(
                 "SELECT {OBSERVED} FROM codex_response_observations WHERE observation_key = ?1",
             ))?
-            .query_row([&observation], |row| read_rollout_event(Source::Codex, row))
+            .query_row([&observation], |row| self.read_observation(row))
             .optional()?;
         let mut normalized = event.clone();
         normalized.key = natural_key;
@@ -301,9 +453,11 @@ WHERE observation_key=?1 AND origin=?2"
             self.record_observation(&observation, &origin, response, &normalized)?;
         }
         self.record_codex_evidence(&observation, attribution)?;
-        let mut keys = BTreeSet::new();
+        // Don't replace the price of an unrelated response that happens
+        // to occupy this ordinal. Rebuild this report and any moved slots.
+        let mut keys = BTreeSet::from([normalized.key]);
         self.assign_codex_slot(&origin, ordinal, &mut keys)?;
-        self.rebuild_codex_projections(keys)
+        self.rebuild_codex_projections(keys, rebuilt)
     }
 
     fn record_observation(
@@ -346,7 +500,7 @@ response.explicit_thread, event.key, event.timestamp, event.model,
             ))?
             .query_map(params![origin, ordinal], |row| {
                 Ok(Observation {
-                    event: read_rollout_event(Source::Codex, row)?,
+                    event: self.read_observation(row)?,
                     key: row.get(9)?,
                     response: row.get(10)?,
                 })
@@ -359,7 +513,6 @@ response.explicit_thread, event.key, event.timestamp, event.model,
             .collect();
         let single_id = (ids.len() == 1).then(|| *ids.first().unwrap());
         for item in &observations {
-            keys.insert(item.event.key.clone());
             let id = if item.response.is_empty() {
                 single_id.unwrap_or_default()
             } else {
@@ -367,6 +520,7 @@ response.explicit_thread, event.key, event.timestamp, event.model,
             };
             let expected = codex_event_key(origin, ordinal, id);
             if expected != item.event.key {
+                keys.insert(item.event.key.clone());
                 self.0.prepare_cached(
                     "UPDATE codex_response_observations SET event_key = ?2 WHERE observation_key = ?1",
                 )?.execute(params![item.key, expected])?;
@@ -376,7 +530,11 @@ response.explicit_thread, event.key, event.timestamp, event.model,
         Ok(())
     }
 
-    fn rebuild_codex_projections(&self, keys: BTreeSet<String>) -> rusqlite::Result<usize> {
+    fn rebuild_codex_projections(
+        &self,
+        keys: BTreeSet<String>,
+        rebuilt: &mut BTreeSet<String>,
+    ) -> rusqlite::Result<usize> {
         let mut changes = 0;
         for key in keys {
             let mut statement = self.0.prepare_cached(&format!(
@@ -402,7 +560,7 @@ response.explicit_thread, event.key, event.timestamp, event.model,
                 None
             };
             while let Some(row) = rows.next()? {
-                let seen = read_rollout_event(Source::Codex, row)?;
+                let seen = self.read_observation(row)?;
                 if let Some(event) = &mut next {
                     merge_observation(event, &seen);
                 } else {
@@ -432,6 +590,9 @@ response.explicit_thread, event.key, event.timestamp, event.model,
             }
             if next.is_some() {
                 self.project_attribution(Source::Codex, &key, &attribution)?;
+                if key.starts_with("response:") {
+                    rebuilt.insert(key);
+                }
             } else {
                 self.0
                     .prepare_cached("DELETE FROM codex_attribution WHERE observation_key=?1")?

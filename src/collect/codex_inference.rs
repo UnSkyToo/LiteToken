@@ -28,7 +28,7 @@ pub(super) fn sync(
             break;
         };
         let owner = registry.owner(&entry.path);
-        let Some(cursor) = store.cursor(&entry.key)? else {
+        let Some(cursor) = store.read_cursor(&entry.key)? else {
             continue;
         };
         match refresh(
@@ -43,7 +43,7 @@ pub(super) fn sync(
                 cached.remove(&entry.key);
             }
             Err(ScanError::Database(e)) => return Err(e),
-            Err(ScanError::File) => {
+            Err(ScanError::File | ScanError::Changed) => {
                 // A rotated, unreadable or invalid prefix cannot continue
                 // supplying hints from a previous copy at the same path.
             }

@@ -2,9 +2,9 @@
 #[cfg(test)]
 use super::metrics;
 use super::{
-    Attribution, BATCH_BYTES, BATCH_EVENTS, BufReader, Connection, Cursor, File, IngestEvent,
-    MAX_INSPECTION_BYTES, MAX_MESSAGE_BYTES, Message, Messages, ParseError, Path, Read, ScanError,
-    Seek, Source, SourceStats, Tokens, UsageEvent, WalWatch, database_stamp, file_key,
+    Attribution, BATCH_BYTES, BATCH_EVENTS, BufReader, Connection, Cursor, File,
+    MAX_INSPECTION_BYTES, MAX_MESSAGE_BYTES, Message, Messages, Observation, ParseError, Path,
+    Read, ScanError, Seek, Source, SourceStats, WalWatch, database_stamp, file_key,
     non_usage_message, open_database, table, version, wal,
 };
 use crate::collect::native::{MAX_BLOCKS, MessageProof};
@@ -108,9 +108,9 @@ impl Input {
         })
     }
 
-    fn parse(&self) -> Result<Option<(IngestEvent, u8)>, ParseError> {
+    fn parse(&self) -> Result<Option<Observation>, ParseError> {
         let value: Message<'_> = serde_json::from_str(&self.data).map_err(|_| ParseError::Json)?;
-        let Some(event) = value.event(
+        let Some(mut record) = value.event(
             self.kind.as_deref(),
             &self.session,
             &self.id,
@@ -121,16 +121,12 @@ impl Input {
         else {
             return Ok(None);
         };
-        let mut record = IngestEvent::from(event);
-        let layout = if self.kind.is_none() {
-            record.attribution =
-                value.v1_attribution(self.data.as_bytes(), &self.session, &self.id);
-            1
+        record.attribution = if self.kind.is_none() {
+            value.v1_attribution(self.data.as_bytes(), &self.session, &self.id)
         } else {
-            record.attribution = Attribution::session(Source::OpenCode, &self.session);
-            2
+            Attribution::session(Source::OpenCode, &self.session)
         };
-        Ok(Some((record, layout)))
+        Ok(Some(record))
     }
 }
 
@@ -163,6 +159,7 @@ pub(super) fn scan_database(
         && !stats.verify_contents
         && old.key == key
         && let Some(saved) = saved
+        && MessageProof::has_stamp(saved)
         && saved.guard == old.guard
         && let Some(id) = identity.as_ref()
         && old.reusable(path, &stamp, id)
@@ -181,9 +178,16 @@ pub(super) fn scan_database(
         return Ok(());
     }
     let before = marker(path);
-    let prior = saved
-        .filter(|cursor| !stats.verify_contents && cursor.guard.starts_with("sqlite:"))
-        .and_then(MessageProof::read);
+    let mut prior = saved
+        .filter(|cursor| !stats.verify_contents && MessageProof::has_stamp(cursor))
+        .and_then(MessageProof::read)
+        // Older checkpoints cannot distinguish a directly reported reference ID.
+        .filter(|proof| {
+            proof
+                .origins
+                .as_ref()
+                .is_some_and(|index| !index.limited && index.routes_verified)
+        });
     if !stats.verify_contents
         && saved.as_ref().is_some_and(|c| c.guard == stamp)
         && let (Some(saved), Some(mark)) = (
@@ -196,6 +200,15 @@ pub(super) fn scan_database(
         return Ok(());
     }
     let source_error = |_| ScanError::File;
+    // Releasing a name in a changed block may make a previously excluded
+    // model in a different block eligible during this same scan.
+    if prior
+        .as_ref()
+        .and_then(|p| p.origins.as_ref())
+        .is_some_and(|index| index.secondary_limited)
+    {
+        prior = None;
+    }
     #[cfg(test)]
     metrics::STREAMS.set(metrics::STREAMS.get() + 1);
     let boundary = identity.as_ref().and_then(|_| wal::Boundary::read(path));
@@ -221,9 +234,17 @@ pub(super) fn scan_database(
     // The source database already supplies a consistent read transaction.
     // Keep committing independent chunks during a long-running live import.
     let mut events = Vec::with_capacity(BATCH_EVENTS);
-    let mut pending: Option<(IngestEvent, u8)> = None;
+    let mut pending: Option<Observation> = None;
     let mut buffered_bytes = 0;
-    let mut proof = MessageProof::default();
+    let mut proof = MessageProof {
+        origins: Some(
+            prior
+                .as_mut()
+                .and_then(|p| p.origins.take())
+                .unwrap_or_default(),
+        ),
+        ..Default::default()
+    };
     let skipped_before = stats.skipped;
     {
         let mut statement = connection.prepare(&query).map_err(source_error)?;
@@ -304,20 +325,17 @@ pub(super) fn scan_database(
                     stats.skipped += 1;
                     continue;
                 };
-                if let Some((record, layout)) = parsed {
-                    if let Some((prior, prior_layout)) = &mut pending
+                if let Some(record) = parsed {
+                    if let Some(prior) = &mut pending
                         && prior.event.key == record.event.key
                     {
-                        if record.event.revision > prior.event.revision {
-                            *prior_layout = layout;
-                        }
-                        merge_layouts(&mut prior.event, record.event);
-                        prior.attribution.merge(record.attribution);
+                        prior.merge_layout(record);
                         continue;
                     }
-                    if let Some(ready) = pending.replace((record, layout)) {
-                        buffered_bytes += ready.0.event.key.len()
-                            + ready.0.event.model.as_ref().map_or(0, String::len);
+                    if let Some(ready) = pending.replace(record) {
+                        buffered_bytes += ready.event.key.len()
+                            + ready.provenance.secondary.as_ref().map_or(0, String::len)
+                            + ready.event.model.as_ref().map_or(0, String::len);
                         events.push(ready);
                         if events.len() >= BATCH_EVENTS || buffered_bytes >= BATCH_BYTES as usize {
                             stats.changes += flush(&Cursor::default(), &mut events)?;
@@ -371,22 +389,4 @@ pub(super) fn scan_database(
         });
     }
     Ok(())
-}
-
-// V2 sorts first for ties. Rank complete messages by the same revision
-// used across scans, which includes completion as well as time_updated.
-fn merge_layouts(best: &mut UsageEvent, other: UsageEvent) {
-    let counts = |tokens: Tokens| Tokens {
-        cache_read: Some(tokens.cache_read.unwrap_or(0)),
-        ..tokens
-    };
-    if other.revision > best.revision {
-        *best = other;
-    } else if other.revision == best.revision
-        && other.timestamp == best.timestamp
-        && counts(other.tokens) == counts(best.tokens)
-    {
-        best.tokens.cache_read = best.tokens.cache_read.or(other.tokens.cache_read);
-        best.recorded_cost = best.recorded_cost.or(other.recorded_cost);
-    }
 }

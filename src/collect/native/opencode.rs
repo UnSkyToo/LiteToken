@@ -10,9 +10,12 @@ use super::{
     usable_model, visit_directory,
 };
 use crate::adapters::ParseError;
+use crate::adapters::opencode::Observation;
+use crate::collect::staging::Spool;
 use crate::domain::{Cursor, Source, Tokens, UsageEvent, fingerprint};
-use crate::ingestion::{Attribution, IngestEvent, scoped_key};
-use crate::store::Store;
+use crate::ingestion::cursor::ReplicaIndexes;
+use crate::ingestion::{Attribution, scoped_key};
+use crate::store::{Store, UsageBatch};
 
 mod database;
 mod directories;
@@ -167,29 +170,84 @@ fn import_database(
     stats.files += 1;
     let key = file_key(Source::OpenCode, path);
     let saved = store.cursor(&key)?;
+    let mut writer = DatabaseWriter::default();
     let result = scan_database(
         path,
         saved.as_ref(),
         stats,
         watch,
         progress,
-        |cursor, events| write_batch(store, &key, cursor, events).map_err(ScanError::Database),
+        |cursor, events| writer.write_batch(store, &key, cursor, events),
     );
     complete_file_result(result, stats)
 }
 
-type Messages = Vec<(IngestEvent, u8)>;
+type Messages = Vec<Observation>;
 
-fn write_batch(
-    store: &mut Store,
-    key: &str,
-    cursor: &Cursor,
-    events: &[(IngestEvent, u8)],
-) -> rusqlite::Result<usize> {
-    let batch = store.begin_batch()?;
-    let changes = batch.write_opencode(key, events)?;
-    batch.commit(key, cursor)?;
-    Ok(changes)
+#[derive(Default)]
+struct DatabaseWriter {
+    indexes: ReplicaIndexes,
+    retry: Spool,
+}
+
+impl DatabaseWriter {
+    fn write(
+        &mut self,
+        tx: &UsageBatch<'_>,
+        key: &str,
+        events: &[Observation],
+    ) -> Result<usize, ScanError> {
+        let changes = tx.write_opencode(key, events, &mut self.indexes)?;
+        if let Some(index) = self
+            .indexes
+            .current
+            .as_ref()
+            .filter(|i| i.secondary_limited)
+        {
+            let deferred: Vec<_> = events
+                .iter()
+                .filter(|item| {
+                    item.provenance.secondary.is_some()
+                        && index.lookup(&item.event, item.layout).secondary.is_none()
+                })
+                .collect();
+            if !deferred.is_empty() {
+                self.retry.push(&deferred)?;
+            }
+        }
+        Ok(changes)
+    }
+
+    fn reconcile(
+        &mut self,
+        tx: &UsageBatch<'_>,
+        key: &str,
+        cursor: &Cursor,
+    ) -> Result<usize, ScanError> {
+        let mut changes = 0;
+        if !cursor.guard.is_empty() {
+            tx.compact_opencode_models(key, &mut self.indexes)?;
+            std::mem::take(&mut self.retry).replay(|events: Messages| {
+                changes += tx.write_opencode(key, &events, &mut self.indexes)?;
+                Ok(())
+            })?;
+        }
+        Ok(changes)
+    }
+
+    fn write_batch(
+        &mut self,
+        store: &mut Store,
+        key: &str,
+        cursor: &Cursor,
+        events: &[Observation],
+    ) -> Result<usize, ScanError> {
+        let batch = store.begin_batch()?;
+        let mut changes = self.write(&batch, key, events)?;
+        changes += self.reconcile(&batch, key, cursor)?;
+        batch.commit_opencode(key, cursor, &mut self.indexes)?;
+        Ok(changes)
+    }
 }
 
 // data_version is comparable only on the same connection. Keep at most
@@ -295,6 +353,7 @@ mod tests {
                 .event(None, "test-session", "test-message", 1000, 2000, true)
                 .unwrap()
                 .unwrap()
+                .event
         };
         let inferred = parse(Some("openai"), serde_json::Value::Null, None);
         assert_eq!(inferred.model.as_deref(), Some("gpt-5.6-luna"));
@@ -335,6 +394,7 @@ mod tests {
                 .event(None, "test-session", "test-message", 1000, 2000, true)
                 .unwrap()
                 .unwrap()
+                .event
                 .recorded_cost
         };
         assert_eq!(recorded("opencode", "mimo-v2-pro-free", 0.into()), Some(0));

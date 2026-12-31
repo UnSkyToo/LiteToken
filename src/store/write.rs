@@ -13,6 +13,8 @@ impl super::Store {
         rows: &[(String, Cursor, String)],
     ) -> rusqlite::Result<()> {
         let batch = self.begin_batch()?;
+        let version = super::cursor::version(&batch.0)?;
+        let mut renewed = Vec::new();
         {
             let mut renew = batch.0.prepare_cached(
                 "UPDATE sync_cursors SET state=?1
@@ -21,10 +23,19 @@ impl super::Store {
             for (key, prior, state) in rows {
                 let offset = i64::try_from(prior.offset)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                renew.execute(params![state, key, offset, prior.guard, prior.state])?;
+                if renew.execute(params![state, key, offset, prior.guard, prior.state])? == 1 {
+                    renewed.push((key, prior, state));
+                }
             }
         }
-        batch.0.commit()
+        batch.finish()?;
+        // A missed renewal leaves both the newer row and our old observation
+        // alone. Never advance the expected version on a miss or rollback.
+        for (key, prior, state) in renewed {
+            self.observed
+                .committed(key, version, prior.offset, state, &prior.guard);
+        }
+        Ok(())
     }
 }
 
@@ -99,6 +110,7 @@ ON CONFLICT (cursor_key) DO UPDATE SET
 pub(super) struct EventWriter<'a> {
     monotonic: CachedStatement<'a>,
     revised: CachedStatement<'a>,
+    pub(super) rebuilt: std::collections::BTreeSet<String>,
 }
 
 impl<'a> EventWriter<'a> {
@@ -106,6 +118,7 @@ impl<'a> EventWriter<'a> {
         Ok(Self {
             monotonic: connection.prepare_cached(UPSERT_EVENT)?,
             revised: connection.prepare_cached(UPSERT_NATIVE_EVENT)?,
+            rebuilt: Default::default(),
         })
     }
 
@@ -183,50 +196,73 @@ impl UsageBatch<'_> {
         let mut writer = EventWriter::new(&self.0)?;
         let mut changed = 0;
         for record in records {
-            let ingest = match record {
-                IngestRecord::CodexContext { fork, directory } => {
-                    if let Some(fork) = fork {
-                        changed += self.record_codex_fork(fork)?;
-                    }
-                    if let Some(directory) = directory {
-                        self.record_codex_context(directory)?;
-                    }
-                    continue;
+            changed += self.write_record(&mut writer, record, file_origin)?;
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn write_record(
+        &self,
+        writer: &mut EventWriter<'_>,
+        record: &IngestRecord,
+        file_origin: &str,
+    ) -> rusqlite::Result<usize> {
+        let mut changed = 0;
+        let ingest = match record {
+            IngestRecord::CodexHint(..) => return Ok(0),
+            IngestRecord::CodexContext { fork, directory } => {
+                if let Some(fork) = fork {
+                    changed += self.record_codex_fork(fork, &mut writer.rebuilt)?;
                 }
-                IngestRecord::Usage(ingest) => ingest,
-            };
-            let event = &ingest.event;
-            match &ingest.evidence {
-                Evidence::Codex(response) => {
-                    changed += self.write_codex_response(event, response, &ingest.attribution)?;
-                    continue;
+                if let Some(directory) = directory {
+                    self.record_codex_context(directory)?;
                 }
-                Evidence::Claude(usage) => {
-                    changed += self.observe_claude(
-                        &mut writer,
-                        event,
-                        *usage,
-                        &ingest.attribution,
-                        file_origin,
-                    )?;
-                    continue;
-                }
-                Evidence::Direct => {}
-            };
-            changed += writer.save(event)?;
-            if event.source == Source::Codex {
-                self.attribute_direct_codex(event, &ingest.attribution)?;
-            } else if ingest.attribution.session.is_some() {
-                self.merge_attribution(event.source, &event.key, &ingest.attribution)?;
+                return Ok(changed);
             }
-            if let Some(key) = &ingest.prior_event {
-                changed += self.merge_verified_archive_copy(key, &event.key)?;
+            IngestRecord::Usage(ingest) => ingest,
+        };
+        let event = &ingest.event;
+        match &ingest.evidence {
+            Evidence::Codex(response) => {
+                changed += self.write_codex_response(
+                    event,
+                    response,
+                    &ingest.attribution,
+                    &mut writer.rebuilt,
+                )?;
+                return Ok(changed);
             }
+            Evidence::Claude(usage) => {
+                changed +=
+                    self.observe_claude(writer, event, *usage, &ingest.attribution, file_origin)?;
+                return Ok(changed);
+            }
+            Evidence::Direct | Evidence::CodexSnapshot { .. } => {}
+        };
+        changed += writer.save(event)?;
+        if event.source == Source::Codex {
+            self.attribute_direct_codex(event, &ingest.attribution)?;
+        } else if ingest.attribution.session.is_some() {
+            self.merge_attribution(event.source, &event.key, &ingest.attribution)?;
+        }
+        if let Some(key) = &ingest.prior_event {
+            changed += self.merge_verified_archive_copy(key, &event.key)?;
         }
         Ok(changed)
     }
 
     pub(crate) fn commit(self, key: &str, cursor: &Cursor) -> rusqlite::Result<()> {
+        self.commit_if(key, cursor, || true).map(|_| ())
+    }
+
+    pub(crate) fn commit_if(
+        self,
+        key: &str,
+        cursor: &Cursor,
+        current: impl FnOnce() -> bool,
+    ) -> rusqlite::Result<bool> {
+        let observed = self.2;
+        let version = observed.check(&self.0, key)?;
         let byte_offset = i64::try_from(cursor.offset)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         self.0.prepare_cached(UPSERT_CURSOR)?.execute(params![
@@ -235,6 +271,17 @@ impl UsageBatch<'_> {
             cursor.state,
             cursor.guard,
         ])?;
-        self.0.commit()
+        #[cfg(test)]
+        if let Some(pause) = super::BEFORE_CHECKPOINT.take() {
+            pause();
+        }
+        if !current() {
+            return Ok(false);
+        }
+        self.finish()?;
+        if let Some(version) = version {
+            observed.committed(key, version, cursor.offset, &cursor.state, &cursor.guard);
+        }
+        Ok(true)
     }
 }

@@ -39,6 +39,8 @@ impl std::error::Error for ParseError {}
 
 #[derive(Default, Deserialize, Serialize)]
 struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_skipped: Option<bool>,
     claude: Option<ClaudeFragment>,
     codex: CodexState,
     used_file_namespace: bool,
@@ -165,10 +167,21 @@ impl Parser {
         .expect("serialize verified parser state")
     }
 
-    // A nonzero seek requires a complete checkpoint.
+    pub(crate) fn record_skips(&mut self, skipped: u64) {
+        *self.state.prefix_skipped.get_or_insert(false) |= skipped != 0;
+    }
+
+    #[cfg(test)]
     pub(crate) fn valid_checkpoint(source: Source, json: &str) -> bool {
+        Self::checkpoint_skips(source, json).is_ok()
+    }
+
+    // A nonzero seek requires a complete checkpoint. Older checkpoints
+    // have valid parser context but no evidence about skipped lines.
+    pub(crate) fn checkpoint_skips(source: Source, json: &str) -> Result<Option<bool>, ()> {
         #[derive(Deserialize)]
         struct Saved {
+            prefix_skipped: Option<bool>,
             codex: CodexState,
             claude: Option<ClaudeFragment>,
             #[serde(rename = "used_file_namespace")]
@@ -176,9 +189,7 @@ impl Parser {
         }
         // Option<T> otherwise silently accepts a dropped field. A
         // deliberately null thread is valid for an anonymous rollout.
-        let Ok(root) = serde_json::from_str::<serde_json::Value>(json) else {
-            return false;
-        };
+        let root = serde_json::from_str::<serde_json::Value>(json).map_err(|_| ())?;
         let required = &[
             "thread",
             "model",
@@ -195,13 +206,15 @@ impl Parser {
                 .iter()
                 .all(|field| root["codex"].get(field).is_some())
         {
-            return false;
+            return Err(());
         }
-        serde_json::from_str::<Saved>(json).is_ok_and(|state| match source {
+        let state = serde_json::from_str::<Saved>(json).map_err(|_| ())?;
+        let valid = match source {
             Source::Codex => state.claude.is_none() && state.codex.valid_checkpoint(),
             Source::Claude => state.codex.valid_checkpoint(),
             _ => false,
-        })
+        };
+        valid.then_some(state.prefix_skipped).ok_or(())
     }
 
     pub fn parse_line(

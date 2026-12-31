@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::settings::{Preferences, SettingsState, backup_settings, save_preferences};
+use super::settings::{
+    PREFERENCES_NAME, Preferences, SettingsState, backup_settings, save_preferences, stage_json,
+};
 use super::{SyncRequests, Theme, Update, UpdateSender};
 use crate::domain::SourcePaths;
 
@@ -29,6 +31,7 @@ enum Request {
 pub(super) struct PreferenceWriter {
     requests: Sender<Request>,
     pub(super) updates: UpdateSender,
+    pub(super) pricing_commit: Arc<Mutex<()>>,
     unconfirmed: Cell<bool>,
 }
 
@@ -46,9 +49,11 @@ impl PreferenceWriter {
         sync: SyncRequests,
     ) -> Result<Self, String> {
         let (requests, incoming) = mpsc::channel();
+        let pricing_commit = Arc::new(Mutex::new(()));
         let worker = Worker {
             directory,
             settings,
+            pricing_commit: Arc::clone(&pricing_commit),
             updates: updates.clone(),
             sync,
         };
@@ -59,6 +64,7 @@ impl PreferenceWriter {
         Ok(Self {
             requests,
             updates,
+            pricing_commit,
             unconfirmed: Cell::new(false),
         })
     }
@@ -120,6 +126,7 @@ impl Drop for PreferenceWriter {
 struct Worker {
     directory: PathBuf,
     settings: Arc<Mutex<SettingsState>>,
+    pricing_commit: Arc<Mutex<()>>,
     updates: UpdateSender,
     sync: SyncRequests,
 }
@@ -207,9 +214,18 @@ impl Worker {
             if config_error {
                 backup_settings(&self.directory)?;
             }
-            save_preferences(&self.directory, &preferences)?;
+            let publish = stage_json(&self.directory, PREFERENCES_NAME, &preferences)?;
+            // Only the preference worker changes paths. Order the rename with
+            // CSV publication and the old scan's COMMIT, without holding the
+            // UI settings lock while waiting for either.
+            let old_paths = resync.then(|| self.settings.lock().unwrap().paths_cancelled.clone());
+            let _commit = repriced.then(|| self.pricing_commit.lock().unwrap());
+            let cancelled = old_paths.as_ref().map(|flag| flag.lock().unwrap());
+            publish()?;
             let mut settings = self.settings.lock().unwrap();
-            if resync {
+            if let Some(mut cancelled) = cancelled {
+                *cancelled = true;
+                settings.paths_cancelled = Default::default();
                 settings.paths_generation = settings.paths_generation.wrapping_add(1);
                 settings.sync.apply_paths(&preferences.paths);
             }

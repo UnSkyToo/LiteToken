@@ -178,6 +178,7 @@ struct RankPeriod {
 
 struct PinnedRank {
     period: RankPeriod,
+    retrying: bool,
     request: Option<u64>,
     report: Option<Box<Report>>,
 }
@@ -587,6 +588,7 @@ fn show_main(selection: Option<(Range, Metric)>) -> Result<(), String> {
             ui.main.rank = Rank::Models;
             ui.main.pinned = period.map(|period| PinnedRank {
                 period,
+                retrying: false,
                 request: None,
                 report: None,
             });
@@ -712,7 +714,7 @@ fn request_view(kind: Kind, background: bool) {
     }
 }
 
-fn request_rank(ui: &mut Ui, period: RankPeriod) {
+fn request_rank(ui: &mut Ui, period: RankPeriod, retrying: bool) {
     let Some(shown) = &ui.main.report else { return };
     let mut query = shown.query.clone();
     query.start = Some(period.start);
@@ -720,10 +722,11 @@ fn request_rank(ui: &mut Ui, period: RankPeriod) {
     ui.next_request = ui.next_request.wrapping_add(1);
     let id = ui.next_request;
     ui.backend
-        .request_ranking(id, query, period.hour, shown.version);
+        .request_pinned_ranking(id, query, period.hour, shown.version);
     ui.main.rank_page = 0;
     ui.main.pinned = Some(PinnedRank {
         period,
+        retrying,
         request: Some(id),
         report: None,
     });
@@ -762,7 +765,7 @@ fn pin_rank(first: i32, last: i32, clock_hour: i32) {
             ui.backend.cancel_ranking();
             main.clear_pin();
         } else {
-            request_rank(ui, period);
+            request_rank(ui, period, false);
         }
     });
     refresh(Kind::Main);

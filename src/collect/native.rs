@@ -26,7 +26,7 @@ use crate::domain::Tokens;
 use crate::domain::{Cursor, Source};
 use crate::ingestion::GeminiFormat;
 use crate::ingestion::cursor::{
-    ANTIGRAVITY_STATE, JSONL_V1, LogState, MAX_BLOCKS, MessageProof, SnapshotState,
+    ANTIGRAVITY_STATE, JSONL_V1, LogState, MAX_BLOCKS, MessageProof, MessageSnapshot, SnapshotState,
 };
 use crate::store::Store;
 #[cfg(test)]
@@ -159,7 +159,7 @@ fn complete_file_result(
 ) -> rusqlite::Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(ScanError::File) => {
+        Err(ScanError::File | ScanError::Changed) => {
             stats.io_errors += 1;
             Ok(())
         }
@@ -206,13 +206,26 @@ fn scan_file(
             let same_location = saved.guard == stamp
                 && store.gemini_location(&key)?.as_ref() == Some(&identity)
                 && state.gemini.current(path, &key, store)?;
-            if same_location && !stats.verify_contents && unchanged(&file, &before, &state.change) {
+            if same_location
+                && !stats.verify_contents
+                && let Some(skipped) = state.prefix_skipped
+                && unchanged(&file, &before, &state.change)
+            {
+                stats.reused_skips |= skipped;
                 return Ok(());
             }
             if state.fingerprint == fingerprint(&mut file, length)? {
                 if same_location {
-                    if let Some(stamp) = confirmed_change(&file, &before) {
-                        state.change = Some(stamp);
+                    let legacy = state.prefix_skipped.is_none();
+                    let skipped = match state.prefix_skipped {
+                        Some(value) => value,
+                        None => legacy_skips(&mut file, format, path, store, state.fingerprint)?
+                            .ok_or(ScanError::File)?,
+                    };
+                    stats.reused_skips |= skipped;
+                    state.prefix_skipped = Some(skipped);
+                    state.change = confirmed_change(&file, &before);
+                    if legacy || state.change.is_some() {
                         saved.state = serde_json::to_string(&state).map_err(io::Error::other)?;
                         store.begin_batch()?.commit(&key, &saved)?;
                     }
@@ -227,7 +240,11 @@ fn scan_file(
     } else if let Some(saved) = saved
         && saved.guard == stamp
         && saved.offset == length
-        && let Ok(prefix) = serde_json::from_str::<Fingerprint>(&saved.state)
+        && let Ok(MessageSnapshot {
+            fingerprint: prefix,
+            origins,
+        }) = serde_json::from_str(&saved.state)
+        && origins.routes_verified
         && prefix.length() == length
         && prefix == fingerprint(&mut file, length)?
     {
@@ -241,6 +258,7 @@ fn scan_file(
             fingerprint: Fingerprint::default(),
         },
     );
+    let prior_skipped = stats.skipped;
     let mut batch = Batch::new(store, stats, progress, key);
     if let Some(identity) = observation {
         batch.binding = Some((batch.key.clone(), identity.clone()));
@@ -266,6 +284,7 @@ fn scan_file(
     }
     let state = if matches!(format, Format::GeminiJson) {
         serde_json::to_string(&SnapshotState {
+            prefix_skipped: Some(batch.stats.skipped != prior_skipped),
             fingerprint: reader.get_ref().fingerprint,
             change: confirmed_change(&current, &before),
             gemini: batch.gemini.clone(),
@@ -280,7 +299,20 @@ fn scan_file(
         if fingerprint(&mut current, length)? != prefix {
             return Err(ScanError::File);
         }
-        serde_json::to_string(&prefix).map_err(io::Error::other)?
+        let mut snapshot = MessageSnapshot {
+            fingerprint: prefix,
+            origins: Default::default(),
+        };
+        snapshot.origins.routes_verified = true;
+        // A JSON file can be replaced by a different message. Its receipt
+        // covers only the observation from this verified document.
+        snapshot.origins.require_replay();
+        if let Some(record) = &batch.json_message {
+            snapshot
+                .origins
+                .record(&record.event, record.layout, &record.provenance);
+        }
+        serde_json::to_string(&snapshot).map_err(io::Error::other)?
     };
     batch.finish(
         path,
@@ -342,6 +374,46 @@ fn jsonl_key(source: Source, path: &Path, id: Option<&str>) -> String {
     )
 }
 
+// Verify old cursors with a disposable batch. Republishing the prefix could
+// promote old messages to the revision of an unrelated later append.
+fn legacy_skips(
+    file: &mut File,
+    format: Format,
+    path: &Path,
+    store: &mut Store,
+    prefix: Fingerprint,
+) -> Result<Option<bool>, ScanError> {
+    file.rewind()?;
+    let length = prefix.length();
+    let mut reader = BufReader::with_capacity(
+        READ_BUFFER,
+        SnapshotReader {
+            input: file.take(length),
+            fingerprint: Fingerprint::default(),
+        },
+    );
+    let mut stats = SourceStats::default();
+    let mut progress = |_: &SourceStats| {};
+    let mut batch = Batch::new(store, &mut stats, &mut progress, String::new());
+    let complete = match format {
+        Format::GeminiJson => gemini::document(&mut reader, 0, &mut batch)?,
+        Format::GeminiJsonl => gemini::append_log(&mut reader, length, 0, 0, &mut batch)? == length,
+        Format::AntigravityJsonl => {
+            antigravity::transcript(
+                &mut reader,
+                length,
+                0,
+                0,
+                antigravity::Session::new(path, "", None, None),
+                &mut Default::default(),
+                &mut batch,
+            )? == length
+        }
+        Format::OpenCodeJson => unreachable!(),
+    };
+    Ok((complete && reader.get_ref().fingerprint == prefix).then_some(batch.stats.skipped != 0))
+}
+
 fn scan_jsonl(
     file: &mut File,
     source: Source,
@@ -394,8 +466,23 @@ fn scan_jsonl(
     let mut model_prefix = None;
     let mut backfill_layout = false;
     let mut tentative = false;
+    let legacy = previous
+        .as_ref()
+        .is_some_and(|s| s.prefix_skipped.is_none());
+    if let Some(state) = &mut previous
+        && legacy
+        && saved.offset <= size
+    {
+        let format = if is_gemini {
+            Format::GeminiJsonl
+        } else {
+            Format::AntigravityJsonl
+        };
+        state.prefix_skipped = legacy_skips(file, format, path, store, state.prefix)?;
+    }
     let verified = if let Some(state) = &mut previous
         && saved.offset <= size
+        && let Some(skipped) = state.prefix_skipped
     {
         backfill_layout = !is_gemini
             && state
@@ -404,9 +491,11 @@ fn scan_jsonl(
         if !backfill_layout
             && same_location
             && saved.offset == size
+            && !legacy
             && !stats.verify_contents
             && unchanged(file, &before, &state.change)
         {
+            stats.reused_skips |= skipped;
             return Ok(());
         }
         // An append can be parsed speculatively. Seed its digest with the
@@ -424,8 +513,9 @@ fn scan_jsonl(
             && same_location
             && complete_line_end(file, saved.offset, size)? == saved.offset
         {
-            if let Some(stamp) = confirmed_change(file, &before) {
-                state.change = Some(stamp);
+            stats.reused_skips |= skipped;
+            state.change = confirmed_change(file, &before);
+            if legacy || state.change.is_some() {
                 let json = serde_json::to_string(state).map_err(io::Error::other)?;
                 saved.state = format!("{version}{json}");
                 store.begin_batch()?.commit(&key, &saved)?;
@@ -559,6 +649,9 @@ fn scan_jsonl(
     // A concurrent append can leave the prefix valid but the file longer.
     // Never associate the new file's stamp with that older boundary.
     state.change = confirmed_change(&current, &before);
+    let reused = start > 0 && state.prefix_skipped.unwrap_or_default();
+    batch.stats.reused_skips |= reused;
+    state.prefix_skipped = Some(reused || batch.stats.skipped != prior_skipped);
     let json = serde_json::to_string(&state)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     batch.finish(

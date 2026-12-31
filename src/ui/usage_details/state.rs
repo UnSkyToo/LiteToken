@@ -17,18 +17,22 @@ pub(in crate::ui) struct Details {
     pub(in crate::ui) page_labels: crate::ui::PageLabels,
     pub(super) number: usize,
     pub(super) pending: Option<(u64, usize)>,
-    pub(super) failed: bool,
+    failed_page: Option<usize>,
     pub(super) waiting_for_sync: bool,
     pub(super) restarted: bool,
 }
 
 impl Details {
+    pub(super) fn failed(&self) -> bool {
+        self.failed_page.is_some()
+    }
+
     pub(in crate::ui) fn export_failed(&self) -> bool {
-        self.open && self.failed
+        self.open && self.failed()
     }
 
     pub(in crate::ui) fn selected_query(&self, report: &Query) -> Option<Query> {
-        if self.open && (self.pending.is_some() || self.waiting_for_sync || self.failed) {
+        if self.open && (self.pending.is_some() || self.waiting_for_sync || self.failed()) {
             return None;
         }
         Some(self.query(report))
@@ -61,7 +65,7 @@ impl Details {
         self.waiting_for_sync = false;
         self.page = UsagePage::default();
         self.number = 0;
-        self.failed = false;
+        self.failed_page = None;
     }
 
     pub(in crate::ui) fn invalidate(&mut self, id: u64, busy: bool) -> bool {
@@ -82,6 +86,14 @@ impl Details {
         self.options.local_hour = None;
     }
 
+    // Grouped details wait for the pin. Do not launch another stale read
+    // when the pin has already exhausted its automatic refresh.
+    pub(in crate::ui) fn fail_grouped(&mut self) {
+        if self.grouped() {
+            self.failed_page = Some(1);
+        }
+    }
+
     pub(in crate::ui) fn grouped(&self) -> bool {
         self.open && self.group.is_some()
     }
@@ -99,7 +111,7 @@ impl Details {
         }
         self.page_labels = Default::default();
         self.pending = Some((id, number));
-        self.failed = false;
+        self.failed_page = None;
     }
 
     pub(super) fn close_summary(&mut self) {
@@ -151,14 +163,14 @@ impl Details {
             return false;
         }
         self.pending = None;
-        self.failed = true;
+        self.failed_page = Some(number);
         let first = number == 1 && self.number == 0;
         if let Some(page) = page.filter(|page| first || !page.rows.is_empty()) {
             self.page_labels.request = Some(id);
             self.page = page;
             self.number = number;
             self.restarted &= number == 1;
-            self.failed = false;
+            self.failed_page = None;
         } else if first {
             self.page = UsagePage::default();
             self.number = 1;
@@ -174,18 +186,30 @@ impl Details {
         true
     }
 
+    pub(super) fn reload_target(&self) -> (UsagePosition, usize) {
+        // Failed turns retain the exact boundary rows until cancel() resets
+        // the snapshot or scope. Returning to page one still needs Previous.
+        self.failed_page
+            .and_then(|target| self.boundary(target.cmp(&self.number)))
+            .unwrap_or((UsagePosition::First, 1))
+    }
+
     pub(super) fn step(&self, direction: i32) -> Option<(UsagePosition, usize)> {
-        if self.pending.is_some() || self.failed {
+        if self.pending.is_some() || self.failed() {
             return None;
         }
-        if direction < 0 && self.page.has_previous {
+        self.boundary(direction.cmp(&0))
+    }
+
+    fn boundary(&self, direction: std::cmp::Ordering) -> Option<(UsagePosition, usize)> {
+        if direction.is_lt() && self.page.has_previous {
             let cursor = self.page.rows.first()?.cursor.clone();
             return Some((
                 UsagePosition::Previous(cursor),
                 self.number.saturating_sub(1).max(1),
             ));
         }
-        if direction > 0 && self.page.has_next {
+        if direction.is_gt() && self.page.has_next {
             let cursor = self.page.rows.last()?.cursor.clone();
             return Some((UsagePosition::Next(cursor), self.number.saturating_add(1)));
         }

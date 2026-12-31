@@ -186,9 +186,10 @@ impl Store {
         }
         let index = complete.then_some(entries);
         Ok(move |hint: &Hint| match &index {
-            Some(index) => Ok(index
-                .get(&hint.event.key)
-                .is_some_and(|(sid, e)| sid == &hint.session && e == &hint.event)),
+            Some(index) => Ok(index.get(&hint.event.key).is_some_and(|(sid, e)| {
+                sid == &hint.session
+                    && crate::ingestion::matches_projection(e, &hint.event, hint.response.as_ref())
+            })),
             None => self.matches_gap(hint),
         })
     }
@@ -206,7 +207,9 @@ impl Store {
                 read_rollout_event(Source::Codex, r)
             })
             .optional()?;
-        Ok(event.as_ref() == Some(&hint.event))
+        Ok(event.as_ref().is_some_and(|e| {
+            crate::ingestion::matches_projection(e, &hint.event, hint.response.as_ref())
+        }))
     }
 
     // An unreadable index cannot prove a directory, nor can it contradict

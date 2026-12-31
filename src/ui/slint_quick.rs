@@ -257,9 +257,10 @@ fn set_data(popup: &QuickPanel, data: QuickData) {
 }
 
 fn snapshot(ui: &Ui) -> QuickData {
+    let checks = super::sync_details::Snapshot::read(ui);
     QuickData {
         activity: sync_status::check_caption(&ui.sync).into(),
-        warning: sync_status::warning(ui, ui.quick.displayed_report()).into(),
+        warning: sync_status::warning(ui, ui.quick.displayed_report(), &checks).into(),
         stale: ui.quick.surface.failed() && ui.quick.report.is_some(),
         hint: sync_status::empty_report(
             &ui.quick.surface,
@@ -267,6 +268,7 @@ fn snapshot(ui: &Ui) -> QuickData {
             &ui.sync,
             false,
             ui.quick.range == Range::All,
+            checks.reused_in_summary,
         ),
         busy: ui.sync.busy(),
         ..report_view(&ui.quick)

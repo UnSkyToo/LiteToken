@@ -27,6 +27,7 @@ pub(super) fn snapshot(
 ) -> (OverviewData, Vec<Option<String>>, Vec<Option<String>>) {
     let main = &ui.main;
     let report = main.displayed_report();
+    let checks = crate::ui::sync_details::Snapshot::read(ui);
     let (sources, source_index) = filter_keys(
         report.map_or(&[], |report| report.source_names.as_slice()),
         main.source.as_deref(),
@@ -38,7 +39,7 @@ pub(super) fn snapshot(
     let mut state = OverviewData {
         config_error: matches!(ui.sync, SyncStatus::ConfigError),
         analysis: crate::ui::analysis::view(ui),
-        comparison: crate::ui::comparison::view(ui),
+        comparison: crate::ui::comparison::view(ui, &checks),
         period: main.range.preset_index(),
         range_caption: date_text(main.picker_dates()).into(),
         source_index,
@@ -55,16 +56,18 @@ pub(super) fn snapshot(
                 .map(|item| item.as_deref().map_or(t::all_models(), model_name).into())
                 .collect(),
         ),
-        status: sync_status::footer(&ui.sync, &main.surface, report).into(),
+        status: sync_status::footer(&ui.sync, &main.surface, report, checks.reused_in_summary)
+            .into(),
         hint: sync_status::empty_report(
             &main.surface,
             report,
             &ui.sync,
             source_index != 0 || model_index != 0,
             main.range == Range::All,
+            checks.reused_in_summary,
         ),
         activity: sync_status::check_caption(&ui.sync).into(),
-        sync_warning: sync_status::warning(ui, report).into(),
+        sync_warning: sync_status::warning(ui, report, &checks).into(),
         sync_failed: matches!(ui.sync, SyncStatus::Failed),
         busy: ui.sync.busy(),
         stale: main.surface.failed() && report.is_some_and(|r| r.totals.records > 0),

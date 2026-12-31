@@ -40,6 +40,16 @@ use codex_lineage::LineageCache;
 pub(crate) struct SyncCache {
     pub(crate) lineage: LineageCache,
     opencode: Option<native::opencode::WalWatch>,
+    // The preview suppresses progress, and prefetch precedes the first callback.
+    pub(crate) stage: ScanStage,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ScanStage {
+    #[default]
+    OpenCodePrefetch,
+    Reading(Source),
+    CodexLinks,
 }
 
 use rollouts::{Fingerprint, PlainGrowth, RolloutCatalog, RolloutFile, RolloutPath};
@@ -61,6 +71,8 @@ pub(crate) struct SourceStats {
     pub changes: usize,
     pub conflicts: u64,
     pub skipped: u64,
+    // Reused bytes can contain bad records that weren't parsed in this pass.
+    pub reused_skips: bool,
     pub io_errors: u64,
     #[cfg(feature = "diagnostics")]
     pub read_ahead: Duration,
@@ -68,9 +80,15 @@ pub(crate) struct SourceStats {
     pub claude_verified_bytes: u64,
     #[cfg(test)]
     pub claude_parsed_bytes: u64,
+    #[cfg(test)]
+    pub codex_price_checks: usize,
 }
 
 impl SourceStats {
+    pub(crate) fn clean(&self) -> bool {
+        self.io_errors == 0 && self.conflicts == 0 && self.skipped == 0 && !self.reused_skips
+    }
+
     fn record_roots(&mut self, roots: &[PathBuf]) {
         self.paths = roots
             .iter()
@@ -170,6 +188,7 @@ fn run_pass(
         cache.lineage.receipt = None;
     }
     std::thread::scope(|scope| {
+        cache.stage = ScanStage::OpenCodePrefetch;
         let reader = native::opencode::prefetch(
             scope,
             &paths.opencode,
@@ -196,6 +215,7 @@ fn scan_sources(
     let mut codex_files = Vec::new();
     let mut prior_changes = 0usize;
     for (source, stats) in Source::ALL.into_iter().zip(result.iter_mut()) {
+        cache.stage = ScanStage::Reading(source);
         let reading = |files, total| SyncStep::Reading {
             source,
             files,
@@ -266,6 +286,7 @@ fn scan_sources(
             notify(reading(1, Some(total)), stats, true);
         }
         let mut report = |s: &SourceStats| notify(reading(s.files, Some(total)), s, false);
+        let mut responses = crate::store::ResponseIndex::default();
         for kind in [RolloutKind::Plain, RolloutKind::Compressed] {
             let ordered: Vec<_> = files.iter().filter(|file| file.kind == kind).collect();
             for group in ordered.chunks(verification::GROUP_SIZE) {
@@ -274,6 +295,7 @@ fn scan_sources(
                 } else {
                     verification::Group::default()
                 };
+                checks.responses = responses;
                 for file in group {
                     visit_file(
                         source,
@@ -286,6 +308,7 @@ fn scan_sources(
                     )?;
                 }
                 checks.flush(store)?;
+                responses = checks.responses;
             }
         }
         if source == Source::Codex {
@@ -303,6 +326,7 @@ fn scan_sources(
     }
     // This notification is the early read barrier for the tray. No source
     // can add usage or change pricing after it in this synchronization.
+    cache.stage = ScanStage::CodexLinks;
     progress(SyncStep::CodexLinks, prior_changes);
     let mut last = Instant::now();
     let mut report = || {
@@ -330,7 +354,17 @@ fn visit_file(
     stats.files += 1;
     progress(stats);
     let result = match file.kind {
-        RolloutKind::Plain => scan::plain(source, file, catalog, store, stats, checks, progress),
+        RolloutKind::Plain => {
+            let result = scan::plain(source, file, catalog, store, stats, checks, progress);
+            if matches!(result, Err(ScanError::Changed)) {
+                // The uncommitted batch was rolled back. Reopen and resume
+                // from the last durable checkpoint, at most once per file.
+                checks.responses = Default::default();
+                scan::plain(source, file, catalog, store, stats, checks, progress)
+            } else {
+                result
+            }
+        }
         RolloutKind::Compressed => {
             stats.compressed_files += 1;
             scan::archive(file, catalog, store, stats, checks, progress)
@@ -338,7 +372,7 @@ fn visit_file(
     };
     match result {
         Ok(()) => Ok(()),
-        Err(ScanError::File) => {
+        Err(ScanError::File | ScanError::Changed) => {
             stats.io_errors += 1;
             Ok(())
         }
@@ -348,6 +382,7 @@ fn visit_file(
 
 enum ScanError {
     File,
+    Changed,
     Database(rusqlite::Error),
 }
 

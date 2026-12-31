@@ -227,6 +227,62 @@ fn sync_status_uses_valid_sources_when_another_diagnostic_is_broken() {
 }
 
 #[test]
+fn reused_skips_survive_restart_only_for_the_affected_source_and_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = offline_paths(dir.path().join("合成 目录"));
+    let mut state = load_sync_state(dir.path(), &paths);
+    let run = |bad| {
+        let mut stats: SyncStats = Default::default();
+        for (source, row) in Source::ALL.into_iter().zip(&mut stats) {
+            row.files = 1;
+            row.found = true;
+            row.paths = vec![paths.get(source).to_owned()];
+            row.reused_skips = bad && source == Source::Codex;
+        }
+        stats
+    };
+    // Timestamp equality cannot tell two checks in the same second apart.
+    state.record_sync(42, run(false));
+    assert_eq!(state.record_sync(42, run(true)).skipped, 0);
+    save_json(dir.path(), SYNC_STATE_NAME, &state).unwrap();
+    let mut moved = paths.clone();
+    moved.claude.push_str(".other");
+    let mut loaded = load_sync_state(dir.path(), &moved);
+    assert_eq!(loaded.reused_skips.len(), 1);
+    assert!(loaded.reused_skips.contains("codex"));
+    assert_eq!(loaded.source_sync["codex"].last_success_at, Some(42));
+    assert!(!loaded.source_sync.contains_key("claude"));
+    moved.codex.push_str(".other");
+    loaded.apply_paths(&moved);
+    assert!(loaded.reused_skips.is_empty());
+}
+
+#[test]
+fn source_conflicts_only_advance_the_check_time_until_resolved() {
+    let mut state = super::super::settings::SyncState::default();
+    for (checked, conflicts, expected) in [
+        (100, 1, None),
+        (200, 0, Some(200)),
+        (300, 2, Some(200)),
+        (400, 0, Some(400)),
+    ] {
+        let mut stats: SyncStats = Default::default();
+        for (source, row) in Source::ALL.into_iter().zip(&mut stats) {
+            row.files = 1;
+            row.found = true;
+            if source == Source::OpenCode {
+                row.conflicts = conflicts;
+            }
+        }
+        assert_eq!(state.record_sync(checked, stats).conflicts, conflicts);
+        let row = &state.source_sync[Source::OpenCode.id()];
+        assert_eq!(row.checked_at, checked);
+        assert_eq!(row.last_success_at, expected, "check {checked}");
+        assert_eq!(state.source_sync["claude"].last_success_at, Some(checked));
+    }
+}
+
+#[test]
 fn source_sync_keeps_the_last_success_across_a_read_error_and_resets_on_path_change() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(

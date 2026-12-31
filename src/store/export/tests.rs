@@ -391,7 +391,7 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
     );
     tx.commit().unwrap();
     assert_eq!(
-        publish(file, &db, &dest, expected).unwrap_err(),
+        publish(file, &db, &dest, expected, || Ok(())).unwrap_err(),
         t::export_stale()
     );
     assert!(!path.exists());
@@ -425,6 +425,127 @@ fn concurrent_commit_never_changes_pinned_data_or_publishes_a_partial_file() {
         csv(&db, &dest, &query, current, ExportKind::Details).unwrap(),
         2
     );
+}
+
+#[test]
+fn publication_excludes_a_second_writer_but_preserves_readers_and_database_bytes() {
+    let work = tempdir().unwrap();
+    let db = work.path().join("live.db");
+    let mut writer = Store::open(&db).unwrap();
+    write(&mut writer, &[event(1)]);
+    let other = &writer.connection;
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let version = read::snapshot_version(other, false).unwrap();
+    let bytes = || {
+        (
+            fs::read(&db).unwrap(),
+            fs::read(work.path().join("live.db-wal")).unwrap(),
+        )
+    };
+    let before = bytes();
+    let pricing = std::sync::Mutex::new(());
+    publish_current(
+        &db,
+        version,
+        || Ok(pricing.try_lock().unwrap()),
+        || {
+            assert!(pricing.try_lock().is_err());
+            assert_eq!(read::snapshot_version(other, false).unwrap(), version);
+            let error = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+        },
+    )
+    .unwrap();
+    assert_eq!(bytes(), before);
+    assert!(pricing.try_lock().is_ok());
+    write(&mut writer, &[event(2)]);
+}
+
+#[test]
+fn busy_publication_releases_pricing_between_attempts_and_cleans_up_on_timeout() {
+    let work = tempdir().unwrap();
+    let db = work.path().join("live.db");
+    let output = tempdir().unwrap();
+    let dest = output.path().join("report.csv");
+    let writer = Store::open(&db).unwrap();
+    let version = read::snapshot_version(&writer.connection, false).unwrap();
+    let query = Query::default();
+    writer.connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        csv(&db, &dest, &query, version, ExportKind::Daily).unwrap_err(),
+        t::database_error()
+    );
+    assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+
+    let pricing = std::sync::Mutex::new(());
+    writer.connection.execute_batch("ROLLBACK").unwrap();
+    for changed in [false, true] {
+        let dest = output.path().join(format!("changed-{changed}.csv"));
+        writer.connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut attempts = 0;
+        let result = csv_with_publish_guard(&db, &dest, &query, version, ExportKind::Daily, || {
+            let guard = pricing.try_lock().unwrap();
+            attempts += 1;
+            if attempts == 2 {
+                if changed {
+                    writer.connection.execute_batch(
+                        "INSERT INTO usage_events(source,event_key,timestamp) VALUES('codex','new',1)"
+                    ).unwrap();
+                }
+                writer.connection.execute_batch("COMMIT").unwrap();
+            }
+            Ok(guard)
+        });
+        assert_eq!(attempts, 2, "changed={changed}");
+        if changed {
+            assert_eq!(result.unwrap_err(), t::export_stale());
+        } else {
+            assert_eq!(result.unwrap(), 0);
+        }
+        assert_eq!(dest.exists(), !changed);
+    }
+}
+
+#[test]
+fn publication_does_not_create_missing_databases_or_accept_replacements() {
+    let work = tempdir().unwrap();
+    let db = work.path().join("live.db");
+    let writer = Store::open(&db).unwrap();
+    let version = read::snapshot_version(&writer.connection, false).unwrap();
+    drop(writer);
+    fs::rename(&db, work.path().join("moved.db")).unwrap();
+    let attempt = || publish_current(&db, version, || Ok(()), || panic!("invalid publication"));
+    assert_eq!(attempt().unwrap_err(), t::database_error());
+    assert!(!db.exists());
+    let _replacement = Store::open(&db).unwrap();
+    assert_eq!(attempt().unwrap_err(), t::export_stale());
+}
+
+#[cfg(windows)]
+#[test]
+fn read_only_publication_requires_protection_from_existing_write_handles() {
+    let work = tempdir().unwrap();
+    let db = work.path().join("只读 库.db");
+    let mut writer = Store::open(&db).unwrap();
+    write(&mut writer, &[event(1)]);
+    let version = read::snapshot_version(&writer.connection, false).unwrap();
+    drop(writer);
+    let original = fs::read(&db).unwrap();
+    let handle = fs::File::options().write(true).open(&db).unwrap();
+    let saved = fs::metadata(&db).unwrap().permissions();
+    let mut readonly = saved.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&db, readonly).unwrap();
+    let dest = work.path().join("明细.csv");
+    let export = || csv(&db, &dest, &Query::default(), version, ExportKind::Details);
+    let blocked = export();
+    drop(handle);
+    let retry = export();
+    fs::set_permissions(&db, saved).unwrap();
+    assert_eq!(blocked.unwrap_err(), t::database_error());
+    assert_eq!(retry.unwrap(), 1);
+    assert_eq!(fs::read(&db).unwrap(), original);
+    assert!(dest.is_file());
 }
 
 #[test]
@@ -470,7 +591,10 @@ fn export_counts_and_both_collision_checks_preserve_the_entire_path() {
             if dest == &short {
                 std::fs::write(dest, b"keep").unwrap();
             }
-            assert_eq!(publish(file, &db, dest, version).unwrap_err(), message);
+            assert_eq!(
+                publish(file, &db, dest, version, || Ok(())).unwrap_err(),
+                message
+            );
             assert_eq!(
                 csv(&db, dest, &Query::default(), version, ExportKind::Details).unwrap_err(),
                 message

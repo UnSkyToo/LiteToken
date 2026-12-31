@@ -3,6 +3,7 @@ use std::io::Write;
 use super::*;
 use crate::domain::Query;
 
+mod checkpoints;
 mod claude_pending;
 mod claude_replay;
 mod codex_archives;
@@ -69,6 +70,72 @@ fn replace_claude_log(path: &Path, body: &str, revision: u64) {
 }
 
 #[test]
+fn legacy_rollout_cursors_recheck_skips_without_republishing_usage() {
+    for (source, name, line) in [
+        (Source::Claude, "合成 文件.jsonl", claude("one", 10)),
+        (Source::Codex, "合成 文件.jsonl", codex(1, 10)),
+        (Source::Codex, "合成 文件.jsonl.zst", codex(1, 10)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let paths = if source == Source::Claude {
+            claude_paths(dir.path(), &path)
+        } else {
+            codex_paths(dir.path(), &path)
+        };
+        let mut store = Store::open(&dir.path().join("usage.db")).unwrap();
+        let input = format!("{line}\n{{bad}}\n");
+        fs::write(
+            &path,
+            if name.ends_with(".zst") {
+                archive(input.as_bytes())
+            } else {
+                input.into_bytes()
+            },
+        )
+        .unwrap();
+        synchronize(&mut store, &paths, |_, _| {}).unwrap();
+        let key = file_key(source, &path);
+        let mut cursor = store.cursor(&key).unwrap().unwrap();
+        let prefix = rollout_cursor_prefix(source);
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(cursor.state.strip_prefix(prefix).unwrap()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("prefix_skipped")
+            .unwrap();
+        cursor.state = format!("{prefix}{legacy}");
+        store.apply_batch(&key, &cursor, &[]).unwrap();
+        for full in [false, true] {
+            let stats = synchronize_with_verification(&mut store, &paths, full, |_, _| {}).unwrap();
+            let row = stats.iter().find(|s| s.files == 1).unwrap();
+            assert_eq!(
+                (row.skipped, row.io_errors, row.changes),
+                (0, 0, 0),
+                "{source:?} {name}"
+            );
+            assert!(row.reused_skips, "{source:?} {name}");
+            assert!(
+                store
+                    .cursor(&key)
+                    .unwrap()
+                    .unwrap()
+                    .state
+                    .contains("\"prefix_skipped\":true")
+            );
+        }
+        if name.ends_with(".jsonl") {
+            // The corrected record can cross the old checkpoint boundary.
+            store.apply_batch(&key, &cursor, &[]).unwrap();
+            fs::write(&path, format!("{line}\n{{\"type\":\"user\"}}\n")).unwrap();
+            let stats = synchronize(&mut store, &paths, |_, _| {}).unwrap();
+            assert!(stats.iter().all(SourceStats::clean), "{source:?} {name}");
+        }
+    }
+}
+
+#[test]
 fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
     use crate::domain::Source;
     use rusqlite::{Connection, params};
@@ -129,6 +196,25 @@ fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
     );
     assert_eq!(scan(&mut store, &mut cache), 1);
     let prior = store.cursor(&key).unwrap();
+    // A refreshed cursor can have exactly the same offset and guard.
+    let prepared = read(&store, &mut cache, true).unwrap();
+    let mut newer = prior.clone().unwrap();
+    newer.state.push_str("-changed");
+    store.apply_batch(&key, &newer, &[]).unwrap();
+    assert!(
+        !prepared
+            .apply(
+                &paths.opencode,
+                &mut store,
+                &mut SourceStats::default(),
+                &mut cache.opencode,
+            )
+            .unwrap()
+    );
+    assert_eq!(store.cursor(&key).unwrap(), Some(newer));
+    store
+        .apply_batch(&key, prior.as_ref().unwrap(), &[])
+        .unwrap();
     db.execute(
         "WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
         INSERT INTO message SELECT printf('new%04d',i),'s',1000,2000,?2 FROM n",
@@ -157,6 +243,27 @@ fn opencode_prefetch_rejects_stale_results_and_never_commits_a_partial_batch() {
             .is_err()
     );
     inspect.execute_batch("DROP TRIGGER fail_full").unwrap();
+    assert_eq!(store.cursor(&key).unwrap(), prior);
+    assert_eq!(
+        store.report(&Query::default()).unwrap().totals.total,
+        Some(24)
+    );
+    // Cancelling after prefetch must also roll back the spooled chunks.
+    let staged = read(&store, &mut cache, true).unwrap();
+    store.set_sync_cancellation(Some(std::sync::Arc::new(std::sync::Mutex::new(true))));
+    let interrupted = staged
+        .apply(
+            &paths.opencode,
+            &mut store,
+            &mut SourceStats::default(),
+            &mut cache.opencode,
+        )
+        .unwrap_err();
+    assert_eq!(
+        interrupted.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    store.set_sync_cancellation(None);
     assert_eq!(store.cursor(&key).unwrap(), prior);
     assert_eq!(
         store.report(&Query::default()).unwrap().totals.total,

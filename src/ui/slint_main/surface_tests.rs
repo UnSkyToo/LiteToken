@@ -236,7 +236,13 @@ fn comparison_sample() -> (Main, ChangeView, ChangeView) {
             conflicts: 0,
         })
     };
-    let render = |n| crate::ui::comparison::report_view(&main, &sync, |t| checked(t, n));
+    let render = |n| {
+        crate::ui::comparison::report_view(&main, &sync, |i| {
+            checked(Source::ALL[i], n)
+                .as_ref()
+                .map(|s| sync_details::source_state(s, false))
+        })
+    };
     let ok = render(0);
     let partial = render(3);
     (main, ok, partial)

@@ -180,13 +180,13 @@ pub(super) fn details_view(
             || details.grouped() && main.pinned.as_ref().is_some_and(|p| p.request.is_some()),
         notice: if details.waiting_for_sync {
             t::changing_usage()
-        } else if details.restarted && details.number == 1 && !details.failed {
+        } else if details.restarted && details.number == 1 && !details.failed() {
             t::scope_reset()
         } else {
             ""
         }
         .into(),
-        failed: details.failed || main.surface.failed(),
+        failed: details.failed() || main.surface.failed(),
         can_previous: !main.surface.failed() && details.page.has_previous,
         can_next: !main.surface.failed() && details.page.has_next,
     }
